@@ -6,6 +6,16 @@ export const FORCE_MOBILE_COOKIE = 'sfp_m'
 
 export function isMobilePath(path) {
   if (!path) return false
+  return path === '/m' || path.startsWith('/m/') || path === '/app' || path.startsWith('/app/')
+}
+
+export function isAppPath(path) {
+  if (!path) return false
+  return path === '/app' || path.startsWith('/app/')
+}
+
+export function isLegacyMobilePath(path) {
+  if (!path) return false
   return path === '/m' || path.startsWith('/m/')
 }
 
@@ -44,6 +54,7 @@ export function persistShellForce(flag, jar = Cookies) {
 
 /**
  * Where a gray-test force switch should send the current path.
+ * force=1 still targets /m (legacy gray-test); /app is also a mobile path so it is not yanked to /m.
  * @returns {string|null} destination, or null to keep navigating
  */
 export function shellForceRedirect(path, force, hasToken) {
@@ -59,4 +70,12 @@ export function shellForceRedirect(path, force, hasToken) {
 export function isMobileLocation() {
   if (typeof location === 'undefined') return false
   return isMobilePath(location.pathname)
+}
+
+export function mobileLoginPath(path) {
+  return isAppPath(path) ? '/app/login' : '/m/login'
+}
+
+export function mobileHomePath(path) {
+  return isAppPath(path) ? '/app' : '/m'
 }

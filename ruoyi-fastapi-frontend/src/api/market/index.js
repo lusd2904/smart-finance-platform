@@ -27,8 +27,8 @@ export function getBoardQuotes(query) {
     url: '/market/board/quotes',
     method: 'get',
     params: query,
-    timeout: 60000,
-    loadingText: '加载中…'
+    timeout: 60000
+    // 不再挂全屏遮罩：该接口每 60 秒后台轮询一次（约 1.5MB），页面自身有局部 loading
   })
 }
 
@@ -364,3 +364,15 @@ export function analyzeMarketReview(market) {
     timeout: 20000
   })
 }
+
+// 2026-11-01 算法结果（只读预计算表）
+function algoGet(path, params) {
+  return request({ url: '/market/algo/' + path, method: 'get', params, timeout: 15000, silent: true })
+}
+export const getAlgoBacktest = (q) => algoGet('backtest', q)
+export const getAlgoSymbolSentiment = (q) => algoGet('symbol-sentiment', q)
+export const getAlgoEvents = (q) => algoGet('events', q)
+export const getAlgoHeatAnomaly = (q) => algoGet('heat-anomaly', q)
+export const getAlgoRatingChanges = (q) => algoGet('rating-changes', q)
+export const getAlgoLearnerModels = (q) => algoGet('learner/models', q)
+export const getAlgoLearnerRuns = (q) => algoGet('learner/runs', q)

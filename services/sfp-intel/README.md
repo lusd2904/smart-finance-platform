@@ -44,7 +44,7 @@ Same patterns as `market-read`:
 
 ## Rollback (Python intel)
 
-Python intel overlay has been removed from the repo. See `docs/PYTHON-REMOVED.md`.
+Apply overlay `docker-compose.sentiment.intel-python-fallback.yml` and swap nginx to `nginx.dockersentiment.slim.python-intel.conf` so `/sentiment/` + `/ai/` + `/open/` route to `sentiment-intel:9099` again.
 
 ## Local test
 

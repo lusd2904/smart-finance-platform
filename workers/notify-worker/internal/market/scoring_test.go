@@ -7,10 +7,17 @@ import (
 
 func TestCombinePickScoreClosedMarket(t *testing.T) {
 	factor := 70.0
-	sent := -2.0
-	got := CombinePickScore(&factor, &sent, nil, nil, false)
+	// sentiment already on 0..100 scale; 40 ≡ old market raw -2 after NormalizeSentiment
+	sent := 40.0
+	got := CombinePickScore(&factor, &sent, false)
 	if got < 60 || got > 65 {
 		t.Fatalf("unexpected closed-market score: %v", got)
+	}
+}
+
+func TestExposureScaleMissingHeat(t *testing.T) {
+	if g := ExposureScale(nil, nil, true); g != 1.0 {
+		t.Fatalf("missing heat should be 1.0, got %v", g)
 	}
 }
 

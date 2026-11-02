@@ -294,15 +294,19 @@ function openRule(row) {
 }
 
 async function save() {
-  await saveRiskRule(form.value)
+  try {
+    await saveRiskRule(form.value)
+  } catch {
+    return /* 错误提示已由请求拦截器弹出，保留对话框 */
+  }
   proxy.$modal.msgSuccess('已保存')
   dlg.value = false
   load()
 }
 
 async function remove(row) {
-  await proxy.$modal.confirm('删除规则？')
-  await deleteRiskRule(row.ruleId)
+  try { await proxy.$modal.confirm('删除规则？') } catch { return }
+  try { await deleteRiskRule(row.ruleId) } catch { return }
   load()
 }
 
@@ -313,6 +317,8 @@ async function scan() {
     proxy.$modal.msgSuccess(res.msg || '完成')
     filter.value = 'pending_review'
     await load()
+  } catch {
+    /* 错误提示已由请求拦截器弹出 */
   } finally {
     scanning.value = false
   }

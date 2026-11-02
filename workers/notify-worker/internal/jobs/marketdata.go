@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/crypto"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/factor"
@@ -34,7 +35,8 @@ var marketNewsKeywords = map[string][]string{
 
 func (s *Service) influxReader() *influx.Reader {
 	if s.influx == nil {
-		s.influx = influx.NewReader(s.db)
+		s.influx = influx.NewReader(s.cfg)
+		s.influx.SetDB(s.db)
 	}
 	return s.influx
 }
@@ -155,7 +157,7 @@ func (s *Service) loadLatestSentiment(ctx context.Context) (map[string]interface
 	row := s.db.QueryRowContext(ctx, `
 SELECT summary, us_score, hk_score, a_score, us_direction, hk_direction, a_direction,
        us_reason, hk_reason, a_reason, create_time, model_name
-FROM sentiment_analysis WHERE status = '0' ORDER BY analysis_id DESC LIMIT 1`)
+FROM sentiment_analysis WHERE status = '0' ORDER BY create_time DESC LIMIT 1`)
 	var summary, usDir, hkDir, aDir, usReason, hkReason, aReason, model sql.NullString
 	var usScore, hkScore, aScore sql.NullFloat64
 	var createTime sql.NullTime
@@ -303,8 +305,57 @@ func (s *Service) buildAnalyzerContext(mood moodPayload) map[string]interface{} 
 	return map[string]interface{}{"markets": marketsCtx, "sentiment": mood.Sentiment}
 }
 
+
+// loadSymbolSentiment returns latest algo_symbol_sentiment score (-100..100) per symbol for market.
+// asOf empty → CURDATE(); only rows with as_of >= asOf-2 days (≈72h window).
+func (s *Service) loadSymbolSentiment(ctx context.Context, mkt string, symbols []string, asOf string) (map[string]float64, error) {
+	out := map[string]float64{}
+	if len(symbols) == 0 {
+		return out, nil
+	}
+	if asOf == "" {
+		asOf = time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")
+	}
+	// chunk IN clause
+	const chunk = 200
+	for i := 0; i < len(symbols); i += chunk {
+		j := i + chunk
+		if j > len(symbols) {
+			j = len(symbols)
+		}
+		part := symbols[i:j]
+		ph := make([]string, len(part))
+		args := make([]any, 0, len(part)+2)
+		args = append(args, mkt, asOf)
+		for k, sym := range part {
+			ph[k] = "?"
+			args = append(args, sym)
+		}
+		q := `SELECT symbol, score FROM algo_symbol_sentiment
+WHERE market=? AND as_of>=DATE_SUB(?, INTERVAL 2 DAY) AND as_of<=? AND symbol IN (` + strings.Join(ph, ",") + `)
+ORDER BY as_of ASC`
+		args2 := append([]any{}, args[:2]...)
+		args2 = append(args2, asOf)
+		args2 = append(args2, args[2:]...)
+		rows, err := s.db.QueryContext(ctx, q, args2...)
+		if err != nil {
+			return out, err
+		}
+		for rows.Next() {
+			var sym string
+			var score sql.NullFloat64
+			if rows.Scan(&sym, &score) == nil && score.Valid {
+				out[sym] = score.Float64 // last as_of wins
+			}
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
 func (s *Service) scoreSymbolRow(symbol, name, marketName string, bars []factor.Bar, mood moodPayload) map[string]interface{} {
-	res := factor.ComputeFromKlines(bars, "balanced", nil)
+	pm := s.activePickModel(context.Background(), marketName)
+	res := factor.ComputeFromKlines(bars, "balanced", copyWeights(pm.Weights))
 	if !res.OK {
 		return nil
 	}
@@ -337,8 +388,14 @@ func (s *Service) scoreSymbolRow(symbol, name, marketName string, bars []factor.
 		}
 	}
 	factorTotal := res.Score.Total
-	pickScore := market.CombinePickScore(&factorTotal, sentRaw, heatScore, idxChg, opened)
-	reco, stance := market.RecoFromSignal(decision.Signal, pickScore)
+	sent100 := market.NormalizeSentiment(sentRaw)
+	pickScore := market.CombinePickScore(&factorTotal, &sent100, opened)
+	exp := market.ExposureScale(heatScore, idxChg, opened)
+	reco, stance := market.RecoFromSignalThreshold(decision.Signal, pickScore, market.BuyThresholdForExposure(exp))
+	if pm.ScoringRule == "legacy" {
+		pickScore = market.CombinePickScoreLegacy(&factorTotal, sentRaw, heatScore, idxChg, opened)
+		reco, stance = market.RecoFromSignal(decision.Signal, pickScore)
+	}
 	tags := res.Score.Tags
 	if len(tags) > 6 {
 		tags = tags[:6]

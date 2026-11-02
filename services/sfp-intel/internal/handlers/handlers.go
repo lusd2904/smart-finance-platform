@@ -111,13 +111,18 @@ func (s *Server) CollectNews(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) Stats(w http.ResponseWriter, r *http.Request) {
+	// OPS 2026-11-01: counts and latest analysis in parallel.
+	var latest *store.AnalysisRow
+	var lerr error
+	done := make(chan struct{})
+	go func() { latest, lerr = s.Store.LatestAnalysis(r.Context()); close(done) }()
 	stats, err := s.Store.CountNews(r.Context())
+	<-done
 	if err != nil {
 		response.Error(w, err.Error())
 		return
 	}
-	latest, err := s.Store.LatestAnalysis(r.Context())
-	if err != nil {
+	if err := lerr; err != nil {
 		response.Error(w, err.Error())
 		return
 	}
@@ -193,6 +198,10 @@ func (s *Server) GetConfig(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		response.Error(w, err.Error())
 		return
+	}
+	// 页面不需要明文 API Key（只读展示，保存也不提交），返回掩码避免解密后的密钥下发到浏览器。
+	if cfg.APIKey != "" {
+		cfg.APIKey = "******"
 	}
 	response.Success(w, cfg)
 }

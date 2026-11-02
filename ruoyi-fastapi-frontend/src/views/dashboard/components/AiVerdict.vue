@@ -12,7 +12,7 @@
         <el-tag size="small" effect="plain">{{ latest.modelName || 'AI' }}</el-tag>
         <span class="meta-time">{{ latest.createTime || '--' }}</span>
       </div>
-      <div class="analysis-summary">{{ latest.summary }}</div>
+      <div class="analysis-summary" :class="{ expanded: summaryOpen }" @click="summaryOpen = !summaryOpen">{{ latest.summary }}</div>
       <el-row :gutter="12" class="score-row">
         <el-col :span="8" v-for="m in marketScores" :key="m.key">
           <div class="score-box" :class="m.cls">
@@ -39,14 +39,18 @@ const props = defineProps({
 })
 
 const router = useRouter()
+// 手机端研判摘要默认折叠为 6 行，点击展开/收起（桌面端不受影响）
+const summaryOpen = ref(false)
 const latest = computed(() => ((props.section && props.section.data) || {}).latestAnalysis || {})
 
 const marketScores = computed(() => {
   const a = latest.value || {}
   const pack = (key, name, direction, score) => {
     const dir = direction || ''
+    // A 股习惯：利多/偏多 红，利空/偏空 绿（与平台涨跌色一致）
     let cls = 'neutral'
-    if (dir.includes('多')) cls = 'bull'
+    if (/多空|分歧|中性|震荡/.test(dir)) cls = 'neutral'
+    else if (dir.includes('多')) cls = 'bull'
     else if (dir.includes('空')) cls = 'bear'
     return { key, name, direction: dir || '--', score: score === 0 || score ? score : '--', cls }
   }
@@ -108,20 +112,20 @@ function go(path) {
   margin-bottom: 8px;
 
   &.bull {
-    background: rgba(16, 185, 129, 0.12);
-    border-color: rgba(16, 185, 129, 0.35);
-
-    .score-val {
-      color: var(--stat-down, #059669);
-    }
-  }
-
-  &.bear {
     background: rgba(239, 68, 68, 0.12);
     border-color: rgba(239, 68, 68, 0.35);
 
     .score-val {
       color: var(--stat-up, #dc2626);
+    }
+  }
+
+  &.bear {
+    background: rgba(16, 185, 129, 0.12);
+    border-color: rgba(16, 185, 129, 0.35);
+
+    .score-val {
+      color: var(--stat-down, #059669);
     }
   }
 
@@ -165,5 +169,27 @@ function go(path) {
   font-size: 13px;
   color: var(--risk-text, #9a3412);
   line-height: 1.6;
+}
+
+@media (max-width: 767.98px) {
+  .panel-card { border-radius: 12px; }
+  .analysis-summary {
+    font-size: 14px;
+    margin-bottom: 10px;
+    &:not(.expanded) {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 6;
+      overflow: hidden;
+    }
+  }
+  .score-row {
+    margin-left: -4px !important;
+    margin-right: -4px !important;
+    :deep(> .el-col) { padding-left: 4px !important; padding-right: 4px !important; }
+  }
+  .score-box { padding: 8px 4px; border-radius: 10px; }
+  .score-val { font-size: 20px; margin: 2px 0; }
+  .score-dir { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 }
 </style>

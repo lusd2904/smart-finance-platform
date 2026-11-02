@@ -1,0 +1,35 @@
+# Aggressive mem caps for cursor-1 staging (coexist with grok2api; ~6G avail).
+services:
+  ruoyi-redis:
+    mem_limit: 256m
+    cpus: "0.25"
+  sentiment-frontend:
+    mem_limit: 256m
+    cpus: "0.25"
+  sfp-backend:
+    mem_limit: 256m
+    cpus: "0.5"
+  sfp-intel:
+    mem_limit: 256m
+    cpus: "0.25"
+  sentiment-market-read:
+    mem_limit: 256m
+    cpus: "0.5"
+  sentiment-trade-api:
+    mem_limit: 384m
+    cpus: "0.5"
+  sentiment-data-api:
+    mem_limit: 384m
+    cpus: "0.5"
+  sfp-scheduler:
+    mem_limit: 256m
+    cpus: "0.25"
+  sfp-market-worker:
+    mem_limit: 512m
+    cpus: "0.5"
+  sfp-quant-worker:
+    mem_limit: 512m
+    cpus: "0.5"
+  sfp-notify-worker:
+    mem_limit: 256m
+    cpus: "0.25"

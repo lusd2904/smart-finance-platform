@@ -49,7 +49,7 @@ func (db *DB) ListDictDataByType(ctx context.Context, dictType string) ([]DictDa
 func (db *DB) GetConfigValue(ctx context.Context, configKey string) (string, error) {
 	var value string
 	err := db.QueryRowContext(ctx, `
-		SELECT config_value FROM sys_config WHERE config_key = ? AND status = '0' LIMIT 1`, configKey).Scan(&value)
+		SELECT config_value FROM sys_config WHERE config_key = ? LIMIT 1`, configKey).Scan(&value)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -389,11 +389,20 @@ func (db *DB) SentimentStats(ctx context.Context) (map[string]int, error) {
 
 func (db *DB) LatestSentimentAnalysis(ctx context.Context) (map[string]interface{}, error) {
 	var id int64
-	var title, summary, stance sql.NullString
+	var title, summary, stance, modelName, riskEvents sql.NullString
+	var usDir, hkDir, aDir, usReason, hkReason, aReason sql.NullString
+	var usScore, hkScore, aScore sql.NullFloat64
+	var newsCount sql.NullInt64
 	var createTime sql.NullTime
+	// 只取成功的分析（status='0'），失败记录没有三市场方向/分数
 	err := db.QueryRowContext(ctx, `
-		SELECT analysis_id, title, summary, stance, create_time
-		FROM sentiment_analysis ORDER BY create_time DESC LIMIT 1`).Scan(&id, &title, &summary, &stance, &createTime)
+		SELECT analysis_id, title, summary, stance, model_name, risk_events, news_count,
+		       us_direction, us_score, us_reason, hk_direction, hk_score, hk_reason,
+		       a_direction, a_score, a_reason, create_time
+		FROM sentiment_analysis WHERE status = '0' ORDER BY create_time DESC LIMIT 1`).Scan(
+		&id, &title, &summary, &stance, &modelName, &riskEvents, &newsCount,
+		&usDir, &usScore, &usReason, &hkDir, &hkScore, &hkReason,
+		&aDir, &aScore, &aReason, &createTime)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -401,14 +410,32 @@ func (db *DB) LatestSentimentAnalysis(ctx context.Context) (map[string]interface
 		return nil, err
 	}
 	out := map[string]interface{}{"analysisId": id}
-	if title.Valid {
-		out["title"] = title.String
+	putStr := func(k string, v sql.NullString) {
+		if v.Valid && v.String != "" {
+			out[k] = v.String
+		}
 	}
-	if summary.Valid {
-		out["summary"] = summary.String
+	putNum := func(k string, v sql.NullFloat64) {
+		if v.Valid {
+			out[k] = v.Float64
+		}
 	}
-	if stance.Valid {
-		out["stance"] = stance.String
+	putStr("title", title)
+	putStr("summary", summary)
+	putStr("stance", stance)
+	putStr("modelName", modelName)
+	putStr("riskEvents", riskEvents)
+	putStr("usDirection", usDir)
+	putStr("usReason", usReason)
+	putStr("hkDirection", hkDir)
+	putStr("hkReason", hkReason)
+	putStr("aDirection", aDir)
+	putStr("aReason", aReason)
+	putNum("usScore", usScore)
+	putNum("hkScore", hkScore)
+	putNum("aScore", aScore)
+	if newsCount.Valid {
+		out["newsCount"] = newsCount.Int64
 	}
 	if createTime.Valid {
 		out["createTime"] = timeutil.FormatBeijing(createTime.Time)
@@ -424,16 +451,16 @@ type WatchlistSignal struct {
 
 func (db *DB) WatchlistOverview(ctx context.Context, userID int64) (count, bullish, bearish, neutral int, signals []WatchlistSignal, err error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT w.symbol, IFNULL(w.market,'US'), IFNULL(w.name,''), a.stance, a.recommendation,
+		SELECT w.symbol, IFNULL(w.market,'US'), IFNULL(w.name,''), IFNULL(a.stance,''), IFNULL(a.recommendation,''),
 		       a.confidence, IFNULL(a.summary,''), a.price, a.change_percent, a.analysis_time
 		FROM market_watchlist w
-		LEFT JOIN market_watchlist_analysis a ON a.watchlist_id = w.watchlist_id
+		LEFT JOIN market_watchlist_analysis a ON a.watchlist_id = w.id
 			AND a.analysis_id = (
 				SELECT MAX(a2.analysis_id) FROM market_watchlist_analysis a2
-				WHERE a2.watchlist_id = w.watchlist_id
+				WHERE a2.watchlist_id = w.id
 			)
 		WHERE w.user_id = ? AND w.enabled = '1'
-		ORDER BY w.sort_order, w.watchlist_id`, userID)
+		ORDER BY w.sort_order, w.id`, userID)
 	if err != nil {
 		return 0, 0, 0, 0, nil, err
 	}

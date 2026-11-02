@@ -134,4 +134,17 @@ function go(path) {
     color: var(--text-emphasis, #0f172a);
   }
 }
+
+@media (max-width: 767.98px) {
+  .asset-strip {
+    margin-left: -4px !important;
+    margin-right: -4px !important;
+    :deep(> .el-col) { padding-left: 4px !important; padding-right: 4px !important; }
+  }
+  .stat-card { padding: 10px 12px; gap: 8px; border-radius: 12px; margin-bottom: 8px; }
+  .stat-card:hover { transform: none; box-shadow: none; }
+  .stat-icon { width: 32px; height: 32px; font-size: 16px; border-radius: 9px; }
+  .stat-label { font-size: 12px; }
+  .stat-value { font-size: 17px; font-variant-numeric: tabular-nums; }
+}
 </style>

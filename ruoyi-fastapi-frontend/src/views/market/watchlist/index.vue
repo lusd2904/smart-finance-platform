@@ -31,7 +31,7 @@
       </el-col>
     </el-row>
 
-    <el-card v-if="backtest.count != null" shadow="never" class="panel mb16" v-loading="backtestLoading">
+    <el-card v-if="backtest.count != null" shadow="never" class="panel mb16 bt-panel" v-loading="backtestLoading">
       <template #header>
         <div class="panel-header">
           <span class="panel-title">建议回测（1/5 日）</span>
@@ -66,7 +66,7 @@
       <el-empty v-if="!(backtest.items || []).length && !backtestLoading" description="暂无买入/卖出类建议，分析后再回测" :image-size="56" />
     </el-card>
 
-    <el-card shadow="never" class="panel mb16" v-loading="corrLoading">
+    <el-card shadow="never" class="panel mb16 corr-panel" v-loading="corrLoading">
       <template #header>
         <div class="panel-header">
           <span class="panel-title">自选相关热力</span>
@@ -117,7 +117,7 @@
         </el-scrollbar>
       </aside>
 
-      <section class="col-mid">
+      <section ref="midRef" class="col-mid">
         <div class="mid-head" v-if="current">
           <div>
             <strong>{{ current.name || current.symbol }}</strong>
@@ -230,6 +230,7 @@
 
 <script setup name="MarketWatchlist">
 import { useEChart } from '@/composables/useEChart'
+import { useIsPhone } from '@/composables/useIsPhone'
 import { applyQuotePatch, getQuotesHub } from '@/composables/useMarketQuotesWs'
 import {
   getMarketWatchlistOverview,
@@ -263,7 +264,10 @@ const chartLoading = ref(false)
 const chartRef = ref(null)
 const { setOption: setChartOption, dispose: disposeChart } = useEChart(chartRef)
 const viewportWidth = ref(typeof window === 'undefined' ? 1440 : window.innerWidth)
-const showDetailPane = computed(() => viewportWidth.value >= 1100)
+const isPhone = useIsPhone()
+const midRef = ref(null)
+// 手机：单列，详情放在走势图下方；平板（768–1100）仍隐藏右栏
+const showDetailPane = computed(() => viewportWidth.value >= 1100 || isPhone.value)
 const filteredItems = computed(() => {
   const kw = (keyword.value || '').trim().toLowerCase()
   return items.value.filter(row => {
@@ -346,6 +350,7 @@ function selectRow(row) {
   activeTab.value = 'advice'
   loadHistory(row)
   loadChart()
+  if (isPhone.value && midRef.value) nextTick(() => midRef.value.scrollIntoView({ block: 'start' }))
 }
 
 async function loadChart() {
@@ -360,9 +365,12 @@ async function loadChart() {
     const rows = (res.data && (res.data.klines || res.data.rows)) || res.rows || []
     const dates = rows.map(d => d.date)
     const ohlc = rows.map(d => [d.open, d.close, d.low, d.high])
+    const phone = isPhone.value
+    const startPct = phone && dates.length > 60 ? Math.round((1 - 60 / dates.length) * 100) : 0
     setChartOption({
-      tooltip: { trigger: 'axis' },
-      grid: { left: 48, right: 16, top: 16, bottom: 28 },
+      tooltip: { trigger: 'axis', confine: true },
+      grid: phone ? { left: 44, right: 8, top: 10, bottom: 24 } : { left: 48, right: 16, top: 16, bottom: 28 },
+      dataZoom: phone ? [{ type: 'inside', start: startPct, end: 100 }] : [],
       xAxis: { type: 'category', data: dates, axisLabel: { formatter: v => String(v).slice(5) } },
       yAxis: { type: 'value', scale: true, splitNumber: 4 },
       series: [{ type: 'candlestick', data: ohlc, itemStyle: { color: '#ef4444', color0: '#10b981', borderColor: '#ef4444', borderColor0: '#10b981' } }]
@@ -454,16 +462,18 @@ function renderCorr() {
       data.push([j, i, Number(v.toFixed ? v.toFixed(2) : v)])
     })
   })
+  const phone = isPhone.value
+  const short = (t) => (phone && String(t).length > 5 ? String(t).slice(0, 5) : t)
   setCorrOption({
-    tooltip: { formatter: (p) => `${labels[p.value[1]]} × ${labels[p.value[0]]}: ${p.value[2]}` },
-    grid: { left: 72, right: 24, top: 16, bottom: 48 },
-    xAxis: { type: 'category', data: labels, axisLabel: { rotate: 40, fontSize: 11 } },
-    yAxis: { type: 'category', data: labels, axisLabel: { fontSize: 11 } },
+    tooltip: { confine: true, formatter: (p) => `${labels[p.value[1]]} × ${labels[p.value[0]]}: ${p.value[2]}` },
+    grid: phone ? { left: 56, right: 8, top: 8, bottom: 70 } : { left: 72, right: 24, top: 16, bottom: 48 },
+    xAxis: { type: 'category', data: labels, axisLabel: { rotate: phone ? 60 : 40, fontSize: phone ? 10 : 11, formatter: short } },
+    yAxis: { type: 'category', data: labels, axisLabel: { fontSize: phone ? 10 : 11, formatter: short } },
     visualMap: {
       min: -1, max: 1, calculable: true, orient: 'horizontal', left: 'center', bottom: 0,
       inRange: { color: ['#26a69a', '#f8fafc', '#ef5350'] }
     },
-    series: [{ type: 'heatmap', data, label: { show: symbols.length <= 8, formatter: (p) => p.value[2] } }]
+    series: [{ type: 'heatmap', data, label: { show: symbols.length <= (phone ? 5 : 8), formatter: (p) => p.value[2] } }]
   })
 }
 
@@ -677,6 +687,7 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped lang="scss">
+@use "@/assets/styles/mobile-mixins.scss" as m;
 .page-hero {
   display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap;
   h2 { margin: 0 0 4px; }
@@ -759,5 +770,53 @@ onBeforeUnmount(() => {
 @media (max-width: 1100px) {
   .watch-shell { grid-template-columns: 240px minmax(0, 1fr); }
   .col-right { display: none; }
+}
+
+@include m.phone {
+  /* 单列：列表 → 走势 → 详情，回测/相关性下移 */
+  .watch-page { display: flex; flex-direction: column; }
+  .watch-shell { order: 5; }
+  .bt-panel { order: 6; }
+  .corr-panel { order: 7; }
+  .page-hero { margin-bottom: 10px; gap: 8px;
+    h2 { font-size: var(--m-fs-xl); }
+    p { font-size: var(--m-fs-sm); line-height: 1.6; }
+  }
+  .hero-actions { width: 100%; display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+    .el-button { margin-left: 0; width: 100%; height: var(--m-tap); }
+  }
+  .mb16 { margin-bottom: 10px; }
+  .stat-card { padding: 10px 12px; margin-bottom: 8px; border-radius: 12px;
+    .stat-value { font-size: 20px; margin-top: 2px; }
+  }
+  .panel { margin-bottom: 10px; border-radius: 12px; }
+  .panel-header { flex-wrap: wrap; }
+  .mini-stat { padding: 8px 10px; .mini-value { font-size: 16px; } }
+  .corr-chart { height: 320px; }
+
+  .watch-shell { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .col-left, .col-mid { padding: 10px; border-radius: 12px; }
+  .col-right { display: block; }
+  .group-bar { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; &::-webkit-scrollbar { display: none; } }
+  .group-chip { flex: none; padding: 6px 14px; font-size: 13px; min-height: 32px; }
+  .col-left :deep(.el-input__wrapper) { min-height: 36px; }
+  .sym-scroll { height: auto; max-height: 52vh; }
+  .sym-scroll :deep(.el-scrollbar__wrap) { max-height: 52vh; }
+  .sym-row { padding: 10px 6px; align-items: center; border-bottom: 1px solid var(--el-border-color-extra-light); border-radius: 0;
+    &.active { border-radius: 8px; }
+  }
+  .sym-quote { font-size: 13px; font-family: 'SF Mono', Menlo, Consolas, monospace; }
+  .mid-head { scroll-margin-top: 60px;
+    strong { font-size: var(--m-fs-lg); }
+  }
+  .col-mid { scroll-margin-top: 56px; }
+  .mid-acts { width: 100%; justify-content: space-between;
+    .el-radio-group :deep(.el-radio-button__inner) { padding: 8px 12px; }
+  }
+  .kline-chart { height: 280px; }
+  .row-acts { display: none; }
+  .quote-line b { font-size: 24px; }
+  .tab-body, .advice-summary { font-size: 14px; }
+  .hist-chart { height: 150px; }
 }
 </style>

@@ -136,4 +136,35 @@ onBeforeUnmount(() => {
     }
   }
 }
+
+/* 手机端：3 列小方块，名称 / 点位 / 涨跌幅 三行，9 个指数一屏看完 */
+@media (max-width: 767.98px) {
+  .index-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    padding: 8px;
+    margin-bottom: 10px;
+    box-shadow: none;
+  }
+  .index-item {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      'mk name'
+      'last last'
+      'chg chg';
+    align-items: center;
+    column-gap: 4px;
+    row-gap: 1px;
+    padding: 6px 8px;
+    text-align: left;
+    min-width: 0;
+    &:hover { transform: none; }
+    .idx-market { grid-area: mk; font-size: 10px; padding: 0 4px; }
+    .idx-name { grid-area: name; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .idx-last { grid-area: last; font-size: 14px; }
+    .idx-chg { grid-area: chg; font-size: 12px; }
+  }
+}
 </style>

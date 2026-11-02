@@ -53,7 +53,13 @@
           <span class="panel-sub">共 {{ instruments.length }} 个</span>
         </div>
       </template>
-      <el-table :data="instruments" style="width: 100%" max-height="420">
+      <div v-if="isPhone" class="m-card-list md-mlist">
+        <div v-for="row in instruments" :key="(row.market || '') + row.symbol" class="m-card md-card" @click="openSymbol(row)">
+          <div class="md-l"><b>{{ row.name || row.symbol }}</b><span>{{ row.symbol }} · {{ marketLabel(row.market) }}</span></div>
+          <el-tag size="small" effect="plain">{{ categoryLabel(row.category) }}</el-tag>
+        </div>
+      </div>
+      <el-table v-else :data="instruments" style="width: 100%" max-height="420">
         <el-table-column label="代码" prop="symbol" width="140" />
         <el-table-column label="名称" prop="name" />
         <el-table-column label="市场" prop="market" width="100" align="center">
@@ -77,6 +83,8 @@
 <script setup name="MarketDashboard">
 import echarts from '@/utils/echarts'
 import { listInstrument, getKline, syncMarket } from '@/api/market';
+import { useIsPhone } from '@/composables/useIsPhone'
+const isPhone = useIsPhone()
 
 const { proxy } = getCurrentInstance();
 const router = useRouter();
@@ -222,6 +230,7 @@ onBeforeUnmount(() => {
 </script>
 
 <style lang="scss" scoped>
+@use "@/assets/styles/mobile-mixins.scss" as m;
 .market-dashboard {
   .mb16 { margin-bottom: 16px; }
   .dash-header {
@@ -263,6 +272,23 @@ onBeforeUnmount(() => {
       .index-symbol { font-size: 12px; color: #909399; }
     }
     .mini-chart { width: 100%; height: 160px; }
+  }
+}
+
+@include m.phone {
+  .market-dashboard {
+    .mb16 { margin-bottom: 10px; }
+    .dash-header { margin-bottom: 10px; .title-text { font-size: var(--m-fs-xl); } .title-sub { display: block; margin: 2px 0 0; font-size: var(--m-fs-sm); } }
+    .stat-card { padding: 10px 12px; border-radius: 10px; box-shadow: none; .stat-value { font-size: 22px; } }
+    .index-block { padding: 8px 10px; .mini-chart { height: 130px; } }
+    .md-mlist { max-height: 60vh; overflow-y: auto; }
+    .md-card { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; min-height: 44px; cursor: pointer;
+      &:active { background: var(--el-fill-color-light); }
+    }
+    .md-l { display: flex; flex-direction: column; gap: 2px; min-width: 0;
+      b { font-size: var(--m-fs-md); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      span { font-size: var(--m-fs-xs); color: var(--el-text-color-secondary); }
+    }
   }
 }
 </style>

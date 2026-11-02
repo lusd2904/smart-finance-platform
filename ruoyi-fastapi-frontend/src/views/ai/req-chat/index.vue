@@ -139,7 +139,7 @@ async function pollPendingJobs() {
       pendingJobs.delete(jobId)
     }
   }
-  pendingHint.value = pendingJobs.size ? (pendingJobs.values().next().value || 'Grok 正在后台处理') : ''
+  pendingHint.value = pendingJobs.size ? (pendingJobs.values().next().value || 'AI 正在后台处理') : ''
   await loadMessages(true)
 }
 

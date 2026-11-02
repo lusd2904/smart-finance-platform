@@ -70,6 +70,7 @@ function goKline(signal) {
 </script>
 
 <style scoped lang="scss">
+@use "@/assets/styles/mobile-mixins.scss" as m;
 .panel-card {
   border-radius: 14px;
   border: 1px solid var(--border-soft, #eef2ff);
@@ -162,4 +163,13 @@ function goKline(signal) {
   font-size: 12px;
   color: #b45309;
 }
+
+@include m.phone {
+  .signal-row { min-height: 44px; padding: 8px 10px; }
+  .sig-name { max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; }
+  .sig-left { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; }
+  .sig-right { flex-shrink: 0; margin-left: 8px; }
+}
+
+@include m.phone { .stance-badges { margin-left: 0; order: 3; width: 100%; } }
 </style>

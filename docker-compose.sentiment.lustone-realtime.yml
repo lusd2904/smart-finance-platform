@@ -1,0 +1,134 @@
+# Lustone Phase A: realtime face only. Do NOT start mysql/influx/scheduler/workers.
+# Join existing mysql_default so DB_HOST=sentiment-mysql resolves on-host.
+# FE only on 127.0.0.1:12580 for Caddy. Redis unpublished.
+#
+# Up (from /data/sfp/slim):
+#   export SFP_DATA_ROOT=/data/sfp/data
+#   F="-p sfp-lustone -f docker-compose.sentiment.yml -f docker-compose.sentiment.slim.yml \
+#      -f docker-compose.sentiment.slim.bindfix.yml -f docker-compose.sentiment.lustone-realtime.yml"
+#   docker compose $F up -d --no-deps --no-build ruoyi-redis
+#   docker compose $F up -d --no-deps --no-build sfp-backend sentiment-trade-api sentiment-data-api sentiment-market-read sfp-intel
+#   docker compose $F up -d --no-deps --no-build sentiment-frontend
+
+networks:
+  mysql_default:
+    external: true
+
+services:
+  ruoyi-redis:
+    mem_limit: 256m
+    cpus: "0.25"
+    ports: !override []
+    volumes: !override
+      - ${SFP_DATA_ROOT:-/data/sfp/data}/redis:/data
+    networks:
+      - sentiment-network
+
+  sfp-backend:
+    mem_limit: 256m
+    cpus: "0.5"
+    environment:
+      DB_HOST: sentiment-mysql
+      REDIS_HOST: ruoyi-redis
+      INTEL_JOBS_URL: http://sfp-intel:8080
+    depends_on: !override
+      ruoyi-redis:
+        condition: service_healthy
+    networks:
+      - sentiment-network
+      - mysql_default
+    ports: !override
+      - "127.0.0.1:19099:9099"
+
+  sfp-intel:
+    mem_limit: 256m
+    cpus: "0.25"
+    environment:
+      DB_HOST: sentiment-mysql
+      REDIS_HOST: ruoyi-redis
+    depends_on: !override
+      ruoyi-redis:
+        condition: service_healthy
+    networks:
+      - sentiment-network
+      - mysql_default
+
+  sentiment-market-read:
+    mem_limit: 256m
+    cpus: "0.5"
+    environment:
+      DB_HOST: sentiment-mysql
+      REDIS_HOST: ruoyi-redis
+      # Influx not on lustone; market-read degrades for influx paths
+      INFLUX_URL: ""
+    depends_on: !override
+      ruoyi-redis:
+        condition: service_healthy
+    networks:
+      - sentiment-network
+      - mysql_default
+
+  sentiment-trade-api:
+    mem_limit: 384m
+    cpus: "0.5"
+    environment:
+      DB_HOST: sentiment-mysql
+      REDIS_HOST: ruoyi-redis
+      INFLUX_URL: ""
+    depends_on: !override
+      ruoyi-redis:
+        condition: service_healthy
+    networks:
+      - sentiment-network
+      - mysql_default
+
+  sentiment-data-api:
+    mem_limit: 384m
+    cpus: "0.5"
+    environment:
+      DB_HOST: sentiment-mysql
+      REDIS_HOST: ruoyi-redis
+      INFLUX_URL: ""
+    depends_on: !override
+      ruoyi-redis:
+        condition: service_healthy
+    networks:
+      - sentiment-network
+      - mysql_default
+
+  sentiment-frontend:
+    mem_limit: 256m
+    cpus: "0.25"
+    ports: !override
+      - "127.0.0.1:12580:8080"
+    volumes: !override
+      - /data/sfp/slim/ruoyi-fastapi-frontend/bin/nginx.dockersentiment.slim.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on: !override
+      sfp-backend:
+        condition: service_healthy
+      sentiment-trade-api:
+        condition: service_healthy
+      sentiment-data-api:
+        condition: service_healthy
+      sfp-intel:
+        condition: service_healthy
+      sentiment-market-read:
+        condition: service_healthy
+    networks:
+      - sentiment-network
+
+  # Keep local mysql/influx defined but never start them on lustone (--no-deps + profiles)
+  sentiment-mysql:
+    profiles: [do-not-start-local-mysql]
+  sentiment-influxdb:
+    profiles: [do-not-start-local-influx]
+  sfp-scheduler:
+    profiles: [phase-b-workers]
+  sfp-market-worker:
+    profiles: [phase-b-workers]
+  sfp-quant-worker:
+    profiles: [phase-b-workers]
+  sfp-notify-worker:
+    profiles: [phase-b-workers]
+  sfp-backup:
+    profiles: [do-not-start-backup]

@@ -14,6 +14,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/config"
+	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/delegate"
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/handler"
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/influx"
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/kline"
@@ -30,11 +31,7 @@ func main() {
 		logger.Error("influx init failed", "err", err)
 		os.Exit(1)
 	}
-	if writer == nil {
-		logger.Info("influx dual-write disabled; mysql is the kline source of truth")
-	} else {
-		defer writer.Close()
-	}
+	defer writer.Close()
 
 	reader := influx.NewReader(cfg)
 	klineClient := kline.NewClient(cfg.SourceInterval)
@@ -56,7 +53,7 @@ func main() {
 	}
 	defer syncStore.Close()
 
-	h := handler.New(syncStore)
+	h := handler.New(syncStore, delegate.New(cfg.InternalJobsURL, cfg.InternalJobToken))
 	consumer := queue.NewConsumer(
 		rdb,
 		h.Handle,

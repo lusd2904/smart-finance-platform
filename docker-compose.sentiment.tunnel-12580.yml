@@ -1,0 +1,9 @@
+# cursor-1 after 2026-09-29 swap: sfp.luapi.top tunnel -> http://127.0.0.1:12580.
+# Apply AFTER staging-ports.yml. Also re-points the nginx conf bind at the
+# engine-visible workspace path (a raw /workspace bind is empty on the daemon).
+services:
+  sentiment-frontend:
+    ports: !override
+      - "127.0.0.1:12580:8080"
+    volumes: !override
+      - ${SFP_ENGINE_WORKSPACE}/sfp-slim-64/ruoyi-fastapi-frontend/bin/nginx.dockersentiment.slim.conf:/etc/nginx/conf.d/default.conf:ro

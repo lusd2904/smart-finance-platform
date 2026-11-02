@@ -37,7 +37,15 @@ sudo docker exec sentiment-redis redis-cli -n 2 -a "$REDIS_PASSWORD" GET sfp:sch
 
 ### 回滚到 Python
 
-Python `sentiment-jobs` overlay 已从仓库删除。调度只跑 `sfp-scheduler`。对照旧实现见 [PYTHON-REMOVED.md](./PYTHON-REMOVED.md)。
+```bash
+sudo docker compose \
+  -f docker-compose.sentiment.yml \
+  -f docker-compose.sentiment.slim.yml \
+  -f docker-compose.sentiment.scheduler-python.yml \
+  up -d --no-deps sentiment-jobs
+sudo docker rm -f sfp-scheduler
+curl -sf http://127.0.0.1:19098/health && echo
+```
 
 ## 入队核对清单（sys_job → Redis）
 
@@ -51,7 +59,6 @@ sudo docker exec sentiment-redis redis-cli -n 2 -a "$REDIS_PASSWORD" LRANGE sfp:
 
 | id | 核对 | type | queue | payload |
 |---:|------|------|-------|---------|
-| 100 | [ ] | `sentiment_collect` | llm | `{"analyze":true}`（空 `job_kwargs` 也按 true；再看 `sentiment_ai_config.auto_analyze`，默认开） |
 | 101 | [ ] | `market_sync` | market | `{"years":10}` |
 | 103 | [ ] | `finance_briefings` | market | `{}` |
 | 104 | [ ] | `symbol_content` | market | `{}` |
@@ -67,6 +74,20 @@ sudo docker exec sentiment-redis redis-cli -n 2 -a "$REDIS_PASSWORD" LRANGE sfp:
 JSON 还必须带 `jobId`（32 hex）、`queue`、`enqueuedAt`（`YYYY-MM-DD HH:MM:SS`）。
 
 立即执行：平台 API 往 `sfp:scheduler:command` 发 `{action:run,jobId}`；Go 入队后写 `sys_job_log`。
+
+## `sys_job.invoke_target` 约定（勿改成裸 Go job type）
+
+Go `sfp-scheduler` **不忽略** `invoke_target`：`jobs.Resolve` 用整串 Python 模块路径做 switch（见 `services/sfp-scheduler/internal/jobs/catalog.go`），再映射到 Redis `type`（如 `finance_briefings` / `indicator_refresh` / `feishu_push`）。
+
+| job_id | 库内 `invoke_target`（必留） | Resolve → Redis `type` | queue |
+|-------:|------------------------------|------------------------|-------|
+| 103 | `module_task.market_task.refresh_finance_briefings_job` | `finance_briefings` | market |
+| 107 | `module_task.quant_task.run_indicator_refresh_job` | `indicator_refresh` | quant |
+| 117 | `module_task.trade_task.run_feishu_push_job` | `feishu_push` | llm |
+
+因此 **不要** 把 `invoke_target` 改成裸 `finance_briefings` 或自造的 `go.market.*`：当前运行中的 scheduler 镜像会报 `unmapped invoke_target`，且 Python `sentiment-jobs` 回滚也依赖这些 callable 路径。平台侧 `ListExtraAnalysisJobs` 也按 `module_task.%` 过滤。
+
+若将来要「库内写 Go-native key」，必须先给 `Resolve` 增加裸 job-type 别名、重建并滚动 `sfp-scheduler`，再改库；在那之前保持上表路径。
 
 ## 时区
 
@@ -87,41 +108,3 @@ JSON 还必须带 `jobId`（32 hex）、`queue`、`enqueuedAt`（`YYYY-MM-DD HH:
 ## 内存
 
 `sfp-scheduler` slim `mem_limit` **64m**（full 128m），替代 Python scheduler ~384m。
-
-## `sys_job.invoke_target`：Go key 为库内真源
-
-`jobs.Resolve` 的规范输入是 Redis 作业类型（`finance_briefings`、`market_heat_collect` 等）。
-Python `module_task.*` 仍解析一轮（#92 别名），方便混跑或回滚；**库内应以 Go key 为准**。
-
-幂等迁移（可重复执行，不停机）：
-
-```bash
-# 部署后由 sql_migrate 自动跑，或手工：
-mysql ... < scripts/migrate_sys_job_go_invoke_targets.sql
-# 等价增量：sql/sys-job-go-invoke-targets.sql
-```
-
-热度 / 收盘 K 线等按市场拆行的任务，Go key 相同，市场写在 `job_kwargs`（例如 `{"market":"CN"}`）。
-**job 100**（`sentiment_collect` / 舆情采集与AI分析）的 `job_kwargs` 必须是 `{"analyze":true}`；空 kwargs 时 scheduler `resolveGoKey` 与 notify-worker 都按 true，再尊重 `sentiment_ai_config.auto_analyze`（默认开）。幂等补写：`sql/sys-job-100-analyze-true.sql`。
-`module_task.scheduler_test.job`（若依演示行）不改。
-
-别名可在确认 `python_analysis = 0` 且稳定一版后从 `resolveTarget` 删掉。
-
-### 核对计数
-
-```sql
--- BEFORE / AFTER 同一条：分析任务里还应剩几条 Python 路径
-SELECT COUNT(*) AS python_analysis
-FROM sys_job
-WHERE invoke_target LIKE 'module_task%'
-  AND invoke_target NOT LIKE 'module_task.scheduler_test%';
-
--- 启用中的任务应已是 Go key
-SELECT job_id, job_name, invoke_target, job_kwargs, status
-FROM sys_job
-WHERE status = '0'
-  AND invoke_target NOT LIKE 'module_task.scheduler_test%'
-ORDER BY job_id;
-```
-
-应用后期望：`python_analysis = 0`；启用行的 `invoke_target` 都在 `jobs.jobGroups` 里。

@@ -1,0 +1,128 @@
+// 全局手机端样式（<768px）。桌面端不受影响。约定见 /workspace/mobile/conventions.md
+@use './mobile-mixins.scss' as m;
+
+:root {
+  --m-page-pad: 12px;
+  --m-gap: 10px;
+  --m-card-pad: 12px;
+  --m-radius: 12px;
+  --m-tap: 40px;
+  --m-fs-xs: 11px;
+  --m-fs-sm: 12px;
+  --m-fs-md: 14px;
+  --m-fs-lg: 16px;
+  --m-fs-xl: 20px;
+}
+
+/* ---- 公共类 ---- */
+.m-only { display: none !important; }
+.is-up, .senti-pos { color: var(--stat-up, #dc2626); }
+.is-down, .senti-neg { color: var(--stat-down, #059669); }
+.is-flat, .senti-neu { color: var(--text-muted, #909399); }
+
+.m-card {
+  background: var(--surface-card, #fff);
+  border: 1px solid var(--border-glass, #e4e7ed);
+  border-radius: var(--m-radius);
+  padding: var(--m-card-pad);
+  box-sizing: border-box;
+  min-width: 0;
+}
+.m-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--m-gap);
+}
+.m-kv {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 10px;
+  row-gap: 4px;
+  font-size: var(--m-fs-sm);
+  > .k, > dt { color: var(--text-muted, #909399); }
+  > .v, > dd { margin: 0; color: var(--text-emphasis, #303133); min-width: 0; word-break: break-word; }
+}
+.m-row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.m-scroll-x {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+@include m.phone {
+  .m-only { display: revert !important; }
+  .m-hide { display: none !important; }
+  .m-stack {
+    flex-direction: column !important;
+    align-items: stretch !important;
+    > * { width: 100% !important; max-width: 100% !important; }
+  }
+
+  html, body { -webkit-text-size-adjust: 100%; }
+  body { overflow-x: hidden; }
+
+  /* 页面容器 */
+  .app-container { padding: var(--m-page-pad) !important; }
+  .app-main { overflow-x: hidden; }
+
+  /* el-card */
+  .el-card__header { padding: 10px var(--m-card-pad) !important; }
+  .el-card__body { padding: var(--m-card-pad) !important; }
+  .el-card { border-radius: var(--m-radius); }
+
+  /* 弹窗/抽屉 */
+  .el-dialog {
+    width: 92vw !important;
+    max-width: 92vw !important;
+    margin-top: 6vh !important;
+    .el-dialog__body { padding: 12px 14px !important; max-height: 72vh; overflow-y: auto; }
+  }
+  .el-message-box { width: 90vw !important; max-width: 90vw !important; }
+  .el-drawer.rtl, .el-drawer.ltr { max-width: 88vw !important; }
+  .el-drawer.btt, .el-drawer.ttb { max-height: 88vh !important; }
+
+  /* 搜索表单：一项一行 */
+  .el-form--inline {
+    .el-form-item {
+      display: flex;
+      width: 100%;
+      margin-right: 0 !important;
+      margin-bottom: 10px;
+      .el-form-item__label { min-width: 64px; width: auto !important; }
+      .el-form-item__content { flex: 1; min-width: 0; }
+      .el-input, .el-select, .el-date-editor, .el-cascader, .el-input-number {
+        width: 100% !important;
+      }
+      .el-date-editor.el-input__wrapper, .el-range-editor { width: 100% !important; box-sizing: border-box; }
+    }
+  }
+
+  /* 表格：外层横滚，不撑宽页面 */
+  .el-table { max-width: 100%; font-size: 13px; }
+  .el-table .cell { padding-left: 8px; padding-right: 8px; }
+
+  /* 分页 */
+  .pagination-container {
+    padding: 12px 0 !important;
+    .el-pagination { justify-content: center; flex-wrap: wrap; position: static !important; }
+  }
+  .pagination-container.hidden { display: none; }
+
+  /* 点击区域 */
+  .el-button { min-height: 32px; }
+  .el-tabs__item { height: var(--m-tap); line-height: var(--m-tap); padding: 0 12px !important; }
+  .m-tabs-scroll .el-tabs__nav-wrap { overflow-x: auto; }
+
+  /* 栅格：默认 el-col 有 gutter 时的负 margin 会导致横向溢出 */
+  .el-row { max-width: 100%; }
+
+  /* 工具栏 */
+  .mb8 .el-col { margin-bottom: 6px; }
+  .top-right-btn { margin-left: auto; }
+}

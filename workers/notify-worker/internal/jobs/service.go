@@ -61,6 +61,8 @@ func (s *Service) Handle(ctx context.Context, jobType string, payload map[string
 		return s.RunReqSend(ctx, payload, true)
 	case "watchlist_analyze":
 		return s.RunWatchlistAnalyze(ctx, payload)
+	case "learner_run":
+		return s.RunLearner(ctx, payload)
 	case "stock_pick_run":
 		return s.RunStockPick(ctx, payload)
 	case "market_review":
@@ -69,6 +71,10 @@ func (s *Service) Handle(ctx context.Context, jobType string, payload map[string
 		return s.RunAIAnalyze(ctx, payload)
 	case "ai_batch":
 		return s.RunAIBatch(ctx, payload)
+	case "symbol_ai_digest":
+		return s.RunAIDigestPlan(ctx, payload)
+	case "research_reanalyze":
+		return s.RunResearchReanalyze(ctx, payload)
 	default:
 		return nil, fmt.Errorf("unsupported llm job type: %s", jobType)
 	}

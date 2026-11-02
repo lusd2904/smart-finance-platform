@@ -1,0 +1,172 @@
+/* Phone App shell (/app). Reuses mobile tone tokens; scoped under .a-app. */
+:root { --sat: env(safe-area-inset-top, 0px); }
+.a-login { --sat: env(safe-area-inset-top, 0px); }
+.a-app {
+  --sat: env(safe-area-inset-top, 0px);
+  --m-up: #e5484d;
+  --m-down: #30a46c;
+  --m-flat: #8b8d98;
+  --m-brand: #111827;
+  --m-bg: #f4f5f7;
+  --m-card: #ffffff;
+  --m-text: #111827;
+  --m-muted: #6b7280;
+  --m-line: #ececef;
+  --m-tab-h: 56px;
+  box-sizing: border-box;
+  min-height: 100%;
+  min-height: 100dvh;
+  background: var(--m-bg);
+  color: var(--m-text);
+  font-family: 'PingFang SC', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  padding-top: var(--sat);
+}
+
+/* Shared tab-page top bar (same pattern as 舆情 .sent-tabs): sticky under the status bar. */
+.a-top {
+  position: sticky;
+  top: var(--sat);
+  z-index: 5;
+  background: #fff;
+  border-bottom: 1px solid var(--m-line);
+}
+.a-top .m-underline-tabs { border-bottom: 0; }
+
+/* Opaque cover under the iOS status bar (standalone / viewport-fit=cover) so content never scrolls beneath it. */
+.a-app::before {
+  content: '';
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--sat);
+  background: #fff;
+  z-index: 2000;
+  pointer-events: none;
+}
+
+.a-app .m-underline-tabs {
+  height: 44px;
+  background: #fff;
+}
+.a-app .m-underline-tabs button {
+  font-size: 15px;
+  color: #4b5563;
+}
+.a-app .m-underline-tabs button.is-on {
+  color: #111827;
+}
+
+.a-app *,
+.a-app *::before,
+.a-app *::after {
+  box-sizing: border-box;
+}
+
+.a-app__body {
+  min-height: 100%;
+  min-height: 100dvh;
+}
+
+.a-app--tabs .a-app__body {
+  padding-bottom: calc(var(--m-tab-h) + env(safe-area-inset-bottom, 0px));
+}
+
+.a-page {
+  min-height: 100%;
+}
+
+.a-app .m-up { color: var(--m-up); }
+.a-app .m-down { color: var(--m-down); }
+.a-app .m-flat { color: var(--m-flat); }
+
+.a-app .m-num {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+}
+
+.a-app .m-chip-row {
+  display: flex;
+  gap: 8px;
+  padding: 10px 16px 6px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.a-app .m-chip {
+  flex: 0 0 auto;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: #eceef2;
+  color: var(--m-muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.a-app .m-chip.is-on {
+  background: #111827;
+  color: #fff;
+}
+
+.a-app .m-underline-tabs {
+  display: flex;
+  height: 44px;
+  border-bottom: 1px solid var(--m-line);
+  background: #fff;
+}
+
+.a-app .m-underline-tabs button {
+  flex: 1;
+  min-height: 44px;
+  border: 0;
+  background: transparent;
+  color: var(--m-muted);
+  font-size: 14px;
+  font-weight: 500;
+  position: relative;
+}
+
+.a-app .m-underline-tabs button.is-on {
+  color: var(--m-text);
+  font-weight: 700;
+}
+
+.a-app .m-underline-tabs button.is-on::after {
+  content: '';
+  position: absolute;
+  left: 22%;
+  right: 22%;
+  bottom: 0;
+  height: 2px;
+  background: #111827;
+  border-radius: 2px 2px 0 0;
+}
+
+.a-app .m-card {
+  margin: 10px 16px;
+  padding: 14px;
+  background: var(--m-card);
+  border-radius: 12px;
+  border: 1px solid var(--m-line);
+}
+
+.a-app .m-empty {
+  padding: 48px 24px;
+  text-align: center;
+  color: var(--m-muted);
+  font-size: 14px;
+}
+
+.a-app .m-empty button,
+.a-app .m-retry {
+  margin-top: 12px;
+  height: 40px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 8px;
+  background: #111827;
+  color: #fff;
+  font-size: 13px;
+}

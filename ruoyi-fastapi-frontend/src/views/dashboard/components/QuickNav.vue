@@ -61,4 +61,26 @@ function go(path) {
   font-size: 13px;
   color: var(--text-emphasis, #0f172a);
 }
+
+/* 手机端：4 列宫格，图标在上，点击区域更大 */
+@media (max-width: 767.98px) {
+  .quick-nav {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+  }
+  .nav-item {
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+    min-height: 58px;
+    padding: 8px 2px;
+    border-radius: 12px;
+    border-color: transparent;
+    background: var(--surface-hover, #f5f7ff);
+    &:hover { transform: none; }
+  }
+  .nav-icon { font-size: 20px !important; }
+  .nav-title { font-size: 12px; white-space: nowrap; }
+}
 </style>

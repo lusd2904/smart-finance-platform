@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/crypto"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
@@ -13,7 +14,11 @@ import (
 )
 
 const (
-	analyzeWindowMinutes = 10
+	// 2026-10-30: 实时轮按「采集时间」取最近 30 分钟内未分析的资讯（原来按 pub_time 10 分钟，
+	// 晚到/采集滞后的资讯和失败轮次的资讯永远进不了分析 → 积压 4 万条）。
+	// 再限制 pub_time 在 24 小时内，更早的交给补分析 lane（sentiment_backfill.go）。
+	analyzeWindowMinutes = 30
+	liveMaxPubAgeHours   = 24
 	maxNewsSafetyCap     = 200
 )
 
@@ -85,7 +90,8 @@ func (s *Service) countPendingSentimentNews(ctx context.Context, windowMinutes i
 	var count int
 	err := s.db.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM sentiment_news
-WHERE analyzed = '0' AND pub_time >= DATE_SUB(NOW(), INTERVAL ? MINUTE)`, windowMinutes).Scan(&count)
+WHERE analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
+  AND pub_time >= DATE_SUB(NOW(), INTERVAL ? HOUR)`, windowMinutes, liveMaxPubAgeHours).Scan(&count)
 	return count, err
 }
 
@@ -227,37 +233,20 @@ func (s *Service) RunSentimentAnalyze(ctx context.Context) (map[string]interface
 	}
 	llmNews := make([]llm.NewsItem, 0, len(newsRows))
 	newsIDs := make([]int64, 0, len(newsRows))
+	seenTitle := map[string]bool{}
 	for _, row := range newsRows {
 		newsIDs = append(newsIDs, row.NewsID)
+		if k := newsDedupKey(row.Title); k != "" {
+			if seenTitle[k] {
+				continue // 相似标题（多源转载）只发一次给模型，ID 仍一起标记已分析
+			}
+			seenTitle[k] = true
+		}
 		llmNews = append(llmNews, llm.NewsItem{
 			Source: row.Source, Title: row.Title, Content: row.Content, PubTime: row.PubTime,
 		})
 	}
-	var aiResult llm.AnalyzeResponse
-	usedModel := ""
-	for _, model := range candidates {
-		if model.BaseURL == "" || model.APIKey == "" || model.ModelCode == "" {
-			continue
-		}
-		temp := model.Temperature
-		if temp <= 0 {
-			temp = 0.2
-		}
-		aiResult = s.llm.Analyze(ctx, model.BaseURL, model.APIKey, model.ModelCode, llmNews, temp)
-		usedModel = model.ModelCode
-		if aiResult.OK {
-			break
-		}
-		if aiResult.Code == 429 {
-			slog.Warn("sentiment analyze rate limited", "model", usedModel, "retryAfter", aiResult.RetryAfter)
-			break
-		}
-		if !shouldTryNextSentimentModel(aiResult.Code) {
-			slog.Warn("sentiment analyze stopped", "model", usedModel, "code", aiResult.Code, "error", aiResult.Error)
-			break
-		}
-		slog.Warn("sentiment analyze failover", "model", usedModel, "code", aiResult.Code, "error", aiResult.Error)
-	}
+	aiResult, usedModel := s.analyzeSentimentNews(ctx, candidates, llmNews)
 	if usedModel == "" {
 		return nil, fmt.Errorf("未找到可用的 AI 模型配置")
 	}
@@ -268,18 +257,21 @@ func (s *Service) RunSentimentAnalyze(ctx context.Context) (map[string]interface
 			"message":    "AI 分析触发限流，请稍后再试，不要连续点击",
 		}, nil
 	}
-	analysisID, err := s.persistAnalysis(ctx, newsIDs, usedModel, aiResult)
+	if !aiResult.OK {
+		// 2026-10-30 用户要求：分析失败不入库。资讯保持 analyzed=0，下一轮（30 分钟窗口内）或补分析 lane 会再分析。
+		sentimentFailCount.Add(1)
+		slog.Warn("sentiment analyze failed (not persisted)", "model", usedModel, "news", len(newsIDs), "code", aiResult.Code, "error", truncateStr(aiResult.Error, 300))
+		return map[string]interface{}{
+			"analyzed": 0, "analysisId": nil,
+			"message": fmt.Sprintf("分析失败（未入库，稍后重试）: %s", aiResult.Error),
+		}, nil
+	}
+	analysisID, err := s.persistAnalysis(ctx, newsIDs, usedModel, aiResult, time.Time{}, "")
 	if err != nil {
 		return nil, err
 	}
-	if aiResult.OK {
-		return map[string]interface{}{
-			"analyzed": len(newsIDs), "analysisId": analysisID, "message": "分析成功",
-		}, nil
-	}
 	return map[string]interface{}{
-		"analyzed": 0, "analysisId": analysisID,
-		"message": fmt.Sprintf("分析失败: %s", aiResult.Error),
+		"analyzed": len(newsIDs), "analysisId": analysisID, "message": "分析成功",
 	}, nil
 }
 
@@ -319,8 +311,9 @@ func (s *Service) listUnanalyzedNews(ctx context.Context, limit int, windowMinut
 	rows, err := s.db.QueryContext(ctx, `
 SELECT news_id, source, title, COALESCE(content, ''), pub_time
 FROM sentiment_news
-WHERE analyzed = '0' AND pub_time >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
-ORDER BY pub_time DESC LIMIT ?`, windowMinutes, limit)
+WHERE analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
+  AND pub_time >= DATE_SUB(NOW(), INTERVAL ? HOUR)
+ORDER BY pub_time DESC LIMIT ?`, windowMinutes, liveMaxPubAgeHours, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -333,10 +326,7 @@ ORDER BY pub_time DESC LIMIT ?`, windowMinutes, limit)
 		if err := rows.Scan(&row.NewsID, &row.Source, &row.Title, &content, &pub); err != nil {
 			return nil, err
 		}
-		if len(content) > 800 {
-			content = content[:800]
-		}
-		row.Content = content
+		row.Content = llm.TruncateRunes(content, 800)
 		if pub.Valid {
 			row.PubTime = formatBeijing(pub.Time)
 		}
@@ -426,51 +416,36 @@ func orderSentimentModels(models []aiModelRow) []aiModelRow {
 	return out
 }
 
-func (s *Service) persistAnalysis(ctx context.Context, newsIDs []int64, modelName string, aiResult llm.AnalyzeResponse) (int64, error) {
+// persistAnalysis stores a successful analysis only (failures are never written, 2026-10-30).
+// createTime zero = now; title is optional (backfill rows use "补分析 ...").
+func (s *Service) persistAnalysis(ctx context.Context, newsIDs []int64, modelName string, aiResult llm.AnalyzeResponse, createTime time.Time, title string) (int64, error) {
+	if !aiResult.OK || aiResult.Result == nil {
+		return 0, fmt.Errorf("refuse to persist failed sentiment analysis")
+	}
 	ids := make([]string, 0, len(newsIDs))
 	for _, id := range newsIDs {
 		ids = append(ids, fmt.Sprintf("%d", id))
 	}
 	now := nowBeijing()
-	status := "1"
-	var summary, usDir, usReason, hkDir, hkReason, aDir, aReason, riskEvents, errMsg sql.NullString
-	var usScore, hkScore, aScore sql.NullFloat64
-	raw := aiResult.Raw
-	if aiResult.OK && aiResult.Result != nil {
-		status = "0"
-		r := aiResult.Result
-		summary = sql.NullString{String: r.Summary, Valid: r.Summary != ""}
-		usDir = sql.NullString{String: r.US.Direction, Valid: r.US.Direction != ""}
-		usReason = sql.NullString{String: r.US.Reason, Valid: r.US.Reason != ""}
-		usScore = sql.NullFloat64{Float64: r.US.Score, Valid: true}
-		hkDir = sql.NullString{String: r.HK.Direction, Valid: r.HK.Direction != ""}
-		hkReason = sql.NullString{String: r.HK.Reason, Valid: r.HK.Reason != ""}
-		hkScore = sql.NullFloat64{Float64: r.HK.Score, Valid: true}
-		aDir = sql.NullString{String: r.A.Direction, Valid: r.A.Direction != ""}
-		aReason = sql.NullString{String: r.A.Reason, Valid: r.A.Reason != ""}
-		aScore = sql.NullFloat64{Float64: r.A.Score, Valid: true}
-		riskEvents = sql.NullString{String: r.RiskEvents, Valid: r.RiskEvents != ""}
-	} else {
-		msg := aiResult.Error
-		if len(msg) > 2000 {
-			msg = msg[:2000]
-		}
-		errMsg = sql.NullString{String: msg, Valid: msg != ""}
+	if !createTime.IsZero() {
+		now = createTime
 	}
+	r := aiResult.Result
+	ns := func(v string) sql.NullString { return sql.NullString{String: v, Valid: v != ""} }
 	res, err := s.db.ExecContext(ctx, `
 INSERT INTO sentiment_analysis (
-  news_count, news_ids, summary, us_direction, us_score, us_reason,
+  news_count, news_ids, title, summary, us_direction, us_score, us_reason,
   hk_direction, hk_score, hk_reason, a_direction, a_score, a_reason,
   risk_events, model_name, status, error_msg, raw_response, create_time
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		len(newsIDs), strings.Join(ids, ","), summary, usDir, usScore, usReason,
-		hkDir, hkScore, hkReason, aDir, aScore, aReason, riskEvents, modelName, status, errMsg, raw, now,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0', NULL, ?, ?)`,
+		len(newsIDs), strings.Join(ids, ","), ns(llm.TruncateRunes(title, 200)), ns(r.Summary), ns(r.US.Direction), r.US.Score, ns(r.US.Reason),
+		ns(r.HK.Direction), r.HK.Score, ns(r.HK.Reason), ns(r.A.Direction), r.A.Score, ns(r.A.Reason), ns(r.RiskEvents), modelName, aiResult.Raw, now,
 	)
 	if err != nil {
 		return 0, err
 	}
 	analysisID, _ := res.LastInsertId()
-	if aiResult.OK && len(newsIDs) > 0 {
+	if len(newsIDs) > 0 {
 		if err := s.markNewsAnalyzed(ctx, newsIDs); err != nil {
 			return analysisID, err
 		}

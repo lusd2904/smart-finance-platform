@@ -1,9 +1,12 @@
 package handlers
 
 import (
+	"encoding/json"
 	"crypto/rand"
 	"fmt"
+	"net"
 	"net/http"
+	"strings"
 
 	"github.com/redis/go-redis/v9"
 
@@ -61,8 +64,8 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	captchaEnabled := s.Auth.ConfigFlag(ctx, "sys.account.captchaEnabled", true)
-	token, err := s.Auth.Login(ctx, r.FormValue("username"), r.FormValue("password"),
-		r.FormValue("code"), r.FormValue("uuid"), captchaEnabled)
+	token, err := s.Auth.LoginFromIP(ctx, r.FormValue("username"), r.FormValue("password"),
+		r.FormValue("code"), r.FormValue("uuid"), captchaEnabled, loginClientIP(r))
 	if err != nil {
 		response.Warn(w, err.Error())
 		return
@@ -92,12 +95,19 @@ func (s *Server) GetRouters(w http.ResponseWriter, r *http.Request) {
 		response.Unauthorized(w, "用户未登录，请先完成登录")
 		return
 	}
+	if raw, ok := s.Auth.CachedRouters(r.Context(), user.UserID); ok {
+		response.Success(w, json.RawMessage(raw))
+		return
+	}
 	bundle, err := s.DB.GetUserBundle(r.Context(), user.UserID)
 	if err != nil || bundle == nil {
 		response.Error(w, "获取路由失败")
 		return
 	}
 	routers := menurouter.BuildRouters(bundle.Menus)
+	if raw, err := json.Marshal(routers); err == nil {
+		s.Auth.StoreRouters(r.Context(), user.UserID, raw)
+	}
 	response.Success(w, routers)
 }
 
@@ -126,4 +136,28 @@ func generateUUID() string {
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// loginClientIP returns the client IP for login rate limiting. Forwarded
+// headers are trusted only when the direct peer is loopback/private (i.e. the
+// frontend nginx / cloudflared path); other peers (e.g. tailnet) use RemoteAddr.
+func loginClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peer := net.ParseIP(host)
+	if peer != nil && (peer.IsLoopback() || peer.IsPrivate()) {
+		for _, h := range []string{"CF-Connecting-IP", "X-Real-IP"} {
+			if v := strings.TrimSpace(r.Header.Get(h)); net.ParseIP(v) != nil {
+				return v
+			}
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			if v := strings.TrimSpace(strings.Split(xff, ",")[0]); net.ParseIP(v) != nil {
+				return v
+			}
+		}
+	}
+	return host
 }

@@ -3,9 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"strings"
@@ -41,17 +43,38 @@ func (d *DB) GetSymbolContent(ctx context.Context, symbol, market, contentType s
 	market = strings.ToUpper(strings.TrimSpace(market))
 	contentType = normalizeContentType(contentType)
 	limit = clamp(limit, 1, 50)
+	var refreshErr error
 	if refresh {
-		if err := d.refreshSymbolContent(ctx, symbol, market, contentType); err != nil {
-			return nil, err
-		}
+		refreshErr = d.refreshSymbolContent(ctx, symbol, market, contentType)
 	} else {
 		items, _ := d.listCachedContent(ctx, symbol, contentType, limit)
 		if len(items) == 0 {
-			if err := d.refreshSymbolContent(ctx, symbol, market, contentType); err != nil {
-				return nil, err
+			refreshErr = d.refreshSymbolContent(ctx, symbol, market, contentType)
+		}
+	}
+	if refreshErr != nil {
+		// 上游（长桥）失败时降级：返回缓存（含已过期）或空列表 + 提示，不再 500
+		log.Printf("symbol content %s %s %s: upstream failed: %v", symbol, market, contentType, refreshErr)
+		items, _ := d.listCachedContentAny(ctx, symbol, contentType, limit)
+		if items == nil {
+			items = []map[string]interface{}{}
+		}
+		msg := "长桥资讯暂不可用：" + refreshErr.Error()
+		if strings.Contains(refreshErr.Error(), "401") || strings.Contains(strings.ToLower(refreshErr.Error()), "token") {
+			msg = "长桥 access_token 已失效，请在「长桥配置」更新令牌后重试"
+		}
+		src := "longbridge"
+		if len(items) == 0 {
+			if fb, fbSrc := d.contentFallback(ctx, symbol, market, contentType, limit); len(fb) > 0 {
+				items, src = fb, fbSrc
+				msg += "；当前显示本地替代来源（" + fbSrc + "）"
 			}
 		}
+		return map[string]interface{}{
+			"symbol": symbol, "market": market, "contentType": contentType,
+			"items": items, "count": len(items), "source": src,
+			"stale": true, "message": msg,
+		}, nil
 	}
 	items, err := d.listCachedContent(ctx, symbol, contentType, limit)
 	if err != nil {
@@ -89,15 +112,61 @@ ORDER BY published_at DESC LIMIT ?`, symbol, contentType, limit)
 	return items, rows.Err()
 }
 
+func (d *DB) listCachedContentAny(ctx context.Context, symbol, contentType string, limit int) ([]map[string]interface{}, error) {
+	rows, err := d.sql.QueryContext(ctx, `
+SELECT title, summary, source_link, published_at, source_item_id
+FROM symbol_content_cache
+WHERE symbol = ? AND content_type = ?
+ORDER BY published_at DESC LIMIT ?`, symbol, contentType, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []map[string]interface{}{}
+	for rows.Next() {
+		var title, summary, link, itemID sql.NullString
+		var published sql.NullTime
+		if err := rows.Scan(&title, &summary, &link, &published, &itemID); err != nil {
+			return nil, err
+		}
+		items = append(items, map[string]interface{}{
+			"id": nullStr(itemID), "title": nullStr(title), "summary": nullStr(summary),
+			"content": nullStr(summary), "sourceLink": nullStr(link),
+			"publishedAt": fmtTime(published),
+		})
+	}
+	return items, rows.Err()
+}
+
 func (d *DB) refreshSymbolContent(ctx context.Context, symbol, market, contentType string) error {
-	creds, err := d.loadAdminLongbridgeCreds(ctx)
-	if err != nil || !creds.Configured() {
+	cands, err := d.loadLongbridgeCredCandidates(ctx)
+	if err != nil || len(cands) == 0 {
 		return fmt.Errorf("长桥凭据未配置")
 	}
-	cli := longbridge.NewClient(creds)
-	bundle, err := cli.FetchSymbolContent(ctx, longbridge.ToSymbol(symbol, market), []string{contentType})
-	if err != nil {
-		return err
+	var bundle map[string][]longbridge.Item
+	var lastErr error
+	for _, c := range cands {
+		if c.exp != nil && c.exp.Before(time.Now()) {
+			log.Printf("longbridge creds %s skipped: token expired at %s", c.label, c.exp.Format(time.RFC3339))
+			lastErr = fmt.Errorf("longbridge token expired (%s)", c.label)
+			continue
+		}
+		cli := longbridge.NewClient(c.creds)
+		b, ferr := cli.FetchSymbolContent(ctx, longbridge.ToSymbol(symbol, market), []string{contentType})
+		if ferr != nil {
+			log.Printf("longbridge creds %s failed: %v", c.label, ferr)
+			lastErr = ferr
+			continue
+		}
+		bundle = b
+		lastErr = nil
+		break
+	}
+	if bundle == nil {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("长桥凭据未配置")
+		}
+		return lastErr
 	}
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 	now := time.Now()
@@ -138,26 +207,61 @@ ON DUPLICATE KEY UPDATE
 	return nil
 }
 
-func (d *DB) loadAdminLongbridgeCreds(ctx context.Context) (longbridge.Creds, error) {
-	var appKey, secret, token, region sql.NullString
-	err := d.sql.QueryRowContext(ctx, `
-SELECT app_key, app_secret, access_token, region FROM quant_longbridge_config
-WHERE app_key IS NOT NULL AND app_key != '' ORDER BY user_id ASC LIMIT 1`).Scan(&appKey, &secret, &token, &region)
-	if err != nil {
-		env := longbridge.LoadCredsFromEnv()
-		if env.Configured() {
-			return env, nil
+type lbCredCandidate struct {
+	label string
+	creds longbridge.Creds
+	exp   *time.Time
+}
+
+// loadLongbridgeCredCandidates 返回可用长桥凭据，最近更新的优先；环境变量凭据兜底。
+func (d *DB) loadLongbridgeCredCandidates(ctx context.Context) ([]lbCredCandidate, error) {
+	out := []lbCredCandidate{}
+	rows, err := d.sql.QueryContext(ctx, `
+SELECT user_id, app_key, app_secret, access_token, region FROM quant_longbridge_config
+WHERE app_key IS NOT NULL AND app_key != '' AND access_token IS NOT NULL AND access_token != ''
+ORDER BY update_time DESC, user_id ASC`)
+	if err == nil {
+		credKey, jwtSecret, appEnv := tradeexec.EncryptionKeysFromEnv()
+		for rows.Next() {
+			var uid sql.NullInt64
+			var appKey, secret, token, region sql.NullString
+			if rows.Scan(&uid, &appKey, &secret, &token, &region) != nil {
+				continue
+			}
+			decoded := tradeexec.DecodeLongbridgeCreds(0, appKey.String, secret.String, token.String, region.String, credKey, jwtSecret, appEnv)
+			c := longbridge.Creds{AppKey: decoded.AppKey, AppSecret: decoded.AppSecret, AccessToken: decoded.AccessToken, Region: decoded.Region}
+			if !c.Configured() {
+				continue
+			}
+			out = append(out, lbCredCandidate{label: fmt.Sprintf("user_id=%d", uid.Int64), creds: c, exp: jwtExpiry(c.AccessToken)})
 		}
-		return longbridge.Creds{}, err
+		rows.Close()
 	}
-	credKey, jwtSecret, appEnv := tradeexec.EncryptionKeysFromEnv()
-	decoded := tradeexec.DecodeLongbridgeCreds(0, appKey.String, secret.String, token.String, region.String, credKey, jwtSecret, appEnv)
-	return longbridge.Creds{
-		AppKey:      decoded.AppKey,
-		AppSecret:   decoded.AppSecret,
-		AccessToken: decoded.AccessToken,
-		Region:      decoded.Region,
-	}, nil
+	if env := longbridge.LoadCredsFromEnv(); env.Configured() {
+		out = append(out, lbCredCandidate{label: "env", creds: env, exp: jwtExpiry(env.AccessToken)})
+	}
+	return out, err
+}
+
+// jwtExpiry 解析 JWT 的 exp（不校验签名），解析不了返回 nil。
+func jwtExpiry(token string) *time.Time {
+	token = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(token), "Bearer "))
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return nil
+	}
+	var claims struct {
+		Exp float64 `json:"exp"`
+	}
+	if json.Unmarshal(raw, &claims) != nil || claims.Exp <= 0 {
+		return nil
+	}
+	t := time.Unix(int64(claims.Exp), 0)
+	return &t
 }
 
 func stripHTML(text string) string {

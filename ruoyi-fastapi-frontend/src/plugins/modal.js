@@ -87,6 +87,14 @@ export default {
       loadingInstance = null
     }
   },
+  // 强制关闭遮罩并清零计数（切换页面时调用，避免上一个页面遗留的遮罩盖住新页面）
+  resetLoading() {
+    loadingCount = 0
+    if (loadingInstance) {
+      loadingInstance.close()
+      loadingInstance = null
+    }
+  },
   // 在异步操作期间保持遮罩，结束或出错后关闭
   async withLoading(content, task) {
     this.loading(content)

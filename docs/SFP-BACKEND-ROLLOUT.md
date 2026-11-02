@@ -1,6 +1,6 @@
 # sfp-backend rollout (Go platform API)
 
-Go service at `services/sfp-backend` is the platform API. Python `sentiment-backend` has been **deleted from main** ([PYTHON-REMOVED.md](./PYTHON-REMOVED.md)); do not apply the old `platform-python-fallback` overlay.
+Go service at `services/sfp-backend` replaces Python `sentiment-backend` (`APP_MODULE=platform`) for portal auth, RBAC, dashboard, analysis scheduler UI, and internal job routing.
 
 ## Implemented in Go (nginx → `sfp-backend:9099`)
 
@@ -35,7 +35,7 @@ JWT/Redis contract matches `services/market-read/internal/auth` and Python `Logi
 | Job category | Handler |
 |--------------|---------|
 | Market + quant + LLM native jobs (`factor_scan`, `feishu_push`, `sentiment_analyze`, `req_send`, …) | Enqueue to `sfp:job:queue:{market\|quant\|llm}` for Go workers |
-| `strategy_evaluate` (signal generation for Go trade path) | Optional bridge → `STRATEGY_EVAL_URL` (`quant-python-fallback` + `--profile legacy-python`) |
+| `strategy_evaluate` (signal generation for Go trade path) | Optional bridge → `STRATEGY_EVAL_URL` (`quant-python-fallback` + `legacy-data` profile) |
 
 LLM job bodies run in `sfp-notify-worker` (no `INTEL_JOBS_URL` bridge). See `docs/LLM-NOTIFY-JOBS-NATIVE.md`.
 
@@ -47,7 +47,7 @@ Emergency Python platform fallback:
 docker compose -f docker-compose.sentiment.yml \
   -f docker-compose.sentiment.slim.yml \
   -f docker-compose.sentiment.platform-python-fallback.yml \
-  --profile legacy-python up -d sentiment-backend
+  --profile python-platform-fallback up -d sentiment-backend
 ```
 
 ## Tests

@@ -291,7 +291,7 @@
             <!-- Tab 1: AI 智能研判 -->
             <el-tab-pane name="ai">
               <template #label>
-                <span class="tab-pill-label"><el-icon><MagicStick /></el-icon> AI 智能研判 (Grok 4.6)</span>
+                <span class="tab-pill-label"><el-icon><MagicStick /></el-icon> AI 智能研判</span>
               </template>
               <div class="tab-pane-ai">
                 <div class="ai-summary-header">
@@ -647,7 +647,7 @@
             class="do-order-btn"
             :class="tradeForm.side === 'BUY' ? 'btn-order-buy' : 'btn-order-sell'"
             :loading="orderSubmitting"
-            @click="submitSimulatedOrder"
+            @click="submitBrokerOrder"
           >
             极速{{ tradeForm.side === 'BUY' ? '买入' : '卖出' }} {{ activeStock.symbol }} ({{ tradeForm.quantity }} 股)
           </el-button>
@@ -668,7 +668,7 @@
                   </div>
                   <div class="o-act">
                     <el-tag size="small" :type="o.status === '已成交' ? 'success' : 'info'">{{ o.status }}</el-tag>
-                    <el-button v-if="o.open || o.status === '待成交' || o.status === '已提交'" link type="danger" size="small" @click="cancelSimulatedOrder(o.id)">撤单</el-button>
+                    <el-button v-if="o.open || o.status === '待成交' || o.status === '已提交'" link type="danger" size="small" @click="cancelBrokerOrder(o)">撤单</el-button>
                   </div>
                 </div>
                 <div v-if="!mockOrders.length" class="empty-hint-text">暂无当日委托</div>
@@ -717,6 +717,7 @@ import { formatBeijingTime } from '@/utils/beijingTime'
 import useSettingsStore from '@/store/modules/settings'
 import { shouldShowMarketChip, getMarketSessionStatus } from './sessionHours'
 import { bindMarketQuotesSocket, getQuotesHub } from '@/composables/useMarketQuotesWs'
+import { confirmOrders } from '@/utils/orderConfirm'
 import { getMarketIndexQuotes, getMarketWatchlistOverview, listMarketWatchlist, getKline, getSymbolOverview, getSymbolContent, listInstrumentUniverse } from '@/api/market'
 import {
   getTradeAccount,
@@ -1096,10 +1097,43 @@ function setPeriod(p) {
 }
 
 // ====================== 快捷交易操作 ======================
-async function submitSimulatedOrder() {
+// 通过 trade-api 向长桥券商提交真实委托（非模拟）
+async function submitBrokerOrder() {
+  const sym = activeStock.value.symbol
+  if (!sym || sym === '--') {
+    ElMessage.warning('请先选择标的')
+    return
+  }
+  if (!(Number(tradeForm.value.quantity) > 0)) {
+    ElMessage.warning('请输入有效的委托数量')
+    return
+  }
+  if (tradeForm.value.type === 'LIMIT' && !(Number(tradeForm.value.price) > 0)) {
+    ElMessage.warning('请输入有效的限价价格')
+    return
+  }
   const notional = calcNotional()
   if (tradeForm.value.side === 'BUY' && accountCash.value > 0 && notional > accountCash.value) {
     ElMessage.error('可用资金不足以支付当前委托名义金额！')
+    return
+  }
+  const isLimit = tradeForm.value.type === 'LIMIT'
+  try {
+    await confirmOrders({
+      title: '确认' + (tradeForm.value.side === 'BUY' ? '买入' : '卖出'),
+      intro: '将使用当前登录账号的长桥凭据向券商提交真实委托：',
+      orders: [{
+        symbol: activeStock.value.symbol,
+        market: activeStock.value.market || 'US',
+        side: tradeForm.value.side,
+        quantity: tradeForm.value.quantity + ' 股',
+        price: isLimit ? tradeForm.value.price : '市价',
+        orderType: isLimit ? 'LO' : 'MO'
+      }],
+      note: '名义金额约 $ ' + notional.toLocaleString('en-US', { minimumFractionDigits: 2 }),
+      confirmText: '确认下单'
+    })
+  } catch {
     return
   }
   orderSubmitting.value = true
@@ -1127,7 +1161,20 @@ async function submitSimulatedOrder() {
   }
 }
 
-async function cancelSimulatedOrder(orderId) {
+// 通过 trade-api 向长桥券商撤销真实委托
+async function cancelBrokerOrder(o) {
+  const orderId = o && o.id
+  if (!orderId) return
+  try {
+    await confirmOrders({
+      title: '确认撤单',
+      intro: '将向券商撤销以下委托：',
+      orders: [{ symbol: o.symbol, side: o.side, quantity: o.quantity + ' 股', price: o.price || '市价', orderType: o.orderType, orderId }],
+      confirmText: '确认撤单'
+    })
+  } catch {
+    return
+  }
   try {
     await cancelTradeOrder(orderId)
     ElMessage.info(`已提交撤单 ${orderId}`)
@@ -1759,6 +1806,7 @@ async function loadLiveBook() {
         side: String(o.side || '').toUpperCase().includes('SELL') ? 'SELL' : 'BUY',
         quantity: pickNum(o.quantity, o.qty),
         price: pickNum(o.price),
+        orderType: o.orderType || o.order_type || '',
         status: o.statusLabel || o.status || '--',
         open: o.open === true,
         time: o.submittedAt || o.createTime || ''

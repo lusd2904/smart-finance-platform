@@ -11,7 +11,7 @@
         <el-button type="success" icon="MagicStick" :loading="analyzeLoading" :disabled="!!rateLimitedUntil" @click="handleAnalyze" v-hasPermi="['sentiment:analysis:run']">
           {{ rateLimitedUntil ? `请稍后重试 (${retryLeft}s)` : '立即分析' }}
         </el-button>
-        <el-button icon="Refresh" circle @click="refreshAll" title="刷新" />
+        <el-button icon="Refresh" :circle="!isPhone" @click="refreshAll" title="刷新"><template v-if="isPhone">刷新</template></el-button>
       </div>
     </div>
     <el-alert
@@ -28,7 +28,7 @@
 
     <!-- 统计卡片 -->
     <el-row :gutter="16" class="mb16">
-      <el-col :xs="24" :sm="8">
+      <el-col :xs="8" :sm="8">
         <div class="stat-card stat-blue">
           <div class="stat-icon"><el-icon><Document /></el-icon></div>
           <div class="stat-info">
@@ -37,7 +37,7 @@
           </div>
         </div>
       </el-col>
-      <el-col :xs="24" :sm="8">
+      <el-col :xs="8" :sm="8">
         <div class="stat-card stat-purple">
           <div class="stat-icon"><el-icon><TrendCharts /></el-icon></div>
           <div class="stat-info">
@@ -46,7 +46,7 @@
           </div>
         </div>
       </el-col>
-      <el-col :xs="24" :sm="8">
+      <el-col :xs="8" :sm="8">
         <div class="stat-card stat-orange">
           <div class="stat-icon"><el-icon><Clock /></el-icon></div>
           <div class="stat-info">
@@ -122,10 +122,12 @@ import { applyChartTheme } from '@/utils/echartsTheme';
 import { useEChart } from '@/composables/useEChart';
 import { getStats, getTrend, listAnalysis, collectNews, runAnalysis } from '@/api/sentiment';
 import { formatBeijingTime, formatBeijingTimeShort } from '@/utils/beijingTime';
+import { useIsPhone } from '@/composables/useIsPhone';
 
 const { proxy } = getCurrentInstance();
 
 const indexStripRef = ref(null);
+const isPhone = useIsPhone();
 
 const stats = ref({});
 const latest = ref({});
@@ -233,20 +235,21 @@ function renderTrend(list) {
   const option = {
     tooltip: { trigger: 'axis' },
     legend: { data: ['美股', '港股', 'A股'], top: 0 },
-    grid: { left: 40, right: 20, top: 40, bottom: 30 },
+    grid: isPhone.value ? { left: 34, right: 10, top: 34, bottom: 24 } : { left: 40, right: 20, top: 40, bottom: 30 },
     xAxis: {
       type: 'category',
       boundaryGap: false,
       data: times,
       axisLabel: {
+        hideOverlap: true,
         formatter: value => (value ? String(value).slice(5, 16) : value)
       }
     },
-    yAxis: { type: 'value', name: '分数' },
+    yAxis: { type: 'value', name: isPhone.value ? '' : '分数' },
     series: [
-      { name: '美股', type: 'line', smooth: true, data: list.map(item => item.usScore), itemStyle: { color: '#409eff' }, areaStyle: { opacity: 0.08 } },
-      { name: '港股', type: 'line', smooth: true, data: list.map(item => item.hkScore), itemStyle: { color: '#e6a23c' }, areaStyle: { opacity: 0.08 } },
-      { name: 'A股', type: 'line', smooth: true, data: list.map(item => item.aScore), itemStyle: { color: '#f56c6c' }, areaStyle: { opacity: 0.08 } }
+      { name: '美股', type: 'line', smooth: true, showSymbol: !isPhone.value, data: list.map(item => item.usScore), itemStyle: { color: '#409eff' }, areaStyle: { opacity: 0.08 } },
+      { name: '港股', type: 'line', smooth: true, showSymbol: !isPhone.value, data: list.map(item => item.hkScore), itemStyle: { color: '#e6a23c' }, areaStyle: { opacity: 0.08 } },
+      { name: 'A股', type: 'line', smooth: true, showSymbol: !isPhone.value, data: list.map(item => item.aScore), itemStyle: { color: '#f56c6c' }, areaStyle: { opacity: 0.08 } }
     ]
   };
   setTrendOption(applyChartTheme(option));
@@ -324,6 +327,9 @@ onMounted(() => {
   refreshAll();
 });
 
+// 跨越手机断点时按新布局重绘趋势图
+watch(isPhone, () => getTrendData());
+
 onBeforeUnmount(() => {
   if (retryTimer) {
     clearInterval(retryTimer);
@@ -334,6 +340,7 @@ onBeforeUnmount(() => {
 </script>
 
 <style lang="scss" scoped>
+@use "@/assets/styles/mobile-mixins.scss" as m;
 .sentiment-dashboard {
   .mb16 {
     margin-bottom: 16px;
@@ -489,6 +496,52 @@ onBeforeUnmount(() => {
       color: #e6a23c;
       flex-shrink: 0;
     }
+  }
+}
+
+@include m.phone {
+  .sentiment-dashboard {
+    .mb16 { margin-bottom: 10px; }
+    .dash-header {
+      flex-direction: column;
+      align-items: stretch;
+      margin-bottom: 10px;
+      .dash-title { display: flex; flex-direction: column; gap: 2px; }
+      .title-text { font-size: 18px; }
+      .title-sub { margin-left: 0; font-size: 12px; }
+    }
+    .dash-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr auto;
+      gap: 8px;
+      .el-button { margin-left: 0; min-height: 36px; }
+    }
+    :deep(.el-row) { margin-left: -4px !important; margin-right: -4px !important; }
+    :deep(.el-row > .el-col) { padding-left: 4px !important; padding-right: 4px !important; }
+    .stat-card {
+      flex-direction: column;
+      align-items: flex-start;
+      padding: 10px 12px;
+      border-radius: 12px;
+      margin-bottom: 0;
+      box-shadow: none;
+      .stat-icon { display: none; }
+      .stat-label { font-size: 12px; }
+      .stat-value { font-size: 20px; font-variant-numeric: tabular-nums; }
+    }
+    .market-card {
+      min-height: 0;
+      padding: 12px 14px;
+      border-radius: 12px;
+      box-shadow: none;
+      .market-head .market-name { font-size: 14px; }
+      .market-score { font-size: 28px; margin: 4px 0 2px; }
+      .market-reason { -webkit-line-clamp: 3; }
+    }
+    .panel-card { border-radius: 12px; }
+    .trend-chart { height: 240px; }
+    .summary-text { min-height: 0; line-height: 1.75; }
+    > .el-row:last-child .panel-card { margin-bottom: 10px; }
   }
 }
 </style>

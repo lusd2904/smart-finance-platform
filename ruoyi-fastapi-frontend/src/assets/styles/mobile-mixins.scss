@@ -1,0 +1,16 @@
+// 手机端断点 mixin（只含 mixin，不输出 CSS，可在任意组件 @use）
+// 约定见 /workspace/mobile/conventions.md
+$phone-max: 767.98px;
+$tablet-max: 991.98px;
+
+@mixin phone {
+  @media screen and (max-width: $phone-max) {
+    @content;
+  }
+}
+
+@mixin tablet-down {
+  @media screen and (max-width: $tablet-max) {
+    @content;
+  }
+}

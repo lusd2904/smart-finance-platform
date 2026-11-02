@@ -1,886 +1,776 @@
 <template>
-  <div class="app-container market-center">
-    <!-- 渐变 Hero：标题 + 三市场切换 + 交易日 + 刷新 -->
-    <div class="hero-card mb16">
-      <div class="hero-left">
-        <div class="hero-title">行情中心</div>
-        <div class="hero-sub">
-          实时指数 · 收盘热度快照 Top50 · 全市场报价
-          <el-tag v-if="heat && heat.asOfTime" size="small" effect="plain" class="asof-tag">
-            快照 {{ heat.asOfTime.slice(5, 16) }}
-          </el-tag>
-        </div>
+  <div class="app-container heat-page">
+    <!-- 标题 + 市场切换（与「美股研究」同风格） -->
+    <div class="page-hero">
+      <div>
+        <h2>市场热度</h2>
+        <p>
+          <template v-if="meta.snapTime">
+            {{ meta.isFinal ? '收盘快照' : '盘中快照' }} {{ meta.snapTime }}（北京时间）· 交易日 {{ meta.tradeDate }}
+            <el-tag size="small" :type="meta.isFinal ? 'success' : 'warning'" effect="plain">{{ meta.isFinal ? '收盘' : '盘中' }}</el-tag>
+            <el-tag v-if="staleMin" size="small" type="danger" effect="plain">已 {{ staleMin }} 分钟未更新</el-tag>
+            · {{ meta.isFinal ? '已收盘，下个交易时段继续每 5 分钟更新' : '交易时段每 5 分钟更新' }}
+          </template>
+          <template v-else-if="!metaLoading">该市场暂无热度快照，定时任务将在下一个交易时段生成。</template>
+        </p>
       </div>
-      <div class="hero-actions">
-        <el-radio-group v-model="market" class="market-switch" @change="onMarketChange">
+      <div class="acts">
+        <el-radio-group v-model="market" @change="onMarketChange">
           <el-radio-button label="CN">A股</el-radio-button>
           <el-radio-button label="HK">港股</el-radio-button>
           <el-radio-button label="US">美股</el-radio-button>
         </el-radio-group>
-        <el-select
-          v-model="tradeDate"
-          clearable
-          placeholder="交易日"
-          style="width: 132px"
-          :loading="datesLoading"
-          @change="loadDaily"
-        >
-          <el-option v-for="d in dates" :key="d" :label="d" :value="d" />
+        <el-select v-if="dateOptions.length > 1" v-model="tradeDate" placeholder="最新交易日" clearable style="width: 150px" @change="reloadAll">
+          <el-option v-for="d in dateOptions" :key="d" :label="d" :value="d" />
         </el-select>
-        <el-button type="primary" icon="Refresh" :loading="loading" @click="refreshAll(true)">刷新</el-button>
+        <el-button icon="Refresh" :loading="metaLoading || loading" @click="reloadAll">刷新</el-button>
       </div>
     </div>
 
-    <!-- 盘中实时指数条：谁在盘中显示谁，不开盘整体隐藏 -->
-    <market-index-strip ref="indexStripRef" class="mb16" />
-
-    <!-- 热度四卡：指数涨跌 / 样本成交额 / 涨跌家数 / 热度分 -->
-    <el-row :gutter="12" class="mb16" v-loading="loading">
-      <el-col :xs="12" :sm="6" v-for="card in statCards" :key="card.key">
-        <div class="stat-card" @click="card.go && card.go()">
-          <div class="stat-icon" :class="`icon-${card.key}`">
-            <el-icon><component :is="card.icon" /></el-icon>
-          </div>
-          <div class="stat-body">
-            <div class="stat-label">{{ card.label }}</div>
-            <div class="stat-value" :class="card.cls">{{ card.value }}</div>
-            <div class="stat-sub">{{ card.sub }}</div>
-          </div>
-        </div>
-      </el-col>
-    </el-row>
-
-    <el-alert
-      v-if="emptyHint"
-      :title="emptyHint"
-      type="info"
-      show-icon
-      class="mb16"
-      :closable="false"
-    />
-    <el-alert v-if="staleHint" :title="staleHint" type="warning" show-icon class="mb16" :closable="false" />
-
-    <!-- 摘要 + 趋势 双栏 -->
-    <el-row :gutter="12" class="mb16">
-      <el-col :xs="24" :lg="10">
-        <el-card shadow="never" class="panel-card block-gap">
-          <template #header>
-            <div class="panel-header">
-              <span class="panel-title">热度摘要</span>
-              <span class="panel-sub">{{ heat?.filterRule || meta?.capFilterRule || '' }}</span>
-            </div>
-          </template>
-          <p class="summary" v-if="heat?.heatSummary">{{ heat.heatSummary }}</p>
-          <el-empty v-else description="暂无热度摘要" :image-size="70" />
-        </el-card>
-      </el-col>
-      <el-col :xs="24" :lg="14">
-        <el-card shadow="never" class="panel-card block-gap">
-          <template #header>
-            <div class="panel-header">
-              <span class="panel-title">近 {{ trendDays }} 日趋势</span>
-              <span class="panel-sub">指数涨跌 / 热度分 / 成交额</span>
-            </div>
-          </template>
-          <div ref="trendRef" class="trend-chart" />
-          <el-empty v-if="!trendPoints.length && !loading" description="暂无趋势数据" :image-size="70" />
+    <!-- 紧凑汇总卡 -->
+    <el-row :gutter="12" class="mb12" v-loading="metaLoading">
+      <el-col :xs="12" :sm="8" :lg="4" v-for="c in cards" :key="c.key">
+        <el-card shadow="never" class="stat-card" :class="{ clickable: !!c.flag, active: c.flag && query.flag === c.flag }" @click="c.flag && toggleFlag(c.flag)">
+          <div class="stat-label">{{ c.label }}</div>
+          <div class="stat-num" :class="c.cls">{{ c.value }}<small v-if="c.unit"> {{ c.unit }}</small></div>
+          <div class="stat-sub" :class="c.subCls">{{ c.sub }}</div>
         </el-card>
       </el-col>
     </el-row>
 
-    <!-- Top50 表格 -->
-    <el-card shadow="never" class="mb16">
-      <template #header>
-        <div class="panel-header">
-          <span class="panel-title">成交额 Top50</span>
-          <div class="table-tools">
-            <el-input
-              v-model="keyword"
-              clearable
-              placeholder="代码/名称过滤"
-              prefix-icon="Search"
-              style="width: 180px"
-              size="small"
-            />
-            <el-radio-group v-model="quickSort" size="small">
-              <el-radio-button label="turnover">按成交额</el-radio-button>
-              <el-radio-button label="changePct">按涨跌幅</el-radio-button>
-            </el-radio-group>
+    <!-- 指数条 -->
+    <div v-if="summary.indices && summary.indices.length" class="index-strip mb12">
+      <div v-for="i in summary.indices" :key="i.symbol" class="idx">
+        <span class="idx-name">{{ i.name }}</span>
+        <b class="mono">{{ fmtNum(i.last) }}</b>
+        <span :class="clsOf(i.changePct)">{{ fmtPct(i.changePct) }}</span>
+        <span v-if="i.pos60Pct != null" class="muted">60日位置 {{ i.pos60Pct.toFixed(0) }}%</span>
+        <span v-if="i.vsMa20Pct != null" class="muted">距MA20 {{ fmtPct(i.vsMa20Pct) }}</span>
+      </div>
+    </div>
+
+    <!-- 盘面分析 + 行业热力图（沿用原「行业表现」面板篇幅：16/8 栏，两栏等高 328px；左侧内部滚动） -->
+    <el-row :gutter="12" class="mb12 duo">
+      <el-col :xs="24" :lg="16">
+        <el-card shadow="never" class="analysis-card fixed-panel">
+          <template #header>
+            <div class="panel-header">
+              <span class="panel-title">盘面分析</span>
+              <span class="panel-sub" v-if="meta.analysisTime">
+                {{ meta.analysisSource === 'template' ? '规则模板生成' : 'AI 撰写（数据由系统计算）' }} · {{ meta.analysisTime }}
+              </span>
+            </div>
+          </template>
+          <div class="an-scroll">
+            <div v-if="analysisSections.length" class="analysis-grid">
+              <section v-for="s in analysisSections" :key="s.title" class="an-sec">
+                <h4>{{ s.title }}</h4>
+                <div class="an-body" v-html="s.html"></div>
+              </section>
+            </div>
+            <el-empty v-else :image-size="64" description="暂无分析，生成快照后自动更新" />
+            <div v-if="(meta.history || []).length > 1" class="trend-box">
+              <h4>近 {{ meta.history.length }} 个交易日热度</h4>
+              <div ref="trendRef" class="trend"></div>
+            </div>
           </div>
+        </el-card>
+      </el-col>
+      <el-col :xs="24" :lg="8">
+        <el-card shadow="never" class="fixed-panel tm-card">
+          <template #header>
+            <div class="panel-header">
+              <span class="panel-title" title="面积=市值/成交额 · 颜色=涨跌幅（红涨绿跌）">行业热力图</span>
+              <el-radio-group v-model="tmUnit" size="small">
+                <el-radio-button label="industry">行业</el-radio-button>
+                <el-radio-button label="stock">个股</el-radio-button>
+              </el-radio-group>
+            </div>
+          </template>
+          <SectorTreemap
+            v-model:unit="tmUnit"
+            :market="market"
+            :trade-date="tradeDate"
+            :refresh-key="meta.snapTime || ''"
+            @stock="openTreemapStock"
+          />
+        </el-card>
+      </el-col>
+    </el-row>
+
+    <!-- 筛选 + 表格 -->
+    <el-card shadow="never">
+      <div class="filters" :class="{ 'm-more-open': moreFilters }">
+        <el-input v-model="query.keyword" placeholder="代码 / 名称" clearable prefix-icon="Search" class="f-kw" @keyup.enter="search" @clear="search" />
+        <div v-if="isMobile" class="m-sortbar">
+          <el-select v-model="mSort" class="m-sort-sel" @change="onMobileSort">
+            <el-option v-for="o in mSortOptions" :key="o.value" :label="o.label" :value="o.value" />
+          </el-select>
+          <el-button class="m-ord" @click="toggleMobileOrder">{{ query.order === 'asc' ? '升序 ↑' : '降序 ↓' }}</el-button>
+          <el-button class="m-more" :type="activeFilterCount ? 'primary' : ''" plain @click="moreFilters = !moreFilters">筛选{{ activeFilterCount ? ' ' + activeFilterCount : '' }}</el-button>
         </div>
-      </template>
+        <el-select v-model="query.industry" multiple collapse-tags collapse-tags-tooltip filterable clearable placeholder="行业" class="f-ind" @change="search">
+          <el-option v-for="i in meta.industries || []" :key="i.name" :label="i.name + ' (' + i.count + ')'" :value="i.name" />
+        </el-select>
+        <el-select v-model="query.capTier" clearable placeholder="市值档" class="f-cap" @change="search">
+          <el-option v-for="t in meta.capTiers || []" :key="t.key" :label="t.label" :value="t.key" />
+        </el-select>
+        <div class="f-range">
+          <el-input-number v-model="query.chgMin" :controls="false" placeholder="涨跌≥%" size="default" @change="search" />
+          <span class="muted">~</span>
+          <el-input-number v-model="query.chgMax" :controls="false" placeholder="≤%" size="default" @change="search" />
+        </div>
+        <el-select v-model="query.flag" clearable placeholder="快捷筛选" class="f-flag" @change="search">
+          <el-option v-for="f in flagOptions" :key="f.value" :label="f.label" :value="f.value" />
+        </el-select>
+        <div class="f-right">
+          <el-button @click="resetFilters">重置</el-button>
+          <el-popover v-if="!isMobile" placement="bottom-end" :width="260" trigger="click">
+            <template #reference><el-button icon="Setting">列</el-button></template>
+            <el-checkbox-group v-model="visibleCols" class="col-picker" @change="saveCols">
+              <el-checkbox v-for="c in columns" :key="c.key" :label="c.key">{{ c.label }}</el-checkbox>
+            </el-checkbox-group>
+          </el-popover>
+        </div>
+      </div>
+
+      <!-- 手机：卡片列表（点击看详情抽屉） -->
+      <div v-if="isMobile" class="m-card-list heat-mlist" v-loading="loading">
+        <div v-for="row in rows" :key="row.symbol" class="m-card hm-card" @click="openDetail(row)">
+          <div class="hm-top">
+            <div class="hm-name">
+              <b>{{ row.name }}</b>
+              <span class="mono sub">{{ row.symbol }}<template v-if="row.industry"> · {{ row.industry }}</template></span>
+            </div>
+            <div class="hm-quote">
+              <b class="mono">{{ fmtNum(row.last) }}</b>
+              <span class="hm-chg mono" :class="'bg-' + clsOf(row.changePct)">{{ fmtPct(row.changePct) }}</span>
+            </div>
+          </div>
+          <div class="hm-meta">
+            <span>额 <b class="mono">{{ fmtAmt(row.turnover) }}</b></span>
+            <span>换手 <b class="mono">{{ row.turnoverRate == null ? '—' : fmtFixed(row.turnoverRate) + '%' }}</b></span>
+            <span>量比 <b class="mono">{{ fmtFixed(row.volumeRatio) }}</b></span>
+            <span class="hm-heat">热度 <b class="mono">{{ row.heatScore != null ? row.heatScore.toFixed(1) : '—' }}</b></span>
+          </div>
+          <el-tag v-if="row.limitFlag" size="small" :type="row.limitFlag > 0 ? 'danger' : 'success'" effect="plain" class="hm-flag">{{ limitLabel(row.limitFlag) }}</el-tag>
+        </div>
+        <el-empty v-if="!loading && !rows.length" :image-size="64" description="没有符合条件的股票" />
+      </div>
       <el-table
-        :data="sortedTop50"
+        v-else
+        v-loading="loading"
+        :data="rows"
+        size="small"
         stripe
-        empty-text="暂无 Top50 快照"
-        @sort-change="onTableSort"
-        :default-sort="{ prop: 'turnover', order: 'descending' }"
+        class="heat-table"
+        :default-sort="{ prop: query.sort, order: query.order === 'asc' ? 'ascending' : 'descending' }"
+        empty-text="没有符合条件的股票"
+        @sort-change="onSort"
+        @row-click="openDetail"
       >
-        <el-table-column prop="rankNo" label="#" width="52" />
-        <el-table-column prop="symbol" label="代码" width="112" sortable="custom">
-          <template #default="{ row }"><span class="mono">{{ row.symbol }}</span></template>
-        </el-table-column>
-        <el-table-column prop="name" label="名称" min-width="130" show-overflow-tooltip />
-        <el-table-column prop="marketCap" label="市值" width="118" align="right" sortable="custom">
-          <template #default="{ row }">{{ fmtAmount(row.marketCap) }}</template>
-        </el-table-column>
-        <el-table-column prop="turnover" label="成交额" width="122" align="right" sortable="custom">
+        <el-table-column label="股票" min-width="150" fixed="left">
           <template #default="{ row }">
-            <span class="mono">{{ fmtAmount(row.turnover) }}</span>
+            <div class="sym">{{ row.name }}</div>
+            <div class="sub mono">{{ row.symbol }}</div>
           </template>
         </el-table-column>
-        <el-table-column prop="changePct" label="涨跌幅" width="104" align="right" sortable="custom">
+        <template v-for="c in shownColumns" :key="c.key">
+          <el-table-column :prop="c.key" :label="c.label" :min-width="c.width || 90" :align="c.align || 'right'" :sortable="c.sortable === false ? false : 'custom'">
+            <template #default="{ row }">
+              <span v-if="c.key === 'heatScore'" class="heat-cell">
+                <el-progress :percentage="Math.max(0, Math.min(100, row.heatScore || 0))" :stroke-width="6" :show-text="false" class="heat-bar" />
+                <span class="mono">{{ row.heatScore != null ? row.heatScore.toFixed(1) : '—' }}</span>
+              </span>
+              <span v-else :class="[c.color ? clsOf(row[c.key]) : '', c.align === 'left' ? '' : 'mono']">
+                {{ c.fmt(row[c.key], row) }}
+                <el-tag v-if="c.key === 'changePct' && row.limitFlag" size="small" :type="row.limitFlag > 0 ? 'danger' : 'success'" effect="plain">{{ limitLabel(row.limitFlag) }}</el-tag>
+              </span>
+            </template>
+          </el-table-column>
+        </template>
+        <el-table-column label="操作" width="120" fixed="right" align="center">
           <template #default="{ row }">
-            <span class="chg-cell" :class="changeClass(row.changePct)">{{ fmtPct(row.changePct) }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column prop="changeAmount" label="涨跌额" width="100" align="right" sortable="custom">
-          <template #default="{ row }">
-            <span class="chg-cell" :class="changeClass(row.changeAmount)">{{ fmtSigned(row.changeAmount) }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column prop="turnoverRate" label="换手率" width="92" align="right" sortable="custom">
-          <template #default="{ row }">{{ fmtRate(row.turnoverRate) }}</template>
-        </el-table-column>
-        <el-table-column prop="volumeRatio" label="量比" width="80" align="right" sortable="custom">
-          <template #default="{ row }">{{ fmtNum(row.volumeRatio) }}</template>
-        </el-table-column>
-        <el-table-column prop="amplitude" label="振幅" width="88" align="right" sortable="custom">
-          <template #default="{ row }">{{ fmtRate(row.amplitude) }}</template>
-        </el-table-column>
-        <el-table-column prop="pe" label="PE" width="80" align="right" sortable="custom">
-          <template #default="{ row }">{{ fmtNum(row.pe) }}</template>
-        </el-table-column>
-        <el-table-column prop="mainNetInflow" label="主力净流入" width="122" align="right" sortable="custom">
-          <template #default="{ row }">
-            <span class="chg-cell" :class="changeClass(row.mainNetInflow)">{{ fmtAmount(row.mainNetInflow) }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="操作" width="172" align="center">
-          <template #default="{ row }">
-            <el-button link type="primary" @click="goSymbol(row)">详情</el-button>
-            <el-button link type="primary" @click="goKline(row)">K线</el-button>
-            <el-button
-              v-if="!row.inWatchlist"
-              link
-              type="success"
-              :loading="adding === row.symbol"
-              @click="addWatch(row)"
-            >加自选</el-button>
-            <el-tag v-else size="small" type="success" effect="plain">已加入</el-tag>
+            <el-button link type="primary" @click.stop="goKline(row)">K线</el-button>
+            <el-button link type="success" :loading="adding === row.symbol" :disabled="row.inWatchlist" @click.stop="addWatch(row)">{{ row.inWatchlist ? '已加' : '自选' }}</el-button>
           </template>
         </el-table-column>
       </el-table>
+      <div class="pager">
+        <span class="muted" v-if="total">共 {{ total }} 只 · 数据截至 {{ listSnap || meta.snapTime }}</span>
+        <el-pagination
+          v-model:current-page="query.pageNum"
+          v-model:page-size="query.pageSize"
+          :total="total"
+          :page-sizes="[20, 50, 100]"
+          :layout="isMobile ? 'prev, pager, next' : 'sizes, prev, pager, next, jumper'"
+          :pager-count="isMobile ? 5 : 7"
+          small
+          @current-change="loadList"
+          @size-change="search"
+        />
+      </div>
     </el-card>
 
-    <!-- 全市场报价板：WS 最新价，60s REST 刷新名称/结构 -->
-    <el-card shadow="never" v-loading="boardLoading">
-      <template #header>
-        <div class="panel-header">
-          <span class="panel-title">全市场报价</span>
-          <div class="table-tools">
-            <el-radio-group v-model="boardMarket" size="small" @change="loadBoard(false)">
-              <el-radio-button label="">全部</el-radio-button>
-              <el-radio-button label="US">美股</el-radio-button>
-              <el-radio-button label="HK">港股</el-radio-button>
-              <el-radio-button label="CN">A股</el-radio-button>
-            </el-radio-group>
-            <span class="live-dot-wrap">
-              <span class="live-dot"></span>
-              <span class="panel-sub">实时最新价{{ boardStale ? ' · 缓存' : '' }}</span>
-            </span>
-          </div>
+    <!-- 详情抽屉：关键指标 + 日K -->
+    <el-drawer v-model="detailVisible" :size="isMobile ? '100%' : '520px'" :title="detail ? detail.name + ' ' + detail.symbol : ''" destroy-on-close>
+      <template v-if="detail">
+        <div class="detail-head">
+          <b class="mono big">{{ fmtNum(detail.last) }}</b>
+          <span :class="clsOf(detail.changePct)" class="mono">{{ fmtPct(detail.changePct) }}</span>
+          <el-tag size="small" effect="plain">{{ detail.industry || '未分类' }}</el-tag>
+        </div>
+        <div ref="klineRef" class="kline" v-loading="klineLoading"></div>
+        <div v-if="klineEmpty" class="muted mb12">暂无该股日K数据，可在 K 线页查看。</div>
+        <div v-else-if="klineLast" class="muted mb12">日K 数据截至 {{ klineLast }}<span v-if="klineLast < (meta.tradeDate || '')">（K线库尚未同步到最新交易日，以上方快照为准）</span></div>
+        <el-descriptions :column="2" size="small" border>
+          <el-descriptions-item v-for="c in columns" :key="c.key" :label="c.label">
+            <span :class="c.color ? clsOf(detail[c.key]) : ''">{{ c.key === 'heatScore' ? fmtFixed(detail.heatScore, 1) : c.fmt(detail[c.key], detail) }}</span>
+          </el-descriptions-item>
+        </el-descriptions>
+        <div class="detail-acts">
+          <el-button type="primary" icon="TrendCharts" @click="goKline(detail)">K线</el-button>
+          <el-button icon="Tickets" @click="goSymbol(detail)">标的详情</el-button>
+          <el-button type="success" icon="Star" :loading="adding === detail.symbol" :disabled="detail.inWatchlist" @click="addWatch(detail)">{{ detail.inWatchlist ? '已加入自选' : '加自选' }}</el-button>
         </div>
       </template>
-      <el-table
-        :data="sortedBoard"
-        stripe
-        size="default"
-        empty-text="报价缓存尚未生成，请等待任务预热"
-        max-height="480"
-        @sort-change="onBoardSort"
-      >
-        <el-table-column prop="market" label="市场" width="76" align="center">
-          <template #default="{ row }">
-            <el-tag size="small" effect="plain">{{ marketLabel(row.market) }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="symbol" label="代码" width="116" sortable="custom">
-          <template #default="{ row }"><span class="mono">{{ row.symbol }}</span></template>
-        </el-table-column>
-        <el-table-column prop="name" label="名称" min-width="130" show-overflow-tooltip />
-        <el-table-column prop="price" label="最新价" width="108" align="right" sortable="custom">
-          <template #default="{ row }"><span class="mono">{{ row.price ?? '--' }}</span></template>
-        </el-table-column>
-        <el-table-column prop="changeRate" label="涨跌幅" width="106" align="right" sortable="custom">
-          <template #default="{ row }">
-            <span class="chg-cell" :class="row.up ? 'up' : 'down'">{{ row.changeText }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="操作" width="200" align="center">
-          <template #default="{ row }">
-            <el-button link type="primary" @click="goKline(row)">K线</el-button>
-            <el-button link type="primary" @click="goSymbol(row)">详情</el-button>
-            <el-button link type="primary" @click="goAi(row)">AI研判</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-    </el-card>
+    </el-drawer>
   </div>
 </template>
 
 <script setup name="MarketHeat">
-import { applyChartTheme } from '@/utils/echartsTheme'
-import { useEChart } from '@/composables/useEChart'
-import { changeClass, fmtAmount, fmtNum, fmtPct, fmtRate, fmtSigned } from '@/utils/format'
-import {
-  getMarketHeatDaily,
-  getMarketHeatDates,
-  getMarketHeatTrend,
-  getBoardQuotes,
-  addMarketWatchlist
-} from '@/api/market'
-import { applyQuotePatch, getQuotesHub } from '@/composables/useMarketQuotesWs'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import echarts from '@/utils/echarts'
+import { getHeatSnapshotMeta, listHeatSnapshot } from '@/api/market/heatSnapshot'
+import { addMarketWatchlist, getKline } from '@/api/market'
+import SectorTreemap from './components/SectorTreemap.vue'
 
 const route = useRoute()
 const router = useRouter()
 
-// ---- 市场与交易日（支持 ?market=US/HK/CN 深链，来自工作台三市场卡片）----
-const market = ref('CN')
+const MARKETS = ['CN', 'HK', 'US']
+const market = ref(MARKETS.includes(String(route.query.market || '').toUpperCase()) ? String(route.query.market).toUpperCase() : 'CN')
 const tradeDate = ref('')
-const dates = ref([])
-const datesLoading = ref(false)
+const tmUnit = ref((() => { try { return (JSON.parse(localStorage.getItem('sfp.heat.treemap.v2') || '{}') || {}).unit || 'industry' } catch (e) { return 'industry' } })())
+const meta = ref({})
+const metaLoading = ref(false)
 const loading = ref(false)
-const heat = ref(null)
-const meta = ref(null)
-const top50 = ref([])
-const trendPoints = ref([])
-const trendDays = 5
-
-// ---- Top50 过滤/排序：radio 定主序，表头可微调同字段方向；keyword 前端过滤 ----
-const keyword = ref('')
-const quickSort = ref('turnover')
-const tableSort = ref({ prop: '', order: '' })
-const boardSort = ref({ prop: '', order: '' })
+const rows = ref([])
+const total = ref(0)
+const listSnap = ref('')
 const adding = ref('')
+const isMobile = ref(window.innerWidth < 768)
 
-// ---- 全市场报价板 ----
-const boardLoading = ref(false)
-const boardMarket = ref('')
-const boardRows = ref([])
-let quoteTimer = null
-let unsubQuotes = null
+const query = reactive({
+  keyword: '', industry: [], capTier: '', chgMin: undefined, chgMax: undefined, flag: '',
+  sort: 'heatScore', order: 'desc', pageNum: 1, pageSize: isMobile.value ? 20 : 50
+})
 
-// ---- 趋势图 ----
-const trendRef = ref(null)
-const { setOption: setTrendOption, dispose: disposeTrend } = useEChart(trendRef)
+const summary = computed(() => meta.value.summary || {})
+// 盘中快照超过 15 分钟没更新 → 提示延迟（任务排队/数据源异常时让用户知道不是实时）
+const nowTick = ref(Date.now())
+const staleMin = computed(() => {
+  const st = meta.value.snapTime
+  if (!st || meta.value.isFinal || tradeDate.value) return 0
+  const t = Date.parse(String(st).replace(' ', 'T') + '+08:00')
+  if (!t) return 0
+  const m = Math.floor((nowTick.value - t) / 60000)
+  return m > 15 ? m : 0
+})
+const ccy = computed(() => ({ CN: '元', HK: '港元', US: '美元' }[market.value]))
 
-// ---- 实时指数条 ----
-const indexStripRef = ref(null)
-
-const MARKET_LABELS = { US: '美股', HK: '港股', CN: 'A股', us: '美股', hk: '港股', a: 'A股', cn: 'A股' }
-function marketLabel(market) {
-  return MARKET_LABELS[String(market || '')] || market || ''
+// ---------- 格式化 ----------
+function fmtPct(v) {
+  const n = Number(v)
+  if (v == null || !Number.isFinite(n)) return '—'
+  return `${n > 0 ? '+' : ''}${n.toFixed(2)}%`
+}
+function fmtFixed(v, d = 2) {
+  const n = Number(v)
+  return v == null || !Number.isFinite(n) ? '—' : n.toFixed(d)
+}
+function fmtNum(v) {
+  const n = Number(v)
+  if (v == null || !Number.isFinite(n)) return '—'
+  return n >= 1000 ? n.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',') : n.toFixed(n < 10 ? 3 : 2)
+}
+function fmtAmt(v) {
+  const n = Number(v)
+  if (v == null || !Number.isFinite(n) || n === 0) return '—'
+  const a = Math.abs(n)
+  if (a >= 1e12) return (n / 1e12).toFixed(2) + '万亿'
+  if (a >= 1e8) return (n / 1e8).toFixed(2) + '亿'
+  if (a >= 1e4) return (n / 1e4).toFixed(0) + '万'
+  return n.toFixed(0)
+}
+function clsOf(v) {
+  const n = Number(v)
+  if (v == null || !Number.isFinite(n) || n === 0) return 'flat'
+  return n > 0 ? 'up' : 'down'
+}
+function limitLabel(f) {
+  const l = (summary.value.breadth && summary.value.breadth.limitLabel) || (market.value === 'CN' ? ['涨停', '跌停'] : ['涨超10%', '跌超10%'])
+  return f > 0 ? l[0] : l[1]
 }
 
-const emptyHint = computed(() => {
-  if (loading.value) return ''
-  if (!heat.value && !top50.value.length) return '暂无该市场热度快照，收盘任务完成后将自动写入。'
-  return ''
-})
-const staleHint = computed(() => heat.value?.staleHint || '')
+// ---------- 列（可选显示，记忆在本地） ----------
+const columns = [
+  { key: 'last', label: '现价', fmt: v => fmtNum(v) },
+  { key: 'changePct', label: '涨跌幅', fmt: v => fmtPct(v), color: true, width: 120 },
+  { key: 'turnover', label: '成交额', fmt: v => fmtAmt(v), width: 100 },
+  { key: 'turnoverRate', label: '换手率', fmt: v => (v == null ? '—' : fmtFixed(v) + '%') },
+  { key: 'volumeRatio', label: '量比', fmt: v => fmtFixed(v) },
+  { key: 'amplitude', label: '振幅', fmt: v => (v == null ? '—' : fmtFixed(v) + '%') },
+  { key: 'marketCap', label: '市值', fmt: v => fmtAmt(v), width: 100 },
+  { key: 'pe', label: 'PE', fmt: v => (v == null || v <= 0 ? (v == null ? '—' : '亏损') : fmtFixed(v, 1)) },
+  { key: 'pb', label: 'PB', fmt: v => fmtFixed(v) },
+  { key: 'chg5d', label: '5日涨跌', fmt: v => fmtPct(v), color: true },
+  { key: 'chg20d', label: '20日涨跌', fmt: v => fmtPct(v), color: true },
+  { key: 'from52wHigh', label: '距52周高', fmt: v => fmtPct(v), width: 100 },
+  { key: 'industry', label: '行业', fmt: v => v || '—', align: 'left', width: 110 },
+  { key: 'upDays', label: '连涨/跌', fmt: v => (!v ? '—' : v > 0 ? `连涨${v}天` : `连跌${-v}天`), width: 90 },
+  { key: 'heatScore', label: '热度分', fmt: v => fmtFixed(v, 1), width: 120 }
+]
+const COLS_KEY = 'sfp.heat.cols.v1'
+const defaultCols = isMobile.value
+  ? ['changePct', 'turnover', 'heatScore']
+  : ['last', 'changePct', 'turnover', 'turnoverRate', 'volumeRatio', 'marketCap', 'chg5d', 'chg20d', 'from52wHigh', 'industry', 'heatScore']
+const visibleCols = ref(loadCols())
+function loadCols() {
+  try {
+    const v = JSON.parse(localStorage.getItem(COLS_KEY) || 'null')
+    if (Array.isArray(v) && v.length) return v.filter(k => columns.some(c => c.key === k))
+  } catch (e) { /* ignore */ }
+  return [...defaultCols]
+}
+function saveCols() {
+  try { localStorage.setItem(COLS_KEY, JSON.stringify(visibleCols.value)) } catch (e) { /* ignore */ }
+}
+const shownColumns = computed(() => columns.filter(c => visibleCols.value.includes(c.key)))
 
-/** 四张统计卡的统一数据源 */
-const statCards = computed(() => {
-  const h = heat.value || {}
-  const idxCls = Number.isFinite(Number(h.indexChangePct)) ? changeClass(h.indexChangePct) : ''
-  const adText =
-    h.advanceCount == null ? '--' : `${h.advanceCount} / ${h.declineCount ?? '--'} / ${h.flatCount ?? '--'}`
-  const adCls = (() => {
-    const a = Number(h.advanceCount)
-    const d = Number(h.declineCount)
-    if (!Number.isFinite(a) || !Number.isFinite(d) || a === d) return ''
-    return a > d ? 'up' : 'down'
-  })()
+// ---------- 手机：排序/筛选折叠 ----------
+const moreFilters = ref(false)
+const mSortOptions = [
+  { value: 'heatScore', label: '按热度分' },
+  { value: 'changePct', label: '按涨跌幅' },
+  { value: 'turnover', label: '按成交额' },
+  { value: 'turnoverRate', label: '按换手率' },
+  { value: 'volumeRatio', label: '按量比' },
+  { value: 'marketCap', label: '按市值' }
+]
+const mSort = ref('heatScore')
+function onMobileSort(v) {
+  query.sort = v
+  search()
+}
+function toggleMobileOrder() {
+  query.order = query.order === 'asc' ? 'desc' : 'asc'
+  search()
+}
+const activeFilterCount = computed(() => [query.industry.length, query.capTier, query.chgMin != null, query.chgMax != null, query.flag].filter(Boolean).length)
+
+const flagOptions = computed(() => [
+  { value: 'limitUp', label: market.value === 'CN' ? '涨停' : '涨超10%' },
+  { value: 'limitDown', label: market.value === 'CN' ? '跌停' : '跌超10%' },
+  { value: 'volSpike', label: '放量（量比≥2.5）' },
+  { value: 'near52w', label: '接近52周新高' },
+  { value: 'streak', label: '连涨≥3天' }
+])
+
+// ---------- 汇总卡 ----------
+const cards = computed(() => {
+  const s = summary.value
+  const b = s.breadth || {}
+  const t = s.turnover || {}
+  const h = s.heat || {}
+  const m = meta.value
+  if (!m.snapTime) return []
+  const delta = h.delta
   return [
-    {
-      key: 'index',
-      label: '指数涨跌',
-      value: fmtPct(h.indexChangePct),
-      sub: h.indexName || '--',
-      cls: idxCls,
-      icon: 'TrendCharts',
-      go: null
-    },
-    {
-      key: 'turnover',
-      label: '样本成交额',
-      value: fmtAmount(h.totalTurnover),
-      sub: meta.value?.currency || '',
-      cls: '',
-      icon: 'Coin',
-      go: null
-    },
-    {
-      key: 'breadth',
-      label: '涨 / 跌 / 平',
-      value: adText,
-      sub: '样本池广度',
-      cls: adCls,
-      icon: 'Grid',
-      go: null
-    },
-    {
-      key: 'score',
-      label: '热度分',
-      value: h.heatScore ?? '--',
-      sub: h.asOfTime ? `截至 ${h.asOfTime}` : '待采集',
-      cls: Number(h.heatScore) >= 70 ? 'up' : Number(h.heatScore) <= 35 ? 'down' : '',
-      icon: 'Histogram',
-      go: null
-    }
+    { key: 'heat', label: '市场热度分', value: fmtFixed(m.heatScore, 1), sub: delta != null ? `较前一交易日 ${delta > 0 ? '+' : ''}${delta.toFixed(1)}` : '0-100，越高越活跃', subCls: clsOf(delta) },
+    { key: 'breadth', label: '上涨 / 下跌', value: `${b.advance ?? m.advance} / ${b.decline ?? m.decline}`, sub: `上涨占比 ${fmtFixed(b.advanceRatioPct, 1)}% · 中位数 ${fmtPct(b.medianChangePct)}`, subCls: '' },
+    { key: 'limit', label: market.value === 'CN' ? '涨停 / 跌停' : '涨超10% / 跌超10%', value: `${b.limitUp ?? m.limitUp} / ${b.limitDown ?? m.limitDown}`, sub: '点击筛选涨停/大涨股', flag: 'limitUp' },
+    { key: 'turnover', label: '成交额', value: fmtAmt(m.turnoverTotal), unit: ccy.value, sub: t.vsAvg5Pct != null ? `较5日均 ${fmtPct(t.vsAvg5Pct)}${!m.isFinal && t.paceVsAvg5Pct != null ? ' · 按进度 ' + fmtPct(t.paceVsAvg5Pct) : ''}` : '5日均数据不足', subCls: clsOf(t.vsAvg5Pct) },
+    { key: 'profit', label: '赚钱效应', value: fmtFixed(b.profitEffectPct, 1) + '%', sub: '成交额加权的上涨占比', cls: (b.profitEffectPct || 0) >= 50 ? 'up' : 'down' },
+    { key: 'conc', label: 'Top50 成交集中度', value: fmtFixed(s.top50TurnoverSharePct, 1) + '%', sub: s.prevTop50TurnoverSharePct != null ? `前一交易日 ${s.prevTop50TurnoverSharePct.toFixed(1)}%` : `Top10 ${fmtFixed(s.top10TurnoverSharePct, 1)}%` }
   ]
 })
 
-/** 排序优先级：表头点击 > radio 快捷；关键字始终前端过滤 */
-const filteredTop50 = computed(() => {
-  const kw = String(keyword.value || '').trim().toUpperCase()
-  if (!kw) return top50.value
-  return top50.value.filter(
-    r => String(r.symbol || '').toUpperCase().includes(kw) || String(r.name || '').toUpperCase().includes(kw)
-  )
-})
-const sortedTop50 = computed(() => sortRows(filteredTop50.value, effectiveSort('top')))
-const sortedBoard = computed(() => sortRows(boardRows.value, effectiveSort('board')))
+const dateOptions = computed(() => (meta.value.history || []).map(h => h.tradeDate))
 
-function effectiveSort(kind) {
-  if (kind === 'top') {
-    if (tableSort.value.prop) return tableSort.value
-    return { prop: quickSort.value, order: 'descending' }
-  }
-  if (boardSort.value.prop) return boardSort.value
-  return { prop: 'changeRate', order: 'descending' }
+// ---------- 分析文本（### 小标题分段，简单安全渲染） ----------
+function esc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
-
-function sortRows(rows, { prop, order }) {
-  if (!prop || !order) return rows
-  const dir = order === 'ascending' ? 1 : -1
-  return [...rows].sort((a, b) => {
-    const av = a[prop] == null ? -Infinity : Number(a[prop])
-    const bv = b[prop] == null ? -Infinity : Number(b[prop])
-    const an = Number.isFinite(av) ? av : -Infinity
-    const bn = Number.isFinite(bv) ? bv : -Infinity
-    return (an - bn) * dir || String(a.symbol).localeCompare(String(b.symbol))
+function inline(s) {
+  return esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
+}
+const analysisSections = computed(() => {
+  const text = meta.value.analysis || ''
+  if (!text.trim()) return []
+  const out = []
+  let cur = null
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    const hm = line.match(/^#{2,4}\s*(.+)$/)
+    if (hm) {
+      cur = { title: hm[1].replace(/\*\*/g, ''), lines: [] }
+      out.push(cur)
+      continue
+    }
+    if (!line) continue
+    if (!cur) { cur = { title: '概览', lines: [] }; out.push(cur) }
+    cur.lines.push(line)
+  }
+  return out.map(s => {
+    let html = ''
+    let inList = false
+    for (const l of s.lines) {
+      const li = l.match(/^[-*•]\s+(.*)$/) || l.match(/^\d+[.、)]\s+(.*)$/)
+      if (li) {
+        if (!inList) { html += '<ul>'; inList = true }
+        html += `<li>${inline(li[1])}</li>`
+      } else {
+        if (inList) { html += '</ul>'; inList = false }
+        html += `<p>${inline(l)}</p>`
+      }
+    }
+    if (inList) html += '</ul>'
+    return { title: s.title, html }
   })
-}
+})
 
-function onTableSort({ prop, order }) {
-  tableSort.value = order ? { prop, order } : { prop: '', order: '' }
-}
-
-function onBoardSort({ prop, order }) {
-  boardSort.value = order ? { prop, order } : { prop: '', order: '' }
-}
-
-// ---- 数据加载 ----
-async function loadDates() {
-  datesLoading.value = true
+// ---------- 数据加载 ----------
+async function loadMeta() {
+  metaLoading.value = true
   try {
-    const res = await getMarketHeatDates({ market: market.value, limit: 30 })
-    dates.value = res.data?.dates || []
-    // 无深链日期时默认选最近一日
-    if (!tradeDate.value && dates.value.length) tradeDate.value = dates.value[dates.value.length - 1]
+    const res = await getHeatSnapshotMeta({ market: market.value, tradeDate: tradeDate.value || undefined })
+    meta.value = res.data || {}
+  } catch (e) {
+    meta.value = {}
   } finally {
-    datesLoading.value = false
+    metaLoading.value = false
   }
-}
-
-async function loadTrend() {
-  const res = await getMarketHeatTrend({ market: market.value, days: trendDays })
-  trendPoints.value = res.data?.points || []
   nextTick(renderTrend)
 }
 
-function renderTrend() {
-  const xs = trendPoints.value.map(p => p.tradeDate)
-  setTrendOption(
-    applyChartTheme({
-      tooltip: { trigger: 'axis' },
-      legend: { data: ['指数%', '热度', '成交额(亿)'], top: 0 },
-      grid: { left: 48, right: 24, top: 40, bottom: 28 },
-      xAxis: {
-        type: 'category',
-        data: xs,
-        axisLabel: { formatter: v => (v ? String(v).slice(5) : v) }
-      },
-      yAxis: [
-        { type: 'value', name: '指数/热度', scale: true },
-        { type: 'value', name: '成交额', splitLine: { show: false } }
-      ],
-      series: [
-        {
-          name: '指数%',
-          type: 'line',
-          smooth: true,
-          data: trendPoints.value.map(p => p.indexChangePct),
-          itemStyle: { color: '#f56c6c' }
-        },
-        {
-          name: '热度',
-          type: 'line',
-          smooth: true,
-          data: trendPoints.value.map(p => p.heatScore),
-          itemStyle: { color: '#e6a23c' },
-          areaStyle: { opacity: 0.08 }
-        },
-        {
-          name: '成交额(亿)',
-          type: 'bar',
-          yAxisIndex: 1,
-          data: trendPoints.value.map(p => Math.round((p.totalTurnover || 0) / 1e8)),
-          itemStyle: { color: '#409eff', opacity: 0.55 }
-        }
-      ]
-    })
-  )
-}
-
-async function loadDaily() {
+let listSeq = 0
+async function loadList() {
+  const seq = ++listSeq
   loading.value = true
   try {
-    const res = await getMarketHeatDaily({
+    const p = {
       market: market.value,
-      tradeDate: tradeDate.value || undefined
-    })
-    const payload = res.data || {}
-    heat.value = payload.heat
-    meta.value = payload.meta
-    top50.value = (payload.top50 || []).map((r) => ({
-      ...r,
-      market: normalizeMarket(r.market || market.value)
-    }))
-    if (payload.tradeDate) tradeDate.value = payload.tradeDate
-    await loadTrend()
-    syncQuoteSub()
-  } finally {
-    loading.value = false
-  }
-}
-
-async function onMarketChange() {
-  tradeDate.value = ''
-  await Promise.all([loadDates(), loadBoard(false)])
-  await loadDaily()
-}
-
-async function loadBoard(silent = false) {
-  if (!silent) boardLoading.value = true
-  try {
-    const res = await getBoardQuotes({ market: boardMarket.value || undefined })
-    const payload = res.data || {}
-    boardRows.value = (payload.rows || payload.quotes || []).map(normalizeQuote)
-    syncQuoteSub()
-  } catch {
-    if (!silent) {
-      boardRows.value = []
-      syncQuoteSub()
+      tradeDate: tradeDate.value || undefined,
+      keyword: query.keyword || undefined,
+      industry: query.industry.length ? query.industry.join(',') : undefined,
+      capTier: query.capTier || undefined,
+      chgMin: query.chgMin ?? undefined,
+      chgMax: query.chgMax ?? undefined,
+      flag: query.flag || undefined,
+      sort: query.sort,
+      order: query.order,
+      pageNum: query.pageNum,
+      pageSize: query.pageSize
     }
+    const res = await listHeatSnapshot(p)
+    if (seq !== listSeq) return
+    rows.value = res.rows || []
+    total.value = res.total || 0
+    listSnap.value = res.snapTime || ''
+  } catch (e) {
+    if (seq === listSeq) { rows.value = []; total.value = 0 }
   } finally {
-    if (!silent) boardLoading.value = false
+    if (seq === listSeq) loading.value = false
   }
 }
 
-function normalizeMarket(m) {
-  const u = String(m || 'US').trim().toUpperCase()
-  if (u === 'HK' || u === 'HKEX') return 'HK'
-  if (u === 'CN' || u === 'A' || u === 'SH' || u === 'SZ' || u === 'CSI') return 'CN'
-  return 'US'
+function search() {
+  query.pageNum = 1
+  loadList()
+}
+function reloadAll() {
+  loadMeta()
+  search()
+}
+function onMarketChange() {
+  tradeDate.value = ''
+  query.industry = []
+  query.capTier = ''
+  query.flag = ''
+  router.replace({ query: { ...route.query, market: market.value } })
+  reloadAll()
+}
+function resetFilters() {
+  Object.assign(query, { keyword: '', industry: [], capTier: '', chgMin: undefined, chgMax: undefined, flag: '', sort: 'heatScore', order: 'desc' })
+  mSort.value = 'heatScore'
+  search()
+}
+function toggleFlag(f) {
+  query.flag = query.flag === f ? '' : f
+  search()
+}
+function filterIndustry(name) {
+  query.industry = [name]
+  search()
+}
+function onSort({ prop, order }) {
+  if (!order) { query.sort = 'heatScore'; query.order = 'desc' } else { query.sort = prop; query.order = order === 'ascending' ? 'asc' : 'desc' }
+  search()
 }
 
-function isIndexRow(row) {
-  const cat = String((row && (row.category || row.kind || row.type)) || '').toLowerCase()
-  if (cat === 'index') return true
-  const sym = String((row && row.symbol) || '')
-  return sym.startsWith('^') || sym.startsWith('.')
+// ---------- 热度趋势 ----------
+const trendRef = ref(null)
+let trendChart = null
+function renderTrend() {
+  const hist = [...(meta.value.history || [])].reverse()
+  if (!trendRef.value || hist.length < 2) return
+  if (!trendChart) trendChart = echarts.init(trendRef.value)
+  trendChart.setOption({
+    grid: { left: 36, right: 12, top: 12, bottom: 24 },
+    tooltip: { trigger: 'axis', confine: true },
+    xAxis: { type: 'category', data: hist.map(h => h.tradeDate.slice(5)) },
+    yAxis: { type: 'value', min: 0, max: 100, splitNumber: 4 },
+    series: [{ type: 'line', name: '热度分', smooth: true, symbolSize: 4, areaStyle: { opacity: 0.12 }, data: hist.map(h => Number(h.heatScore.toFixed(1))) }]
+  }, true)
 }
 
-function quotePairsFrom(list, fallbackMarket) {
-  const out = []
-  for (const row of list || []) {
-    if (!row || !row.symbol || isIndexRow(row)) continue
-    out.push({ symbol: row.symbol, market: normalizeMarket(row.market || fallbackMarket) })
+// ---------- 详情抽屉 ----------
+const detailVisible = ref(false)
+const detail = ref(null)
+const klineRef = ref(null)
+const klineLoading = ref(false)
+const klineEmpty = ref(false)
+const klineLast = ref('')
+let klineChart = null
+function symbolMarket(row) {
+  return (row && row.market) || market.value
+}
+async function openDetail(row) {
+  detail.value = row
+  detailVisible.value = true
+  klineEmpty.value = false
+  klineLast.value = ''
+  await nextTick()
+  setTimeout(loadDetailKline, 50)
+}
+// 热力图点击个股：取快照中的完整行再打开详情抽屉
+async function openTreemapStock(st) {
+  let row = null
+  try {
+    const res = await listHeatSnapshot({ market: market.value, tradeDate: tradeDate.value || undefined, keyword: st.symbol, pageNum: 1, pageSize: 10 })
+    row = (res.rows || []).find(r => r.symbol === st.symbol) || null
+  } catch (e) { /* fall back to tile data */ }
+  openDetail(row || { ...st, market: market.value })
+}
+async function loadDetailKline() {
+  const row = detail.value
+  if (!row || !klineRef.value) return
+  klineLoading.value = true
+  try {
+    const res = await getKline({ symbol: row.symbol, market: symbolMarket(row), period: 'daily', limit: 120 })
+    const ks = ((res.data && (res.data.klines || res.data.rows)) || []).slice(-120)
+    if (detail.value !== row || !klineRef.value) return
+    if (!ks.length) { klineEmpty.value = true; return }
+    klineLast.value = String(ks[ks.length - 1].date).slice(0, 10)
+    if (klineChart) klineChart.dispose()
+    klineChart = echarts.init(klineRef.value)
+    klineChart.setOption({
+      grid: isMobile.value ? { left: 44, right: 8, top: 10, bottom: 22 } : { left: 48, right: 12, top: 12, bottom: 24 },
+      tooltip: { trigger: 'axis', confine: true },
+      dataZoom: isMobile.value ? [{ type: 'inside', start: 50, end: 100 }] : [],
+      xAxis: { type: 'category', data: ks.map(k => String(k.date).slice(0, 10)) },
+      yAxis: { scale: true },
+      series: [{
+        type: 'candlestick', name: '日K',
+        itemStyle: { color: '#dc2626', color0: '#059669', borderColor: '#dc2626', borderColor0: '#059669' },
+        data: ks.map(k => [k.open, k.close, k.low, k.high])
+      }]
+    })
+  } catch (e) {
+    klineEmpty.value = true
+  } finally {
+    klineLoading.value = false
   }
-  return out
 }
+watch(detailVisible, v => {
+  if (!v && klineChart) { klineChart.dispose(); klineChart = null }
+})
 
-function dropQuoteSub() {
-  if (unsubQuotes) {
-    unsubQuotes()
-    unsubQuotes = null
-  }
-}
-
-function applyLiveQuotes(payload) {
-  const items = (payload && payload.items) || []
-  if (!items.length) return
-  top50.value = applyQuotePatch(top50.value, items)
-  boardRows.value = applyQuotePatch(boardRows.value, items).map(normalizeQuote)
-}
-
-function syncQuoteSub() {
-  dropQuoteSub()
-  const pairs = [
-    ...quotePairsFrom(top50.value, market.value),
-    ...quotePairsFrom(boardRows.value, boardMarket.value || market.value)
-  ]
-  if (!pairs.length) return
-  unsubQuotes = getQuotesHub().subscribeQuotes(pairs, applyLiveQuotes)
-}
-
-function normalizeQuote(item) {
-  const rawPrice = item.last != null && Number(item.last) !== 0 ? item.last : item.price
-  const price = rawPrice == null || Number(rawPrice) === 0 ? null : Number(rawPrice)
-  const changeRate = item.changePct != null ? item.changePct : (item.changeRate == null ? item.change : item.changeRate)
-  const nChange = Number(changeRate)
-  const hasChange = changeRate != null && !Number.isNaN(nChange)
-  return {
-    ...item,
-    market: normalizeMarket(item.market || boardMarket.value || market.value),
-    price: price == null || Number.isNaN(price) ? null : price.toFixed(2),
-    last: price == null || Number.isNaN(price) ? item.last : price,
-    changeRate: hasChange ? nChange : Number(changeRate),
-    changePct: hasChange ? nChange : item.changePct,
-    changeText: hasChange
-      ? `${nChange >= 0 ? '+' : ''}${nChange.toFixed(2)}%`
-      : (item.changeText || '--'),
-    up: hasChange ? nChange >= 0 : (item.up == null ? nChange >= 0 : !!item.up)
-  }
-}
-
-const boardStale = computed(() => boardRows.value.length === 0)
-
-/** 刷新按钮：热度 + 报价 + 指数条一起刷 */
-async function refreshAll(fromUser = false) {
-  await Promise.all([loadDaily(), loadBoard(!fromUser), indexStripRef.value?.loadQuotes()])
-}
-
-// ---- 跳转 ----
-function withMarketQuery(row) {
-  return { symbol: row.symbol, market: marketLabelKey(row) }
-}
-function marketLabelKey(row) {
-  const m = String(row.market || market.value || 'CN').toUpperCase()
-  return m === 'A' ? 'CN' : m === 'SH' || m === 'SZ' ? 'CN' : m
+function goKline(row) {
+  router.push({ path: '/market/kline', query: { symbol: row.symbol, market: symbolMarket(row), name: row.name || undefined } })
 }
 function goSymbol(row) {
-  router.push({ path: '/market/symbol', query: withMarketQuery(row) })
+  router.push({ path: '/market/symbol', query: { symbol: row.symbol, market: symbolMarket(row) } })
 }
-function goKline(row) {
-  router.push({ path: '/market/kline', query: withMarketQuery(row) })
-}
-function goAi(row) {
-  router.push({ path: '/market/ai-workbench', query: withMarketQuery(row) })
-}
-
 async function addWatch(row) {
   adding.value = row.symbol
   try {
-    await addMarketWatchlist({ symbol: row.symbol, market: marketLabelKey(row), groups: 'Top50' })
+    await addMarketWatchlist({ symbol: row.symbol, market: symbolMarket(row), groups: '热度' })
     row.inWatchlist = true
+    ElMessage.success(`已将 ${row.name || row.symbol} 加入自选`)
+  } catch (e) {
+    /* request 拦截器已提示 */
   } finally {
     adding.value = ''
   }
 }
 
-function stopQuoteTimer() {
-  if (quoteTimer) {
-    clearInterval(quoteTimer)
-    quoteTimer = null
-  }
+function onResize() {
+  isMobile.value = window.innerWidth < 768
+  trendChart && trendChart.resize()
+  klineChart && klineChart.resize()
 }
-function startQuoteTimer() {
-  stopQuoteTimer()
-  quoteTimer = setInterval(() => loadBoard(true), 60000)
-}
-function handleVisibility() {
-  if (document.visibilityState === 'visible') {
-    if (!quoteTimer) startQuoteTimer()
-    syncQuoteSub()
-  } else {
-    stopQuoteTimer()
-    dropQuoteSub()
-  }
-}
-
-onMounted(async () => {
-  // 工作台三市场卡片深链：?market=US/HK/CN
-  const qm = String(route.query.market || '').toUpperCase()
-  if (['US', 'HK', 'CN'].includes(qm)) market.value = qm
-  await loadDates()
-  await loadDaily()
-  loadBoard(false)
-  startQuoteTimer()
-  document.addEventListener('visibilitychange', handleVisibility)
-})
-onActivated(() => {
-  startQuoteTimer()
-  if (!boardRows.value.length && !top50.value.length) loadBoard(true)
-  else syncQuoteSub()
-})
-onDeactivated(() => {
-  stopQuoteTimer()
-  dropQuoteSub()
+let timer = null
+let tickTimer = null
+onMounted(() => {
+  reloadAll()
+  window.addEventListener('resize', onResize)
+  // 盘中自动刷新（快照每 5 分钟生成）；收盘后不再轮询
+  tickTimer = setInterval(() => { nowTick.value = Date.now() }, 60 * 1000)
+  timer = setInterval(() => {
+    if (document.hidden || tradeDate.value || meta.value.isFinal) return
+    loadMeta()
+    loadList()
+  }, 5 * 60 * 1000)
 })
 onBeforeUnmount(() => {
-  document.removeEventListener('visibilitychange', handleVisibility)
-  stopQuoteTimer()
-  dropQuoteSub()
-  disposeTrend()
+  window.removeEventListener('resize', onResize)
+  if (timer) clearInterval(timer)
+  if (tickTimer) clearInterval(tickTimer)
+  trendChart && trendChart.dispose()
+  klineChart && klineChart.dispose()
 })
 </script>
 
 <style scoped lang="scss">
-.market-center {
-  --mc-up: var(--stat-up, #dc2626);
-  --mc-down: var(--stat-down, #059669);
-}
-
-.mb16 {
-  margin-bottom: 14px;
-}
-
-.block-gap {
-  margin-bottom: 14px;
-}
-
-.mono {
-  font-family:
-    'SF Mono',
-    Menlo,
-    Consolas,
-    monospace;
-  font-size: 13px;
-}
-
-/* ---- 渐变 Hero（对标工作台 HeroBar）---- */
-.hero-card {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-  padding: 20px 24px;
-  border-radius: 16px;
-  color: #fff;
-  background: linear-gradient(135deg, #4f46e5 0%, #6366f1 45%, #7c3aed 100%);
-  box-shadow: 0 12px 30px rgba(79, 70, 229, 0.22);
-
-  .hero-title {
-    font-size: 22px;
-    font-weight: 700;
+@use "@/assets/styles/mobile-mixins.scss" as m;
+.heat-page {
+  --up: var(--stat-up, #dc2626);
+  --down: var(--stat-down, #059669);
+  .page-hero { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;
+    h2 { margin: 0 0 4px; font-size: 20px; }
+    p { margin: 0; color: var(--el-text-color-secondary); font-size: 13px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .acts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   }
-
-  .hero-sub {
-    margin-top: 4px;
-    font-size: 13px;
-    opacity: 0.88;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-
-    .asof-tag {
-      border: none;
-      background: rgba(255, 255, 255, 0.18);
-      color: #fff;
+  .mb12 { margin-bottom: 12px; }
+  .mono { font-family: 'SF Mono', Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .up { color: var(--up); }
+  .down { color: var(--down); }
+  .flat { color: var(--el-text-color-secondary); }
+  .muted { color: var(--el-text-color-secondary); font-size: 12px; }
+  .stat-card { margin-bottom: 12px; :deep(.el-card__body) { padding: 12px 14px; }
+    &.clickable { cursor: pointer; }
+    &.active { box-shadow: 0 0 0 2px var(--el-color-primary) inset; }
+    .stat-label { font-size: 12px; color: var(--el-text-color-secondary); }
+    .stat-num { font-size: 22px; font-weight: 700; margin: 4px 0 2px; white-space: nowrap; small { font-size: 12px; font-weight: 400; color: var(--el-text-color-secondary); } }
+    .stat-sub { font-size: 12px; color: var(--el-text-color-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      &.up { color: var(--up); } &.down { color: var(--down); } }
+  }
+  .index-strip { display: flex; flex-wrap: wrap; gap: 8px 20px; padding: 10px 14px; border: 1px solid var(--el-border-color-lighter); border-radius: 8px; background: var(--el-bg-color);
+    .idx { display: flex; gap: 8px; align-items: baseline; font-size: 13px; }
+    .idx-name { font-weight: 600; white-space: nowrap; }
+  }
+  .panel-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .panel-title { font-weight: 600; }
+  .panel-sub { font-size: 12px; color: var(--el-text-color-secondary); }
+  .fixed-panel { height: var(--duo-h, 680px); display: flex; flex-direction: column;
+    :deep(.el-card__header) { flex: none; padding: 10px 14px; }
+    :deep(.el-card__body) { flex: 1; min-height: 0; padding: 10px 12px; display: flex; flex-direction: column; }
+  }
+  .duo { --duo-h: 328px; } /* = 原「行业表现」面板高度（before-treemap 版本实测 328px） */
+  .an-scroll { flex: 1; min-height: 0; overflow-y: auto; padding-right: 4px; }
+  .trend-box { margin-top: 14px; h4 { margin: 0 0 6px; font-size: 14px; padding-left: 8px; border-left: 3px solid var(--el-color-primary); } }
+  .analysis-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 20px; }
+  .an-sec { min-width: 0;
+    h4 { margin: 0 0 6px; font-size: 14px; padding-left: 8px; border-left: 3px solid var(--el-color-primary); }
+    .an-body { font-size: 13px; line-height: 1.75; color: var(--el-text-color-regular);
+      :deep(p) { margin: 0 0 4px; } :deep(ul) { margin: 0 0 4px; padding-left: 18px; } }
+  }
+  .trend { height: 160px; }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center;
+    .f-kw { width: 180px; } .f-ind { width: 220px; } .f-cap { width: 160px; } .f-flag { width: 150px; }
+    .f-range { display: flex; align-items: center; gap: 4px; :deep(.el-input-number) { width: 86px; } }
+    .f-right { margin-left: auto; display: flex; gap: 8px; }
+  }
+  .col-picker { display: grid; grid-template-columns: 1fr 1fr; }
+  .heat-table { cursor: pointer;
+    .sym { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sub { color: var(--el-text-color-secondary); font-size: 12px; }
+  }
+  .heat-cell { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; width: 100%; .heat-bar { width: 50px; } }
+  .pager { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .detail-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; .big { font-size: 22px; } }
+  .kline { height: 240px; margin-bottom: 12px; }
+  .detail-acts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+}
+@include m.phone {
+  .heat-page {
+    .page-hero { margin-bottom: 10px; gap: 8px;
+      h2 { font-size: var(--m-fs-xl); }
+      p { font-size: var(--m-fs-sm); line-height: 1.6; }
+      .acts { width: 100%; display: grid; grid-template-columns: 1fr auto; gap: 8px;
+        .el-radio-group { display: flex; :deep(.el-radio-button) { flex: 1; } :deep(.el-radio-button__inner) { width: 100%; height: var(--m-tap); line-height: calc(var(--m-tap) - 2px); padding-top: 0; padding-bottom: 0; } }
+        .el-select { grid-column: 1 / -1; width: 100% !important; order: 3; }
+        > .el-button { height: var(--m-tap); }
+      }
     }
-  }
-
-  .hero-actions {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-    align-items: center;
-  }
-
-  /* Element 单选钮在渐变底上改为玻璃片样式 */
-  .market-switch {
-    :deep(.el-radio-button__inner) {
-      background: rgba(255, 255, 255, 0.12);
-      border-color: rgba(255, 255, 255, 0.35);
-      color: #fff;
-      box-shadow: none;
+    .mb12 { margin-bottom: 10px; }
+    /* 汇总卡：两列紧凑 */
+    .stat-card { margin-bottom: 8px; :deep(.el-card__body) { padding: 10px 12px !important; }
+      .stat-num { font-size: 18px; }
+      .stat-sub { font-size: var(--m-fs-xs); }
     }
-
-    :deep(.el-radio-button__original-radio:checked + .el-radio-button__inner) {
-      background: rgba(255, 255, 255, 0.92);
-      color: #4f46e5;
-      font-weight: 600;
+    /* 指数条：横向滑动 */
+    .index-strip { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; gap: 8px; padding: 8px 10px; scrollbar-width: none;
+      &::-webkit-scrollbar { display: none; }
+      .idx { flex: none; flex-direction: column; gap: 2px; padding-right: 10px; border-right: 1px solid var(--el-border-color-lighter); &:last-child { border-right: 0; } }
+      .muted { font-size: var(--m-fs-xs); }
     }
-  }
-}
-
-/* ---- 统计四卡（对标工作台 AssetStrip）---- */
-.stat-card {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 16px;
-  margin-bottom: 10px;
-  border-radius: 14px;
-  background: var(--surface-card, #fff);
-  border: 1px solid var(--border-soft, #eef2ff);
-  cursor: default;
-  transition:
-    transform 0.2s ease,
-    box-shadow 0.2s ease;
-
-  &:hover {
-    transform: translateY(-2px);
-    box-shadow: var(--shadow-glow);
-  }
-
-  .stat-icon {
-    width: 44px;
-    height: 44px;
-    border-radius: 12px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: #fff;
-    font-size: 20px;
-    flex-shrink: 0;
-
-    &.icon-index {
-      background: linear-gradient(135deg, #4f46e5, #6366f1);
+    .analysis-grid { grid-template-columns: 1fr; }
+    .duo .el-col + .el-col { margin-top: 10px; }
+    .analysis-card.fixed-panel { height: auto; max-height: 420px; }
+    .tm-card.fixed-panel { height: 340px; }
+    .trend { height: 150px; }
+    /* 筛选：关键词 + 排序条常显，其余折叠 */
+    .filters { gap: 8px;
+      .f-kw { width: 100%; }
+      .f-ind, .f-cap, .f-range, .f-flag { display: none; }
+      .f-right { display: none; }
+      &.m-more-open { .f-ind, .f-cap, .f-flag { display: block; width: calc(50% - 4px); } .f-range { display: flex; width: calc(50% - 4px); :deep(.el-input-number) { flex: 1; width: auto; } } .f-right { display: flex; margin-left: 0; width: 100%; .el-button { flex: 1; } } }
     }
-
-    &.icon-turnover {
-      background: linear-gradient(135deg, #0ea5e9, #38bdf8);
+    .m-sortbar { display: flex; gap: 8px; width: 100%;
+      .m-sort-sel { flex: 1; }
+      .el-button { margin-left: 0; height: 32px; }
     }
-
-    &.icon-breadth {
-      background: linear-gradient(135deg, #f59e0b, #fbbf24);
+    /* 卡片列表 */
+    .heat-mlist { min-height: 120px; }
+    .hm-card { position: relative; padding: 10px 12px; cursor: pointer; -webkit-tap-highlight-color: transparent;
+      &:active { background: var(--el-fill-color-light); }
     }
-
-    &.icon-score {
-      background: linear-gradient(135deg, #ec4899, #f472b6);
+    .hm-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .hm-name { min-width: 0; display: flex; flex-direction: column; gap: 2px;
+      b { font-size: var(--m-fs-md); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .sub { font-size: var(--m-fs-xs); color: var(--el-text-color-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     }
-  }
-
-  .stat-label {
-    color: var(--text-muted, #909399);
-    font-size: 12px;
-  }
-
-  .stat-value {
-    font-size: 21px;
-    font-weight: 700;
-    line-height: 1.35;
-    color: var(--text-emphasis, #303133);
-
-    &.up {
-      color: var(--mc-up);
+    .hm-quote { flex: none; display: flex; align-items: center; gap: 8px;
+      > b { font-size: var(--m-fs-md); }
     }
-
-    &.down {
-      color: var(--mc-down);
+    .hm-chg { min-width: 74px; text-align: center; padding: 4px 6px; border-radius: 6px; font-size: 13px; font-weight: 600; color: #fff;
+      &.bg-up { background: var(--up); } &.bg-down { background: var(--down); } &.bg-flat { background: var(--el-fill-color-dark); color: var(--el-text-color-regular); }
     }
-  }
-
-  .stat-sub {
-    font-size: 11px;
-    color: var(--text-muted, #909399);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-}
-
-/* ---- 面板卡 ---- */
-.panel-card {
-  border-radius: 14px;
-  border: 1px solid var(--border-soft, #eef2ff);
-}
-
-.panel-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-
-  .panel-title {
-    font-size: 15px;
-    font-weight: 600;
-    color: var(--text-emphasis, #303133);
-  }
-
-  .panel-sub {
-    font-size: 12px;
-    color: var(--text-muted, #909399);
-  }
-
-  .table-tools {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-}
-
-.summary {
-  margin: 0;
-  line-height: 1.8;
-  color: var(--text-emphasis, #303133);
-}
-
-.trend-chart {
-  height: 260px;
-  width: 100%;
-}
-
-.chg-cell {
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-
-  &.up {
-    color: var(--mc-up);
-  }
-
-  &.down {
-    color: var(--mc-down);
-  }
-}
-
-.live-dot-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-
-  .live-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: #34d399;
-    box-shadow: 0 0 6px rgba(52, 211, 153, 0.9);
-    animation: pulse 2s infinite;
-  }
-}
-
-@keyframes pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-
-  50% {
-    opacity: 0.45;
-  }
-}
-
-@media (max-width: 768px) {
-  .hero-card {
-    padding: 16px 18px;
+    .hm-meta { display: flex; gap: 4px 12px; flex-wrap: wrap; margin-top: 6px; font-size: var(--m-fs-xs); color: var(--el-text-color-secondary);
+      b { color: var(--el-text-color-regular); font-weight: 500; }
+      .hm-heat { margin-left: auto; b { color: var(--el-color-primary); font-weight: 600; } }
+    }
+    .hm-flag { position: absolute; top: -6px; left: 10px; transform: scale(.9); transform-origin: left top; }
+    .pager { justify-content: center; .muted { width: 100%; text-align: center; } }
+    .detail-head { flex-wrap: wrap; }
+    .kline { height: 240px; }
+    .detail-acts .el-button { flex: 1; min-height: var(--m-tap); margin-left: 0; }
+    :deep(.el-descriptions__label) { width: 72px; }
   }
 }
 </style>

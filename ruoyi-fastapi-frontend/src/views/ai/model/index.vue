@@ -227,7 +227,7 @@
                 <el-option label="量化模块 (quant)" value="quant" />
               </el-select>
               <div class="form-hint">
-                智能选股 / 自选分析读「行情中心」。未配则回退全局或助手。默认 Grok 4.6（OpenRouter 编码 x-ai/grok-4.6，直连 xAI 填 grok-4.6）。
+                智能选股 / 自选分析读「行情中心」。未配则回退全局或助手。
               </div>
             </el-form-item>
           </el-col>

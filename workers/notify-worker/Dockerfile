@@ -11,4 +11,5 @@ WORKDIR /app
 COPY --from=build /notify-worker /app/notify-worker
 ENV WORKER_PORT=9096
 EXPOSE 9096
+USER 65532:65532
 CMD ["/app/notify-worker"]

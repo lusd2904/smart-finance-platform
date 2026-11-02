@@ -367,10 +367,21 @@ func matchesMarketKeyword(text string, keywords []string) bool {
 	return false
 }
 
+// truncate cuts to at most max characters (runes), never splitting a UTF-8
+// sequence; invalid bytes from upstream feeds are dropped. Columns are
+// utf8mb4 with character limits (headline varchar(255)), so max runes fits.
+// (Old byte slicing split Chinese chars -> MySQL Error 1366.)
 func truncate(text string, max int) string {
-	text = strings.TrimSpace(text)
-	if len(text) <= max {
-		return text
+	text = strings.TrimSpace(strings.ToValidUTF8(text, ""))
+	if max <= 0 {
+		return ""
 	}
-	return text[:max]
+	n := 0
+	for i := range text {
+		if n == max {
+			return strings.TrimSpace(text[:i])
+		}
+		n++
+	}
+	return text
 }

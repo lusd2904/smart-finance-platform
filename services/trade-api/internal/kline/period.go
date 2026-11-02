@@ -129,15 +129,21 @@ func ResampleMinuteBars(bars []Bar, how string) []Bar {
 			keys = append(keys, key)
 		}
 		o, h, l, c, v := vals(bar)
-		if !b.hasOpen {
+		first := !b.hasOpen
+		if first {
 			b.open = o
 			b.hasOpen = true
 		}
-		if h > b.high || !b.hasOpen {
+		// 修复：原先先置 hasOpen 再判断，导致 low 永远停在初始值 0。
+		// 同时忽略缺失/为 0 的价格，避免脏数据把 low 拉成 0。
+		if h > 0 && (first || b.high <= 0 || h > b.high) {
 			b.high = h
 		}
-		if !b.hasOpen || l < b.low {
+		if l > 0 && (first || b.low <= 0 || l < b.low) {
 			b.low = l
+		}
+		if b.open <= 0 && o > 0 {
+			b.open = o
 		}
 		b.close = c
 		b.hasClose = true
@@ -188,15 +194,21 @@ func ResampleDailyBars(bars []Bar, how string) []Bar {
 			keys = append(keys, key)
 		}
 		o, h, l, c, v := vals(bar)
-		if !b.hasOpen {
+		first := !b.hasOpen
+		if first {
 			b.open = o
 			b.hasOpen = true
 		}
-		if h > b.high || !b.hasOpen {
+		// 修复：原先先置 hasOpen 再判断，导致 low 永远停在初始值 0。
+		// 同时忽略缺失/为 0 的价格，避免脏数据把 low 拉成 0。
+		if h > 0 && (first || b.high <= 0 || h > b.high) {
 			b.high = h
 		}
-		if !b.hasOpen || l < b.low {
+		if l > 0 && (first || b.low <= 0 || l < b.low) {
 			b.low = l
+		}
+		if b.open <= 0 && o > 0 {
+			b.open = o
 		}
 		b.close = c
 		b.hasClose = true
@@ -222,7 +234,13 @@ func weekKey(t time.Time) string {
 }
 
 func fmtWeek(year, week int) string {
-	return strings.TrimSpace(strings.Join([]string{itoa(year), "W", itoa(week)}, ""))
+	// 周序号补零（2026W09），否则按字符串排序时 W10..W53 会排在 W9 前面，
+	// 导致最后一根周K停在第 9 周（如 2026-02-23）。
+	w := itoa(week)
+	if week < 10 {
+		w = "0" + w
+	}
+	return itoa(year) + "W" + w
 }
 
 func itoa(n int) string {

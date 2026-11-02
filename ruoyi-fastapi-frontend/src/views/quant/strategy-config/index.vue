@@ -193,6 +193,16 @@ async function onToggleHalt(val) {
     } catch {
       return
     }
+  } else {
+    try {
+      await ElMessageBox.confirm(
+        '解除后将恢复本平台的新委托（手工下单、自动交易、次日清单会重新向长桥真实下单）。确认解除停机？',
+        '解除紧急停机',
+        { type: 'warning', confirmButtonText: '确认解除', cancelButtonText: '取消' }
+      )
+    } catch {
+      return
+    }
   }
   savingHalt.value = true
   try {

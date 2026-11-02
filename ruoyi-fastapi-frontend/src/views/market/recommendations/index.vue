@@ -4,8 +4,9 @@
       <div class="hero-left">
         <div class="hero-title">智能选股</div>
         <div class="hero-sub">
-          入选标的都会走 AI 研判（指标 + 舆情 + 开盘指数）。模型在「AI 管理 / 模型管理」配，适用范围选行情中心，默认 Grok 4.6。
-          <el-tag v-if="latest.updatedAt" size="small" effect="plain" class="asof-tag">{{ latest.updatedAt }}</el-tag>
+          入选标的由 AI 研判（指标 + 舆情 + 指数），每个市场盘中、收盘各出一版。
+          <el-tag v-if="latest.modelName" size="small" effect="plain" class="asof-tag">模型 {{ latest.modelName }}</el-tag>
+          <el-tag v-if="latest.updatedAt" size="small" effect="plain" class="asof-tag">更新 {{ latest.updatedAt }}（北京时间）</el-tag>
         </div>
       </div>
       <div class="hero-actions toolbar-uniform">
@@ -13,13 +14,24 @@
           v-model="tradeDate"
           clearable
           placeholder="交易日"
-          style="width: 132px"
+          class="pick-date"
+          style="width: 190px"
           :loading="datesLoading"
-          @change="loadLatest"
+          @change="onDateChange"
         >
           <el-option v-for="d in dateOptions" :key="d.tradeDate" :label="formatDateLabel(d)" :value="d.tradeDate" />
         </el-select>
-        <el-radio-group v-model="market" @change="loadLatest">
+        <el-select
+          v-if="market && versionOptions.length"
+          v-model="pickId"
+          placeholder="版本"
+          class="pick-ver"
+          style="width: 150px"
+          @change="loadLatest"
+        >
+          <el-option v-for="v in versionOptions" :key="v.pickId" :label="v.label" :value="v.pickId" />
+        </el-select>
+        <el-radio-group v-model="market" class="pick-mkt" @change="onMarketChange">
           <el-radio-button label="">全部</el-radio-button>
           <el-radio-button label="CN">A股</el-radio-button>
           <el-radio-button label="HK">港股</el-radio-button>
@@ -44,14 +56,56 @@
         <div class="session-card" :class="{ open: card.open }">
           <div class="session-top">
             <span class="session-name">{{ card.label }}</span>
-            <el-tag size="small" :type="card.open ? 'success' : 'info'" effect="plain">{{ card.open ? '开盘' : '休市' }}</el-tag>
+            <el-tag size="small" :type="card.open ? 'success' : 'info'" effect="plain">{{ card.statusText }}</el-tag>
           </div>
-          <div class="session-score">舆情 {{ card.sentText }}</div>
+          <div class="session-score">舆情 <span :class="card.sentCls">{{ card.sentText }}</span></div>
           <div class="session-sub">{{ card.indexText }}</div>
           <div class="session-time">当地 {{ card.localTime || '--' }}</div>
         </div>
       </el-col>
     </el-row>
+
+    <el-card v-if="btRows.length" shadow="never" class="panel-card mb16">
+      <template #header>
+        <div class="panel-header">
+          <span class="panel-title">选股回测</span>
+          <span class="panel-sub">新版 = 10-28 起按市场分开；收益为入选后收盘价复利，超额 = 减同市场指数</span>
+        </div>
+      </template>
+      <el-table :data="btRows" size="small" border>
+        <el-table-column prop="ver" label="版本" width="70" />
+        <el-table-column prop="market" label="市场" width="70" />
+        <el-table-column prop="recommendation" label="建议" width="100" />
+        <el-table-column v-for="h in [1, 5, 20]" :key="h" :label="h + '日 命中/超额'" align="right">
+          <template #default="{ row }">
+            <template v-if="row['h' + h]">
+              <span class="mono">{{ row['h' + h].n }}只 · {{ Math.round(row['h' + h].hitRate) }}% · </span>
+              <span class="mono" :class="chgClass(row['h' + h].avgExcess ?? row['h' + h].avgRet)">{{ fmtPct(row['h' + h].avgExcess ?? row['h' + h].avgRet) }}</span>
+            </template>
+            <span v-else class="mono">--</span>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <el-card v-if="lrnRows.length" shadow="never" class="panel-card mb16">
+      <template #header>
+        <div class="panel-header">
+          <span class="panel-title">自学习权重</span>
+          <span class="panel-sub">每周六 09:00 回测 120 交易日（扣成本），跑赢且前后半段都胜才切换</span>
+        </div>
+      </template>
+      <el-table :data="lrnRows" size="small" border>
+        <el-table-column prop="market" label="市场" width="70" />
+        <el-table-column label="当前版本" width="90"><template #default="{ row }"><span class="mono">v{{ row.version }}</span></template></el-table-column>
+        <el-table-column prop="preset" label="权重" width="150" />
+        <el-table-column prop="rule" label="打分规则" width="90" />
+        <el-table-column prop="activatedAt" label="生效" width="140" />
+        <el-table-column label="最近一次" min-width="260">
+          <template #default="{ row }"><span class="mono">{{ row.runAt || '--' }} {{ row.decision || '' }}</span> {{ row.reason || '' }}</template>
+        </el-table-column>
+      </el-table>
+    </el-card>
 
     <el-card v-if="headlines.length" shadow="never" class="panel-card mb16">
       <template #header><span class="panel-title">最新舆情标题</span></template>
@@ -68,7 +122,35 @@
           <span class="panel-sub">{{ latest.message || '入选后由模型写建议；失败则保留规则分' }}</span>
         </div>
       </template>
-      <el-table v-loading="loading" :data="items" stripe :empty-text="emptyText">
+      <div v-if="isPhone" class="m-card-list pick-mlist" v-loading="loading">
+        <div v-for="row in items" :key="(row.market || '') + row.symbol + (row.versionLabel || '')" class="m-card pk-card">
+          <div class="pk-top" @click="openDetail(row)">
+            <span class="pk-rank mono">{{ row.rankNo }}</span>
+            <div class="pk-name">
+              <b>{{ row.name || row.symbol }}</b>
+              <span class="sub"><span class="mono">{{ row.symbol }}</span> · {{ marketLabel(row.market) }}<template v-if="!market && row.versionLabel"> · {{ row.versionLabel }}</template></span>
+            </div>
+            <div class="pk-quote">
+              <b class="mono">{{ fmtNum(row.price) }}</b>
+              <span class="mono" :class="chgClass(row.changePct)">{{ fmtPct(row.changePct) }}</span>
+            </div>
+          </div>
+          <div class="pk-tags" @click="openDetail(row)">
+            <el-tag size="small" :type="recoType(row.recommendation)">{{ row.recommendation || '--' }}</el-tag>
+            <el-tag size="small" :type="row.source === 'ai' ? 'warning' : 'info'" effect="plain">{{ row.source === 'ai' ? 'AI' : '规则' }}</el-tag>
+            <span class="pk-score">选股分 <b class="mono">{{ row.pickScore ?? '--' }}</b></span>
+          </div>
+          <p v-if="row.summary" class="pk-sum" @click="openDetail(row)">{{ row.summary }}</p>
+          <div class="pk-acts">
+            <el-button size="small" @click="goKline(row)">K线</el-button>
+            <el-button size="small" @click="goDetail(row)">详情</el-button>
+            <el-button v-if="!row.inWatchlist" size="small" type="success" plain :loading="adding === row.symbol" @click="addWatch(row)">加自选</el-button>
+            <el-button v-else size="small" disabled>已自选</el-button>
+          </div>
+        </div>
+        <el-empty v-if="!loading && !items.length" :image-size="64" :description="emptyText" />
+      </div>
+      <el-table v-else v-loading="loading" :data="items" stripe :empty-text="emptyText">
         <el-table-column prop="rankNo" label="#" width="52" />
         <el-table-column prop="market" label="市场" width="76" align="center">
           <template #default="{ row }"><el-tag size="small" effect="plain">{{ marketLabel(row.market) }}</el-tag></template>
@@ -82,6 +164,9 @@
         </el-table-column>
         <el-table-column label="涨跌" width="90" align="right">
           <template #default="{ row }"><span :class="chgClass(row.changePct)">{{ fmtPct(row.changePct) }}</span></template>
+        </el-table-column>
+        <el-table-column v-if="!market" label="版本" width="130" align="center">
+          <template #default="{ row }"><span class="ver">{{ row.versionLabel }}</span></template>
         </el-table-column>
         <el-table-column prop="pickScore" label="选股分" width="88" align="right" />
         <el-table-column prop="recommendation" label="建议" width="88" align="center">
@@ -112,7 +197,7 @@
       </el-table>
     </el-card>
 
-    <el-drawer v-model="detailOpen" :title="detailTitle" size="420px">
+    <el-drawer v-model="detailOpen" :title="detailTitle" :size="isPhone ? '88%' : '420px'" :direction="isPhone ? 'btt' : 'rtl'">
       <div class="drawer-block" v-if="detail">
         <p><b>建议</b> {{ detail.recommendation }} · {{ detail.stance }} · 置信度 {{ detail.confidence ?? '--' }}</p>
         <p><b>综合</b> {{ detail.summary || '--' }}</p>
@@ -135,11 +220,16 @@ import {
   refreshStockPickMood,
   runStockPick
 } from '@/api/market'
+import { getAlgoBacktest, getAlgoLearnerModels, getAlgoLearnerRuns } from '@/api/market'
+import { useIsPhone } from '@/composables/useIsPhone'
 
 const router = useRouter()
+const isPhone = useIsPhone()
 const { proxy } = getCurrentInstance()
 const market = ref('')
 const tradeDate = ref('')
+const pickId = ref(null)
+const versionOptions = ref([])
 const dateOptions = ref([])
 const datesLoading = ref(false)
 const loading = ref(false)
@@ -162,9 +252,10 @@ const emptyText = computed(() => {
 })
 const tableTitle = computed(() => {
   const n = items.value.length
-  const date = latest.value.tradeDate || tradeDate.value || ''
-  const marketText = market.value ? marketLabel(market.value) : '全市场'
-  return `${date || '选股单'} · ${marketText} · ${n} 只`
+  const runs = latest.value.runs || []
+  if (!runs.length) return `${tradeDate.value || '选股单'} · ${market.value ? marketLabel(market.value) : '全市场'} · ${n} 只`
+  const parts = runs.map(r => `${r.marketLabel || marketLabel(r.market)} ${r.tradeDate} ${r.label}`)
+  return `${parts.join('｜')} · 共 ${n} 只`
 })
 
 const marketCards = computed(() => {
@@ -176,20 +267,32 @@ const marketCards = computed(() => {
   return ['CN', 'HK', 'US'].map((m) => {
     const sess = sessions[m] || {}
     const live = indices.filter(i => i.market === m)
+    const suffix = live.length && !sess.open ? `（${live[0].tradeDate || ''}${live[0].final ? ' 收盘' : ''}）` : ''
     const indexText = live.length
-      ? live.map(i => `${i.name} ${fmtPct(i.changePct)}`).join(' · ')
-      : (sess.open ? '指数暂无' : '休市，已去掉实时指数')
+      ? live.map(i => `${i.name} ${fmtPct(i.changePct)}`).join(' · ') + suffix
+      : '指数暂无'
+    const score = scoreMap[m]
     return {
       market: m,
       label: marketLabel(m),
       open: !!sess.open,
+      sentCls: dirClass(dirMap[m]),
+      statusText: sess.status || (sess.open ? '交易中' : '休市'),
       localTime: sess.localTime,
-      sentText: `${dirMap[m] || '—'} ${scoreMap[m] ?? '--'}`,
+      sentText: score === undefined || score === null ? '--' : `${dirMap[m] || ''} ${Number(score).toFixed(0)}`.trim(),
       indexText
     }
   })
 })
 
+// A 股习惯：利多/偏多 红（up），利空/偏空 绿（down）
+function dirClass(dir) {
+  const d = String(dir || '')
+  if (!d || /多空|分歧|中性|震荡/.test(d)) return ''
+  if (d.includes('多')) return 'up'
+  if (d.includes('空')) return 'down'
+  return ''
+}
 function marketLabel(code) {
   return { US: '美股', HK: '港股', CN: 'A股' }[code] || code || '--'
 }
@@ -236,7 +339,8 @@ async function addWatch(row) {
 
 function formatDateLabel(d) {
   if (!d?.tradeDate) return ''
-  return d.hasPickSheet === false ? `${d.tradeDate}（无单）` : d.tradeDate
+  if (d.hasPickSheet === false) return `${d.tradeDate}（无单）`
+  return d.markets?.length ? `${d.tradeDate} ${d.markets.map(marketLabel).join('/')}` : d.tradeDate
 }
 
 async function loadMood() {
@@ -280,10 +384,13 @@ async function loadLatest() {
     const requestedDate = tradeDate.value
     const res = await getStockPickLatest({
       market: market.value || undefined,
-      tradeDate: tradeDate.value || undefined
+      tradeDate: tradeDate.value || undefined,
+      pickId: (market.value && pickId.value) || undefined
     })
     latest.value = res.data || { items: [], empty: true }
-    if (latest.value.tradeDate && (latest.value.items?.length || !requestedDate)) {
+    versionOptions.value = latest.value.versions || []
+    pickId.value = market.value ? (latest.value.pickId || null) : null
+    if (!requestedDate && latest.value.tradeDate) {
       tradeDate.value = latest.value.tradeDate
     }
   } catch {
@@ -291,6 +398,15 @@ async function loadLatest() {
   } finally {
     loading.value = false
   }
+}
+
+function onDateChange() {
+  pickId.value = null
+  loadLatest()
+}
+function onMarketChange() {
+  pickId.value = null
+  loadLatest()
 }
 
 async function loadAll() {
@@ -326,10 +442,50 @@ async function handleRun() {
   }
 }
 
-onMounted(loadAll)
+// 2026-11-01 选股回测（读 algo_pick_backtest_summary）
+const btRaw = ref([])
+const btRows = computed(() => {
+  const want = market.value || '全部'
+  const map = {}
+  for (const r of btRaw.value) {
+    if (r.market !== want) continue
+    const k = r.version + '|' + r.recommendation
+    if (!map[k]) map[k] = { ver: r.version === 'v2' ? '新版' : '旧版', v: r.version, market: r.market, recommendation: r.recommendation }
+    map[k]['h' + r.horizon] = r
+  }
+  return Object.values(map).sort((a, b) => (a.v < b.v ? 1 : a.v > b.v ? -1 : a.recommendation === '全部' ? -1 : 1))
+})
+async function loadBacktest() {
+  try {
+    const res = await getAlgoBacktest()
+    btRaw.value = Array.isArray(res?.data) ? res.data : []
+  } catch (e) {}
+}
+// 2026-11-02 自学习权重（读 algo_model_versions / algo_learner_runs）
+const lrnRows = ref([])
+const decisionText = { keep: '保持', switch: '已切换', would_switch: '将切换(试跑)', ok: '正常', demote: '已回退', would_demote: '将回退(试跑)' }
+const presetText = (p) => ({ balanced: '均衡', base: '均衡', pullbackA: '回调趋势', pullbackB: '回调趋势B', lowvolC: '低波C', lowvolD: '低波', code: '代码默认' }[p] || p || '--')
+async function loadLearner() {
+  try {
+    const [m, r] = await Promise.all([getAlgoLearnerModels(), getAlgoLearnerRuns({ limit: 30 })])
+    const runs = Array.isArray(r?.data) ? r.data : []
+    const rows = []
+    for (const v of (Array.isArray(m?.data) ? m.data : [])) {
+      if (!Number(v.active)) continue
+      let p = {}
+      try { p = JSON.parse(v.params || '{}') } catch (e) {}
+      const last = runs.find((x) => x.market === v.market && x.mode === 'tune')
+      rows.push({ market: v.market, version: v.version, preset: presetText(p.preset), rule: p.scoringRule === 'legacy' ? '旧规则' : '新规则', activatedAt: v.activatedAt, runAt: last?.runAt, decision: last ? (decisionText[last.decision] || last.decision) : '', reason: last?.reason })
+    }
+    const order = { CN: 0, HK: 1, US: 2 }
+    lrnRows.value = rows.sort((a, b) => order[a.market] - order[b.market])
+  } catch (e) {}
+}
+onMounted(() => { loadAll(); loadBacktest(); loadLearner() })
 </script>
 
 <style scoped lang="scss">
+@use "@/assets/styles/mobile-mixins.scss" as m;
 .pick-page { --mc-up: var(--stat-up, #dc2626); --mc-down: var(--stat-down, #059669); }
 .mb16 { margin-bottom: 14px; }
 .mono { font-family: 'SF Mono', Menlo, Consolas, monospace; font-size: 13px; }
@@ -367,6 +523,7 @@ onMounted(loadAll)
 .session-score { margin-top: 8px; font-size: 16px; font-weight: 600; }
 .session-sub, .session-time { margin-top: 4px; font-size: 12px; color: var(--text-muted, #909399); }
 .panel-card { border-radius: 14px; }
+.ver { font-size: 12px; color: var(--text-muted, #909399); }
 .panel-header { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .panel-title { font-weight: 600; }
 .panel-sub { font-size: 12px; color: var(--text-muted, #909399); }
@@ -376,4 +533,43 @@ onMounted(loadAll)
 .down { color: var(--mc-down); font-weight: 600; }
 .drawer-block p { line-height: 1.7; margin: 0 0 12px; color: var(--text-emphasis, #303133); }
 .drawer-src { font-size: 12px; color: var(--text-muted, #909399); }
+
+@include m.phone {
+  .mb16 { margin-bottom: 10px; }
+  .hero-card { padding: 14px; border-radius: 14px; gap: 10px; box-shadow: none;
+    .hero-title { font-size: var(--m-fs-xl); }
+    .hero-sub { font-size: var(--m-fs-sm); }
+  }
+  .hero-actions { width: 100%; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px;
+    .pick-date { grid-column: 1 / span 2; width: 100% !important; }
+    .pick-ver { grid-column: 3; width: 100% !important; }
+    .pick-mkt { grid-column: 1 / -1; display: flex;
+      :deep(.el-radio-button) { flex: 1; }
+      :deep(.el-radio-button__inner) { width: 100%; }
+    }
+    .el-button { margin-left: 0; width: 100%; padding: 0 6px; }
+  }
+  .toolbar-uniform { :deep(.el-select .el-select__wrapper), :deep(.el-radio-button__inner), :deep(.el-button) { height: var(--m-tap); min-height: var(--m-tap); line-height: calc(var(--m-tap) - 2px); } }
+  .session-card { padding: 10px 12px; margin-bottom: 8px; border-radius: 12px; }
+  .session-score { margin-top: 4px; font-size: var(--m-fs-md); }
+  .headline { flex-direction: column; gap: 2px; padding: 6px 0; border-bottom: 1px dashed var(--el-border-color-lighter); &:last-child { border-bottom: 0; } }
+  .h-src { min-width: 0; font-size: var(--m-fs-xs); }
+  .panel-card :deep(.el-card__body) { padding: 8px !important; }
+  .pick-mlist { min-height: 100px; }
+  .pk-card { padding: 10px 12px; }
+  .pk-top { display: flex; align-items: center; gap: 10px; }
+  .pk-rank { flex: none; width: 24px; height: 24px; line-height: 24px; text-align: center; border-radius: 6px; background: var(--el-fill-color); font-size: 12px; color: var(--el-text-color-secondary); }
+  .pk-name { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px;
+    b { font-size: var(--m-fs-md); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sub { font-size: var(--m-fs-xs); color: var(--el-text-color-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  }
+  .pk-quote { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 2px; b { font-size: var(--m-fs-md); } span { font-size: 13px; } }
+  .pk-tags { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+  .pk-score { margin-left: auto; font-size: var(--m-fs-xs); color: var(--el-text-color-secondary); b { color: var(--el-color-primary); font-size: 13px; } }
+  .pk-sum { margin: 8px 0 0; font-size: 13px; line-height: 1.55; color: var(--el-text-color-regular); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .pk-acts { display: flex; gap: 8px; margin-top: 10px;
+    .el-button { flex: 1; margin-left: 0; min-height: 34px; }
+  }
+  .drawer-block p { font-size: 14px; }
+}
 </style>

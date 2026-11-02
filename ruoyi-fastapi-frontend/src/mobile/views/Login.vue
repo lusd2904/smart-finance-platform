@@ -33,6 +33,7 @@
 <script setup>
 import Cookies from 'js-cookie'
 import { getCodeImg } from '@/api/login'
+import { captchaDataUrl } from '@/utils/captcha'
 import useUserStore from '@/store/modules/user'
 
 const userStore = useUserStore()
@@ -61,7 +62,7 @@ function loadCaptcha() {
       captchaEnabled.value = !!enabled
     }
     if (captchaEnabled.value) {
-      codeUrl.value = res.img ? ('data:image/gif;base64,' + res.img) : ''
+      codeUrl.value = captchaDataUrl(res.img)
       form.uuid = res.uuid || ''
     }
   }).catch(() => {
@@ -91,6 +92,7 @@ async function handleLogin() {
     await router.replace(redirect)
   } catch (e) {
     error.value = (e && e.message) || '登录失败'
+    form.code = ''
     if (captchaEnabled.value) loadCaptcha()
   } finally {
     loading.value = false
@@ -161,7 +163,7 @@ loadCaptcha()
 }
 .m-login__captcha-row input { flex: 1; }
 .m-login__img {
-  width: 110px;
+  width: 120px;
   height: 44px;
   border: 1px solid #ececef;
   border-radius: 10px;
@@ -172,7 +174,7 @@ loadCaptcha()
 .m-login__img img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
 }
 .m-login__err {
   color: #e5484d;

@@ -5,11 +5,76 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"math"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/factor"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
+
+// 智能选股：按「市场 + 版本(盘中 slot / 收盘)」预计算并存库，页面只读库。
+// payload: market=CN|HK|US（空=三市场各跑一次，手动按钮用）
+//          session=intraday|close, slot=本地时间 HH:MM（盘中版本号）
+//          localTime=HH:MM（可选，美股双 UTC cron 的夏令时门禁）
+//          tradeDate=YYYY-MM-DD（可选，补跑指定交易日，跳过门禁）
+//          useAi=true|false, aiConcurrency=N（默认 2）
+
+var marketTZName = map[string]string{"CN": "Asia/Shanghai", "HK": "Asia/Hong_Kong", "US": "America/New_York"}
+
+const (
+	pickSnapshotTop     = 50
+	pickAIConcurrency   = 2
+	pickIntradayMaxLag  = 30 * time.Minute
+	pickLocalTimeWindow = 25 * time.Minute
+)
+
+type pickSpec struct {
+	Market    string
+	Session   string // intraday | close
+	Slot      string // intraday: HH:MM (market local); close: ""
+	TradeDate string
+	Trigger   string
+	UseAI     bool
+	AIConc    int
+}
+
+type heatMeta struct {
+	TradeDate string
+	SnapTime  string
+	Final     bool
+	HeatScore *float64
+	Summary   map[string]interface{}
+}
+
+func marketNow(mkt string) time.Time {
+	loc, err := time.LoadLocation(marketTZName[mkt])
+	if err != nil {
+		return nowBeijing()
+	}
+	return time.Now().In(loc)
+}
+
+// pickRefTime 定时任务的参考时刻：入队时间（scheduler 触发时刻），排队超过 6 小时或缺失则用当前时间。
+func pickRefTime(payload map[string]interface{}, mkt string) time.Time {
+	now := marketNow(mkt)
+	raw := strings.TrimSpace(stringFrom(payload["_enqueuedAt"]))
+	if raw == "" {
+		return now
+	}
+	t, err := time.ParseInLocation("2006-01-02 15:04:05", raw, time.UTC) // scheduler 与 worker 容器均为 UTC
+	if err != nil {
+		return now
+	}
+	if d := time.Since(t); d < -5*time.Minute || d > 6*time.Hour {
+		return now
+	}
+	return t.In(now.Location())
+}
 
 func (s *Service) RunStockPick(ctx context.Context, payload map[string]interface{}) (map[string]interface{}, error) {
 	trigger := stringFrom(payload["trigger"])
@@ -17,112 +82,388 @@ func (s *Service) RunStockPick(ctx context.Context, payload map[string]interface
 		trigger = "schedule"
 	}
 	useAI := boolFrom(payload["useAi"], true)
-	mood, err := s.loadMood(ctx)
-	if err != nil {
-		return nil, err
+	conc := int(intFrom(payload["aiConcurrency"]))
+	if conc <= 0 || conc > 4 {
+		conc = pickAIConcurrency
 	}
-	tradeDates := []string{}
-	for _, heat := range mood.Heat {
-		if td := stringFrom(heat["tradeDate"]); td != "" {
-			tradeDates = append(tradeDates, td)
-		}
-	}
-	tradeDate := nowBeijing().Format("2006-01-02")
-	if len(tradeDates) > 0 {
-		tradeDate = maxString(tradeDates)
-	}
-	pickID, err := s.upsertStockPickRun(ctx, tradeDate, trigger, mood, "running", "扫描中", 0, 0, 0, nil)
-	if err != nil {
-		return nil, err
-	}
-	scored := []map[string]interface{}{}
-	scanned := 0
-	for _, mkt := range marketsAll {
-		heat := mood.Heat[mkt]
-		var top50 []market.Candidate
-		if heat != nil && stringFrom(heat["tradeDate"]) != "" {
-			top50, err = s.listTop50(ctx, mkt, stringFrom(heat["tradeDate"]))
+	mkt := strings.ToUpper(strings.TrimSpace(stringFrom(payload["market"])))
+	if mkt == "" || mkt == "ALL" {
+		// 手动/旧版调用：三市场各跑一版（开盘中=盘中当前时刻，否则=最近交易日收盘版）
+		runs := []interface{}{}
+		var firstErr error
+		for _, m := range marketsAll {
+			spec, err := s.autoPickSpec(ctx, m, trigger, useAI, conc)
 			if err != nil {
-				return nil, err
+				runs = append(runs, map[string]interface{}{"market": m, "skipped": true, "reason": err.Error()})
+				continue
 			}
+			res, err := s.runStockPickMarket(ctx, spec)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				runs = append(runs, map[string]interface{}{"market": m, "error": err.Error()})
+				continue
+			}
+			runs = append(runs, res)
 		}
-		candidates := market.MergeCandidates(top50, featuredForMarket(mkt), market.CandidateCap)
-		symbols := []string{}
-		for _, c := range candidates {
-			symbols = append(symbols, c.Symbol)
+		return map[string]interface{}{"runs": runs}, firstErr
+	}
+	if _, ok := marketTZName[mkt]; !ok {
+		return nil, fmt.Errorf("unsupported market %q", mkt)
+	}
+	session := strings.ToLower(stringFrom(payload["session"]))
+	if session != "intraday" {
+		session = "close"
+	}
+	spec := pickSpec{Market: mkt, Session: session, Trigger: trigger, UseAI: useAI, AIConc: conc,
+		TradeDate: strings.TrimSpace(stringFrom(payload["tradeDate"]))}
+	if session == "intraday" {
+		spec.Slot = strings.TrimSpace(stringFrom(payload["slot"]))
+		if spec.Slot == "" {
+			spec.Slot = pickRefTime(payload, mkt).Format("15:04")
 		}
-		klineMap, err := s.loadKlines(ctx, mkt, symbols)
+	}
+	if spec.TradeDate == "" {
+		// 定时触发门禁：时区时段（夏令时）+ 当日是否交易（节假日）
+		ref := pickRefTime(payload, mkt)
+		if lt := strings.TrimSpace(stringFrom(payload["localTime"])); lt != "" && !nearLocalTime(ref, lt) {
+			return skipPick(spec, fmt.Sprintf("触发时本地时间 %s 不在 %s 附近（夏令时另一档 cron，跳过）", ref.Format("15:04"), lt)), nil
+		}
+		today := ref.Format("2006-01-02")
+		meta, err := s.latestHeatMeta(ctx, mkt, "")
 		if err != nil {
 			return nil, err
 		}
-		var sentRaw, heatScore *float64
-		if v, ok := mood.Sentiment[market.SentimentField[mkt]].(float64); ok {
-			sentRaw = &v
+		if meta == nil || meta.TradeDate != today {
+			return skipPick(spec, "今日无当日行情快照，按休市处理"), nil
 		}
-		if heat != nil {
-			if v, ok := heat["heatScore"].(float64); ok {
-				heatScore = &v
+		if session == "intraday" {
+			if st, err := time.ParseInLocation("2006-01-02 15:04:05", meta.SnapTime, beijingLoc()); err == nil && time.Since(st) > pickIntradayMaxLag {
+				return skipPick(spec, "盘中快照超过30分钟未更新，跳过"), nil
 			}
 		}
-		opened := containsString(mood.OpenMarkets, mkt)
-		indexChg := map[string]float64{}
-		for _, item := range mood.Indices {
-			if strings.ToUpper(stringFrom(item["market"])) == mkt {
-				if chg, ok := item["changePct"].(float64); ok {
-					indexChg[mkt] = chg
+		spec.TradeDate = today
+	}
+	return s.runStockPickMarket(ctx, spec)
+}
+
+func beijingLoc() *time.Location {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		return time.FixedZone("CST", 8*3600)
+	}
+	return loc
+}
+
+func nearLocalTime(now time.Time, hhmm string) bool {
+	t, err := time.ParseInLocation("15:04", hhmm, now.Location())
+	if err != nil {
+		return true
+	}
+	target := time.Date(now.Year(), now.Month(), now.Day(), t.Hour(), t.Minute(), 0, 0, now.Location())
+	d := now.Sub(target)
+	if d < 0 {
+		d = -d
+	}
+	return d <= pickLocalTimeWindow
+}
+
+func skipPick(spec pickSpec, reason string) map[string]interface{} {
+	slog.Info("stock pick skipped", "market", spec.Market, "session", spec.Session, "slot", spec.Slot, "reason", reason)
+	return map[string]interface{}{"market": spec.Market, "session": spec.Session, "slot": spec.Slot, "skipped": true, "reason": reason}
+}
+
+func (s *Service) autoPickSpec(ctx context.Context, mkt, trigger string, useAI bool, conc int) (pickSpec, error) {
+	meta, err := s.latestHeatMeta(ctx, mkt, "")
+	if err != nil {
+		return pickSpec{}, err
+	}
+	if meta == nil {
+		return pickSpec{}, fmt.Errorf("无行情快照")
+	}
+	now := marketNow(mkt)
+	spec := pickSpec{Market: mkt, Trigger: trigger, UseAI: useAI, AIConc: conc, TradeDate: meta.TradeDate, Session: "close"}
+	if meta.TradeDate == now.Format("2006-01-02") && market.IsInSession(mkt, time.Now()) {
+		spec.Session = "intraday"
+		spec.Slot = now.Format("15:04")
+	}
+	return spec, nil
+}
+
+func (s *Service) latestHeatMeta(ctx context.Context, mkt, tradeDate string) (*heatMeta, error) {
+	q := `SELECT trade_date, DATE_FORMAT(snap_time,'%Y-%m-%d %H:%i:%s'), is_final, heat_score, summary_json
+FROM market_heat_snapshot_meta WHERE market = ?`
+	args := []interface{}{mkt}
+	if tradeDate != "" {
+		q += ` AND trade_date = ?`
+		args = append(args, tradeDate)
+	}
+	q += ` ORDER BY trade_date DESC LIMIT 1`
+	var td, snap, summary sql.NullString
+	var final sql.NullInt64
+	var heat sql.NullFloat64
+	err := s.db.QueryRowContext(ctx, q, args...).Scan(&td, &snap, &final, &heat, &summary)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	m := &heatMeta{TradeDate: td.String, SnapTime: snap.String, Final: final.Int64 == 1, Summary: map[string]interface{}{}}
+	if heat.Valid {
+		v := heat.Float64
+		m.HeatScore = &v
+	}
+	_ = json.Unmarshal([]byte(summary.String), &m.Summary)
+	return m, nil
+}
+
+type snapRow struct {
+	Symbol, Name           string
+	Last, Prev, Volume, Chg float64
+}
+
+func (s *Service) loadPickSnapshot(ctx context.Context, mkt, tradeDate string, symbols []string) (map[string]snapRow, []market.Candidate, error) {
+	out := map[string]snapRow{}
+	top := []market.Candidate{}
+	minPrice := 1.0
+	if mkt == "CN" {
+		minPrice = 2
+	}
+	scan := func(rows *sql.Rows, collectTop bool) error {
+		defer rows.Close()
+		for rows.Next() {
+			var sym, name sql.NullString
+			var last, prev, vol, chg sql.NullFloat64
+			if err := rows.Scan(&sym, &name, &last, &prev, &vol, &chg); err != nil {
+				return err
+			}
+			r := snapRow{Symbol: sym.String, Name: name.String, Last: last.Float64, Prev: prev.Float64, Volume: vol.Float64, Chg: chg.Float64}
+			out[r.Symbol] = r
+			if collectTop {
+				if mkt == "CN" && strings.Contains(strings.ToUpper(r.Name), "ST") {
+					continue
+				}
+				if len(top) < pickSnapshotTop {
+					top = append(top, market.Candidate{Symbol: r.Symbol, Name: r.Name, Market: mkt, Category: "listed"})
 				}
 			}
 		}
-		for _, cand := range candidates {
-			scanned++
-			bars := klineMap[cand.Symbol]
-			res := factor.ComputeFromKlines(bars, "balanced", nil)
-			if !res.OK {
-				continue
-			}
-			decision := factor.DecideSignal(res.Score, "balanced", nil)
-			var idxChg *float64
-			if opened {
-				if v, ok := indexChg[mkt]; ok {
-					idxChg = &v
+		return rows.Err()
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT symbol, name, last, prev_close, volume, change_pct FROM market_heat_snapshot
+WHERE market = ? AND trade_date = ? AND last >= ? AND turnover > 0
+ORDER BY turnover DESC LIMIT 80`, mkt, tradeDate, minPrice)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := scan(rows, true); err != nil {
+		return nil, nil, err
+	}
+	missing := []interface{}{}
+	for _, sym := range symbols {
+		if _, ok := out[sym]; !ok && !strings.HasPrefix(sym, "^") {
+			missing = append(missing, sym)
+		}
+	}
+	if len(missing) > 0 {
+		args := append([]interface{}{mkt, tradeDate}, missing...)
+		rows, err := s.db.QueryContext(ctx, `
+SELECT symbol, name, last, prev_close, volume, change_pct FROM market_heat_snapshot
+WHERE market = ? AND trade_date = ? AND symbol IN (?`+strings.Repeat(",?", len(missing)-1)+`)`, args...)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := scan(rows, false); err != nil {
+			return nil, nil, err
+		}
+	}
+	return out, top, nil
+}
+
+func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[string]interface{}, error) {
+	started := time.Now()
+	mkt := spec.Market
+	meta, err := s.latestHeatMeta(ctx, mkt, spec.TradeDate)
+	if err != nil {
+		return nil, err
+	}
+	sentiment, err := s.loadLatestSentiment(ctx)
+	if err != nil {
+		return nil, err
+	}
+	indices := []map[string]interface{}{}
+	var idxChg *float64
+	progress := interface{}(nil)
+	if meta != nil {
+		if arr, ok := meta.Summary["indices"].([]interface{}); ok {
+			for _, it := range arr {
+				if m, ok := it.(map[string]interface{}); ok {
+					item := map[string]interface{}{"market": mkt, "name": m["name"], "symbol": m["symbol"], "last": m["last"], "changePct": m["changePct"]}
+					indices = append(indices, item)
+					if v, ok := m["changePct"].(float64); ok && idxChg == nil {
+						vv := v
+						idxChg = &vv
+					}
 				}
 			}
-			factorTotal := res.Score.Total
-			pickScore := market.CombinePickScore(&factorTotal, sentRaw, heatScore, idxChg, opened)
-			reco, stance := market.RecoFromSignal(decision.Signal, pickScore)
-			tags := res.Score.Tags
-			if len(tags) > 6 {
-				tags = tags[:6]
-			}
-			if opened {
-				tags = append(tags, "盘中含指数")
-			} else {
-				tags = append(tags, "休市无指数")
-			}
-			scored = append(scored, map[string]interface{}{
-				"symbol": cand.Symbol, "name": cand.Name, "market": mkt,
-				"price": res.Metrics.Get("latestClose", 0), "changePct": res.Metrics.Get("dayChangePercent", 0),
-				"factorScore": factorTotal, "pickScore": pickScore, "signal": decision.Signal,
-				"recommendation": reco, "stance": stance, "confidence": decision.Confidence,
-				"reason": decision.Reason, "summary": decision.Reason,
-				"indicatorReview": strings.Join(tags, "、"),
-				"sentimentReview": stringFrom(mood.Sentiment["summary"]),
-				"operationAdvice": reco, "riskWarning": "无", "tags": tags, "source": "rule",
-				"metrics": map[string]interface{}{
-					"rsi14": res.Metrics.Get("rsi14", 0), "macdHist": res.Metrics.Get("macdHist", 0),
-					"ma20": res.Metrics.Get("ma20", 0), "volumeRatio20": res.Metrics.Get("volumeRatio20", 0),
-					"return20": res.Metrics.Get("return20", 0),
-				},
-			})
 		}
+		progress = meta.Summary["sessionProgressPct"]
+	}
+	heatScore := (*float64)(nil)
+	if meta != nil {
+		heatScore = meta.HeatScore
+	}
+	label := marketLabels[mkt]
+	verLabel := "收盘"
+	if spec.Session == "intraday" {
+		verLabel = "盘中 " + spec.Slot
+	}
+	openMarkets := []string{}
+	if spec.Session == "intraday" {
+		openMarkets = []string{mkt}
+	}
+	mood := moodPayload{
+		OpenMarkets: openMarkets,
+		Sentiment:   sentiment,
+		Heat:        map[string]map[string]interface{}{mkt: {"market": mkt, "tradeDate": spec.TradeDate, "heatScore": derefOrNil(heatScore)}},
+		Indices:     indices,
+		Hint:        fmt.Sprintf("%s %s %s 版", label, spec.TradeDate, verLabel),
+		Sessions:    market.ListSessionStatus(time.Now()),
+	}
+	if heatScore != nil {
+		mood.Heat[mkt]["heatScore"] = *heatScore
+	}
+	extra := map[string]interface{}{"market": mkt, "session": spec.Session, "slot": spec.Slot, "progressPct": progress}
+	if meta != nil {
+		extra["snapTime"] = meta.SnapTime
+		extra["snapFinal"] = meta.Final
+	}
+	pickID, err := s.upsertStockPickRun(ctx, spec, mood, extra, "running", "计算中", 0, 0, 0, 0, 0, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	// 候选：当日快照成交额前列 + 重点池
+	featured := featuredForMarket(mkt)
+	featSyms := []string{}
+	for _, c := range featured {
+		featSyms = append(featSyms, c.Symbol)
+	}
+	snaps, top, err := s.loadPickSnapshot(ctx, mkt, spec.TradeDate, featSyms)
+	if err != nil {
+		return nil, err
+	}
+	if len(top) == 0 {
+		top, err = s.listTop50(ctx, mkt, spec.TradeDate)
+		if err != nil {
+			return nil, err
+		}
+	}
+	candidates := market.MergeCandidates(top, featured, market.CandidateCap)
+	symbols := []string{}
+	for _, c := range candidates {
+		symbols = append(symbols, c.Symbol)
+	}
+	klineMap, err := s.loadKlines(ctx, mkt, symbols)
+	if err != nil {
+		return nil, err
+	}
+	var sentRaw *float64
+	if v, ok := sentiment[market.SentimentField[mkt]].(float64); ok {
+		sentRaw = &v
+	}
+	mktSent100 := market.NormalizeSentiment(sentRaw)
+	indexOpen := idxChg != nil
+	exposure := market.ExposureScale(heatScore, idxChg, indexOpen)
+	buyTh := market.BuyThresholdForExposure(exposure)
+	symSent, err := s.loadSymbolSentiment(ctx, mkt, symbols, spec.TradeDate)
+	if err != nil {
+		slog.Warn("loadSymbolSentiment", "market", mkt, "err", err)
+		symSent = map[string]float64{}
+	}
+	pm := s.activePickModel(ctx, mkt)
+	extra["scoringRule"] = pm.ScoringRule
+	extra["modelVersion"] = pm.Version
+	extra["modelId"] = pm.ID
+	extra["modelSource"] = pm.Source
+	extra["exposureScale"] = exposure
+	extra["buyThreshold"] = buyTh
+	extra["symbolSentimentCovered"] = len(symSent)
+	scored := []map[string]interface{}{}
+	scanned := 0
+	for _, cand := range candidates {
+		if market.IsIndexSymbol(cand.Symbol, cand.Category) {
+			continue
+		}
+		bars := trimBars(klineMap[cand.Symbol], spec.TradeDate)
+		snap, hasSnap := snaps[cand.Symbol]
+		if hasSnap && snap.Last > 0 {
+			bars = withSnapshotBar(bars, spec.TradeDate, snap)
+		} else if spec.Session == "intraday" {
+			continue // 盘中无当日报价（停牌等）不入选
+		}
+		scanned++
+		res := factor.ComputeFromKlines(bars, "balanced", copyWeights(pm.Weights))
+		if !res.OK {
+			continue
+		}
+		decision := factor.DecideSignal(res.Score, "balanced", nil)
+		factorTotal := res.Score.Total
+		sent100 := mktSent100
+		if v, ok := symSent[cand.Symbol]; ok {
+			vv := v
+			sent100 = market.NormalizeSymbolSentiment(&vv)
+		}
+		pickScore := market.CombinePickScore(&factorTotal, &sent100, indexOpen)
+		reco, stance := market.RecoFromSignalThreshold(decision.Signal, pickScore, buyTh)
+		if pm.ScoringRule == "legacy" { // per active model (US seeded legacy)
+			pickScore = market.CombinePickScoreLegacy(&factorTotal, sentRaw, heatScore, idxChg, indexOpen)
+			reco, stance = market.RecoFromSignal(decision.Signal, pickScore)
+			sent100 = mktSent100
+		}
+		tags := res.Score.Tags
+		if len(tags) > 6 {
+			tags = tags[:6]
+		}
+		tags = append(append([]string{}, tags...), verLabel)
+		name := cand.Name
+		if name == "" || name == cand.Symbol {
+			if hasSnap && snap.Name != "" {
+				name = snap.Name
+			}
+		}
+		price := res.Metrics.Get("latestClose", 0)
+		chg := res.Metrics.Get("dayChangePercent", 0)
+		if hasSnap && snap.Last > 0 {
+			price = snap.Last
+			chg = snap.Chg
+		}
+		scored = append(scored, map[string]interface{}{
+			"symbol": cand.Symbol, "name": name, "market": mkt,
+			"price": price, "changePct": chg,
+			"factorScore": factorTotal, "pickScore": pickScore, "signal": decision.Signal,
+			"recommendation": reco, "stance": stance, "confidence": decision.Confidence,
+			"reason": decision.Reason, "summary": decision.Reason,
+			"indicatorReview": strings.Join(tags, "、"),
+			"sentimentReview": stringFrom(sentiment["summary"]),
+			"operationAdvice": reco, "riskWarning": "无", "tags": tags, "source": "rule",
+			"sentimentScore": sent100, "exposureScale": exposure,
+			"metrics": map[string]interface{}{
+				"rsi14": res.Metrics.Get("rsi14", 0), "macdHist": res.Metrics.Get("macdHist", 0),
+				"ma20": res.Metrics.Get("ma20", 0), "volumeRatio20": res.Metrics.Get("volumeRatio20", 0),
+				"return20": res.Metrics.Get("return20", 0), "sentimentScore": sent100, "exposureScale": exposure,
+			},
+		})
 	}
 	picked := market.SelectTopPicks(scored, market.PicksPerMarket)
 	contextData := s.buildAnalyzerContext(mood)
-	aiCount := 0
-	modelName := ""
-	aiError := ""
-	if useAI {
-		aiCount, aiError = s.enrichWithAI(ctx, picked, contextData)
+	aiCount, aiCalls := 0, 0
+	modelName, aiError := "", ""
+	if spec.UseAI && len(picked) > 0 {
+		aiCount, aiCalls, aiError = s.enrichWithAIConcurrent(ctx, picked, contextData, spec.AIConc)
 		for _, row := range picked {
 			if stringFrom(row["source"]) == "ai" {
 				modelName = stringFrom(row["modelName"])
@@ -130,59 +471,178 @@ func (s *Service) RunStockPick(ctx context.Context, payload map[string]interface
 			}
 		}
 	}
+	applyPickTiering(picked)
 	if err := s.replaceStockPickItems(ctx, pickID, picked); err != nil {
 		return nil, err
 	}
 	status := "empty"
 	if len(picked) > 0 {
-		if useAI && aiCount < len(picked) {
+		if spec.UseAI && aiCount < len(picked) {
 			status = "partial"
 		} else {
 			status = "ok"
 		}
 	}
-	aiPart := fmt.Sprintf("AI %d/%d", aiCount, len(picked))
+	durMs := time.Since(started).Milliseconds()
+	aiPart := fmt.Sprintf("AI 研判 %d/%d", aiCount, len(picked))
 	if modelName != "" {
 		aiPart += fmt.Sprintf("（%s）", modelName)
 	}
-	if useAI && aiCount == 0 && aiError != "" {
-		aiPart += fmt.Sprintf("，未写入研判：%s", aiError)
+	if spec.UseAI && aiCount < len(picked) && aiError != "" {
+		aiPart += "，部分失败：" + truncateRunes(aiError, 80)
 	}
-	message := fmt.Sprintf("%s 扫描%d只，入选%d只，%s。", mood.Hint, scanned, len(picked), aiPart)
-	_, err = s.upsertStockPickRun(ctx, tradeDate, trigger, mood, status, message, scanned, len(picked), aiCount, &modelName)
-	if err != nil {
+	message := fmt.Sprintf("%s %s：扫描 %d 只，入选 %d 只，%s；耗时 %.0f 秒，模型调用 %d 次。",
+		label, verLabel, scanned, len(picked), aiPart, float64(durMs)/1000, aiCalls)
+	extra["durationMs"] = durMs
+	extra["aiCalls"] = aiCalls
+	if _, err := s.upsertStockPickRun(ctx, spec, mood, extra, status, message, scanned, len(picked), aiCount, aiCalls, durMs, &modelName); err != nil {
 		return nil, err
 	}
-	return s.getLatestStockPick(ctx, tradeDate)
+	slog.Info("stock pick done", "market", mkt, "session", spec.Session, "slot", spec.Slot, "tradeDate", spec.TradeDate,
+		"scanned", scanned, "picked", len(picked), "ai", aiCount, "aiCalls", aiCalls, "durationMs", durMs, "model", modelName)
+	return map[string]interface{}{
+		"pickId": pickID, "market": mkt, "session": spec.Session, "slot": spec.Slot, "tradeDate": spec.TradeDate,
+		"status": status, "scanned": scanned, "picked": len(picked), "aiCount": aiCount, "aiCalls": aiCalls,
+		"durationMs": durMs, "modelName": modelName, "message": message,
+	}, nil
 }
 
-func (s *Service) upsertStockPickRun(ctx context.Context, tradeDate, trigger string, mood moodPayload, status, message string, scanned, picked, aiCount int, modelName *string) (int64, error) {
+func derefOrNil(v *float64) interface{} {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+// trimBars drops bars after tradeDate (补跑历史交易日时用).
+func trimBars(bars []factor.Bar, tradeDate string) []factor.Bar {
+	out := make([]factor.Bar, 0, len(bars))
+	for _, b := range bars {
+		if len(b.Date) >= 10 && b.Date[:10] > tradeDate {
+			continue
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+// withSnapshotBar 用当日快照补/覆盖当日 K 线（盘中日 K 尚未落库）。
+func withSnapshotBar(bars []factor.Bar, tradeDate string, snap snapRow) []factor.Bar {
+	if n := len(bars); n > 0 && len(bars[n-1].Date) >= 10 && bars[n-1].Date[:10] == tradeDate {
+		return bars // 日 K 已落库，以日 K 为准
+	}
+	open := snap.Prev
+	if open <= 0 {
+		open = snap.Last
+	}
+	b := factor.Bar{Date: tradeDate, Open: open, High: math.Max(open, snap.Last), Low: math.Min(open, snap.Last), Close: snap.Last, Volume: snap.Volume}
+	return append(bars, b)
+}
+
+func (s *Service) enrichWithAIConcurrent(ctx context.Context, rows []map[string]interface{}, contextData map[string]interface{}, conc int) (int, int, string) {
+	models, err := s.listMarketModels(ctx)
+	if err != nil || len(models) == 0 {
+		return 0, 0, "未配置可用 AI 模型"
+	}
+	if conc <= 0 {
+		conc = 1
+	}
+	var aiCount, calls int64
+	var mu sync.Mutex
+	lastErr := ""
+	idx := make(chan int)
+	var wg sync.WaitGroup
+	for w := 0; w < conc; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range idx {
+				row := rows[i]
+				used := false
+				for _, model := range models {
+					temp := model.Temperature
+					if temp <= 0 {
+						temp = 0.2
+					}
+					atomic.AddInt64(&calls, 1)
+					result := s.llm.AnalyzeStockPick(ctx, model.BaseURL, model.APIKey, model.ModelCode, row, contextData, temp)
+					if result.OK {
+						mu.Lock()
+						market.ApplyAIResult(row, result.Result)
+						row["modelName"] = model.ModelCode
+						mu.Unlock()
+						atomic.AddInt64(&aiCount, 1)
+						used = true
+						break
+					}
+					mu.Lock()
+					lastErr = result.Error
+					mu.Unlock()
+					if result.Code == 429 || !llmGatewayFailover(result.Code) {
+						break
+					}
+				}
+				if !used {
+					mu.Lock()
+					if lastErr == "" {
+						lastErr = "模型未返回有效 JSON"
+					}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for i := range rows {
+		idx <- i
+	}
+	close(idx)
+	wg.Wait()
+	return int(aiCount), int(calls), lastErr
+}
+
+func (s *Service) upsertStockPickRun(ctx context.Context, spec pickSpec, mood moodPayload, extra map[string]interface{}, status, message string, scanned, picked, aiCount, aiCalls int, durMs int64, modelName *string) (int64, error) {
 	contextJSON := dumpJSON(map[string]interface{}{
 		"mood": map[string]interface{}{
 			"sessions": mood.Sessions, "openMarkets": mood.OpenMarkets,
-			"indices": mood.Indices, "sentiment": mood.Sentiment, "hint": mood.Hint,
+			"indices": mood.Indices, "sentiment": mood.Sentiment, "hint": mood.Hint, "heat": mood.Heat,
 		},
+		"run": extra,
 	}, 60000)
 	openMarkets := strings.Join(mood.OpenMarkets, ",")
 	var existingID sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT pick_id FROM market_stock_pick WHERE trade_date = ? LIMIT 1`, tradeDate).Scan(&existingID)
+	err := s.db.QueryRowContext(ctx, `SELECT pick_id FROM market_stock_pick
+WHERE trade_date = ? AND market = ? AND session_type = ? AND slot = ? LIMIT 1`,
+		spec.TradeDate, spec.Market, spec.Session, spec.Slot).Scan(&existingID)
 	if err != nil && err != sql.ErrNoRows {
 		return 0, err
 	}
 	now := nowBeijing()
+	var dur interface{}
+	if durMs > 0 {
+		dur = durMs
+	}
 	if existingID.Valid {
 		_, err = s.db.ExecContext(ctx, `
-UPDATE market_stock_pick SET status=?, trigger_source=?, scanned_count=?, picked_count=?, ai_count=?,
-  model_name=?, open_markets=?, message=?, context_json=?, update_time=?
-WHERE pick_id=?`, status, trigger, scanned, picked, aiCount, modelName, openMarkets, message, contextJSON, now, existingID.Int64)
+UPDATE market_stock_pick SET status=?, trigger_source=?, scanned_count=?, picked_count=?, ai_count=?, ai_calls=?, duration_ms=?,
+  model_name=?, open_markets=?, message=?, context_json=?, run_time=?, update_time=?
+WHERE pick_id=?`, status, spec.Trigger, scanned, picked, aiCount, aiCalls, dur, modelName, openMarkets, message, contextJSON, now, now, existingID.Int64)
 		return existingID.Int64, err
 	}
 	res, err := s.db.ExecContext(ctx, `
 INSERT INTO market_stock_pick (
-  trade_date, status, trigger_source, scanned_count, picked_count, ai_count,
-  model_name, open_markets, message, context_json, create_time, update_time
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		tradeDate, status, trigger, scanned, picked, aiCount, modelName, openMarkets, message, contextJSON, now, now,
+  trade_date, market, session_type, slot, status, trigger_source, scanned_count, picked_count, ai_count, ai_calls, duration_ms,
+  model_name, open_markets, message, context_json, run_time, create_time, update_time
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		spec.TradeDate, spec.Market, spec.Session, spec.Slot, status, spec.Trigger, scanned, picked, aiCount, aiCalls, dur,
+		modelName, openMarkets, message, contextJSON, now, now, now,
 	)
 	if err != nil {
 		return 0, err
@@ -192,17 +652,21 @@ INSERT INTO market_stock_pick (
 }
 
 func (s *Service) replaceStockPickItems(ctx context.Context, pickID int64, picked []map[string]interface{}) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM market_stock_pick_item WHERE pick_id = ?`, pickID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `DELETE FROM market_stock_pick_item WHERE pick_id = ?`, pickID); err != nil {
 		return err
 	}
 	for _, row := range picked {
 		tagsJSON, _ := json.Marshal(row["tags"])
 		factorJSON, _ := json.Marshal(row["metrics"])
-		_, err = s.db.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 INSERT INTO market_stock_pick_item (
   pick_id, rank_no, symbol, name, market, price, change_pct, factor_score, pick_score,
-  signal, recommendation, stance, confidence, summary, indicator_review, sentiment_review,
+  `+"`signal`"+`, recommendation, stance, confidence, summary, indicator_review, sentiment_review,
   operation_advice, risk_warning, tags_json, source, factor_json, create_time
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			pickID, intFrom(row["rankNo"]), row["symbol"], row["name"], row["market"],
@@ -215,84 +679,13 @@ INSERT INTO market_stock_pick_item (
 			return err
 		}
 	}
-	return nil
-}
-
-func (s *Service) getLatestStockPick(ctx context.Context, tradeDate string) (map[string]interface{}, error) {
-	row := s.db.QueryRowContext(ctx, `
-SELECT pick_id, trade_date, status, trigger_source, scanned_count, picked_count, ai_count,
-       model_name, open_markets, message, context_json, update_time
-FROM market_stock_pick WHERE trade_date = ? LIMIT 1`, tradeDate)
-	var pickID int64
-	var status, trigger, modelName, openMarkets, message, contextJSON sql.NullString
-	var tradeDay sql.NullString
-	var scanned, picked, aiCount sql.NullInt64
-	var updated sql.NullTime
-	if err := row.Scan(&pickID, &tradeDay, &status, &trigger, &scanned, &picked, &aiCount, &modelName, &openMarkets, &message, &contextJSON, &updated); err != nil {
-		return nil, err
-	}
-	items, err := s.listStockPickItems(ctx, pickID)
-	if err != nil {
-		return nil, err
-	}
-	openList := []string{}
-	for _, part := range strings.Split(openMarkets.String, ",") {
-		if p := strings.TrimSpace(part); p != "" {
-			openList = append(openList, p)
-		}
-	}
-	return map[string]interface{}{
-		"pickId": pickID, "tradeDate": tradeDay.String, "status": status.String,
-		"trigger": trigger.String, "scannedCount": scanned.Int64, "pickedCount": picked.Int64,
-		"aiCount": aiCount.Int64, "modelName": modelName.String, "openMarkets": openList,
-		"message": message.String, "items": items,
-	}, nil
-}
-
-func (s *Service) listStockPickItems(ctx context.Context, pickID int64) ([]map[string]interface{}, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT item_id, rank_no, symbol, name, market, price, change_pct, factor_score, pick_score,
-       signal, recommendation, stance, confidence, summary, indicator_review, sentiment_review,
-       operation_advice, risk_warning, tags_json, source
-FROM market_stock_pick_item WHERE pick_id = ? ORDER BY rank_no`, pickID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []map[string]interface{}{}
-	for rows.Next() {
-		var itemID, rankNo sql.NullInt64
-		var symbol, name, marketName, signal, reco, stance, summary, indicator, sentiment, advice, risk, tagsJSON, source sql.NullString
-		var price, changePct, factorScore, pickScore sql.NullFloat64
-		var confidence sql.NullInt64
-		if err := rows.Scan(&itemID, &rankNo, &symbol, &name, &marketName, &price, &changePct, &factorScore, &pickScore,
-			&signal, &reco, &stance, &confidence, &summary, &indicator, &sentiment, &advice, &risk, &tagsJSON, &source); err != nil {
-			return nil, err
-		}
-		tags := []interface{}{}
-		_ = json.Unmarshal([]byte(tagsJSON.String), &tags)
-		out = append(out, map[string]interface{}{
-			"itemId": itemID.Int64, "rankNo": rankNo.Int64, "symbol": symbol.String, "name": name.String,
-			"market": marketName.String, "price": nullFloat(price), "changePct": nullFloat(changePct),
-			"factorScore": nullFloat(factorScore), "pickScore": nullFloat(pickScore),
-			"signal": signal.String, "recommendation": reco.String, "stance": stance.String,
-			"confidence": confidence.Int64, "summary": summary.String, "indicatorReview": indicator.String,
-			"sentimentReview": sentiment.String, "operationAdvice": advice.String, "riskWarning": risk.String,
-			"tags": tags, "source": source.String,
-		})
-	}
-	return out, rows.Err()
+	return tx.Commit()
 }
 
 func maxString(items []string) string {
 	if len(items) == 0 {
 		return ""
 	}
-	best := items[0]
-	for _, item := range items[1:] {
-		if item > best {
-			best = item
-		}
-	}
-	return best
+	sort.Strings(items)
+	return items[len(items)-1]
 }

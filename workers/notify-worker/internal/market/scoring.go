@@ -90,7 +90,64 @@ func MergeCandidates(top50, featured []Candidate, cap int) []Candidate {
 	return out
 }
 
-func CombinePickScore(factorTotal *float64, sentimentRaw, heatScore, indexChange *float64, indexOpen bool) float64 {
+// NormalizeSymbolSentiment maps algo_symbol_sentiment score (-100..100) to 0..100.
+func NormalizeSymbolSentiment(raw *float64) float64 {
+	if raw == nil {
+		return 50
+	}
+	return ClampScore(&[]float64{(*raw + 100) / 2}[0], 50)
+}
+
+// ExposureScale maps market heat + index into a 0.55..1.0 risk scale.
+// Missing heat → 1.0 (no gate). Used to tighten 买入 thresholds, not to add a constant to every stock.
+func ExposureScale(heatScore, indexChange *float64, indexOpen bool) float64 {
+	if !indexOpen || heatScore == nil {
+		return 1.0
+	}
+	heat := ClampScore(heatScore, 50)
+	idx := 50.0
+	if indexChange != nil {
+		idx = ClampScore(&[]float64{50 + *indexChange*8}[0], 50)
+	}
+	avg := 0.6*heat + 0.4*idx
+	s := (avg - 20) / 50
+	if s < 0.55 {
+		s = 0.55
+	}
+	if s > 1 {
+		s = 1
+	}
+	return s
+}
+
+// BuyThresholdForExposure raises the 买入 bar when market risk scale is weak.
+func BuyThresholdForExposure(exposure float64) float64 {
+	switch {
+	case exposure < 0.60:
+		return BuyScoreThreshold + 6 // 68
+	case exposure < 0.75:
+		return BuyScoreThreshold + 3 // 65
+	default:
+		return BuyScoreThreshold
+	}
+}
+
+// CombinePickScore ranks by factor + sentiment only (0..100 sentiment).
+// heat/index must NOT be passed as additive constants — use ExposureScale / BuyThresholdForExposure.
+func CombinePickScore(factorTotal *float64, sentiment01to100 *float64, indexOpen bool) float64 {
+	factor := ClampScore(factorTotal, 0)
+	sent := 50.0
+	if sentiment01to100 != nil {
+		sent = ClampScore(sentiment01to100, 50)
+	}
+	if !indexOpen {
+		return round2(0.72*factor + 0.28*sent)
+	}
+	return round2(0.75*factor + 0.25*sent)
+}
+
+// CombinePickScoreLegacy kept for tests/rollback reference (market-level additive heat/idx).
+func CombinePickScoreLegacy(factorTotal *float64, sentimentRaw, heatScore, indexChange *float64, indexOpen bool) float64 {
 	factor := ClampScore(factorTotal, 0)
 	sent := NormalizeSentiment(sentimentRaw)
 	if !indexOpen {
@@ -105,12 +162,19 @@ func CombinePickScore(factorTotal *float64, sentimentRaw, heatScore, indexChange
 }
 
 func RecoFromSignal(signal string, pickScore float64) (string, string) {
+	return RecoFromSignalThreshold(signal, pickScore, BuyScoreThreshold)
+}
+
+func RecoFromSignalThreshold(signal string, pickScore, buyThreshold float64) (string, string) {
 	sig := strings.ToUpper(strings.TrimSpace(signal))
 	if sig == "" {
 		sig = "HOLD"
 	}
+	if buyThreshold <= 0 {
+		buyThreshold = BuyScoreThreshold
+	}
 	switch {
-	case sig == "BUY" && pickScore >= BuyScoreThreshold:
+	case sig == "BUY" && pickScore >= buyThreshold:
 		return "买入", "偏多"
 	case sig == "BUY":
 		return "关注", "偏多"

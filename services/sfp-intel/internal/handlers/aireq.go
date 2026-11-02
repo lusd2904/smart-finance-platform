@@ -109,7 +109,7 @@ func (s *Server) ReqMessagesPost(w http.ResponseWriter, r *http.Request) {
 		"queue": ticket.Queue, "status": ticket.Status, "enqueuedAt": ticket.EnqueuedAt,
 		"userMessage": store.FormatReqMessage(*msg),
 	}
-	response.SuccessMsg(w, "已发送，Grok 正在后台回复", data)
+	response.SuccessMsg(w, "已发送，AI 正在后台回复", data)
 }
 
 func (s *Server) ReqSummarize(w http.ResponseWriter, r *http.Request) {

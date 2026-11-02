@@ -21,7 +21,7 @@
         <el-descriptions-item label="API 地址">{{ form.baseUrl || '--' }}</el-descriptions-item>
         <el-descriptions-item label="温度">{{ form.temperature ?? '--' }}</el-descriptions-item>
       </el-descriptions>
-      <div class="hint">舆情优先 sentiment → Grok 4.6 → global → chat。智能选股 / 自选分析优先「行情中心 (market)」，默认 Grok 4.6。</div>
+      <div class="hint">舆情分析按「模型管理」中已启用的模型解析：适用范围 sentiment → global → chat，当前生效 {{ form.modelName || '--' }}。智能选股 / 自选分析优先「行情中心 (market)」范围的模型。</div>
     </el-card>
 
     <el-card shadow="never" class="config-card" v-loading="loading">
@@ -30,10 +30,10 @@
           <span class="card-title">舆情业务配置</span>
         </div>
       </template>
-      <el-form ref="configRef" :model="form" label-width="140px" style="max-width: 720px">
+      <el-form ref="configRef" :model="form" :label-width="isPhone ? 'auto' : '140px'" :label-position="isPhone ? 'top' : 'right'" style="max-width: 720px">
         <el-form-item label="单轮分析资讯数" prop="maxNewsPerRound">
           <el-input-number v-model="form.maxNewsPerRound" :min="1" :max="200" />
-          <div class="field-hint">每次分析仅处理最近约 10 分钟内未分析的资讯，上限 200 条（安全封顶）。</div>
+          <div class="field-hint">{{ analyzeHint }}</div>
         </el-form-item>
         <el-form-item label="自动分析" prop="autoAnalyze">
           <el-switch v-model="form.autoAnalyze" active-value="1" inactive-value="0" active-text="开" inactive-text="关" />
@@ -59,9 +59,11 @@
 
 <script setup name="SentimentConfig">
 import { getConfig, updateConfig } from '@/api/sentiment'
+import { useIsPhone } from '@/composables/useIsPhone'
 
 const { proxy } = getCurrentInstance()
 const router = useRouter()
+const isPhone = useIsPhone()
 
 const loading = ref(true)
 const saveLoading = ref(false)
@@ -78,6 +80,34 @@ const form = ref({
   enabledSources: '',
   modelScope: undefined,
   modelId: undefined
+})
+
+const runtime = ref({ windowMinutes: 1440, scheduleCron: '', scheduleStatus: '' })
+
+// 把 Quartz cron（如 "0 0/10 * * * ?"）转成「每 N 分钟」，识别不了就原样显示
+function describeCron(cron) {
+  if (!cron) return ''
+  const parts = String(cron).trim().split(/\s+/)
+  const m = parts[1] && parts[1].match(/^(?:0|\*)\/(\d+)$/)
+  if (m && parts.slice(2, 5).every(p => p === '*' || p === '?')) return `每 ${m[1]} 分钟`
+  const h = parts[2] && parts[2].match(/^(?:0|\*)\/(\d+)$/)
+  if (h && parts[1] === '0' && parts.slice(3, 5).every(p => p === '*' || p === '?')) return `每 ${h[1]} 小时`
+  return `cron ${cron}`
+}
+
+function describeWindow(minutes) {
+  const n = Number(minutes) || 0
+  if (n > 0 && n % 60 === 0) return `${n / 60} 小时`
+  return `${n} 分钟`
+}
+
+const analyzeHint = computed(() => {
+  const r = runtime.value
+  const sched = describeCron(r.scheduleCron)
+  const head = sched
+    ? `定时任务${sched}触发一次${r.scheduleStatus === '1' ? '（任务当前已暂停）' : ''}；`
+    : ''
+  return `${head}每轮处理最近 ${describeWindow(r.windowMinutes)} 内采集、尚未分析的资讯，按发布时间倒序取最多 ${form.value.maxNewsPerRound || 200} 条（上限 200）。`
 })
 
 function goAiModel() {
@@ -100,6 +130,11 @@ function getConfigData() {
         enabledSources: data.enabledSources || '',
         modelScope: data.modelScope,
         modelId: data.modelId
+      }
+      runtime.value = {
+        windowMinutes: data.analyzeWindowMinutes || 1440,
+        scheduleCron: data.scheduleCron || '0 0/10 * * * ?',
+        scheduleStatus: data.scheduleStatus != null ? String(data.scheduleStatus) : ''
       }
       enabledSourceList.value = form.value.enabledSources
         ? form.value.enabledSources.split(',').map(s => s.trim()).filter(Boolean)

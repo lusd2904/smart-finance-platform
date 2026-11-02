@@ -16,6 +16,9 @@ var nativeJobs = map[string]bool{
 	"req_send": true, "req_summarize": true,
 	"watchlist_analyze": true, "stock_pick_run": true, "market_review": true,
 	"ai_analyze": true, "ai_batch": true,
+	"research_reanalyze": true,
+	"symbol_ai_digest": true,
+	"learner_run": true,
 }
 
 type Handler struct {
@@ -45,6 +48,17 @@ func (h *Handler) Handle(ctx context.Context, job queue.Job) (interface{}, error
 	}
 	if job.Type == "feishu_push" {
 		return h.store.RunFeishuPush(ctx)
+	}
+	if job.Type == "stock_pick_run" && job.EnqueuedAt != "" {
+		// 门禁按入队（定时触发）时刻判断，避免排队延迟导致误跳过
+		p := make(map[string]interface{}, len(job.Payload)+1)
+		for k, v := range job.Payload {
+			p[k] = v
+		}
+		if _, ok := p["_enqueuedAt"]; !ok {
+			p["_enqueuedAt"] = job.EnqueuedAt
+		}
+		return h.jobs.Handle(ctx, job.Type, p)
 	}
 	return h.jobs.Handle(ctx, job.Type, job.Payload)
 }

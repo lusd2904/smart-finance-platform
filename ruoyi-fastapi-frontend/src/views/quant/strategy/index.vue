@@ -152,7 +152,7 @@ function handleRun() {
     signals.value = d.signals || (Array.isArray(d) ? d : response.rows) || [];
     proxy.$modal.msgSuccess(`策略运行完成，生成 ${signals.value.length} 条信号`);
     getHistory();
-  }).finally(() => {
+  }).catch(() => { /* 错误提示已由请求拦截器弹出 */ }).finally(() => {
     runLoading.value = false;
   });
 }

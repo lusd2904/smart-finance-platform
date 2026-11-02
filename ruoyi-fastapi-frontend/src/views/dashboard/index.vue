@@ -1,12 +1,12 @@
 <template>
-  <div class="home-page" v-loading="loading">
+  <div class="home-page" v-loading="loading && !summary.generatedAt">
     <!-- 顶栏：问候 + 三市场开闭市 + 刷新 -->
-    <HeroBar :summary="summary" :loading="loading" @refresh="refreshAll(true)" class="mb16" />
+    <HeroBar :summary="summary" :loading="manualRefreshing" @refresh="refreshAll(true)" class="mb16" />
 
     <!-- 资产条 -->
     <AssetStrip :section="summary.asset" class="mb16" />
 
-    <el-card shadow="never" class="panel-card mb16" v-loading="reviewLoading">
+    <el-card v-if="canReview" shadow="never" class="panel-card mb16" v-loading="reviewLoading && !marketReviews.length">
       <template #header>
         <div class="panel-header">
           <span class="panel-title">市场分析</span>
@@ -54,6 +54,7 @@
 <script setup name="Index">
 import { getDashboardSummary } from '@/api/dashboard'
 import { getMarketReviewLatest } from '@/api/market'
+import auth from '@/plugins/auth'
 import HeroBar from './components/HeroBar.vue'
 import AssetStrip from './components/AssetStrip.vue'
 import QuickNav from './components/QuickNav.vue'
@@ -67,9 +68,13 @@ import SystemHealth from './components/SystemHealth.vue'
 const route = useRoute()
 const router = useRouter()
 const loading = ref(false)
+// 只有点「刷新」按钮时按钮转圈；首次加载才盖遮罩；5 分钟轮询完全静默
+const manualRefreshing = ref(false)
 const reviewLoading = ref(false)
 const summary = ref({})
 const marketReviews = ref([])
+// 没有「市场分析」权限的角色不显示该卡片，也不请求接口（否则每次进首页都弹"没有权限"）
+const canReview = auth.hasPermi('market:review:list')
 
 function go(path) {
   if (!path) return
@@ -89,6 +94,7 @@ function reviewTone(stance) {
 }
 
 async function loadMarketReviews() {
+  if (!canReview) return
   reviewLoading.value = true
   try {
     const res = await getMarketReviewLatest()
@@ -102,14 +108,17 @@ async function loadMarketReviews() {
 
 async function refreshAll(force = false) {
   loading.value = true
+  if (force) manualRefreshing.value = true
+  // 复盘卡片自带 loading，和总览并行加载，不再串在总览后面
+  loadMarketReviews()
   try {
     const res = await getDashboardSummary(force ? { refresh: true } : {})
     summary.value = res.data || {}
-    await loadMarketReviews()
   } catch {
     /* 聚合接口失败时保持空态，各组件自行展示占位 */
   } finally {
     loading.value = false
+    manualRefreshing.value = false
   }
 }
 
@@ -245,9 +254,15 @@ watch(
   overflow: hidden;
 }
 
-@media (max-width: 768px) {
+@media (max-width: 767.98px) {
   .home-page {
-    padding: 12px;
+    padding: 10px;
+    .mb16 { margin-bottom: 10px; }
+    .block-gap { margin-bottom: 10px; }
+    .panel-card { border-radius: 12px; }
+    .panel-header { flex-wrap: wrap; row-gap: 2px; }
+    .panel-sub { display: none; }
+    .review-card { margin-bottom: 8px; }
   }
 }
 </style>

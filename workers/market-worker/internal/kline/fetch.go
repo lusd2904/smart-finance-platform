@@ -176,6 +176,13 @@ func (c *Client) fetchSina(symbol, market string, years int) ([]Row, error) {
 	return parseSinaBars(arr, symbol, market, start), nil
 }
 
+func sinaField(m map[string]interface{}, short, long string) interface{} {
+	if v, ok := m[short]; ok && v != nil {
+		return v
+	}
+	return m[long]
+}
+
 func parseSinaBars(arr []interface{}, symbol, market, start string) []Row {
 	rows := make([]Row, 0, len(arr))
 	for _, item := range arr {
@@ -183,12 +190,18 @@ func parseSinaBars(arr []interface{}, symbol, market, start string) []Row {
 		if !ok {
 			continue
 		}
-		d, ok := tradeDatePrefix(m["d"])
+		// US/HK endpoints use d/o/h/l/c/v; the CN endpoint (CN_MarketData.getKLineData)
+		// uses day/open/high/low/close/volume. Accept both (eodfix 2026-10-29).
+		d, ok := tradeDatePrefix(sinaField(m, "d", "day"))
 		if !ok || d < start {
 			continue
 		}
-		row, ok := validateOHLCV(symbol, market, d, m["o"], m["h"], m["l"], m["c"], m["v"], "sina")
+		row, ok := validateOHLCV(symbol, market, d, sinaField(m, "o", "open"), sinaField(m, "h", "high"), sinaField(m, "l", "low"), sinaField(m, "c", "close"), sinaField(m, "v", "volume"), "sina")
 		if ok {
+			if market == "CN" {
+				// Sina CN volume is in shares; the stored CN convention (Tencent) is lots (手).
+				row.Volume = math.Round(row.Volume / 100)
+			}
 			rows = append(rows, row)
 		}
 	}

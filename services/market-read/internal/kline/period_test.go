@@ -29,3 +29,25 @@ func TestResampleMinuteBars(t *testing.T) {
 		t.Fatalf("expected 1 bar, got %d", len(out))
 	}
 }
+
+func TestResampleDailyWeeklyOrderAndLow(t *testing.T) {
+	mk := func(d string, o, h, l, c float64) Bar {
+		v := 1.0
+		return Bar{Date: d, Open: &o, High: &h, Low: &l, Close: &c, Volume: &v}
+	}
+	bars := []Bar{
+		mk("2026-02-23", 10, 12, 9, 11), mk("2026-02-24", 11, 13, 8, 12),
+		mk("2026-03-02", 12, 14, 11, 13), mk("2026-10-26", 20, 22, 19, 21), mk("2026-10-28", 21, 23, 18, 22),
+	}
+	w := ResampleDailyBars(bars, "W")
+	if len(w) != 3 || w[len(w)-1].Date != "2026-10-26" {
+		t.Fatalf("weekly order wrong: %+v", w)
+	}
+	if *w[0].Low != 8 || *w[0].High != 13 || *w[2].Low != 18 || *w[2].Close != 22 {
+		t.Fatalf("weekly ohlc wrong: low=%v high=%v", *w[0].Low, *w[0].High)
+	}
+	m := ResampleDailyBars(bars, "M")
+	if len(m) != 3 || *m[0].Low != 8 || m[2].Date != "2026-10-01" || *m[2].Low != 18 {
+		t.Fatalf("monthly wrong")
+	}
+}

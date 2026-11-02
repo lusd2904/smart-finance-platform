@@ -3,12 +3,14 @@ package handler
 import (
 	"context"
 	"fmt"
+	"strings"
 
+	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/delegate"
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/queue"
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/store"
 )
 
-// nativeJobs run entirely in this Go worker. There is no Python fallback.
+// nativeJobs run entirely in Go without Python delegation.
 var nativeJobs = map[string]bool{
 	"market_sync":         true,
 	"eod_kline_sync":      true,
@@ -19,27 +21,31 @@ var nativeJobs = map[string]bool{
 	"finance_briefings":   true,
 	"market_heat_collect": true,
 	"symbol_content":      true,
+	"earnings_calendar_sync": true,
+	"market_heat_snapshot":   true,
+	"symbol_detail_snapshot": true,
+	"split_adjust":           true,
 }
+
+// delegateJobs is the leftover Python fallback list. Heat / symbol_content
+// now run natively (public HTTP + Longbridge REST). Keep the map for future jobs.
+var delegateJobs = map[string]bool{}
 
 type Handler struct {
-	store *store.Service
+	store    *store.Service
+	delegate *delegate.PythonClient
 }
 
-func New(store *store.Service) *Handler {
-	return &Handler{store: store}
-}
-
-func NativeJobTypes() []string {
-	out := make([]string, 0, len(nativeJobs))
-	for t := range nativeJobs {
-		out = append(out, t)
-	}
-	return out
+func New(store *store.Service, delegate *delegate.PythonClient) *Handler {
+	return &Handler{store: store, delegate: delegate}
 }
 
 func (h *Handler) Handle(ctx context.Context, job queue.Job) (interface{}, error) {
 	if nativeJobs[job.Type] {
 		return h.handleNative(ctx, job)
+	}
+	if delegateJobs[job.Type] {
+		return h.delegate.Run(ctx, job.Type, job.Payload)
 	}
 	return nil, fmt.Errorf("unsupported market job type: %s", job.Type)
 }
@@ -70,8 +76,15 @@ func (h *Handler) handleNative(ctx context.Context, job queue.Job) (interface{},
 		if market == "" {
 			market = "US"
 		}
-		years := intFrom(job.Payload["years"], 2)
-		return h.store.SyncEODMarket(ctx, market, years)
+		opt := store.EODOptions{
+			Days:       intFrom(job.Payload["days"], 10),
+			Full:       boolFrom(job.Payload["full"]),
+			Years:      intFrom(job.Payload["years"], 2),
+			Symbols:    listFrom(job.Payload["symbols"]),
+			Force:      boolFrom(job.Payload["force"]),
+			SkipMinute: boolFrom(job.Payload["skipMinute"]),
+		}
+		return h.store.SyncEODMarket(ctx, market, opt)
 	case "klines_slow":
 		years := intFrom(job.Payload["years"], 10)
 		return h.store.SyncUniverse(ctx, years)
@@ -100,6 +113,21 @@ func (h *Handler) handleNative(ctx context.Context, job queue.Job) (interface{},
 		return h.store.CollectMarketHeat(ctx, market, tradeDate)
 	case "symbol_content":
 		return h.store.RefreshSymbolContent(ctx)
+	case "market_heat_snapshot":
+		// 2026-10-29 市场热度快照 + 每市场复盘分析 (internal/heatsnap)
+		return h.store.HeatSnapshot(ctx, stringFrom(job.Payload["market"]), boolFrom(job.Payload["final"]), boolFrom(job.Payload["force"]))
+	case "symbol_detail_snapshot":
+		// 2026-10-30 详情页指标预计算（slow lane）
+		chain := false // AI 排程由 notify-worker 的 digest lane 自动完成；chainAI=true 时才额外投 llm 队列
+		if v, ok := job.Payload["chainAI"]; ok {
+			chain = boolFrom(v)
+		}
+		return h.store.DetailSnapshot(ctx, stringFrom(job.Payload["market"]), boolFrom(job.Payload["force"]), listFrom(job.Payload["symbols"]), chain)
+	case "split_adjust":
+		// 2026-10-30 美股拆股/合股每日检测 + 前复权（slow lane，排在 EOD 拉日K 之后、详情快照之前）
+		return h.store.SplitAdjust(ctx, job.Payload)
+	case "earnings_calendar_sync":
+		return h.store.RunEarningsCalendarSync(ctx, job.Payload)
 	default:
 		return nil, fmt.Errorf("unhandled native job: %s", job.Type)
 	}
@@ -126,4 +154,35 @@ func stringFrom(v interface{}) string {
 		return ""
 	}
 	return fmt.Sprint(v)
+}
+
+func boolFrom(v interface{}) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case float64:
+		return x != 0
+	case string:
+		return x == "1" || x == "true" || x == "yes"
+	}
+	return false
+}
+
+func listFrom(v interface{}) []string {
+	var out []string
+	switch x := v.(type) {
+	case []interface{}:
+		for _, e := range x {
+			if s := fmt.Sprint(e); s != "" {
+				out = append(out, s)
+			}
+		}
+	case string:
+		for _, e := range strings.Split(x, ",") {
+			if e = strings.TrimSpace(e); e != "" {
+				out = append(out, e)
+			}
+		}
+	}
+	return out
 }

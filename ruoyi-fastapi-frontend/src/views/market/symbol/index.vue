@@ -2,7 +2,7 @@
   <div class="app-container symbol-detail" v-loading="coreLoading">
     <div class="top-bar">
       <el-button icon="ArrowLeft" text @click="goBack">返回</el-button>
-      <el-select v-model="symbolKey" filterable style="width: 280px" @change="onSymbolChange">
+      <el-select v-model="symbolKey" filterable class="sym-select" style="width: 280px" @change="onSymbolChange">
         <el-option
           v-for="it in instruments"
           :key="it.symbol + it.market"
@@ -34,12 +34,12 @@
         </div>
       </div>
       <el-row :gutter="12" class="quote-grid">
-        <el-col :span="4"><div class="q-item"><span>今开</span><b>{{ fmt(quote.open) }}</b></div></el-col>
-        <el-col :span="4"><div class="q-item"><span>最高</span><b>{{ fmt(quote.high) }}</b></div></el-col>
-        <el-col :span="4"><div class="q-item"><span>最低</span><b>{{ fmt(quote.low) }}</b></div></el-col>
-        <el-col :span="4"><div class="q-item"><span>成交量</span><b>{{ fmtVol(quote.volume) }}</b></div></el-col>
-        <el-col :span="4"><div class="q-item"><span>日期</span><b>{{ quote.tradeDate || '--' }}</b></div></el-col>
-        <el-col :span="4"><div class="q-item"><span>来源</span><b>{{ quote.source || '--' }}</b></div></el-col>
+        <el-col :xs="8" :sm="4"><div class="q-item"><span>今开</span><b>{{ fmt(quote.open) }}</b></div></el-col>
+        <el-col :xs="8" :sm="4"><div class="q-item"><span>最高</span><b>{{ fmt(quote.high) }}</b></div></el-col>
+        <el-col :xs="8" :sm="4"><div class="q-item"><span>最低</span><b>{{ fmt(quote.low) }}</b></div></el-col>
+        <el-col :xs="8" :sm="4"><div class="q-item"><span>成交量</span><b>{{ fmtVol(quote.volume) }}</b></div></el-col>
+        <el-col :xs="8" :sm="4"><div class="q-item"><span>日期</span><b>{{ quote.tradeDate || '--' }}</b></div></el-col>
+        <el-col :xs="8" :sm="4"><div class="q-item"><span>来源</span><b>{{ quote.source || '--' }}</b></div></el-col>
       </el-row>
     </el-card>
 
@@ -47,7 +47,7 @@
     <el-card shadow="never" class="panel mb16">
       <template #header><span class="panel-title">技术快照</span></template>
       <el-row :gutter="12">
-        <el-col :xs="12" :sm="8" :md="4" v-for="cell in techCells" :key="cell.label">
+        <el-col :xs="8" :sm="8" :md="4" v-for="cell in techCells" :key="cell.label">
           <div class="tech-cell">
             <div class="tech-label">{{ cell.label }}</div>
             <div class="tech-value">{{ cell.value }}</div>
@@ -61,7 +61,9 @@
       <template #header>
         <div class="panel-header">
           <span class="panel-title">K线走势</span>
-          <span class="panel-sub">近 {{ historyItems.length }} 日 · 截止 {{ historyEnd }}</span>
+          <span class="panel-sub">近 {{ historyItems.length }} 日 · 截止 {{ historyEnd }}
+            <el-button link type="primary" class="to-kline" @click="goKline">专业K线 ›</el-button>
+          </span>
         </div>
       </template>
       <div ref="chartRef" class="kline-chart"></div>
@@ -129,7 +131,23 @@
       <div class="content-actions">
         <el-button size="small" icon="Refresh" :loading="contentLoading" @click="loadContent(true)" v-hasPermi="['market:symbol:content']">强制刷新</el-button>
       </div>
-      <el-table v-loading="contentLoading" :data="contentList" style="width: 100%">
+      <div v-if="isPhone" class="m-card-list content-mlist" v-loading="contentLoading">
+        <div
+          v-for="(row, i) in contentList"
+          :key="row.id || row.sourceLink || i"
+          class="m-card ct-card"
+          @click="(row.sourceLink || row.content || row.summary) && openDrawer(row)"
+        >
+          <div class="ct-title">{{ row.title }}</div>
+          <div v-if="row.summary && row.summary !== row.title" class="ct-sum">{{ row.summary }}</div>
+          <div class="ct-meta">
+            <span>{{ row.sourceName || '--' }}</span>
+            <span>{{ row.bind === 'briefing' ? '简报' : row.bind === 'sentiment' ? '舆情' : '标的' }}</span>
+            <span class="ct-time">{{ row.publishedAt || '' }}</span>
+          </div>
+        </div>
+      </div>
+      <el-table v-else v-loading="contentLoading" :data="contentList" style="width: 100%">
         <el-table-column label="标题" prop="title" min-width="220" show-overflow-tooltip />
         <el-table-column label="摘要" prop="summary" min-width="240" show-overflow-tooltip />
         <el-table-column label="来源" prop="sourceName" width="120" />
@@ -148,10 +166,11 @@
           </template>
         </el-table-column>
       </el-table>
+      <el-alert v-if="contentMsg" :title="contentMsg" type="warning" :closable="false" show-icon style="margin-top: 8px" />
       <el-empty v-if="!contentLoading && contentList.length === 0" description="暂无该标的资讯" :image-size="60" />
     </el-card>
 
-    <el-drawer v-model="drawerOpen" size="50%" :title="drawerTitle || '内容详情'">
+    <el-drawer v-model="drawerOpen" :size="isPhone ? '85%' : '50%'" :direction="isPhone ? 'btt' : 'rtl'" :title="drawerTitle || '内容详情'">
       <div v-if="drawerContent" class="drawer-body">{{ drawerContent }}</div>
       <el-empty v-else-if="!drawerUrl" description="暂无正文" :image-size="60" />
       <div v-if="drawerUrl" class="drawer-link">
@@ -167,10 +186,12 @@
 import echarts from '@/utils/echarts'
 import { listInstrument, getSymbolOverview, symbolAiAnalyze, getSymbolContent, getLatestAi, pollMarketJob } from '@/api/market'
 import { getQuotesHub } from '@/composables/useMarketQuotesWs'
+import { useIsPhone } from '@/composables/useIsPhone'
 
 const { proxy } = getCurrentInstance()
 const route = useRoute()
 const router = useRouter()
+const isPhone = useIsPhone()
 
 const instruments = ref([])
 const symbol = ref((route.query.symbol || route.params.symbol || 'AAPL') + '')
@@ -189,6 +210,7 @@ const allLoading = ref(false)
 const aiLoading = ref(false)
 const contentTab = ref('news')
 const contentList = ref([])
+const contentMsg = ref('')
 const contentLoading = ref(false)
 const drawerOpen = ref(false)
 const drawerUrl = ref('')
@@ -248,6 +270,9 @@ function decisionTag(d) {
 }
 function goBack() {
   router.back()
+}
+function goKline() {
+  router.push({ path: '/market/kline', query: { symbol: symbol.value, market: market.value || 'US' } })
 }
 function openDrawer(row) {
   drawerTitle.value = row.title || '内容详情'
@@ -396,6 +421,10 @@ function loadContent(refresh = false) {
   })
     .then(res => {
       contentList.value = (res.data && res.data.items) || []
+      contentMsg.value = (res.data && res.data.message) || ''
+    })
+    .catch(() => {
+      contentList.value = []
     })
     .finally(() => {
       contentLoading.value = false
@@ -410,9 +439,11 @@ function renderChart() {
   if (!chartRef.value) return
   if (!chart) chart = echarts.init(chartRef.value)
   const items = historyItems.value || []
+  const phone = isPhone.value
   chart.setOption({
-    grid: { left: 48, right: 16, top: 24, bottom: 32 },
-    tooltip: { trigger: 'axis' },
+    grid: phone ? { left: 44, right: 8, top: 12, bottom: 24 } : { left: 48, right: 16, top: 24, bottom: 32 },
+    tooltip: { trigger: 'axis', confine: true },
+    dataZoom: phone ? [{ type: 'inside' }] : [],
     xAxis: { type: 'category', data: items.map(i => i.date), boundaryGap: false },
     yAxis: { type: 'value', scale: true, splitLine: { lineStyle: { type: 'dashed' } } },
     series: [
@@ -448,6 +479,7 @@ onBeforeUnmount(() => {
 </script>
 
 <style lang="scss" scoped>
+@use "@/assets/styles/mobile-mixins.scss" as m;
 .symbol-detail {
   .top-bar {
     display: flex;
@@ -570,6 +602,35 @@ onBeforeUnmount(() => {
   }
   .mb16 {
     margin-bottom: 16px;
+  }
+}
+
+.symbol-detail .to-kline { margin-left: 6px; font-size: 12px; vertical-align: baseline; }
+@include m.phone {
+  .symbol-detail {
+    .mb16 { margin-bottom: 10px; }
+    .top-bar { gap: 8px; margin-bottom: 10px;
+      .sym-select { flex: 1; width: auto !important; min-width: 0; }
+      .el-button { margin-left: 0; height: var(--m-tap); }
+    }
+    .hero { margin-bottom: 10px; gap: 10px;
+      .hero-code { font-size: var(--m-fs-xl); }
+      .hero-name { margin: 2px 0 6px; font-size: 13px; }
+      .hero-price { .price { font-size: 26px; line-height: 1.2; } .chg { font-size: 13px; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; .el-tag { margin-left: 0 !important; } } }
+    }
+    .quote-grid .q-item { padding: 6px 8px; margin-bottom: 8px; span { margin-bottom: 2px; font-size: 11px; } b { font-size: 13px; } }
+    .tech-cell { padding: 8px 6px; margin-bottom: 8px; .tech-label { margin-bottom: 2px; font-size: 11px; } .tech-value { font-size: 14px; } }
+    .panel-header { flex-wrap: wrap; gap: 4px; }
+    .kline-chart { height: 240px; }
+    .ai-summary { font-size: 14px; }
+    :deep(.el-descriptions__label) { width: 52px; white-space: nowrap; }
+    .el-row.mb16 > .el-col + .el-col { margin-top: 10px; }
+    .content-mlist { min-height: 80px; }
+    .ct-card { padding: 10px 12px; cursor: pointer; &:active { background: var(--el-fill-color-light); } }
+    .ct-title { font-size: var(--m-fs-md); font-weight: 600; line-height: 1.45; }
+    .ct-sum { margin-top: 4px; font-size: 13px; color: var(--el-text-color-regular); line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .ct-meta { display: flex; gap: 8px; margin-top: 6px; font-size: var(--m-fs-xs); color: var(--el-text-color-secondary); .ct-time { margin-left: auto; } }
+    .iframe-box { height: 70vh; }
   }
 }
 </style>

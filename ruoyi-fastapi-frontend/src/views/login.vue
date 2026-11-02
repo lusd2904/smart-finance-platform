@@ -110,6 +110,7 @@
 
 <script setup>
 import { getCodeImg } from "@/api/login";
+import { captchaDataUrl } from "@/utils/captcha";
 import Cookies from "js-cookie";
 import { Sunny, Moon } from '@element-plus/icons-vue'
 import useUserStore from '@/store/modules/user'
@@ -204,7 +205,7 @@ function getCode() {
     }
     register.value = res.registerEnabled === undefined ? false : !!res.registerEnabled;
     if (captchaEnabled.value) {
-      codeUrl.value = res.img ? ("data:image/gif;base64," + res.img) : "";
+      codeUrl.value = captchaDataUrl(res.img);
       loginForm.value.uuid = res.uuid || "";
     }
   }).catch(() => {
@@ -611,5 +612,35 @@ getCookie();
   .login-brand {
     display: none;
   }
+}
+
+/* 手机端（<768px）：表单铺满宽度，顶栏收紧，输入框 16px 字号避免 iOS 聚焦放大 */
+@media (max-width: 767.98px) {
+  .login {
+    flex-direction: column;
+    justify-content: flex-start;
+    align-items: center;
+    padding-top: 84px;
+    overflow-y: auto;
+  }
+  .login-top-bar {
+    padding: 14px 16px;
+    .glow-title { font-size: 1.1rem; letter-spacing: 1px; }
+    .logo-sub { display: none; }
+  }
+  .skin-option span { display: none; }
+  .login-panel {
+    width: calc(100vw - 32px);
+    max-width: 420px;
+    border-radius: 16px;
+  }
+  .login-form {
+    width: 100%;
+    padding: 28px 20px 16px;
+    .title { font-size: 20px; }
+    :deep(.el-input__inner) { font-size: 16px; }
+  }
+  .login-code-img { padding-left: 8px; max-width: 100%; }
+  .el-login-footer { position: static; margin-top: 24px; height: auto; line-height: 1.6; padding-bottom: 16px; }
 }
 </style>

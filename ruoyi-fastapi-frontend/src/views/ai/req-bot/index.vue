@@ -1,7 +1,7 @@
 <template>
   <div class="app-container">
     <el-alert
-      title="只作用于需求沟通。勾选已配置的 AI，并指定唯一清单确定者。未配置时群里仍默认 Grok。"
+      title="只作用于需求沟通。勾选已配置的 AI，并指定唯一清单确定者。未配置时群里仍默认 AI。"
       type="info"
       show-icon
       :closable="false"
@@ -56,7 +56,7 @@
         </template>
       </el-table-column>
     </el-table>
-    <el-empty v-if="!bots.length && !loading" description="未配置则需求沟通仍使用默认 Grok" />
+    <el-empty v-if="!bots.length && !loading" description="未配置则需求沟通仍使用默认 AI" />
   </div>
 </template>
 
