@@ -1,10 +1,8 @@
 {
   "name": "smart-finance-platform",
   "private": true,
-  "description": "Playwright smoke helpers for local verification",
+  "description": "Node unit tests for frontend helpers",
   "scripts": {
-    "smoke:pages": "node scripts/page_smoke.mjs",
-    "e2e:web": "node scripts/web_e2e.mjs",
     "test:ws-url": "node --test scripts/test_market_quotes_ws.mjs scripts/test_adaptive_poll.mjs"
   },
   "devDependencies": {
