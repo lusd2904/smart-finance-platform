@@ -16,7 +16,9 @@ func FormatBeijing(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	if t.Location() == time.UTC {
+	// 库里 DATETIME 存的是 UTC；驱动以 loc=Local 解析，容器 TZ 为 UTC 时 Location 是 time.Local
+	// 而不是 time.UTC 指针，原来的判断会漏掉，导致页面显示的时间比北京时间慢 8 小时。按偏移量判断。
+	if _, off := t.Zone(); off == 0 {
 		t = t.In(beijing)
 	}
 	return t.Format("2006-01-02 15:04:05")

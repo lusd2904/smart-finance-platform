@@ -49,12 +49,12 @@ export default defineConfig(({ mode, command }) => {
             if (!id.includes('node_modules')) return undefined
             if (id.includes('echarts') || id.includes('zrender')) return 'echarts'
             if (id.includes('element-plus') || id.includes('@element-plus')) return 'element-plus'
-            if (id.includes('mermaid')) return 'mermaid'
-            if (id.includes('katex')) return 'katex'
             if (id.includes('shiki')) return 'shiki'
             if (id.includes('monaco-editor')) return 'monaco'
-            if (id.includes('vue') && !id.includes('vue-demi')) return 'vendor-vue'
-            return 'vendor'
+            // 只把 Vue 核心放进 vendor-vue；markstream-vue 等名字含 vue 的库若被误收进来，会把 mermaid/katex 拖进首屏
+            if (/[\\/]node_modules[\\/](vue|@vue|vue-router|pinia|@vueuse)[\\/]/.test(id)) return 'vendor-vue'
+            // 其余依赖交给 Rollup 自然拆分：mermaid/katex 等只在 AI 对话页懒加载，不进首屏
+            return undefined
           }
         }
       }

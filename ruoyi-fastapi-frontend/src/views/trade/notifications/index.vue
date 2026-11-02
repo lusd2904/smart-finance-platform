@@ -26,8 +26,8 @@ function noticesBusy(){ return (list.value||[]).some(n=>!n.read) }
 async function load(silent=false){ if(!silent) loading.value=true; try{ const res=await listNotifications(80); list.value=res.data||[] } finally{ if(!silent) loading.value=false } }
 const poll=startAdaptivePoll({ tick:()=>load(true), isBusy:noticesBusy, busyMs:8000, idleMs:45000, hiddenStop:true })
 async function loadAndPoll(silent=false){ try{ await load(silent) } finally{ poll.start() } }
-async function mark(n){ await readNotifications(n.id); loadAndPoll() }
-async function markAll(){ await readNotifications(); loadAndPoll() }
+async function mark(n){ try{ await readNotifications(n.id) }catch{ return } loadAndPoll() }
+async function markAll(){ try{ await readNotifications() }catch{ return } loadAndPoll() }
 onMounted(()=>loadAndPoll())
 onActivated(()=>loadAndPoll(true))
 onDeactivated(()=>poll.stop())

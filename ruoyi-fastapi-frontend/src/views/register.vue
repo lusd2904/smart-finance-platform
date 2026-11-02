@@ -78,6 +78,7 @@
 <script setup>
 import { ElMessageBox } from "element-plus";
 import { getCodeImg, register } from "@/api/login";
+import { captchaDataUrl } from "@/utils/captcha";
 import defaultSettings from '@/settings'
 
 const title = import.meta.env.VITE_APP_TITLE;
@@ -148,7 +149,7 @@ function getCode() {
   getCodeImg().then(res => {
     captchaEnabled.value = res.captchaEnabled === undefined ? true : res.captchaEnabled;
     if (captchaEnabled.value) {
-      codeUrl.value = "data:image/gif;base64," + res.img;
+      codeUrl.value = captchaDataUrl(res.img);
       registerForm.value.uuid = res.uuid;
     }
   });

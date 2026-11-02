@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"fmt"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -160,4 +161,26 @@ func mustJobRaw(t *testing.T, jobType, jobID string, retries int) string {
 		t.Fatal(err)
 	}
 	return string(raw)
+}
+
+func TestPromoteSlowMovesStockPickAhead(t *testing.T) {
+	c, rdb, cleanup := newTestConsumer(t, 30*time.Second, 3)
+	defer cleanup()
+	ctx := context.Background()
+	for i := 0; i < 5; i++ {
+		_ = rdb.LPush(ctx, QueueKeyLLM, mustJobRaw(t, "sentiment_collect", fmt.Sprintf("s%d", i), 0)).Err()
+	}
+	_ = rdb.LPush(ctx, QueueKeyLLM, mustJobRaw(t, "stock_pick_run", "pick1", 0)).Err()
+	if n := c.promoteOnce(ctx); n != 1 {
+		t.Fatalf("promoted=%d", n)
+	}
+	if n, _ := rdb.LLen(ctx, QueueKeyLLM).Result(); n != 5 {
+		t.Fatalf("queue depth=%d", n)
+	}
+	if n, _ := rdb.LLen(ctx, processingKey()).Result(); n != 1 {
+		t.Fatalf("processing=%d", n)
+	}
+	if len(c.slow) != 1 {
+		t.Fatalf("slow lane=%d", len(c.slow))
+	}
 }

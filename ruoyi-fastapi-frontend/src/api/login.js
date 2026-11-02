@@ -55,9 +55,12 @@ export function getCodeImg() {
   return request({
     url: '/captchaImage',
     headers: {
-      isToken: false
+      isToken: false,
+      encrypt: false,
+      encryptResponse: false
     },
     method: 'get',
-    timeout: 20000
+    timeout: 20000,
+    silent: true
   })
 }

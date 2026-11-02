@@ -3,7 +3,7 @@
     <div class="page-hero">
       <div>
         <h2>AI 需求清单</h2>
-        <p>群里确认后由 Grok 写入。开发上线并测试通过后，在这里手动改状态。可用对外接口本地拉取再改代码提交 git。</p>
+        <p>群里确认后由 AI 写入。开发上线并测试通过后，在这里手动改状态。可用对外接口本地拉取再改代码提交 git。</p>
       </div>
       <div class="acts">
         <el-select v-model="status" clearable placeholder="状态" style="width:140px" @change="load">

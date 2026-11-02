@@ -1,6 +1,9 @@
 package handlers
 
 import (
+	"encoding/json"
+	"sync"
+	"time"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -95,7 +98,7 @@ func (s *Server) StockPickDates(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) StockPickLatest(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	data, err := s.DB.StockPickLatest(r.Context(), q.Get("market"), q.Get("tradeDate"))
+	data, err := s.DB.StockPickLatest(r.Context(), q.Get("market"), q.Get("tradeDate"), q.Get("pickId"))
 	if err != nil {
 		response.Error(w, "选股单查询失败")
 		return
@@ -232,20 +235,69 @@ func (s *Server) WatchlistCorrelation(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// OPS 2026-11-01: overview = 3 independent reads (instrument, daily bars,
+// latest AI) now fetched in parallel, and the encoded result is kept 20s per
+// URL so page re-entry / several users on one symbol do not redo the work.
+type overviewEntry struct {
+	raw json.RawMessage
+	at  time.Time
+}
+
+var (
+	overviewMu    sync.Mutex
+	overviewCache = map[string]overviewEntry{}
+)
+
+const overviewTTL = 20 * time.Second
+
 func (s *Server) SymbolOverview(w http.ResponseWriter, r *http.Request) {
+	key := r.URL.Path + "?" + r.URL.RawQuery
+	overviewMu.Lock()
+	if e, ok := overviewCache[key]; ok && time.Since(e.at) < overviewTTL {
+		overviewMu.Unlock()
+		Success(w, e.raw)
+		return
+	}
+	if len(overviewCache) > 2000 {
+		overviewCache = map[string]overviewEntry{}
+	}
+	overviewMu.Unlock()
+	data := s.symbolOverviewData(r)
+	if raw, err := json.Marshal(data); err == nil {
+		overviewMu.Lock()
+		overviewCache[key] = overviewEntry{raw: raw, at: time.Now()}
+		overviewMu.Unlock()
+		Success(w, json.RawMessage(raw))
+		return
+	}
+	Success(w, data)
+}
+
+func (s *Server) symbolOverviewData(r *http.Request) map[string]interface{} {
 	symbol := pathParam(r.URL.Path, "/market/symbols/", "/overview")
 	q := r.URL.Query()
 	market := defaultStr(q.Get("market"), "US")
 	include := strings.ToLower(defaultStr(q.Get("include"), "core"))
 	limit := intQuery(q.Get("historyLimit"), 120)
-	instrument, _ := s.DB.GetInstrumentBySymbol(r.Context(), symbol)
+	var (
+		instrument map[string]interface{}
+		bars       []kline.Bar
+		latestAI   map[string]interface{}
+		wg         sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() { defer wg.Done(); instrument, _ = s.DB.GetInstrumentBySymbol(r.Context(), symbol) }()
+	go func() {
+		defer wg.Done()
+		bars, _ = s.Influx.GetKlineSeries(r.Context(), market, symbol, "daily", "-1y", "now()", &limit)
+	}()
+	go func() { defer wg.Done(); latestAI, _ = s.DB.LatestAIAnalysis(r.Context(), symbol, market) }()
+	wg.Wait()
 	name := symbol
 	if instrument != nil && instrument["name"] != nil {
 		name = fmt.Sprint(instrument["name"])
 	}
-	bars, _ := s.Influx.GetKlineSeries(r.Context(), market, symbol, "daily", "-1y", "now()", &limit)
 	quote := quoteFromBars(bars)
-	latestAI, _ := s.DB.LatestAIAnalysis(r.Context(), symbol, market)
 	core := map[string]interface{}{
 		"symbol": symbol, "market": market, "name": name,
 		"fundamentals": map[string]interface{}{"symbol": symbol, "name": name, "market": market},
@@ -255,16 +307,16 @@ func (s *Server) SymbolOverview(w http.ResponseWriter, r *http.Request) {
 		"latestTrendScan":  nil,
 		"meta": map[string]interface{}{"include": "core", "priceSource": "history"},
 	}
+	s.enrichSymbolDetail(r.Context(), symbol, market, core)
 	if include != "all" {
-		Success(w, core)
-		return
+		return core
 	}
 	items := barsToJSON(bars)
 	if len(items) > limit {
 		items = items[len(items)-limit:]
 	}
 	core["history"] = map[string]interface{}{"items": items, "summary": map[string]interface{}{"count": len(items)}}
-	Success(w, core)
+	return core
 }
 
 func (s *Server) SymbolAILatest(w http.ResponseWriter, r *http.Request) {
@@ -274,6 +326,9 @@ func (s *Server) SymbolAILatest(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		response.Error(w, "AI研判查询失败")
 		return
+	}
+	if data != nil {
+		flattenAI(data)
 	}
 	Success(w, data)
 }

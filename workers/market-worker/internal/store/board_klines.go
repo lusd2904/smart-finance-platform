@@ -53,17 +53,49 @@ func queryLatestDailyMySQL(ctx context.Context, db *sql.DB, market string, symbo
 		mkt = "US"
 	}
 	from, to := dailyWindow(start)
+	// Batched: one round-trip per 500 symbols instead of one per symbol (~14k serial queries over WAN).
+	clean := make([]string, 0, len(symbols))
 	for _, raw := range symbols {
-		sym := strings.TrimSpace(raw)
-		if sym == "" {
-			continue
+		if sym := strings.TrimSpace(raw); sym != "" {
+			clean = append(clean, sym)
 		}
-		bars, err := scanLatestDaily(ctx, db, sym, mkt, from, to, n)
+	}
+	const chunk = 500
+	for i := 0; i < len(clean); i += chunk {
+		j := i + chunk
+		if j > len(clean) {
+			j = len(clean)
+		}
+		part := clean[i:j]
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")
+		q := "SELECT symbol, trade_date, open_price, high_price, low_price, close_price, volume FROM (" +
+			"SELECT symbol, trade_date, open_price, high_price, low_price, close_price, volume, " +
+			"ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) rn " +
+			"FROM market_price_history_daily WHERE market=? AND trade_date>=? AND trade_date<=? AND symbol IN (" + ph + ")" +
+			") t WHERE rn<=? ORDER BY symbol, trade_date"
+		args := []interface{}{mkt, from, to}
+		for _, sym := range part {
+			args = append(args, sym)
+		}
+		args = append(args, n)
+		rows, err := db.QueryContext(ctx, q, args...)
 		if err != nil {
 			return nil, err
 		}
-		if len(bars) > 0 {
-			out[sym] = bars
+		for rows.Next() {
+			var sym string
+			var raw interface{}
+			var open, high, low, close, volume sql.NullFloat64
+			if err := rows.Scan(&sym, &raw, &open, &high, &low, &close, &volume); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[sym] = append(out[sym], dailyBar{Date: coerceTradeDate(raw), Open: sqlNullFloat(open), High: sqlNullFloat(high), Low: sqlNullFloat(low), Close: sqlNullFloat(close), Volume: sqlNullFloat(volume)})
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
 		}
 	}
 	return out, nil

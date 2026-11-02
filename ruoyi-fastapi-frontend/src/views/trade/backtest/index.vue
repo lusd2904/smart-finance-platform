@@ -53,7 +53,7 @@ async function run(){
     if(current.value.ok===false) proxy.$modal.msgError(current.value.message||'失败')
     else proxy.$modal.msgSuccess(current.value.message||'完成')
     render(); await refreshList()
-  } finally { running.value=false }
+  } catch { /* 错误提示已由请求拦截器弹出 */ } finally { running.value=false }
 }
 async function show(row){
   const res=await getBacktest(row.id); current.value=res.data||row; render()
@@ -76,9 +76,11 @@ onMounted(async()=>{
     const active = (pf.data || []).find(p => p.active)
     if (active && active.profileCode) form.value.strategyProfile = active.profileCode
   } catch { /* 保持默认均衡 */ }
-  await refreshList(); window.addEventListener('resize', ()=>chart&&chart.resize())
+  window.addEventListener('resize', onResize)
+  try { await refreshList() } catch { /* 错误提示已由请求拦截器弹出 */ }
 })
-onBeforeUnmount(()=>{ chart&&chart.dispose() })
+function onResize(){ chart&&chart.resize() }
+onBeforeUnmount(()=>{ window.removeEventListener('resize', onResize); if(chart){ chart.dispose(); chart=null } })
 </script>
 <style scoped>
 .page-hero{margin-bottom:12px} .page-hero h2{margin:0 0 4px;color:var(--text-emphasis)} .page-hero p{margin:0;color:var(--text-muted);font-size:13px}

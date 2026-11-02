@@ -196,15 +196,15 @@ FROM finance_briefing WHERE %s ORDER BY generated_at DESC LIMIT ?`, strings.Join
 			return nil, err
 		}
 		item := map[string]interface{}{
-			"id":            id,
-			"market":        marketVal,
-			"briefingType":  briefingType,
-			"headline":      headline,
-			"summary":       nullStr(summary),
-			"sourceName":    sourceName,
-			"sourceLink":    nullStr(sourceLink),
-			"generatedAt":   fmtTime(generatedAt),
-			"expiresAt":     fmtTime(expiresAt),
+			"id":           id,
+			"market":       marketVal,
+			"briefingType": briefingType,
+			"headline":     headline,
+			"summary":      nullStr(summary),
+			"sourceName":   sourceName,
+			"sourceLink":   nullStr(sourceLink),
+			"generatedAt":  fmtTime(generatedAt),
+			"expiresAt":    fmtTime(expiresAt),
 		}
 		if payloadJSON.Valid && payloadJSON.String != "" {
 			var payload map[string]interface{}
@@ -269,18 +269,18 @@ func scanReviews(rows *sql.Rows) ([]map[string]interface{}, error) {
 			return nil, err
 		}
 		out = append(out, map[string]interface{}{
-			"reviewId":        id,
-			"market":          market,
-			"tradeDate":       tradeDate,
-			"title":           title,
-			"summary":         nullStr(summary),
-			"stance":          nullStr(stance),
-			"heatScore":       nullFloat(heatScore),
-			"indexChangePct":  nullFloat(indexChange),
-			"modelName":       nullStr(modelName),
-			"analysisTime":    fmtTime(analysisTime),
-			"status":          nullStr(status),
-			"message":         nullStr(message),
+			"reviewId":       id,
+			"market":         market,
+			"tradeDate":      tradeDate,
+			"title":          title,
+			"summary":        nullStr(summary),
+			"stance":         nullStr(stance),
+			"heatScore":      nullFloat(heatScore),
+			"indexChangePct": nullFloat(indexChange),
+			"modelName":      nullStr(modelName),
+			"analysisTime":   fmtTime(analysisTime),
+			"status":         nullStr(status),
+			"message":        nullStr(message),
 		})
 	}
 	return out, rows.Err()
@@ -483,7 +483,7 @@ func (d *DB) LatestAIAnalysis(ctx context.Context, symbol, market string) (map[s
 SELECT analysis_id, symbol, market, price, final_decision, final_confidence, summary_text,
        indicators_json, raw_json, model_name, analysis_time
 FROM symbol_ai_analysis WHERE symbol = ? AND market = ?
-ORDER BY analysis_time DESC, analysis_id DESC LIMIT 1`,
+ORDER BY analysis_id DESC LIMIT 1`,
 		strings.ToUpper(symbol), strings.ToUpper(market)).Scan(
 		&analysisID, &sym, &marketVal, &price, &finalDecision, &finalConfidence, &summaryText,
 		&indicatorsJSON, &rawJSON, &modelName, &analysisTime)
@@ -518,134 +518,3 @@ ORDER BY analysis_time DESC, analysis_id DESC LIMIT 1`,
 	return result, nil
 }
 
-func (d *DB) StockPickDates(ctx context.Context, limit int) (map[string]interface{}, error) {
-	if limit < 1 {
-		limit = 60
-	}
-	rows, err := d.sql.QueryContext(ctx, `
-SELECT pick_id, trade_date, status, picked_count, ai_count, model_name, update_time
-FROM market_stock_pick ORDER BY trade_date DESC, pick_id DESC LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	dates := []map[string]interface{}{}
-	var defaultDate string
-	for rows.Next() {
-		var pickID int64
-		var tradeDate, status string
-		var pickedCount, aiCount int
-		var modelName sql.NullString
-		var updateTime sql.NullTime
-		if err := rows.Scan(&pickID, &tradeDate, &status, &pickedCount, &aiCount, &modelName, &updateTime); err != nil {
-			return nil, err
-		}
-		if defaultDate == "" {
-			defaultDate = tradeDate
-		}
-		dates = append(dates, map[string]interface{}{
-			"id": pickID, "tradeDate": tradeDate, "status": status,
-			"pickedCount": pickedCount, "aiCount": aiCount, "modelName": nullStr(modelName),
-			"updatedAt": fmtTime(updateTime), "hasPickSheet": true,
-		})
-	}
-	return map[string]interface{}{"dates": dates, "defaultTradeDate": defaultDate}, rows.Err()
-}
-
-func (d *DB) StockPickLatest(ctx context.Context, market, tradeDate string) (map[string]interface{}, error) {
-	var pickID int64
-	var tradeDay, status string
-	var pickedCount, aiCount int
-	var modelName, summary sql.NullString
-	var updateTime sql.NullTime
-	query := `
-SELECT pick_id, trade_date, status, picked_count, ai_count, model_name, summary_text, update_time
-FROM market_stock_pick`
-	args := []interface{}{}
-	if tradeDate != "" {
-		query += " WHERE trade_date = ?"
-		args = append(args, tradeDate[:10])
-	} else {
-		query += " ORDER BY trade_date DESC, pick_id DESC LIMIT 1"
-	}
-	if tradeDate != "" {
-		query += " LIMIT 1"
-	}
-	err := d.sql.QueryRowContext(ctx, query, args...).Scan(
-		&pickID, &tradeDay, &status, &pickedCount, &aiCount, &modelName, &summary, &updateTime)
-	if err == sql.ErrNoRows {
-		return map[string]interface{}{"empty": true, "tradeDate": tradeDate}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	itemQuery := `
-SELECT symbol, market, name, rank_no, score, reason, ai_pick, tags_json
-FROM market_stock_pick_item WHERE pick_id = ?`
-	itemArgs := []interface{}{pickID}
-	if market != "" {
-		itemQuery += " AND market = ?"
-		itemArgs = append(itemArgs, strings.ToUpper(market))
-	}
-	itemQuery += " ORDER BY market, rank_no"
-	itemRows, err := d.sql.QueryContext(ctx, itemQuery, itemArgs...)
-	if err != nil {
-		return nil, err
-	}
-	defer itemRows.Close()
-	items := []map[string]interface{}{}
-	for itemRows.Next() {
-		var symbolVal, marketVal, name, reason, tagsJSON sql.NullString
-		var rankNo int
-		var score sql.NullFloat64
-		var aiPick sql.NullString
-		if err := itemRows.Scan(&symbolVal, &marketVal, &name, &rankNo, &score, &reason, &aiPick, &tagsJSON); err != nil {
-			return nil, err
-		}
-		item := map[string]interface{}{
-			"symbol": symbolVal.String, "market": marketVal.String, "name": nullStr(name),
-			"rankNo": rankNo, "score": nullFloat(score), "reason": nullStr(reason),
-			"aiPick": aiPick.String == "1",
-		}
-		if tagsJSON.Valid && tagsJSON.String != "" {
-			var tags []interface{}
-			if json.Unmarshal([]byte(tagsJSON.String), &tags) == nil {
-				item["tags"] = tags
-			}
-		}
-		items = append(items, item)
-	}
-	return map[string]interface{}{
-		"pickId": pickID, "tradeDate": tradeDay, "status": status,
-		"pickedCount": pickedCount, "aiCount": aiCount, "modelName": nullStr(modelName),
-		"summary": nullStr(summary), "updatedAt": fmtTime(updateTime), "items": items,
-	}, itemRows.Err()
-}
-
-func (d *DB) StockPickMood(ctx context.Context) (map[string]interface{}, error) {
-	heats := map[string]interface{}{}
-	for _, m := range []string{"US", "HK", "CN"} {
-		var tradeDate sql.NullString
-		var heatScore sql.NullFloat64
-		var heatSummary sql.NullString
-		err := d.sql.QueryRowContext(ctx, `
-SELECT trade_date, heat_score, heat_summary FROM market_heat_daily
-WHERE market = ? ORDER BY trade_date DESC LIMIT 1`, m).Scan(&tradeDate, &heatScore, &heatSummary)
-		if err == nil {
-			heats[m] = map[string]interface{}{
-				"market": m, "tradeDate": nullStr(tradeDate),
-				"heatScore": nullFloat(heatScore), "heatSummary": nullStr(heatSummary),
-			}
-		}
-	}
-	return map[string]interface{}{
-		"sessions":     map[string]interface{}{"US": map[string]interface{}{"open": false}, "HK": map[string]interface{}{"open": false}, "CN": map[string]interface{}{"open": false}},
-		"openMarkets":  []string{},
-		"indices":      []interface{}{},
-		"sentiment":    nil,
-		"heat":         heats,
-		"headlines":    []interface{}{},
-		"hint":         "Go data-api 简化版：会话/指数需 jobs 预热或 legacy Python",
-		"degraded":     true,
-	}, nil
-}

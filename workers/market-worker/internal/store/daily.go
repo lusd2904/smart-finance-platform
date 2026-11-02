@@ -27,8 +27,7 @@ func upsertDailyBars(ctx context.Context, db dbExecer, rows []kline.Row) (int, e
 	if len(rows) == 0 {
 		return 0, nil
 	}
-	n := 0
-	var firstErr error
+	var batch [][]interface{}
 	for _, r := range rows {
 		if strings.TrimSpace(r.Symbol) == "" || strings.TrimSpace(r.TradeDate) == "" {
 			continue
@@ -37,18 +36,9 @@ func upsertDailyBars(ctx context.Context, db dbExecer, rows []kline.Row) (int, e
 		if source == "" {
 			source = "sina"
 		}
-		_, err := db.ExecContext(ctx, insertDailySQL,
-			r.Symbol, r.Market, r.TradeDate,
-			r.Open, r.High, r.Low, r.Close, r.Volume, source)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		n++
+		batch = append(batch, []interface{}{r.Symbol, r.Market, r.TradeDate, r.Open, r.High, r.Low, r.Close, r.Volume, source})
 	}
-	return n, firstErr
+	return batchUpsert(ctx, db, insertDailySQL, batch)
 }
 
 // writeDailyDual upserts daily bars to MySQL (source of truth for reads), then
@@ -58,7 +48,7 @@ func writeDailyDual(ctx context.Context, w dailyInfluxWriter, db dbExecer, marke
 	n, mysqlErr := upsertDailyBars(ctx, db, rows)
 	if w != nil {
 		if _, influxErr := w.WriteDaily(ctx, market, toInfluxBars(rows)); influxErr != nil {
-			slog.Warn("daily dual-write: influx write failed; mysql is source of truth",
+			slog.Error("daily dual-write: influx write failed; mysql is source of truth",
 				"market", market, "bars", len(rows), "err", influxErr)
 		}
 	}

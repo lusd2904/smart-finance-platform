@@ -54,12 +54,17 @@ func buildStockPickUserPrompt(item, contextData map[string]interface{}) string {
 		"",
 		"【市场环境】",
 		truncateJSON(contextData["markets"], 1800),
+	}
+	if extra, ok := item["extraContext"]; ok && extra != nil {
+		lines = append(lines, "", "【日线指标快照/美股研究V4（收盘后预计算）】", truncateJSON(extra, 1500))
+	}
+	lines = append(lines,
 		"",
 		"【舆情综述】",
 		fmt.Sprint(nestedString(contextData, "sentiment", "summary", "暂无")),
 		"",
 		"未开盘的市场已去掉实时指数。请按 JSON 输出。",
-	}
+	)
 	return strings.Join(lines, "\n")
 }
 

@@ -8,7 +8,8 @@ import {
   LineChart,
   PieChart,
   RadarChart,
-  ScatterChart
+  ScatterChart,
+  TreemapChart
 } from 'echarts/charts'
 import {
   DataZoomComponent,
@@ -30,6 +31,7 @@ echarts.use([
   PieChart,
   RadarChart,
   ScatterChart,
+  TreemapChart,
   DataZoomComponent,
   GridComponent,
   LegendComponent,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/crypto"
@@ -11,7 +12,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/timeutil"
 )
 
-const analyzeWindowMinutes = 10
+const analyzeWindowMinutes = 1440
 
 func (s *Store) RunSentimentAnalysis(ctx context.Context) (map[string]interface{}, error) {
 	cfg, err := s.GetAiConfig(ctx)
@@ -43,12 +44,12 @@ func (s *Store) RunSentimentAnalysis(ctx context.Context) (map[string]interface{
 		if r.Content != nil {
 			content = *r.Content
 		}
-		if len(content) > 800 {
-			content = content[:800]
+		if r := []rune(content); len(r) > 800 {
+			content = string(r[:800]) // rune-safe: 不切断中文 UTF-8
 		}
 		pub := ""
 		if r.PubTime != nil {
-			pub = r.PubTime.Format("2006-01-02 %H:%M")
+			pub = r.PubTime.Format("2006-01-02 15:04")
 		}
 		news = append(news, llm.NewsItem{Source: r.Source, Title: r.Title, Content: content, PubTime: pub})
 		ids = append(ids, r.NewsID)
@@ -67,17 +68,19 @@ func (s *Store) RunSentimentAnalysis(ctx context.Context) (map[string]interface{
 			"retryAfter": resp.RetryAfter, "message": "AI 分析触发限流，请稍后再试",
 		}, nil
 	}
+	// 2026-10-30：分析失败不入库（资讯保持 analyzed='0'，由下一轮/补分析 lane 重试），只记日志。
+	if !resp.OK || resp.Result == nil {
+		slog.Warn("sentiment analyze failed (not persisted)", "model", modelName, "code", resp.Code, "news", len(ids), "error", resp.Error)
+		return map[string]interface{}{
+			"analyzed": 0, "analysisId": nil,
+			"message": "分析失败（未入库，稍后重试）: " + resp.Error,
+		}, nil
+	}
 	analysisID, err := s.persistAnalysis(ctx, ids, modelName, resp)
 	if err != nil {
 		return nil, err
 	}
-	if resp.OK {
-		return map[string]interface{}{"analyzed": len(ids), "analysisId": analysisID, "message": "分析成功"}, nil
-	}
-	return map[string]interface{}{
-		"analyzed": 0, "analysisId": analysisID,
-		"message": "分析失败: " + resp.Error,
-	}, nil
+	return map[string]interface{}{"analyzed": len(ids), "analysisId": analysisID, "message": "分析成功"}, nil
 }
 
 func (s *Store) listUnanalyzedNews(ctx context.Context, limit int, windowMinutes int) ([]NewsRow, error) {
@@ -102,6 +105,9 @@ ORDER BY pub_time DESC LIMIT ?`, windowMinutes, limit)
 }
 
 func (s *Store) persistAnalysis(ctx context.Context, newsIDs []int64, modelName string, resp llm.AnalyzeResponse) (int64, error) {
+	if !resp.OK || resp.Result == nil {
+		return 0, fmt.Errorf("refuse to persist failed sentiment analysis")
+	}
 	status := "1"
 	var summary, usDir, hkDir, aDir, usReason, hkReason, aReason, risk sql.NullString
 	var usScore, hkScore, aScore sql.NullFloat64

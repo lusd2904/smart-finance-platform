@@ -93,7 +93,7 @@ const details = ref({})
 const detailLoading = ref({})
 
 function handleExport() {
-  proxy.download.zip('/quant/factor/snapshots/export', 'factor_snapshots.csv')
+  proxy.$download.zip('/quant/factor/snapshots/export', 'factor_snapshots.csv')
 }
 function statusLabel(s) {
   return { completed: '已完成', running: '运行中', failed: '失败', skipped: '已跳过' }[s] || s || '--'

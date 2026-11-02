@@ -164,4 +164,23 @@ onBeforeUnmount(() => {
     font-size: 18px;
   }
 }
+
+/* 手机端：压缩高度，副标题隐藏，开闭市 chip 一行排开 */
+@media (max-width: 767.98px) {
+  .hero-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 14px;
+    border-radius: 14px;
+    box-shadow: none;
+  }
+  .hero-sub { display: none; }
+  .hero-time { margin-top: 4px; flex-wrap: wrap; }
+  .hero-actions {
+    gap: 6px;
+    .el-button { margin-left: auto; min-height: 32px; }
+  }
+  .session-chip { padding: 4px 9px; font-size: 11px; gap: 4px; }
+}
 </style>

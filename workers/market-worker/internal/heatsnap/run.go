@@ -1,0 +1,503 @@
+// Package heatsnap builds the full-market heat snapshot (market_heat_snapshot)
+// plus a per-market computed summary and Chinese analysis
+// (market_heat_snapshot_meta). Job type: market_heat_snapshot.
+// Added 2026-10-29 (UX heat rework). Self-contained: only new tables are written.
+package heatsnap
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+	_ "time/tzdata"
+)
+
+var bjLoc = mustLoc("Asia/Shanghai")
+
+func mustLoc(name string) *time.Location {
+	l, err := time.LoadLocation(name)
+	if err != nil {
+		return time.FixedZone(name, 8*3600)
+	}
+	return l
+}
+
+type session struct{ start, end string }
+
+type marketConf struct {
+	Label      string
+	Currency   string
+	Loc        *time.Location
+	Sessions   []session
+	VolUnit    float64 // DB/vendor volume unit multiplier to shares
+	Indices    []indexConf
+	LiquidMin  float64 // turnover floor for mover lists
+	LimitLabel [2]string
+}
+
+type indexConf struct{ Symbol, Code, Name string }
+
+var markets = map[string]marketConf{
+	"CN": {Label: "A股", Currency: "CNY", Loc: bjLoc, Sessions: []session{{"09:30", "11:30"}, {"13:00", "15:00"}}, VolUnit: 100,
+		Indices:   []indexConf{{"000001.SH", "sh000001", "上证指数"}, {"399001", "sz399001", "深证成指"}, {"399006", "sz399006", "创业板指"}},
+		LiquidMin: 1e8, LimitLabel: [2]string{"涨停", "跌停"}},
+	"HK": {Label: "港股", Currency: "HKD", Loc: mustLoc("Asia/Hong_Kong"), Sessions: []session{{"09:30", "12:00"}, {"13:00", "16:00"}}, VolUnit: 1,
+		Indices:   []indexConf{{"HSI", "hkHSI", "恒生指数"}, {"HSCEI", "hkHSCEI", "国企指数"}, {"HSTECH", "hkHSTECH", "恒生科技指数"}},
+		LiquidMin: 5e7, LimitLabel: [2]string{"涨超10%", "跌超10%"}},
+	"US": {Label: "美股", Currency: "USD", Loc: mustLoc("America/New_York"), Sessions: []session{{"09:30", "16:00"}}, VolUnit: 1,
+		Indices:   []indexConf{{"^GSPC", "usINX", "标普500"}, {"^IXIC", "usIXIC", "纳斯达克综合"}, {"^DJI", "usDJI", "道琼斯工业"}},
+		LiquidMin: 5e7, LimitLabel: [2]string{"涨超10%", "跌超10%"}},
+}
+
+// sessionProgress is the traded fraction of the regular session (0..1).
+func sessionProgress(mc marketConf, now time.Time, tradeDate string) float64 {
+	local := now.In(mc.Loc)
+	if local.Format("2006-01-02") != tradeDate {
+		return 1
+	}
+	total, done := 0.0, 0.0
+	for _, s := range mc.Sessions {
+		st, _ := time.ParseInLocation("2006-01-02 15:04", tradeDate+" "+s.start, mc.Loc)
+		en, _ := time.ParseInLocation("2006-01-02 15:04", tradeDate+" "+s.end, mc.Loc)
+		total += en.Sub(st).Minutes()
+		switch {
+		case local.After(en):
+			done += en.Sub(st).Minutes()
+		case local.After(st):
+			done += local.Sub(st).Minutes()
+		}
+	}
+	if total == 0 {
+		return 1
+	}
+	return done / total
+}
+
+type Row struct {
+	Symbol, Name, Industry                                  string
+	Last, Prev, ChangePct, Turnover, Volume, High, Low      float64
+	TurnoverRate, VolumeRatio, Amplitude, MarketCap, PE, PB *float64
+	Chg5, Chg20, From52                                     *float64
+	UpDays                                                  int
+	Heat                                                    float64
+	Limit                                                   int
+}
+
+type Options struct {
+	Final        bool
+	Force        bool // force stats refresh
+	SkipAnalysis bool
+}
+
+// Run executes one snapshot for a market.
+func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[string]any, error) {
+	market = strings.ToUpper(strings.TrimSpace(market))
+	mc, ok := markets[market]
+	if !ok {
+		return nil, fmt.Errorf("unsupported market %q", market)
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	var got sql.NullInt64
+	_ = conn.QueryRowContext(ctx, `SELECT GET_LOCK(?, 0)`, "heatsnap_"+market).Scan(&got)
+	if !got.Valid || got.Int64 != 1 {
+		return map[string]any{"market": market, "skipped": "locked"}, nil
+	}
+	defer conn.ExecContext(context.Background(), `SELECT RELEASE_LOCK(?)`, "heatsnap_"+market)
+
+	started := time.Now()
+
+	// 盘中任务：若该交易日已有收盘终版快照（收盘后/节假日），跳过，避免覆盖终版并节省请求。
+	if !opt.Final && !opt.Force {
+		idx := []string{}
+		for _, ix := range mc.Indices {
+			idx = append(idx, ix.Code)
+		}
+		iq := fetchQuotes(idx)
+		for _, q := range iq {
+			if q.TradeDate == "" {
+				continue
+			}
+			var fin sql.NullInt64
+			_ = db.QueryRowContext(ctx, `SELECT is_final FROM market_heat_snapshot_meta WHERE market=? AND trade_date=?`, market, q.TradeDate).Scan(&fin)
+			if fin.Valid && fin.Int64 == 1 {
+				return map[string]any{"market": market, "skipped": "final snapshot exists", "tradeDate": q.TradeDate}, nil
+			}
+			break
+		}
+	}
+
+	// universe
+	type inst struct{ Symbol, Name string }
+	universe := []inst{}
+	rs, err := db.QueryContext(ctx, `SELECT symbol, MAX(name) FROM market_instrument WHERE market=? AND enabled=1 AND category NOT IN ('index','etf') GROUP BY symbol`, market)
+	if err != nil {
+		return nil, err
+	}
+	for rs.Next() {
+		var s string
+		var n sql.NullString
+		if rs.Scan(&s, &n) == nil {
+			universe = append(universe, inst{s, n.String})
+		}
+	}
+	rs.Close()
+	codeToSym := map[string]inst{}
+	codes := []string{}
+	for _, u := range universe {
+		c := tencentCode(market, u.Symbol)
+		if c == "" {
+			continue
+		}
+		if _, dup := codeToSym[c]; dup {
+			continue
+		}
+		codeToSym[c] = u
+		codes = append(codes, c)
+	}
+	symCodes := map[string]string{}
+	for c, u := range codeToSym {
+		symCodes[u.Symbol] = c
+	}
+	statsRefreshed, statsErr := refreshStats(ctx, db, market, opt.Force, symCodes)
+	inds := loadIndustry(ctx, db, market)
+	stats := loadStats(ctx, db, market)
+	idxCodes := []string{}
+	for _, ix := range mc.Indices {
+		idxCodes = append(idxCodes, ix.Code)
+	}
+	quotes := fetchQuotes(append(codes, idxCodes...))
+	if len(quotes) < len(codes)/3 {
+		return nil, fmt.Errorf("tencent quotes too few: %d/%d", len(quotes), len(codes))
+	}
+
+	// trade date = most common quote date among stocks
+	dateCount := map[string]int{}
+	for _, c := range codes {
+		if q, ok := quotes[c]; ok && q.TradeDate != "" {
+			dateCount[q.TradeDate]++
+		}
+	}
+	tradeDate, best := "", 0
+	for d, n := range dateCount {
+		if n > best || (n == best && d > tradeDate) {
+			tradeDate, best = d, n
+		}
+	}
+	if tradeDate == "" {
+		return nil, fmt.Errorf("no trade date in quotes")
+	}
+	now := time.Now()
+	progress := sessionProgress(mc, now, tradeDate)
+	if opt.Final && progress < 1 && !opt.Force {
+		// never mark a still-running session final (holiday/DST/cron drift)
+		opt.Final = false
+	}
+	if opt.Final {
+		progress = 1
+	}
+
+	rows := make([]*Row, 0, len(codes))
+	for _, c := range codes {
+		q, ok := quotes[c]
+		if !ok || q.Last <= 0 || q.TradeDate != tradeDate {
+			continue
+		}
+		u := codeToSym[c]
+		r := &Row{Symbol: u.Symbol, Name: u.Name, Last: q.Last, Prev: q.PrevClose, Volume: q.Volume, High: q.High, Low: q.Low,
+			TurnoverRate: q.TurnoverRate, VolumeRatio: q.VolumeRatio, Amplitude: q.Amplitude, MarketCap: q.MarketCap, PE: q.PE, PB: q.PB}
+		if inf, ok := inds[u.Symbol]; ok {
+			r.Industry = inf.Industry
+			if market == "HK" && inf.NameCN != "" && !hasHan(r.Name) {
+				r.Name = inf.NameCN
+			}
+		}
+		if (r.Name == "" || (market != "US" && !hasHan(r.Name))) && q.Name != "" {
+			r.Name = q.Name
+		}
+		if market == "CN" {
+			r.Name = strings.NewReplacer(" ", "", "　", "").Replace(r.Name)
+		}
+		if q.ChangePct != nil {
+			r.ChangePct = *q.ChangePct
+		} else if q.PrevClose > 0 {
+			r.ChangePct = (q.Last/q.PrevClose - 1) * 100
+		}
+		if q.Amount != nil {
+			r.Turnover = *q.Amount
+		}
+		if market == "CN" {
+			if q.LimitUp > 0 && q.Last >= q.LimitUp-0.005 {
+				r.Limit = 1
+			} else if q.LimitDown > 0 && q.Last <= q.LimitDown+0.005 && q.Volume > 0 {
+				r.Limit = -1
+			}
+		} else if r.ChangePct >= 10 {
+			r.Limit = 1
+		} else if r.ChangePct <= -10 {
+			r.Limit = -1
+		}
+		applyHistory(r, stats[u.Symbol], tradeDate, progress, market)
+		rows = append(rows, r)
+	}
+	scoreRows(rows)
+
+	snapTime := now.In(bjLoc)
+	if err := saveRows(ctx, db, market, tradeDate, snapTime, mc.Currency, rows); err != nil {
+		return nil, err
+	}
+
+	summary := buildSummary(ctx, db, market, mc, tradeDate, snapTime, progress, opt.Final, rows, quotes, stats)
+	// Publish the numbers first (meta + treemap) so the page shows the new
+	// snapshot time immediately; the LLM write-up (can take minutes when the
+	// model endpoint is slow) is attached afterwards in a second write.
+	if err := saveMeta(ctx, db, market, tradeDate, snapTime, opt.Final, summary, "", "", false); err != nil {
+		return nil, err
+	}
+	tmSectors := 0
+	if tm := buildTreemap(market, mc.Currency, tradeDate, snapTime, rows, inds); len(tm.Sectors) > 0 {
+		if err := saveTreemap(ctx, db, tm); err == nil {
+			tmSectors = len(tm.Sectors)
+		}
+	}
+	source := ""
+	prevAnalysisAt := previousAnalysisTime(ctx, db, market, tradeDate)
+	if !opt.SkipAnalysis && (opt.Final || prevAnalysisAt.IsZero() || time.Since(prevAnalysisAt) >= 25*time.Minute) {
+		var analysis string
+		analysis, source = generateAnalysis(ctx, db, summary)
+		if err := saveMeta(ctx, db, market, tradeDate, snapTime, opt.Final, summary, analysis, source, true); err != nil {
+			return nil, err
+		}
+	}
+	rolled := 0
+	if opt.Final && market == "CN" {
+		// CN history comes from Tencent kline only for symbols without stats;
+		// afterwards it is rolled forward from the final snapshot each day.
+		var rerr error
+		rolled, rerr = rollStats(ctx, db, market, tradeDate, rows, stats)
+		if rerr != nil && statsErr == nil {
+			statsErr = rerr
+		}
+	}
+	if opt.Final {
+		_, _ = db.ExecContext(ctx, `DELETE FROM market_heat_snapshot WHERE market=? AND trade_date<? LIMIT 50000`, market, now.AddDate(0, 0, -45).Format("2006-01-02"))
+	}
+	res := map[string]any{
+		"market": market, "tradeDate": tradeDate, "rows": len(rows), "universe": len(codes), "quotes": len(quotes),
+		"statsRefreshed": statsRefreshed, "industries": len(inds), "analysis": source, "elapsedMs": time.Since(started).Milliseconds(),
+		"final": opt.Final, "statsRolled": rolled, "treemapSectors": tmSectors,
+	}
+	if statsErr != nil {
+		res["statsError"] = statsErr.Error()
+	}
+	return res, nil
+}
+
+func hasHan(s string) bool {
+	for _, r := range s {
+		if r >= 0x4e00 && r <= 0x9fff {
+			return true
+		}
+	}
+	return false
+}
+
+func applyHistory(r *Row, st symStats, tradeDate string, progress float64, market string) {
+	prev := make([]bar, 0, len(st.Bars))
+	for _, b := range st.Bars {
+		if b.Date < tradeDate {
+			prev = append(prev, b)
+		}
+	}
+	fresh := false
+	if n := len(prev); n > 0 {
+		if t1, e1 := time.Parse("2006-01-02", prev[n-1].Date); e1 == nil {
+			if t2, e2 := time.Parse("2006-01-02", tradeDate); e2 == nil && t2.Sub(t1) <= 10*24*time.Hour {
+				fresh = true
+			}
+		}
+	}
+	if fresh {
+		n := len(prev)
+		if n >= 5 && prev[n-5].Close > 0 {
+			v := (r.Last/prev[n-5].Close - 1) * 100
+			r.Chg5 = &v
+		}
+		if n >= 20 && prev[n-20].Close > 0 {
+			v := (r.Last/prev[n-20].Close - 1) * 100
+			r.Chg20 = &v
+		}
+		// streak: today's direction plus consecutive DB closes in same direction
+		dir := 0
+		if r.ChangePct > 0 {
+			dir = 1
+		} else if r.ChangePct < 0 {
+			dir = -1
+		}
+		if dir != 0 {
+			cnt := 1
+			for i := n - 1; i >= 1; i-- {
+				d := prev[i].Close - prev[i-1].Close
+				if (dir > 0 && d > 0) || (dir < 0 && d < 0) {
+					cnt++
+				} else {
+					break
+				}
+			}
+			r.UpDays = cnt * dir
+		}
+		if r.VolumeRatio == nil && progress >= 0.05 && n >= 5 {
+			avg := 0.0
+			for _, b := range prev[n-5:] {
+				avg += b.Volume
+			}
+			avg /= 5
+			if avg > 0 && r.Volume > 0 {
+				v := r.Volume / (avg * progress)
+				v = math.Round(v*100) / 100
+				r.VolumeRatio = &v
+			}
+		}
+	}
+	hi := st.High52
+	if r.High > hi {
+		hi = r.High
+	}
+	if r.Last > hi {
+		hi = r.Last
+	}
+	if hi > 0 {
+		v := (r.Last/hi - 1) * 100
+		r.From52 = &v
+	}
+}
+
+func pctRank(vals []float64) []float64 {
+	idx := make([]int, len(vals))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.SliceStable(idx, func(a, b int) bool { return vals[idx[a]] < vals[idx[b]] })
+	out := make([]float64, len(vals))
+	n := float64(len(vals) - 1)
+	if n <= 0 {
+		return out
+	}
+	for rank, i := range idx {
+		out[i] = float64(rank) / n
+	}
+	return out
+}
+
+// scoreRows: 热度分 0-100 = 35% 成交额分位 + 20% 换手率分位 + 20% |涨跌幅|分位 + 25% 量比分位.
+func scoreRows(rows []*Row) {
+	n := len(rows)
+	if n == 0 {
+		return
+	}
+	t, tr, ab, vr := make([]float64, n), make([]float64, n), make([]float64, n), make([]float64, n)
+	for i, r := range rows {
+		t[i] = r.Turnover
+		if r.TurnoverRate != nil {
+			tr[i] = *r.TurnoverRate
+		}
+		ab[i] = math.Abs(r.ChangePct)
+		if r.VolumeRatio != nil {
+			vr[i] = *r.VolumeRatio
+		}
+	}
+	pt, ptr, pab, pvr := pctRank(t), pctRank(tr), pctRank(ab), pctRank(vr)
+	for i, r := range rows {
+		if r.Turnover <= 0 {
+			r.Heat = 0
+			continue
+		}
+		r.Heat = math.Round((pt[i]*35+ptr[i]*20+pab[i]*20+pvr[i]*25)*10) / 10
+	}
+}
+
+func nf(p *float64) any {
+	if p == nil || math.IsNaN(*p) || math.IsInf(*p, 0) {
+		return nil
+	}
+	return math.Round(*p*10000) / 10000
+}
+
+func saveRows(ctx context.Context, db *sql.DB, market, tradeDate string, snap time.Time, ccy string, rows []*Row) error {
+	for i := 0; i < len(rows); i += 300 {
+		j := i + 300
+		if j > len(rows) {
+			j = len(rows)
+		}
+		var sb strings.Builder
+		args := []any{}
+		sb.WriteString(`INSERT INTO market_heat_snapshot (market, trade_date, snap_time, symbol, name, industry, last, prev_close, change_pct, turnover, volume,
+turnover_rate, volume_ratio, amplitude, market_cap, pe, pb, chg_5d, chg_20d, from_52w_high, up_days, heat_score, limit_flag, currency) VALUES `)
+		for k, r := range rows[i:j] {
+			if k > 0 {
+				sb.WriteString(",")
+			}
+			sb.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+			cp, tv := r.ChangePct, r.Turnover
+			args = append(args, market, tradeDate, snap.Format("2006-01-02 15:04:05"), r.Symbol, r.Name, nullStr(r.Industry),
+				r.Last, r.Prev, nf(&cp), nf(&tv), r.Volume, nf(r.TurnoverRate), nf(r.VolumeRatio), nf(r.Amplitude), nf(r.MarketCap),
+				nf(r.PE), nf(r.PB), nf(r.Chg5), nf(r.Chg20), nf(r.From52), r.UpDays, r.Heat, r.Limit, ccy)
+		}
+		sb.WriteString(` ON DUPLICATE KEY UPDATE snap_time=VALUES(snap_time), name=VALUES(name), industry=VALUES(industry), last=VALUES(last), prev_close=VALUES(prev_close),
+change_pct=VALUES(change_pct), turnover=VALUES(turnover), volume=VALUES(volume), turnover_rate=VALUES(turnover_rate), volume_ratio=VALUES(volume_ratio),
+amplitude=VALUES(amplitude), market_cap=VALUES(market_cap), pe=VALUES(pe), pb=VALUES(pb), chg_5d=VALUES(chg_5d), chg_20d=VALUES(chg_20d),
+from_52w_high=VALUES(from_52w_high), up_days=VALUES(up_days), heat_score=VALUES(heat_score), limit_flag=VALUES(limit_flag), currency=VALUES(currency)`)
+		if _, err := db.ExecContext(ctx, sb.String(), args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func previousAnalysisTime(ctx context.Context, db *sql.DB, market, tradeDate string) time.Time {
+	var t sql.NullString
+	_ = db.QueryRowContext(ctx, `SELECT DATE_FORMAT(analysis_time,'%Y-%m-%d %H:%i:%s') FROM market_heat_snapshot_meta WHERE market=? AND trade_date=? AND analysis_text IS NOT NULL AND analysis_text<>''`, market, tradeDate).Scan(&t)
+	if t.Valid {
+		if v, err := time.ParseInLocation("2006-01-02 15:04:05", t.String, bjLoc); err == nil {
+			return v
+		}
+	}
+	return time.Time{}
+}
+
+func saveMeta(ctx context.Context, db *sql.DB, market, tradeDate string, snap time.Time, final bool, s *Summary, analysis, source string, regenerated bool) error {
+	js, _ := json.Marshal(s)
+	fin := 0
+	if final {
+		fin = 1
+	}
+	st := snap.Format("2006-01-02 15:04:05")
+	if regenerated {
+		_, err := db.ExecContext(ctx, `INSERT INTO market_heat_snapshot_meta (market, trade_date, snap_time, is_final, total, advance, decline, flat, limit_up, limit_down,
+turnover_total, turnover_avg5, heat_score, summary_json, analysis_text, analysis_source, analysis_time, update_time)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())
+ON DUPLICATE KEY UPDATE snap_time=VALUES(snap_time), is_final=GREATEST(is_final,VALUES(is_final)), total=VALUES(total), advance=VALUES(advance), decline=VALUES(decline),
+flat=VALUES(flat), limit_up=VALUES(limit_up), limit_down=VALUES(limit_down), turnover_total=VALUES(turnover_total), turnover_avg5=VALUES(turnover_avg5),
+heat_score=VALUES(heat_score), summary_json=VALUES(summary_json), analysis_text=VALUES(analysis_text), analysis_source=VALUES(analysis_source),
+analysis_time=VALUES(analysis_time), update_time=NOW()`,
+			market, tradeDate, st, fin, s.Breadth.Total, s.Breadth.Advance, s.Breadth.Decline, s.Breadth.Flat, s.Breadth.LimitUp, s.Breadth.LimitDown,
+			s.Turnover.Total, nf(s.Turnover.Avg5), s.Heat.Score, string(js), analysis, source, st)
+		return err
+	}
+	_, err := db.ExecContext(ctx, `INSERT INTO market_heat_snapshot_meta (market, trade_date, snap_time, is_final, total, advance, decline, flat, limit_up, limit_down,
+turnover_total, turnover_avg5, heat_score, summary_json, update_time)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())
+ON DUPLICATE KEY UPDATE snap_time=VALUES(snap_time), is_final=GREATEST(is_final,VALUES(is_final)), total=VALUES(total), advance=VALUES(advance), decline=VALUES(decline),
+flat=VALUES(flat), limit_up=VALUES(limit_up), limit_down=VALUES(limit_down), turnover_total=VALUES(turnover_total), turnover_avg5=VALUES(turnover_avg5),
+heat_score=VALUES(heat_score), summary_json=VALUES(summary_json), update_time=NOW()`,
+		market, tradeDate, st, fin, s.Breadth.Total, s.Breadth.Advance, s.Breadth.Decline, s.Breadth.Flat, s.Breadth.LimitUp, s.Breadth.LimitDown,
+		s.Turnover.Total, nf(s.Turnover.Avg5), s.Heat.Score, string(js))
+	return err
+}

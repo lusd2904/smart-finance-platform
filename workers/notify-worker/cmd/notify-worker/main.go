@@ -60,6 +60,10 @@ func main() {
 	server := &http.Server{Addr: fmt.Sprintf(":%d", cfg.WorkerPort), Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = server.ListenAndServe() }()
 	go func() { _ = consumer.Run(ctx) }()
+	// 2026-10-30 详情页 AI 研判预计算 lane（DB 任务表驱动，并发 SFP_AI_DIGEST_CONCURRENCY，默认 3）
+	go jobsSvc.StartDigestLane(ctx, logger)
+	// 2026-10-30 舆情补分析 lane（进程内，并发 SFP_SENTIMENT_BACKFILL_CONCURRENCY，默认 2）
+	go jobsSvc.StartSentimentBackfillLane(ctx, logger)
 	<-ctx.Done()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()

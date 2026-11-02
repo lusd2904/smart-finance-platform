@@ -6,7 +6,7 @@
         <p>美股、港股、A股收盘复盘。亚太 16:35、美股北京时间约 05:15 自动生成，也可立即分析。</p>
       </div>
       <div class="acts">
-        <el-radio-group v-model="market" @change="loadHistory">
+        <el-radio-group v-model="market" class="mkt-radio" @change="loadHistory">
           <el-radio-button label="">全部</el-radio-button>
           <el-radio-button label="US">美股</el-radio-button>
           <el-radio-button label="HK">港股</el-radio-button>
@@ -41,7 +41,25 @@
               <span class="panel-sub">每天每个市场一条</span>
             </div>
           </template>
-          <el-table :data="history" highlight-current-row @row-click="selectRow">
+          <div v-if="isPhone" class="m-card-list rv-mlist">
+            <div
+              v-for="row in history"
+              :key="row.market + row.tradeDate + (row.id || '')"
+              class="m-card rv-card"
+              :class="{ active: current && current === row }"
+              @click="selectRow(row)"
+            >
+              <div class="rv-top">
+                <b>{{ row.marketLabel }} · {{ row.tradeDate }}</b>
+                <span class="rv-tags">
+                  <el-tag size="small" :type="stanceType(row.stance)">{{ row.stance || '--' }}</el-tag>
+                  <span class="rv-score">温度 {{ row.score ?? '--' }}</span>
+                </span>
+              </div>
+              <div class="rv-title">{{ row.title || '--' }}</div>
+            </div>
+          </div>
+          <el-table v-else :data="history" highlight-current-row @row-click="selectRow">
             <el-table-column prop="tradeDate" label="交易日" width="120" />
             <el-table-column label="市场" width="80">
               <template #default="{row}">{{ row.marketLabel }}</template>
@@ -59,7 +77,7 @@
         </el-card>
       </el-col>
       <el-col :xs="24" :lg="10">
-        <el-card shadow="never" v-if="current">
+        <el-card shadow="never" v-if="current" ref="reportRef" class="report-card">
           <template #header>
             <div class="panel-header">
               <span class="panel-title">{{ current.marketLabel }} {{ current.tradeDate }}</span>
@@ -85,6 +103,9 @@
 
 <script setup name="MarketReview">
 import { getMarketReviewLatest, getMarketReviewHistory, analyzeMarketReview, pollMarketJob } from '@/api/market'
+import { useIsPhone } from '@/composables/useIsPhone'
+const isPhone = useIsPhone()
+const reportRef = ref(null)
 
 const { proxy } = getCurrentInstance()
 const loading = ref(false)
@@ -106,6 +127,8 @@ function stanceClass(stance) {
 }
 function selectRow(row) {
   current.value = row
+  // 手机：单列布局，选中后滚到报告
+  if (isPhone.value) nextTick(() => reportRef.value?.$el?.scrollIntoView({ block: 'start' }))
 }
 
 async function loadLatest() {
@@ -162,6 +185,7 @@ onMounted(loadAll)
 </script>
 
 <style scoped lang="scss">
+@use "@/assets/styles/mobile-mixins.scss" as m;
 .page-hero { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap;
   h2 { margin: 0 0 4px; }
   p { margin: 0; color: #909399; font-size: 13px; max-width: 640px; }
@@ -183,4 +207,24 @@ onMounted(loadAll)
 .report-block { margin-top: 12px; h4 { margin: 0 0 4px; font-size: 13px; color: #64748b; } }
 .risk { margin-top: 12px; color: #b45309; }
 .muted { margin-top: 12px; font-size: 12px; color: #94a3b8; }
+
+@include m.phone {
+  .page-hero { margin-bottom: 10px; gap: 8px; h2 { font-size: var(--m-fs-xl); } p { font-size: var(--m-fs-sm); line-height: 1.6; } }
+  .acts { width: 100%; display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+    .mkt-radio { grid-column: 1 / -1; display: flex; :deep(.el-radio-button) { flex: 1; } :deep(.el-radio-button__inner) { width: 100%; padding: 10px 0; } }
+    .el-button { margin-left: 0; height: var(--m-tap); }
+  }
+  .mb16 { margin-bottom: 10px; }
+  .latest-card { min-height: 0; margin-bottom: 8px; border-radius: 12px; }
+  .latest-summary { -webkit-line-clamp: 3; font-size: 13px; }
+  .el-row > .el-col + .el-col > .el-card { margin-top: 10px; }
+  .rv-mlist { gap: 8px; }
+  .rv-card { padding: 10px 12px; cursor: pointer; &.active { border-color: var(--el-color-primary); } &:active { background: var(--el-fill-color-light); } }
+  .rv-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; b { font-size: var(--m-fs-md); } }
+  .rv-tags { display: flex; align-items: center; gap: 6px; }
+  .rv-score { font-size: var(--m-fs-xs); color: var(--el-text-color-secondary); }
+  .rv-title { margin-top: 4px; font-size: 13px; color: var(--el-text-color-regular); line-height: 1.5; }
+  .report-card { scroll-margin-top: 56px; }
+  .report-body, .report-block p { font-size: 14px; }
+}
 </style>

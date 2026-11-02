@@ -1,6 +1,7 @@
 package store
 
 import (
+	"sync"
 	"context"
 	"database/sql"
 	"fmt"
@@ -77,8 +78,10 @@ func (s *Store) ListNews(ctx context.Context, q NewsQuery) ([]NewsRow, int64, er
 		args = append(args, q.Analyzed)
 	}
 	if q.BeginTime != "" && q.EndTime != "" {
-		where = append(where, "create_time BETWEEN ? AND ?")
-		args = append(args, q.BeginTime+" 00:00:00", q.EndTime+" 23:59:59")
+		if b, e, ok := timeutil.BeijingDayRange(q.BeginTime, q.EndTime); ok {
+			where = append(where, "create_time BETWEEN ? AND ?")
+			args = append(args, b, e)
+		}
 	}
 	clause := strings.Join(where, " AND ")
 	var total int64
@@ -125,15 +128,25 @@ func (s *Store) DeleteNews(ctx context.Context, ids []int64) error {
 }
 
 func (s *Store) CountNews(ctx context.Context) (map[string]int64, error) {
+	// OPS 2026-11-01: the three indexed COUNTs run in parallel (each is ~1 DB round trip).
 	var total, unanalyzed, today int64
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news").Scan(&total); err != nil {
-		return nil, err
-	}
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news WHERE analyzed = '0'").Scan(&unanalyzed); err != nil {
-		return nil, err
-	}
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news WHERE create_time >= CURDATE()").Scan(&today); err != nil {
-		return nil, err
+	var e1, e2, e3 error
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() { defer wg.Done(); e1 = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news").Scan(&total) }()
+	go func() {
+		defer wg.Done()
+		e2 = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news WHERE analyzed = '0'").Scan(&unanalyzed)
+	}()
+	go func() {
+		defer wg.Done()
+		e3 = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news WHERE create_time >= ?", timeutil.TodayBeijingStart()).Scan(&today)
+	}()
+	wg.Wait()
+	for _, err := range []error{e1, e2, e3} {
+		if err != nil {
+			return nil, err
+		}
 	}
 	return map[string]int64{"total": total, "unanalyzed": unanalyzed, "today": today}, nil
 }
@@ -268,14 +281,26 @@ func (s *Store) ListAnalysis(ctx context.Context, q AnalysisQuery) ([]AnalysisRo
 		args = append(args, q.Status)
 	}
 	if q.BeginTime != "" && q.EndTime != "" {
-		where = append(where, "create_time BETWEEN ? AND ?")
-		args = append(args, q.BeginTime+" 00:00:00", q.EndTime+" 23:59:59")
+		if b, e, ok := timeutil.BeijingDayRange(q.BeginTime, q.EndTime); ok {
+			where = append(where, "create_time BETWEEN ? AND ?")
+			args = append(args, b, e)
+		}
 	}
 	clause := strings.Join(where, " AND ")
+	// OPS 2026-11-01: COUNT runs alongside the page query instead of before it.
 	var total int64
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_analysis WHERE "+clause, args...).Scan(&total); err != nil {
-		return nil, 0, err
+	countErr := make(chan error, 1)
+	go func() {
+		countErr <- s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_analysis WHERE "+clause, args...).Scan(&total)
+	}()
+	var cerr error
+	waited := false
+	waitCount := func() {
+		if !waited {
+			cerr, waited = <-countErr, true
+		}
 	}
+	defer waitCount()
 	offset := (q.PageNum - 1) * q.PageSize
 	rows, err := s.db.QueryContext(ctx, `
 SELECT analysis_id, news_count, news_ids, summary, us_direction, us_score, us_reason,
@@ -301,6 +326,10 @@ FROM sentiment_analysis WHERE `+clause+` ORDER BY create_time DESC LIMIT ? OFFSE
 			return nil, 0, err
 		}
 		out = append(out, r)
+	}
+	waitCount()
+	if cerr != nil {
+		return nil, 0, cerr
 	}
 	return out, total, rows.Err()
 }
@@ -398,6 +427,10 @@ type AiConfig struct {
 	UpdateTime       *string  `json:"updateTime"`
 	ModelScope       *string  `json:"modelScope"`
 	ModelID          *int64   `json:"modelId"`
+	// 只读说明字段，供「舆情配置」页展示实际运行参数（不再前端写死）。
+	AnalyzeWindowMinutes int    `json:"analyzeWindowMinutes"`
+	ScheduleCron         string `json:"scheduleCron"`
+	ScheduleStatus       string `json:"scheduleStatus"`
 }
 
 type AiModelRow struct {
@@ -462,6 +495,15 @@ FROM sentiment_ai_config ORDER BY config_id LIMIT 1`)
 	if updateTime.Valid {
 		v := timeutil.FormatBeijing(updateTime.Time)
 		cfg.UpdateTime = &v
+	}
+	cfg.AnalyzeWindowMinutes = analyzeWindowMinutes
+	var cron, jobStatus sql.NullString
+	if err := s.db.QueryRowContext(ctx, `
+SELECT cron_expression, status FROM sys_job
+WHERE invoke_target IN ('module_task.sentiment_task.collect_and_analyze_job', 'sentiment_collect', 'sentiment_analyze')
+ORDER BY status, job_id LIMIT 1`).Scan(&cron, &jobStatus); err == nil {
+		cfg.ScheduleCron = cron.String
+		cfg.ScheduleStatus = jobStatus.String
 	}
 	return cfg, nil
 }

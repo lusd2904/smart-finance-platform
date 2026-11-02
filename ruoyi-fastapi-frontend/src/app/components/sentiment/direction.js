@@ -1,0 +1,50 @@
+/** 利多红 / 利空绿（中国习惯） */
+
+export function normalizeDirection(direction) {
+  if (!direction) return ''
+  const d = String(direction).toLowerCase()
+  if (d.includes('多') || d.includes('bull') || d.includes('up') || d.includes('涨') || d.includes('positive')) return 'up'
+  if (d.includes('空') || d.includes('bear') || d.includes('down') || d.includes('跌') || d.includes('negative')) return 'down'
+  return 'flat'
+}
+
+export function directionLabel(direction) {
+  const d = normalizeDirection(direction)
+  if (d === 'up') return '利多'
+  if (d === 'down') return '利空'
+  return direction ? '中性' : ''
+}
+
+export function directionTone(direction) {
+  return normalizeDirection(direction) || 'flat'
+}
+
+export const SOURCE_LABEL = {
+  eastmoney: '东方财富',
+  sina: '新浪财经',
+  ths: '同花顺',
+  cls: '财联社/同花顺',
+  wallstreetcn: '华尔街见闻',
+  google_news: '谷歌新闻',
+  jin10: '金十数据'
+}
+
+export function sourceLabel(source) {
+  return SOURCE_LABEL[source] || source || '--'
+}
+
+export function parseRiskEvents(raw) {
+  if (!raw) return []
+  if (Array.isArray(raw)) return raw.map((e) => String(e)).filter(Boolean)
+  const text = String(raw).trim()
+  if (!text) return []
+  if (text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text)
+      if (Array.isArray(parsed)) return parsed.map((e) => String(e)).filter(Boolean)
+    } catch {
+      /* fall through */
+    }
+  }
+  return text.split(/[\n;；]/).map((s) => s.trim()).filter(Boolean)
+}

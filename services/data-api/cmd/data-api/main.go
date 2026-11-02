@@ -73,6 +73,15 @@ func main() {
 	mux.Handle("/market/picks/mood", mw.RequirePerms("market:picks:list", "market:heat:list", "market:instrument:list")(http.HandlerFunc(srv.StockPickMood)))
 	mux.Handle("/market/picks/dates", mw.RequirePerms("market:picks:list", "market:heat:list", "market:instrument:list")(http.HandlerFunc(srv.StockPickDates)))
 	mux.Handle("/market/picks/latest", mw.RequirePerms("market:picks:list", "market:heat:list", "market:instrument:list")(http.HandlerFunc(srv.StockPickLatest)))
+	// 2026-11-01 算法结果（只读预计算表）
+	algoPerm := mw.RequirePerms("market:picks:list", "market:heat:list", "market:instrument:list")
+	mux.Handle("/market/algo/backtest", algoPerm(http.HandlerFunc(srv.AlgoBacktest)))
+	mux.Handle("/market/algo/symbol-sentiment", algoPerm(http.HandlerFunc(srv.AlgoSymbolSentiment)))
+	mux.Handle("/market/algo/events", algoPerm(http.HandlerFunc(srv.AlgoEvents)))
+	mux.Handle("/market/algo/heat-anomaly", algoPerm(http.HandlerFunc(srv.AlgoHeatAnomaly)))
+	mux.Handle("/market/algo/rating-changes", algoPerm(http.HandlerFunc(srv.AlgoRatingChanges)))
+	mux.Handle("/market/algo/learner/models", algoPerm(http.HandlerFunc(srv.AlgoLearnerModels)))
+	mux.Handle("/market/algo/learner/runs", algoPerm(http.HandlerFunc(srv.AlgoLearnerRuns)))
 	mux.Handle("/market/watchlist/overview", mw.RequirePerms("market:watchlist:list")(http.HandlerFunc(srv.WatchlistOverview)))
 	mux.Handle("/market/watchlist/list", mw.RequirePerms("market:watchlist:list")(http.HandlerFunc(srv.WatchlistList)))
 	mux.Handle("/market/watchlist", mw.RequirePerms("market:watchlist:add")(http.HandlerFunc(routeWatchlistRoot(srv))))
@@ -85,9 +94,22 @@ func main() {
 	mux.Handle("/market/tradingview/history", mw.RequirePerms("market:kline:list")(http.HandlerFunc(srv.TradingViewHistory)))
 	mux.Handle("/market/tradingview/time", mw.RequirePerms("market:kline:list")(http.HandlerFunc(srv.TradingViewTime)))
 
+	// 美股研究（标普500 / 纳指100非标普分析）
+	mux.Handle("/market/research/list", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchList)))
+	mux.Handle("/market/research/sectors", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchSectors)))
+	mux.Handle("/market/research/batches", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchBatches)))
+	mux.Handle("/market/research/detail/", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchDetail)))
+	mux.Handle("/market/research/earnings-calendar", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchEarningsCalendar)))
+	mux.Handle("/market/research/versions/", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchVersions)))
+	mux.Handle("/market/research/reanalysis-tasks", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchReanalysisTasks)))
+
 	// Market job POST
 	mux.Handle("/market/sync", mw.RequirePerms("market:sync")(http.HandlerFunc(srv.MarketSync)))
 	mux.Handle("/market/sync/mysql-to-influx", mw.RequirePerms("market:sync")(http.HandlerFunc(srv.MySQLToInflux)))
+	// 市场热度快照（预计算，2026-10-29）
+	mux.Handle("/market/heat/snapshot/list", mw.RequirePerms("market:heat:list")(http.HandlerFunc(srv.HeatSnapshotList)))
+	mux.Handle("/market/heat/snapshot/meta", mw.RequirePerms("market:heat:list")(http.HandlerFunc(srv.HeatSnapshotMeta)))
+	mux.Handle("/market/heat/snapshot/treemap", mw.RequirePerms("market:heat:list")(http.HandlerFunc(srv.HeatSnapshotTreemap)))
 	mux.Handle("/market/heat/collect", mw.RequirePerms("market:heat:collect")(http.HandlerFunc(srv.HeatCollect)))
 	mux.Handle("/market/picks/run", mw.RequirePerms("market:picks:run", "market:ai:analyze")(http.HandlerFunc(srv.StockPickRun)))
 	mux.Handle("/market/picks/mood/refresh", mw.RequirePerms("market:picks:run", "market:ai:analyze")(http.HandlerFunc(srv.StockPickMoodRefresh)))

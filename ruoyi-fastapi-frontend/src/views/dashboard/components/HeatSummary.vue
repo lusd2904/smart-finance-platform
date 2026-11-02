@@ -63,6 +63,7 @@ function go(path) {
 </script>
 
 <style scoped lang="scss">
+@use "@/assets/styles/mobile-mixins.scss" as m;
 .panel-card {
   border-radius: 14px;
   border: 1px solid var(--border-soft, #eef2ff);
@@ -176,9 +177,18 @@ function go(path) {
   color: #64748b;
 }
 
-@media (max-width: 768px) {
+
+// 手机：三市场横向滑动，减少纵向占用
+@include m.phone {
   .heat-grid {
-    grid-template-columns: 1fr;
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    scroll-snap-type: x mandatory;
+    scrollbar-width: none;
+    &::-webkit-scrollbar { display: none; }
   }
+  .heat-box { flex: 0 0 78%; scroll-snap-align: start; min-height: 0; padding: 10px 12px; }
+  .idx-chg { font-size: 16px; }
 }
 </style>

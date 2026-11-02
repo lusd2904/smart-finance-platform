@@ -15,4 +15,5 @@ WORKDIR /app
 COPY --from=build /quant-worker /app/quant-worker
 ENV WORKER_PORT=9097
 EXPOSE 9097
+USER 65532:65532
 CMD ["/app/quant-worker"]

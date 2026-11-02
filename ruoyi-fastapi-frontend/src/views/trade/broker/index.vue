@@ -35,7 +35,12 @@
 import { getLongbridgeConfig, testLongbridge } from '@/api/quant'
 const {proxy}=getCurrentInstance(); const configured=ref(false)
 async function load(){ try{ const res=await getLongbridgeConfig(); const d=res.data||{}; configured.value=!!(d.appKey||d.configured) } catch { /* 配置缺失时保持默认未配置状态 */ } }
-async function test(){ const res=await testLongbridge(); const d=res.data||{}; proxy.$modal.msgSuccess(d.message||JSON.stringify(d)) }
+async function test(){
+  try{
+    const res=await testLongbridge(); const d=res.data||{}
+    if(d.ok||d.success) proxy.$modal.msgSuccess(d.message||'连接正常'); else proxy.$modal.msgError(d.message||'连接失败')
+  }catch{ /* 错误提示已由请求拦截器弹出 */ }
+}
 onMounted(load)
 </script>
 <style scoped>

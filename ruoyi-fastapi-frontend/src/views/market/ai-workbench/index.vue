@@ -8,9 +8,9 @@
     </div>
     <el-tabs v-model="tab">
       <el-tab-pane label="单标的" name="single">
-        <el-form :inline="true" class="mb16">
+        <el-form :inline="true" class="mb16 ai-form">
           <el-form-item label="标的">
-            <el-select v-model="symbol" filterable style="width: 160px" @change="onSymbol">
+            <el-select v-model="symbol" filterable class="sym-sel" style="width: 160px" @change="onSymbol">
               <el-option v-for="i in instruments" :key="i.symbol" :label="i.symbol + ' ' + i.name" :value="i.symbol" />
             </el-select>
           </el-form-item>
@@ -22,7 +22,7 @@
             </el-select>
           </el-form-item>
           <el-form-item label="天数"><el-input-number v-model="days" :min="30" :max="365" /></el-form-item>
-          <el-form-item>
+          <el-form-item class="btn-item">
             <el-button type="primary" :loading="loading" @click="runAi">开始研判</el-button>
             <el-button type="success" plain :loading="oneshotLoading" @click="runOneshot">One-Shot 全景</el-button>
             <el-button @click="loadLatest">最新结论</el-button>
@@ -87,8 +87,8 @@
         </el-form>
         <el-row :gutter="16">
           <el-col :md="10" :xs="24">
-            <el-table :data="batches" size="small" @row-click="showBatch" highlight-current-row>
-              <el-table-column prop="batchId" label="批次" width="80" />
+            <el-table :data="batches" size="small" @row-click="showBatch" highlight-current-row class="batch-table">
+              <el-table-column prop="batchId" label="批次" width="80" :fixed="isPhone ? 'left' : false" />
               <el-table-column prop="successCount" label="成功" width="70" />
               <el-table-column prop="symbolsCount" label="总数" width="70" />
               <el-table-column prop="summary" label="摘要" min-width="120" />
@@ -97,7 +97,7 @@
           </el-col>
           <el-col :md="14" :xs="24">
             <el-table :data="batchItems" size="small" v-loading="batchLoading">
-              <el-table-column prop="symbol" label="标的" width="100" />
+              <el-table-column prop="symbol" label="标的" width="100" :fixed="isPhone ? 'left' : false" />
               <el-table-column prop="decision" label="结论" width="100" />
               <el-table-column prop="confidence" label="置信" width="80" />
               <el-table-column prop="summary" label="摘要" min-width="200" show-overflow-tooltip />
@@ -116,6 +116,8 @@
 
 <script setup name="MarketAiWorkbench">
 import { listInstrument, aiAnalyze, getLatestAi, getKline, pollMarketJob } from '@/api/market'
+import { useIsPhone } from '@/composables/useIsPhone'
+const isPhone = useIsPhone()
 import { runAiBatch, listAiBatches, listAiBatchItems } from '@/api/trade'
 import { analyzeOneshot, chatConsultant } from '@/api/ai/chat'
 
@@ -290,7 +292,8 @@ onMounted(async () => {
 })
 </script>
 
-<style scoped>
+<style scoped lang="scss">
+@use "@/assets/styles/mobile-mixins.scss" as m;
 .page-hero { margin-bottom: 12px; }
 .page-hero h2 { margin: 0 0 4px; color: var(--text-emphasis); }
 .page-hero p { margin: 0; color: var(--text-muted); font-size: 13px; }
@@ -299,4 +302,19 @@ onMounted(async () => {
 .sum { line-height: 1.7; color: var(--text-secondary); white-space: pre-wrap; }
 .sub { margin-top: 10px; font-size: 13px; color: var(--text-muted); }
 .muted { color: var(--text-muted); font-size: 12px; }
+
+@include m.phone {
+  .page-hero h2 { font-size: var(--m-fs-xl); }
+  .mb16 { margin-bottom: 10px; }
+  .sym-sel { width: 100% !important; }
+  .btn-item :deep(.el-form-item__content) { display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+    .el-button { margin-left: 0; height: var(--m-tap); }
+    .el-button:first-child { grid-column: 1 / -1; }
+  }
+  :deep(.el-input-number) { width: 100%; }
+  .el-row > .el-col + .el-col { margin-top: 10px; }
+  .sum { font-size: 14px; }
+  .sub { font-size: 13px; line-height: 1.6; }
+  .batch-table { margin-bottom: 10px; }
+}
 </style>

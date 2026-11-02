@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -25,6 +26,10 @@ const (
 	sysConfigKey     = "sys_config"
 	passwordErrKey   = "password_error_count"
 	accountLockKey   = "account_lock"
+	loginIPFailKey   = "login_ip_fail"
+	loginIPMaxFail   = 20
+	loginIPWindow    = 10 * time.Minute
+	loginFailMsg     = "用户名或密码错误"
 )
 
 type User struct {
@@ -194,6 +199,37 @@ func (s *Service) buildPayload(ctx context.Context, b *store.UserBundle) store.C
 }
 
 func (s *Service) Login(ctx context.Context, userName, password, code, uuid string, captchaEnabled bool) (string, error) {
+	return s.LoginFromIP(ctx, userName, password, code, uuid, captchaEnabled, "")
+}
+
+// recordLoginFailure counts a failed attempt per username (existing or not, so
+// responses do not reveal whether an account exists) and per client IP.
+func (s *Service) recordLoginFailure(ctx context.Context, userName, clientIP string) error {
+	if clientIP != "" {
+		ipKey := fmt.Sprintf("%s:%s", loginIPFailKey, clientIP)
+		if n, err := s.redis.Incr(ctx, ipKey).Result(); err == nil && n == 1 {
+			_ = s.redis.Expire(ctx, ipKey, loginIPWindow).Err()
+		}
+	}
+	key := fmt.Sprintf("%s:%s", passwordErrKey, userName)
+	n, _ := s.redis.Incr(ctx, key).Result()
+	if n == 1 {
+		_ = s.redis.Expire(ctx, key, 10*time.Minute).Err()
+	}
+	if n > 5 {
+		_ = s.redis.Del(ctx, key).Err()
+		_ = s.redis.Set(ctx, fmt.Sprintf("%s:%s", accountLockKey, userName), userName, 10*time.Minute).Err()
+		return errors.New("10分钟内密码已输错超过5次，账号已锁定，请10分钟后再试")
+	}
+	return errors.New(loginFailMsg)
+}
+
+func (s *Service) LoginFromIP(ctx context.Context, userName, password, code, uuid string, captchaEnabled bool, clientIP string) (string, error) {
+	if clientIP != "" {
+		if n, err := s.redis.Get(ctx, fmt.Sprintf("%s:%s", loginIPFailKey, clientIP)).Int64(); err == nil && n >= loginIPMaxFail {
+			return "", errors.New("登录失败次数过多，请10分钟后再试")
+		}
+	}
 	lock, _ := s.redis.Get(ctx, fmt.Sprintf("%s:%s", accountLockKey, userName)).Result()
 	if lock == userName {
 		return "", errors.New("账号已锁定，请稍后再试")
@@ -208,20 +244,12 @@ func (s *Service) Login(ctx context.Context, userName, password, code, uuid stri
 		return "", err
 	}
 	if user == nil {
-		return "", errors.New("用户不存在")
+		// constant-ish time: still run a bcrypt compare to avoid a timing oracle
+		_ = bcrypt.CompareHashAndPassword([]byte("$2a$10$yhGaybKdlHbRgxVjm/1mBuERdVHFDs8HSaBdLpkFnVDne1QF8rTBa"), []byte(password))
+		return "", s.recordLoginFailure(ctx, userName, clientIP)
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)); err != nil {
-		key := fmt.Sprintf("%s:%s", passwordErrKey, userName)
-		n, _ := s.redis.Incr(ctx, key).Result()
-		if n == 1 {
-			_ = s.redis.Expire(ctx, key, 10*time.Minute).Err()
-		}
-		if n > 5 {
-			_ = s.redis.Del(ctx, key).Err()
-			_ = s.redis.Set(ctx, fmt.Sprintf("%s:%s", accountLockKey, userName), userName, 10*time.Minute).Err()
-			return "", errors.New("10分钟内密码已输错超过5次，账号已锁定，请10分钟后再试")
-		}
-		return "", errors.New("密码错误")
+		return "", s.recordLoginFailure(ctx, userName, clientIP)
 	}
 	if user.Status == "1" {
 		return "", errors.New("用户已停用")
@@ -281,7 +309,36 @@ func (s *Service) InvalidateAllUsers(ctx context.Context) {
 }
 
 func (s *Service) InvalidateUser(ctx context.Context, userID int64) {
-	_ = s.redis.Del(ctx, fmt.Sprintf("%s:%d", currentUserKey, userID)).Err()
+	_ = s.redis.Del(ctx, fmt.Sprintf("%s:%d", currentUserKey, userID), fmt.Sprintf("%s:%d", routersKey, userID)).Err()
+}
+
+// OPS 2026-11-01: per-user getRouters cache, invalidated by InvalidateUser and
+// by the global epoch bump in InvalidateAllUsers (menu/role/user changes).
+const routersKey = "sfp_routers"
+
+func (s *Service) routersEpoch(ctx context.Context) string {
+	e, _ := s.redis.Get(ctx, currentUserEpoch).Result()
+	if e == "" {
+		e = "0"
+	}
+	return e
+}
+
+func (s *Service) CachedRouters(ctx context.Context, userID int64) ([]byte, bool) {
+	raw, err := s.redis.Get(ctx, fmt.Sprintf("%s:%d", routersKey, userID)).Bytes()
+	if err != nil {
+		return nil, false
+	}
+	i := bytes.IndexByte(raw, 10)
+	if i < 0 || string(raw[:i]) != s.routersEpoch(ctx) {
+		return nil, false
+	}
+	return raw[i+1:], true
+}
+
+func (s *Service) StoreRouters(ctx context.Context, userID int64, data []byte) {
+	v := append([]byte(s.routersEpoch(ctx)+"\n"), data...)
+	_ = s.redis.Set(ctx, fmt.Sprintf("%s:%d", routersKey, userID), v, 10*time.Minute).Err()
 }
 
 func (s *Service) ConfigFlag(ctx context.Context, name string, defaultOn bool) bool {

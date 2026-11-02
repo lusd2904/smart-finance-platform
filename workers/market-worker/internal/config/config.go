@@ -13,12 +13,11 @@ type Config struct {
 	RedisPassword string
 	RedisDB       int
 
-	InfluxURL       string
-	InfluxToken     string
-	InfluxOrg       string
-	InfluxBucketUS  string
-	InfluxBucketCN  string
-	InfluxDualWrite string
+	InfluxURL      string
+	InfluxToken    string
+	InfluxOrg      string
+	InfluxBucketUS string
+	InfluxBucketCN string
 
 	MySQLHost     string
 	MySQLPort     int
@@ -33,6 +32,8 @@ type Config struct {
 	VisibilityTimeout    time.Duration
 	MaxRetries           int
 	WorkerPort           int
+	InternalJobsURL      string
+	InternalJobToken     string
 	ConsumerPollInterval time.Duration
 	ReclaimInterval      time.Duration
 
@@ -82,12 +83,11 @@ func Load() Config {
 		RedisPassword: env("REDIS_PASSWORD", ""),
 		RedisDB:       envInt("REDIS_DATABASE", 2),
 
-		InfluxURL:       env("INFLUX_URL", "http://sentiment-influxdb:8086"),
-		InfluxToken:     env("INFLUX_TOKEN", ""),
-		InfluxOrg:       env("INFLUX_ORG", "longbridge"),
-		InfluxBucketUS:  env("INFLUX_BUCKET_US", "market_us"),
-		InfluxBucketCN:  env("INFLUX_BUCKET_CN", "market_data"),
-		InfluxDualWrite: env("INFLUX_DUAL_WRITE", ""),
+		InfluxURL:      env("INFLUX_URL", "http://sentiment-influxdb:8086"),
+		InfluxToken:    env("INFLUX_TOKEN", ""),
+		InfluxOrg:      env("INFLUX_ORG", "longbridge"),
+		InfluxBucketUS: env("INFLUX_BUCKET_US", "market_us"),
+		InfluxBucketCN: env("INFLUX_BUCKET_CN", "market_data"),
 
 		MySQLHost:     env("DB_HOST", "sentiment-mysql"),
 		MySQLPort:     envInt("DB_PORT", 3306),
@@ -102,6 +102,9 @@ func Load() Config {
 		VisibilityTimeout: time.Duration(envInt("JOB_VISIBILITY_TIMEOUT_S", 900)) * time.Second,
 		MaxRetries:        envInt("JOB_MAX_RETRIES", 3),
 		WorkerPort:        envInt("WORKER_PORT", 9098),
+
+		InternalJobsURL:  internalJobsURL(),
+		InternalJobToken:  env("INTERNAL_JOB_TOKEN", ""),
 
 		ConsumerPollInterval: 200 * time.Millisecond,
 		ReclaimInterval:      30 * time.Second,
@@ -130,20 +133,16 @@ func envOr(fallback string, keys ...string) string {
 	return fallback
 }
 
+func internalJobsURL() string {
+	if v := strings.TrimSpace(os.Getenv("INTERNAL_JOBS_URL")); v != "" {
+		return v
+	}
+	return "http://sfp-backend:9099/internal/jobs/run"
+}
+
 func (c Config) BucketForMarket(market string) string {
 	if strings.EqualFold(market, "US") {
 		return c.InfluxBucketUS
 	}
 	return c.InfluxBucketCN
-}
-
-// InfluxDualWriteEnabled is opt-in. Influx is shut down; MySQL is the kline
-// source of truth. Set INFLUX_DUAL_WRITE=1 only if a companion host is back.
-func (c Config) InfluxDualWriteEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(c.InfluxDualWrite)) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
 }

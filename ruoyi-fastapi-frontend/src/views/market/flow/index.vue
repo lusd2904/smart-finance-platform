@@ -46,7 +46,7 @@
             </div>
           </template>
           <el-table :data="board.limitUp || []" size="small" max-height="360" @row-click="openCn">
-            <el-table-column prop="symbol" label="代码" width="90" />
+            <el-table-column prop="symbol" label="代码" width="90" :fixed="isPhone ? 'left' : false" />
             <el-table-column prop="name" label="名称" min-width="90" show-overflow-tooltip />
             <el-table-column prop="changePct" label="涨跌" width="80" align="right">
               <template #default="{ row }"><span :class="changeClass(row.changePct)">{{ fmtPct(row.changePct) }}</span></template>
@@ -68,7 +68,7 @@
             </div>
           </template>
           <el-table :data="board.lhb || []" size="small" max-height="360" @row-click="openCn">
-            <el-table-column prop="symbol" label="代码" width="90" />
+            <el-table-column prop="symbol" label="代码" width="90" :fixed="isPhone ? 'left' : false" />
             <el-table-column prop="name" label="名称" min-width="90" show-overflow-tooltip />
             <el-table-column prop="changePct" label="涨跌" width="80" align="right">
               <template #default="{ row }"><span :class="changeClass(row.changePct)">{{ fmtPct(row.changePct) }}</span></template>
@@ -89,7 +89,7 @@
             </div>
           </template>
           <el-table :data="calendar.macro || []" size="small" max-height="200">
-            <el-table-column prop="time" label="时间" width="80" />
+            <el-table-column prop="time" label="时间" width="80" :fixed="isPhone ? 'left' : false" />
             <el-table-column prop="country" label="国家" width="90" show-overflow-tooltip />
             <el-table-column prop="title" label="事件" min-width="140" show-overflow-tooltip />
             <el-table-column prop="actual" label="公布" width="80" />
@@ -97,7 +97,7 @@
           </el-table>
           <div class="sub-title">美股财报</div>
           <el-table :data="calendar.earnings || []" size="small" max-height="160" @row-click="openUs">
-            <el-table-column prop="symbol" label="代码" width="90" />
+            <el-table-column prop="symbol" label="代码" width="90" :fixed="isPhone ? 'left' : false" />
             <el-table-column prop="name" label="名称" min-width="120" show-overflow-tooltip />
             <el-table-column prop="time" label="时段" width="110" show-overflow-tooltip />
             <el-table-column prop="epsForecast" label="EPS预期" width="90" />
@@ -114,6 +114,8 @@ import echarts from '@/utils/echarts'
 import { getMarketFlowBoard } from '@/api/market'
 import { applyChartTheme } from '@/utils/echartsTheme'
 import { changeClass, fmtAmount, fmtPct } from '@/utils/format'
+import { useIsPhone } from '@/composables/useIsPhone'
+const isPhone = useIsPhone()
 
 const router = useRouter()
 const loading = ref(false)
@@ -189,6 +191,7 @@ onBeforeUnmount(() => { chart && chart.dispose() })
 </script>
 
 <style scoped lang="scss">
+@use "@/assets/styles/mobile-mixins.scss" as m;
 .page-hero { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
 .page-hero h2 { margin: 0 0 4px; color: var(--text-emphasis); }
 .page-hero p { margin: 0; color: var(--text-muted); font-size: 13px; }
@@ -209,4 +212,13 @@ onBeforeUnmount(() => { chart && chart.dispose() })
 .sub-title { margin: 12px 0 8px; font-size: 13px; font-weight: 600; color: var(--text-emphasis); }
 .up { color: var(--mc-up, #ef5350); font-weight: 600; }
 .down { color: var(--mc-down, #26a69a); font-weight: 600; }
+
+@include m.phone {
+  .page-hero { margin-bottom: 10px; gap: 8px; h2 { font-size: var(--m-fs-xl); } p { font-size: var(--m-fs-sm); } }
+  .acts { width: 100%; .el-radio-group { flex: 1; display: flex; :deep(.el-radio-button) { flex: 1; } :deep(.el-radio-button__inner) { width: 100%; padding: 9px 0; } } .el-button { height: var(--m-tap); } }
+  .mb16 { margin-bottom: 10px; }
+  .stat-card { margin-bottom: 8px; }
+  .tree-chart { height: 260px; }
+  .panel-header { flex-wrap: wrap; }
+}
 </style>

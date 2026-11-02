@@ -38,7 +38,30 @@
       <right-toolbar v-model:showSearch="showSearch" @queryTable="getList"></right-toolbar>
     </el-row>
 
-    <el-table v-loading="loading" :data="analysisList" @row-click="handleRowClick" style="cursor: pointer">
+    <!-- 手机：卡片列表 -->
+    <div v-if="isPhone" v-loading="loading" class="m-card-list ana-cards">
+      <div v-for="row in analysisList" :key="row.analysisId" class="m-card ana-card" @click="handleDetail(row)">
+        <div class="m-row-between ana-head">
+          <span class="ana-time">{{ formatBeijingTime(row.createTime) }}</span>
+          <span class="ana-status" :class="String(row.status) === '0' ? 'ok' : 'fail'">{{ String(row.status) === '0' ? '成功' : '失败' }}</span>
+        </div>
+        <div class="ana-scores">
+          <div v-for="mk in rowMarkets(row)" :key="mk.name" class="ana-score" :class="'dir-' + normalizeDirection(mk.direction)">
+            <span class="n">{{ mk.name }}</span>
+            <span class="v">{{ mk.direction ? (mk.score ?? '--') : '--' }}</span>
+            <span class="d">{{ mk.direction ? directionLabel(mk.direction) : '暂无' }}</span>
+          </div>
+        </div>
+        <div class="ana-summary" v-if="row.summary">{{ row.summary }}</div>
+        <div class="ana-foot">
+          <span>{{ row.newsCount ?? '--' }} 条资讯</span>
+          <span class="model">{{ row.modelName }}</span>
+        </div>
+      </div>
+      <el-empty v-if="!loading && !analysisList.length" description="暂无分析记录" :image-size="72" />
+    </div>
+
+    <el-table v-else v-loading="loading" :data="analysisList" @row-click="handleRowClick" style="cursor: pointer">
       <el-table-column label="编号" align="center" prop="analysisId" width="80" />
       <el-table-column label="分析时间" align="center" prop="createTime" width="170">
         <template #default="scope">
@@ -96,7 +119,7 @@
 
     <!-- 分析详情对话框 -->
     <el-dialog title="分析详情" v-model="open" width="820px" append-to-body>
-      <el-descriptions :column="2" border>
+      <el-descriptions :column="isPhone ? 1 : 2" border>
         <el-descriptions-item label="分析时间">{{ formatBeijingTime(detail.createTime) }}</el-descriptions-item>
         <el-descriptions-item label="资讯条数">{{ detail.newsCount }}</el-descriptions-item>
         <el-descriptions-item label="模型">{{ detail.modelName }}</el-descriptions-item>
@@ -151,12 +174,22 @@
 <script setup name="SentimentAnalysis">
 import { listAnalysis, getAnalysis, runAnalysis } from '@/api/sentiment';
 import { formatBeijingTime } from '@/utils/beijingTime';
+import { useIsPhone } from '@/composables/useIsPhone';
 
 const { proxy } = getCurrentInstance();
 
 const analysisList = ref([]);
 const loading = ref(true);
-const showSearch = ref(true);
+const isPhone = useIsPhone();
+const showSearch = ref(!isPhone.value);
+
+function rowMarkets(row) {
+  return [
+    { name: '美股', direction: row.usDirection, score: row.usScore },
+    { name: '港股', direction: row.hkDirection, score: row.hkScore },
+    { name: 'A股', direction: row.aDirection, score: row.aScore }
+  ];
+}
 const analyzeLoading = ref(false);
 const total = ref(0);
 const open = ref(false);
@@ -267,6 +300,60 @@ getList();
 </script>
 
 <style lang="scss" scoped>
+@use "@/assets/styles/mobile-mixins.scss" as m;
+.ana-card {
+  cursor: pointer;
+  &:active { background: var(--surface-hover, #eef2ff); }
+}
+.ana-head {
+  font-size: 13px;
+  .ana-time { color: var(--text-secondary, #606266); font-variant-numeric: tabular-nums; }
+  .ana-status {
+    font-size: 12px;
+    padding: 1px 8px;
+    border-radius: 10px;
+    &.ok { color: var(--el-color-success, #67c23a); background: rgba(103, 194, 58, 0.1); }
+    &.fail { color: var(--el-color-danger, #f56c6c); background: rgba(245, 108, 108, 0.1); }
+  }
+}
+.ana-scores {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin: 10px 0 8px;
+}
+.ana-score {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 8px 4px;
+  border-radius: 10px;
+  background: var(--surface-muted, #f8fafc);
+  border: 1px solid var(--border-soft, #eef2ff);
+  .n { font-size: 12px; color: var(--text-muted, #909399); }
+  .v { font-size: 20px; font-weight: 700; line-height: 1.3; font-variant-numeric: tabular-nums; color: var(--text-secondary, #606266); }
+  .d { font-size: 12px; color: var(--text-muted, #909399); }
+  &.dir-up { background: rgba(239, 68, 68, 0.08); border-color: rgba(239, 68, 68, 0.3); .v, .d { color: var(--stat-up, #dc2626); } }
+  &.dir-down { background: rgba(16, 185, 129, 0.08); border-color: rgba(16, 185, 129, 0.3); .v, .d { color: var(--stat-down, #059669); } }
+}
+.ana-summary {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text-emphasis, #303133);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.ana-foot {
+  margin-top: 8px;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted, #909399);
+  .model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+}
 .direction-tag {
   border: none;
   color: #fff;

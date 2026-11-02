@@ -7,7 +7,7 @@ import cache from '@/plugins/cache'
 import { saveAs } from 'file-saver'
 import useUserStore from '@/store/modules/user'
 import modal from '@/plugins/modal'
-import { isMobileLocation } from '@/mobile/guard'
+import { isMobileLocation, mobileLoginPath, mobileHomePath } from '@/mobile/guard'
 import {
   decryptTransportErrorResponse,
   decryptTransportResponse,
@@ -103,11 +103,13 @@ service.interceptors.request.use(async config => {
  */
 // 响应拦截器
 service.interceptors.response.use(async res => {
-    // 响应若命中了传输层加密，这里先还原为原始业务 JSON。
-    res = await decryptTransportResponse(res)
+    // 先关全屏遮罩，再解密：解密出错也不会把遮罩留在页面上
     if (res.config && res.config.__pageLoading) {
+      res.config.__pageLoading = false
       modal.closeLoading()
     }
+    // 响应若命中了传输层加密，这里先还原为原始业务 JSON。
+    res = await decryptTransportResponse(res)
     // 未设置状态码则默认成功状态
     const code = res.data.code || 200;
     // 获取错误信息
@@ -116,15 +118,6 @@ service.interceptors.response.use(async res => {
     if (res.request.responseType ===  'blob' || res.request.responseType ===  'arraybuffer') {
       return res.data
     }
-    // Longbridge OpenAPI 401004 is the broker rejecting the paper access token,
-    // not our platform JWT expiring. Do not kick the user to login.
-    if (code === 401004 || (code === 401 && /401004|access token invalid/i.test(String(res.data.msg || msg || '')))) {
-      const brokerMsg = res.data.msg || '长桥 OpenAPI 拒绝了当前 Access Token（401004）。这不是平台登录过期，请勿刷新本站 JWT。'
-      if (!res.config?.silent) {
-        ElMessage({ message: brokerMsg, type: 'error' })
-      }
-      return Promise.reject(new Error(brokerMsg))
-    }
     if (code === 401) {
       if (isMobileLocation()) {
         if (!isRelogin.show) {
@@ -132,7 +125,10 @@ service.interceptors.response.use(async res => {
           useUserStore().logOut().finally(() => {
             isRelogin.show = false
             const back = `${location.pathname}${location.search}${location.hash}`
-            location.href = `/m/login?redirect=${encodeURIComponent(back.startsWith('/m') ? back : '/m')}`
+            const loginPath = mobileLoginPath(location.pathname)
+            const home = mobileHomePath(location.pathname)
+            const okBack = back.startsWith(home) ? back : home
+            location.href = `${loginPath}?redirect=${encodeURIComponent(okBack)}`
           })
         }
         return Promise.reject('无效的会话，或者会话已过期，请重新登录。')
@@ -181,6 +177,7 @@ service.interceptors.response.use(async res => {
       return service.request(error.config)
     }
     if (error.config && error.config.__pageLoading) {
+      error.config.__pageLoading = false
       modal.closeLoading()
     }
     console.log('err' + error)

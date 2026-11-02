@@ -204,3 +204,32 @@ dist/
 # 日志与临时输出
 logs/
 output/
+
+# --- secrets & local artifacts (sync 2026-11-02) ---
+.env
+.env.*
+!.env*.example
+!**/.env*.example
+*.env
+!*.env.example
+*.pem
+*.key
+id_*
+hosts.yml
+kubeconfig*
+*credentials*.json
+cloudflared/
+**/bin/*
+!ruoyi-fastapi-frontend/bin/
+!ruoyi-fastapi-frontend/bin/**
+*.tgz
+*.tar
+*.tar.gz
+*.sql.gz
+*.dump
+logs/
+*.log
+__pycache__/
+.venv/
+node_modules/
+dist/

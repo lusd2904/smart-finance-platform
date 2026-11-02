@@ -1,0 +1,50 @@
+# Instabox v4 job farm: scheduler + market-worker, own Redis; DB = lustone over Tailscale; backend delegate = v5 over Tailscale.
+services:
+  ruoyi-redis:
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD}"
+    ports: !override
+      - "${REDIS_BIND_ADDR:-127.0.0.1}:6379:6379"
+    volumes: !override
+      - /data/sfp/data/redis:/data
+  sfp-scheduler:
+    restart: unless-stopped
+    environment:
+      DB_HOST: ${DB_HOST}
+      REDIS_HOST: ruoyi-redis
+    depends_on: !override
+      ruoyi-redis:
+        condition: service_healthy
+  sfp-market-worker:
+    restart: unless-stopped
+    environment:
+      DB_HOST: ${DB_HOST}
+      REDIS_HOST: ruoyi-redis
+      INFLUX_URL: "off"
+      INFLUX_TOKEN: retired
+      INTERNAL_JOBS_URL: ${INTERNAL_JOBS_BASE_URL}/internal/jobs/run
+    depends_on: !override
+      ruoyi-redis:
+        condition: service_healthy
+  sfp-quant-worker:
+    restart: unless-stopped
+    environment:
+      DB_HOST: ${DB_HOST}
+      REDIS_HOST: ruoyi-redis
+      INFLUX_URL: "off"
+      INTERNAL_JOBS_URL: ${INTERNAL_JOBS_BASE_URL}/internal/jobs/run
+    depends_on: !override
+      ruoyi-redis:
+        condition: service_healthy
+  sfp-notify-worker:
+    restart: unless-stopped
+    environment:
+      DB_HOST: ${DB_HOST}
+      REDIS_HOST: ruoyi-redis
+      INFLUX_URL: "off"
+      INTERNAL_JOBS_URL: ${INTERNAL_JOBS_BASE_URL}/internal/jobs/run
+    depends_on: !override
+      ruoyi-redis:
+        condition: service_healthy

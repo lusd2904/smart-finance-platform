@@ -71,13 +71,14 @@ function handleSave() {
   saving.value = true
   saveFeishuConfig(form.value)
     .then(() => proxy.$modal.msgSuccess('已保存'))
+    .catch(() => { /* 错误提示已由请求拦截器弹出 */ })
     .finally(() => { saving.value = false })
 }
 
 function handleTest(channel) {
   testFeishuPush({ channel }).then(res => {
     proxy.$modal.msgSuccess(res.msg || '已发送测试卡片')
-  })
+  }).catch(() => { /* 错误提示已由请求拦截器弹出 */ })
 }
 
 onMounted(load)

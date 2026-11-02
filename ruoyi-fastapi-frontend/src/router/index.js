@@ -2,6 +2,7 @@ import { createWebHistory, createRouter } from 'vue-router'
 /* Layout */
 import Layout from '@/layout'
 import { mobileRoutes } from '@/mobile/routes'
+import { appRoutes } from '@/app/routes'
 
 /**
  * Note: 路由配置项
@@ -29,6 +30,7 @@ import { mobileRoutes } from '@/mobile/routes'
 export const constantRoutes = [
   // Independent mobile H5 tree. Registered first so /m/* never hits the PC catch-all.
   ...mobileRoutes,
+  ...appRoutes,
   {
     path: '/redirect',
     component: Layout,
@@ -84,6 +86,12 @@ export const constantRoutes = [
         component: () => import('@/views/market/kline/index.vue'),
         name: 'MarketKlineDirect',
         meta: { title: '行情K线', activeMenu: '/market/board' }
+      },
+      {
+        path: 'research',
+        component: () => import('@/views/market/research/index.vue'),
+        name: 'MarketResearchDirect',
+        meta: { title: '美股研究', activeMenu: '/market/research' }
       },
       {
         path: 'tradingview',

@@ -208,7 +208,7 @@ import { listAiTradeRuns, getAutoTradeStatus, runAutoTrade } from '@/api/trade'
 
 const loading = ref(false)
 const triggering = ref(false)
-const limit = ref(30)
+const limit = ref(50)
 const runList = ref([])
 const statusData = ref({})
 
@@ -241,6 +241,11 @@ async function loadData() {
     }
     if (statusRes.status === 'fulfilled') {
       statusData.value = statusRes.value.data || {}
+    }
+    const failed = [runsRes, statusRes].filter(r => r.status === 'rejected')
+    if (failed.length) {
+      const reason = failed[0].reason
+      ElMessage.error('加载自动交易台账失败: ' + ((reason && reason.message) || reason || '未知错误'))
     }
   } catch (err) {
     ElMessage.error('加载自动交易台账失败: ' + err.message)

@@ -69,6 +69,7 @@ function goKline(symbol) {
 </script>
 
 <style scoped lang="scss">
+@use "@/assets/styles/mobile-mixins.scss" as m;
 .panel-card {
   border-radius: 14px;
   border: 1px solid var(--border-soft, #eef2ff);
@@ -149,5 +150,12 @@ function goKline(symbol) {
 
 .q-chg {
   font-size: 12px;
+}
+
+@include m.phone {
+  .quote-row { min-height: 44px; padding: 8px 10px; }
+  .q-name { max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; }
+  .q-left { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; }
+  .q-right { flex-shrink: 0; margin-left: 8px; }
 }
 </style>

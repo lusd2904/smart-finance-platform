@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,8 +22,21 @@ const (
 var llmJobTypes = map[string]bool{
 	"sentiment_collect": true, "sentiment_analyze": true, "watchlist_analyze": true,
 	"daily_review": true, "req_send": true, "req_summarize": true, "feishu_push": true,
-	"stock_pick_run": true, "market_review": true, "ai_analyze": true, "ai_batch": true, "user_notice": true,
+	"stock_pick_run": true,
+	"learner_run":    true, "market_review": true, "ai_analyze": true, "ai_batch": true, "user_notice": true,
+	"research_reanalyze": true,
+	"symbol_ai_digest": true,
 }
+
+// slowJobTypes run in a separate in-process lane (one at a time) so a long
+// stock pick run (many LLM calls) never blocks sentiment_collect /
+// research_reanalyze / feishu_push on the shared llm queue.
+var slowJobTypes = map[string]bool{
+	"stock_pick_run": true,
+	"learner_run":    true,
+}
+
+const slowLaneBuffer = 32
 
 type Job struct {
 	Type       string                 `json:"type"`
@@ -43,13 +57,16 @@ type Consumer struct {
 	pollInterval      time.Duration
 	reclaimInterval   time.Duration
 	logger            *slog.Logger
+
+	slow     chan string
+	inflight sync.Map // jobID -> struct{}; claims heart-beaten while waiting/running in slow lane
 }
 
 func NewConsumer(rdb *redis.Client, handler Handler, visibility time.Duration, maxRetries int, poll, reclaim time.Duration, logger *slog.Logger) *Consumer {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Consumer{redis: rdb, handler: handler, visibilityTimeout: visibility, maxRetries: maxRetries, pollInterval: poll, reclaimInterval: reclaim, logger: logger}
+	return &Consumer{redis: rdb, handler: handler, visibilityTimeout: visibility, maxRetries: maxRetries, pollInterval: poll, reclaimInterval: reclaim, logger: logger, slow: make(chan string, slowLaneBuffer)}
 }
 
 func processingKey() string { return fmt.Sprintf("sfp:job:processing:%s", group) }
@@ -70,7 +87,10 @@ func decode(raw string) (*Job, error) {
 }
 
 func (c *Consumer) Run(ctx context.Context) error {
-	c.logger.Info("notify worker consumer started", "queue", QueueKeyLLM)
+	c.logger.Info("notify worker consumer started", "queue", QueueKeyLLM, "slowLane", true)
+	go c.slowLane(ctx)
+	go c.heartbeat(ctx)
+	go c.promoteSlow(ctx)
 	nextReclaim := time.Now()
 	for {
 		if ctx.Err() != nil {
@@ -92,7 +112,103 @@ func (c *Consumer) Run(ctx context.Context) error {
 			time.Sleep(time.Second)
 			continue
 		}
+		if job, derr := decode(raw); derr == nil && job != nil && slowJobTypes[job.Type] && job.JobID != "" {
+			c.inflight.Store(job.JobID, struct{}{})
+			_ = c.redis.HSet(ctx, ClaimsKey, job.JobID, time.Now().Unix()).Err()
+			select {
+			case c.slow <- raw:
+				c.logger.Info("job dispatched to slow lane", "type", job.Type, "jobId", job.JobID)
+				continue
+			default:
+				c.inflight.Delete(job.JobID)
+			}
+		}
 		c.runOne(ctx, raw)
+	}
+}
+
+// promoteSlow pulls slow-lane jobs (stock picks) out of the shared FIFO every
+// few seconds, so they do not wait behind a long backlog of sentiment/research
+// jobs while the main loop is busy.
+func (c *Consumer) promoteSlow(ctx context.Context) {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			c.promoteOnce(ctx)
+		}
+	}
+}
+
+func (c *Consumer) promoteOnce(ctx context.Context) int {
+	items, err := c.redis.LRange(ctx, QueueKeyLLM, 0, -1).Result()
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, raw := range items {
+		job, derr := decode(raw)
+		if derr != nil || job == nil || !slowJobTypes[job.Type] || job.JobID == "" {
+			continue
+		}
+		if len(c.slow) >= cap(c.slow) {
+			return n
+		}
+		removed, rerr := c.redis.LRem(ctx, QueueKeyLLM, 1, raw).Result()
+		if rerr != nil || removed != 1 {
+			continue
+		}
+		_ = c.redis.LPush(ctx, processingKey(), raw).Err()
+		c.inflight.Store(job.JobID, struct{}{})
+		_ = c.redis.HSet(ctx, ClaimsKey, job.JobID, time.Now().Unix()).Err()
+		select {
+		case c.slow <- raw:
+			n++
+			c.logger.Info("job promoted to slow lane", "type", job.Type, "jobId", job.JobID, "enqueuedAt", job.EnqueuedAt)
+		default:
+			c.inflight.Delete(job.JobID)
+			_ = c.redis.LRem(ctx, processingKey(), 1, raw).Err()
+			_ = c.redis.RPush(ctx, QueueKeyLLM, raw).Err()
+			return n
+		}
+	}
+	return n
+}
+
+// slowLane runs long jobs one at a time, in arrival order.
+func (c *Consumer) slowLane(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case raw := <-c.slow:
+			c.runOne(ctx, raw)
+			if job, err := decode(raw); err == nil && job != nil {
+				c.inflight.Delete(job.JobID)
+			}
+		}
+	}
+}
+
+// heartbeat refreshes claims of slow-lane jobs so recoverStale never requeues
+// a job that is still waiting or running in this process.
+func (c *Consumer) heartbeat(ctx context.Context) {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			now := time.Now().Unix()
+			c.inflight.Range(func(k, _ any) bool {
+				_ = c.redis.HSet(ctx, ClaimsKey, k.(string), now).Err()
+				return true
+			})
+		}
 	}
 }
 

@@ -12,10 +12,13 @@ import {
 } from './guard.js'
 
 describe('isMobilePath', () => {
-  it('matches the /m tree only', () => {
+  it('matches the /m and /app trees', () => {
     assert.equal(isMobilePath('/m'), true)
     assert.equal(isMobilePath('/m/login'), true)
     assert.equal(isMobilePath('/m/symbol/AAPL'), true)
+    assert.equal(isMobilePath('/app'), true)
+    assert.equal(isMobilePath('/app/login'), true)
+    assert.equal(isMobilePath('/app/research'), true)
     assert.equal(isMobilePath('/login'), false)
     assert.equal(isMobilePath('/market/heat'), false)
     assert.equal(isMobilePath('/me'), false)
@@ -76,5 +79,8 @@ describe('shellForceRedirect', () => {
     assert.equal(shellForceRedirect('/m', 0, true), '/portal')
     assert.equal(shellForceRedirect('/login', 0, false), null)
     assert.equal(shellForceRedirect('/m', null, false), null)
+    assert.equal(shellForceRedirect('/app', 1, true), null)
+    assert.equal(shellForceRedirect('/app/picks', 1, false), null)
+    assert.equal(shellForceRedirect('/app', 0, true), '/portal')
   })
 })

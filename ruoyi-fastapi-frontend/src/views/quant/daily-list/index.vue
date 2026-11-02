@@ -35,6 +35,7 @@
 <script setup name="QuantDailyListIndex">
 import { getDailyList, scanDailyList, openDailyList } from '@/api/quant'
 import { getAutoTradeStatus } from '@/api/trade'
+import { confirmOrders } from '@/utils/orderConfirm'
 
 const { proxy } = getCurrentInstance()
 const loading = ref(false)
@@ -55,7 +56,9 @@ const accountHint = computed(() => {
 })
 const canPlace = computed(() => selectedIds.value.length && tradeStatus.value.autoTradeEnabled)
 
+const selectedRows = ref([])
 function onSelect(rows) {
+  selectedRows.value = rows
   selectedIds.value = rows.map(r => r.itemId)
 }
 
@@ -87,7 +90,7 @@ async function handleScan() {
   }
 }
 
-function handleOpen(autoJoin) {
+async function handleOpen(autoJoin) {
   if (!selectedIds.value.length) {
     proxy.$modal.msgWarning('请先勾选标的')
     return
@@ -98,6 +101,20 @@ function handleOpen(autoJoin) {
   }
   if (!tradeStatus.value.autoTradeEnabled) {
     proxy.$modal.msgWarning('请先在「量化交易 / 策略配置」打开本账户自动交易')
+    return
+  }
+  try {
+    await confirmOrders({
+      title: autoJoin ? '确认开仓并加入持续清单' : '确认勾选开仓',
+      intro: '将按当前登录账号的长桥凭据向券商提交 ' + selectedRows.value.length + ' 笔真实买入委托：',
+      orders: selectedRows.value.map(r => ({
+        symbol: r.symbol, market: r.market, side: 'BUY',
+        quantity: '按账户资金自动计算', price: '市价' + (r.price ? '（参考价 ' + r.price + '）' : ''), orderType: 'MO'
+      })),
+      note: autoJoin ? '这些标的还会加入持续清单，后续由自动交易继续下单。' : '',
+      confirmText: '确认下单'
+    })
+  } catch {
     return
   }
   openDailyList({ itemIds: selectedIds.value, autoJoin }).then(res => {

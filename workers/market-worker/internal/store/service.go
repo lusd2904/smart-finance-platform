@@ -9,6 +9,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/redis/go-redis/v9"
+	"log/slog"
 
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/config"
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/influx"
@@ -61,6 +62,7 @@ func (s *Service) Close() error {
 // dailies when sentiment-influxdb is down.
 func (s *Service) SyncSymbol(ctx context.Context, symbol, market string, years int) (int, error) {
 	rows, _ := s.kline.FetchReal(symbol, market, years)
+	rows = kline.CapRows(rows, eodSessionDate(market).Format("2006-01-02"))
 	if len(rows) == 0 {
 		return 0, nil
 	}
@@ -91,39 +93,131 @@ func (s *Service) SyncUniverse(ctx context.Context, years int) (map[string]inter
 	return s.syncTargets(ctx, targets, years, interval, true)
 }
 
-func (s *Service) SyncEODMarket(ctx context.Context, market string, years int) (map[string]interface{}, error) {
+// EODOptions controls eod_kline_sync.
+//   - default (incremental): only bars in [session-Days, session] are written.
+//   - Full=true: legacy behaviour, Years of history per symbol (heavy: ~2.8M rows for US).
+//   - Symbols: restrict to these symbols (manual backfill).
+//   - Force: do not skip symbols that already have the session bar.
+type EODOptions struct {
+	Days       int
+	Full       bool
+	Years      int
+	Symbols    []string
+	Force      bool
+	SkipMinute bool
+}
+
+func (s *Service) SyncEODMarket(ctx context.Context, market string, opt EODOptions) (map[string]interface{}, error) {
 	mkt := strings.ToUpper(market)
 	session := eodSessionDate(mkt)
+	sessionStr := session.Format("2006-01-02")
+	if opt.Days <= 0 {
+		opt.Days = 10
+	}
+	if opt.Years <= 0 {
+		opt.Years = 2
+	}
+	fromStr := session.AddDate(0, 0, -opt.Days).Format("2006-01-02")
 	targets, err := s.listUniverse(ctx, []string{mkt}, true)
 	if err != nil {
 		return nil, err
 	}
+	if len(opt.Symbols) > 0 {
+		want := map[string]bool{}
+		for _, x := range opt.Symbols {
+			want[strings.ToUpper(strings.TrimSpace(x))] = true
+		}
+		kept := targets[:0]
+		for _, t := range targets {
+			if want[strings.ToUpper(t.Symbol)] {
+				kept = append(kept, t)
+			}
+		}
+		targets = kept
+	}
+	interval := s.cfg.SymbolInterval
 	details := map[string]int{}
 	skipped := []string{}
-	failed := []string{}
 	total := 0
-	interval := s.cfg.SymbolInterval
-	for i, t := range targets {
+	syncOne := func(t Instrument) (int, bool, error) {
+		var rows []kline.Row
+		if opt.Full {
+			rows, _ = s.kline.FetchReal(t.Symbol, t.Market, opt.Years)
+			rows = kline.CapRows(rows, sessionStr)
+		} else {
+			// akfix 2026-10-29: if the symbol's last stored bar is older than the
+			// window, widen the window back to that bar (max 1 year, the vendors'
+			// recent depth) so missed days self-heal instead of leaving a gap.
+			from := gapAwareFrom(fromStr, t, session)
+			rows, _ = s.kline.FetchRecent(t.Symbol, t.Market, from, sessionStr)
+		}
+		has := false
+		for _, r := range rows {
+			if r.TradeDate == sessionStr {
+				has = true
+				break
+			}
+		}
+		if len(rows) == 0 {
+			return 0, false, nil
+		}
+		var influxW dailyInfluxWriter
+		if s.influx != nil {
+			influxW = s.influx
+		}
+		n, err := writeDailyDual(ctx, influxW, s.db, t.Market, rows)
+		return n, has && err == nil, err
+	}
+	pass := func(list []Instrument) []Instrument {
+		var missing []Instrument
+		for i, t := range list {
+			if ctx.Err() != nil {
+				break
+			}
+			pts, has, err := syncOne(t)
+			details[t.Symbol] = pts
+			total += pts
+			if !has || err != nil {
+				missing = append(missing, t)
+			}
+			if interval > 0 && i < len(list)-1 {
+				time.Sleep(time.Duration(interval * float64(time.Second)))
+			}
+		}
+		return missing
+	}
+	var work []Instrument
+	for _, t := range targets {
 		last := ""
 		if t.LastDate.Valid {
 			last = t.LastDate.String
 		}
-		if shouldSkipEOD(last, session) {
+		if !opt.Force && shouldSkipEOD(last, session) {
 			skipped = append(skipped, t.Symbol)
 			continue
 		}
-		pts, err := s.SyncSymbol(ctx, t.Symbol, t.Market, years)
-		details[t.Symbol] = pts
-		total += pts
-		if pts <= 0 || err != nil {
-			failed = append(failed, t.Symbol)
-		} else if interval > 0 && i < len(targets)-1 {
-			time.Sleep(time.Duration(interval * float64(time.Second)))
-		}
+		work = append(work, t)
 	}
-	minute, err := s.SyncMinutes(ctx, mkt, interval)
-	if err != nil {
-		return nil, err
+	missing := pass(work)
+	firstMissing := len(missing)
+	cov := s.eodCompleteness(ctx, mkt, session)
+	retried := 0
+	// Completeness check: retry the symbols still lacking the session bar once.
+	if cov.Active > 0 && cov.Ratio < eodCoverageThreshold && len(missing) > 0 && ctx.Err() == nil {
+		retried = len(missing)
+		slog.Warn("eod completeness below threshold, retrying missing symbols",
+			"market", mkt, "session", sessionStr, "got", cov.Got, "active", cov.Active,
+			"ratio", cov.Ratio, "retry", retried)
+		missing = pass(missing)
+		cov = s.eodCompleteness(ctx, mkt, session)
+	}
+	s.reportEODCompleteness(ctx, mkt, session, cov, len(missing))
+	var minute map[string]interface{}
+	if !opt.SkipMinute {
+		minute, err = s.SyncMinutes(ctx, mkt, interval)
+		if err != nil {
+			return nil, err
+		}
 	}
 	synced := []string{}
 	for sym, pts := range details {
@@ -131,17 +225,29 @@ func (s *Service) SyncEODMarket(ctx context.Context, market string, years int) (
 			synced = append(synced, sym)
 		}
 	}
+	failed := make([]string, 0, len(missing))
+	for _, t := range missing {
+		failed = append(failed, t.Symbol)
+	}
+	if len(failed) > 300 {
+		failed = append(failed[:300], fmt.Sprintf("...(+%d)", len(missing)-300))
+	}
 	return map[string]interface{}{
 		"market":      mkt,
-		"sessionDate": session.Format("2006-01-02"),
+		"sessionDate": sessionStr,
+		"mode":        map[bool]string{true: "full", false: "incremental"}[opt.Full],
+		"window":      []string{fromStr, sessionStr},
 		"daily": map[string]interface{}{
 			"scanned":        len(targets),
-			"synced_symbols": synced,
-			"skipped":        skipped,
+			"synced_symbols": len(synced),
+			"skipped":        len(skipped),
+			"missing_first":  firstMissing,
+			"retried":        retried,
 			"failed":         failed,
 			"total_points":   total,
 		},
-		"minute": minute,
+		"completeness": cov,
+		"minute":       minute,
 	}, nil
 }
 
@@ -182,14 +288,6 @@ func (s *Service) SyncMinutes(ctx context.Context, market string, interval float
 }
 
 func (s *Service) MySQLToInflux(ctx context.Context, symbol string, market string) (map[string]interface{}, error) {
-	if s.influx == nil {
-		return map[string]interface{}{
-			"total_points": 0,
-			"markets":      []string{},
-			"symbols":      []string{},
-			"message":      "Influx dual-write disabled; MySQL is the kline source of truth",
-		}, nil
-	}
 	query := `SELECT symbol, market, trade_date, open_price, high_price, low_price, close_price, volume FROM market_price_history_daily`
 	args := []interface{}{}
 	if symbol != "" {
@@ -299,11 +397,11 @@ func (s *Service) listUniverse(ctx context.Context, markets []string, includeLis
 SELECT i.symbol, i.name, i.market, i.category,
        COALESCE(p.bars, 0) AS bars, p.last_date
 FROM market_instrument i
-LEFT JOIN (
-  SELECT symbol, COUNT(*) AS bars, MAX(trade_date) AS last_date
-  FROM market_price_history_daily
-  GROUP BY symbol
-) p ON p.symbol = i.symbol
+LEFT JOIN LATERAL (
+  SELECT COUNT(*) AS bars, MAX(trade_date) AS last_date
+  FROM market_price_history_daily d
+  WHERE d.symbol = i.symbol
+) p ON TRUE
 WHERE i.enabled='1' AND i.market IN (%s)`, placeholders)
 	if !includeListed {
 		query += " AND i.category <> 'listed'"
@@ -378,6 +476,21 @@ func shouldSkipSynced(bars int, lastDate string, minBars, freshDays int) bool {
 	return time.Since(last) <= time.Duration(freshDays)*24*time.Hour
 }
 
+func gapAwareFrom(fromStr string, t Instrument, session time.Time) string {
+	if !t.LastDate.Valid || len(t.LastDate.String) < 10 {
+		return fromStr
+	}
+	last := t.LastDate.String[:10]
+	if last >= fromStr {
+		return fromStr
+	}
+	floor := session.AddDate(-1, 0, 0).Format("2006-01-02")
+	if last < floor {
+		return floor
+	}
+	return last
+}
+
 func shouldSkipEOD(lastDate string, session time.Time) bool {
 	if lastDate == "" {
 		return false
@@ -407,7 +520,7 @@ func eodSessionDate(market string) time.Time {
 	if now.Hour() < closeHour || (now.Hour() == closeHour && now.Minute() < 5) {
 		day = now.AddDate(0, 0, -1)
 	}
-	for day.Weekday() == time.Saturday || day.Weekday() == time.Sunday {
+	for day.Weekday() == time.Saturday || day.Weekday() == time.Sunday || isMarketHoliday(market, day) {
 		day = day.AddDate(0, 0, -1)
 	}
 	y, m, d := day.Date()

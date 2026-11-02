@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/cache"
@@ -133,7 +134,49 @@ func assembleBoardQuotes(instruments []instrumentRow, barsBySymbol map[string][]
 	return quotes
 }
 
+// The enabled instrument list (~15k rows, ~1.5 MB over the ~41ms cross-DC
+// link) only changes when listings sync runs. board_warmup runs every 10 min,
+// so a plain 5-10 min TTL would never hit; instead a cheap index-only
+// fingerprint (enabled COUNT + MAX(id)) decides whether to reload, with a hard
+// TTL so renames/category edits still show up within instrumentListMaxAge.
+const instrumentListMaxAge = 30 * time.Minute
+
+var instrumentListCache struct {
+	sync.Mutex
+	rows []instrumentRow
+	fp   string
+	at   time.Time
+}
+
+func (s *Service) instrumentFingerprint(ctx context.Context) string {
+	var n, maxID int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(instrument_id),0) FROM market_instrument WHERE enabled='1'`).Scan(&n, &maxID); err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d/%d", n, maxID)
+}
+
 func (s *Service) listAllInstruments(ctx context.Context) ([]instrumentRow, error) {
+	instrumentListCache.Lock()
+	defer instrumentListCache.Unlock()
+	fp := s.instrumentFingerprint(ctx)
+	c := &instrumentListCache
+	if c.rows != nil && fp != "" && fp == c.fp && time.Since(c.at) < instrumentListMaxAge {
+		return c.rows, nil
+	}
+	out, err := s.queryAllInstruments(ctx)
+	if err != nil {
+		if c.rows != nil {
+			slog.Warn("instrument list refresh failed, serving cached list", "err", err)
+			return c.rows, nil
+		}
+		return nil, err
+	}
+	c.rows, c.fp, c.at = out, fp, time.Now()
+	return out, nil
+}
+
+func (s *Service) queryAllInstruments(ctx context.Context) ([]instrumentRow, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT symbol, name, market, category
 FROM market_instrument

@@ -1,0 +1,511 @@
+package heatsnap
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"math"
+	"sort"
+	"time"
+)
+
+type IndexFact struct {
+	Name      string   `json:"name"`
+	Symbol    string   `json:"symbol"`
+	Last      float64  `json:"last"`
+	ChangePct *float64 `json:"changePct"`
+	MA20      *float64 `json:"ma20,omitempty"`
+	MA60      *float64 `json:"ma60,omitempty"`
+	VsMA20    *float64 `json:"vsMa20Pct,omitempty"`
+	VsMA60    *float64 `json:"vsMa60Pct,omitempty"`
+	High60    *float64 `json:"high60,omitempty"`
+	Low60     *float64 `json:"low60,omitempty"`
+	Pos60     *float64 `json:"pos60Pct,omitempty"` // 0=60日最低 100=60日最高
+	Chg5      *float64 `json:"chg5d,omitempty"`
+	Chg20     *float64 `json:"chg20d,omitempty"`
+}
+
+type Breadth struct {
+	Total        int       `json:"total"`
+	Advance      int       `json:"advance"`
+	Decline      int       `json:"decline"`
+	Flat         int       `json:"flat"`
+	AdvanceRatio float64   `json:"advanceRatioPct"`
+	LimitUp      int       `json:"limitUp"`
+	LimitDown    int       `json:"limitDown"`
+	LimitLabel   [2]string `json:"limitLabel"`
+	BigUp        int       `json:"up5Count"`
+	BigDown      int       `json:"down5Count"`
+	MedianChange float64   `json:"medianChangePct"`
+	MeanChange   float64   `json:"meanChangePct"`
+	ProfitEffect float64   `json:"profitEffectPct"` // 成交额加权上涨占比
+}
+
+type TurnoverFact struct {
+	Total      float64  `json:"total"`
+	Avg5       *float64 `json:"avg5,omitempty"`
+	Avg5Source string   `json:"avg5Source,omitempty"`
+	RatioAvg5  *float64 `json:"vsAvg5Pct,omitempty"`     // 当前累计/5日均 -1
+	Pace       *float64 `json:"paceVsAvg5Pct,omitempty"` // 按交易进度折算后 -1
+	PrevTotal  *float64 `json:"prevDayTotal,omitempty"`
+	Currency   string   `json:"currency"`
+}
+
+type IndustryFact struct {
+	Name           string  `json:"name"`
+	Count          int     `json:"count"`
+	AvgChange      float64 `json:"avgChangePct"`
+	WeightedChange float64 `json:"turnoverWeightedChangePct"`
+	UpRatio        float64 `json:"upRatioPct"`
+	TurnoverShare  float64 `json:"turnoverSharePct"`
+	LimitUp        int     `json:"limitUp"`
+	TopName        string  `json:"topStock"`
+	TopChange      float64 `json:"topStockChangePct"`
+	PrevRank       *int    `json:"prevRank,omitempty"`
+}
+
+type Mover struct {
+	Symbol      string   `json:"symbol"`
+	Name        string   `json:"name"`
+	Industry    string   `json:"industry,omitempty"`
+	ChangePct   float64  `json:"changePct"`
+	Turnover    float64  `json:"turnover"`
+	VolumeRatio *float64 `json:"volumeRatio,omitempty"`
+	UpDays      int      `json:"upDays,omitempty"`
+	From52      *float64 `json:"from52wHighPct,omitempty"`
+}
+
+type HeatFact struct {
+	Score      float64            `json:"score"`
+	Components map[string]float64 `json:"components"`
+	Weights    map[string]float64 `json:"weights"`
+	PrevDate   string             `json:"prevDate,omitempty"`
+	PrevScore  *float64           `json:"prevScore,omitempty"`
+	Delta      *float64           `json:"delta,omitempty"`
+	CompDelta  map[string]float64 `json:"componentDelta,omitempty"`
+}
+
+type Summary struct {
+	Market          string         `json:"market"`
+	Label           string         `json:"label"`
+	TradeDate       string         `json:"tradeDate"`
+	SnapTime        string         `json:"snapTime"`
+	Final           bool           `json:"final"`
+	SessionProgress float64        `json:"sessionProgressPct"`
+	Indices         []IndexFact    `json:"indices"`
+	Breadth         Breadth        `json:"breadth"`
+	Turnover        TurnoverFact   `json:"turnover"`
+	Leaders         []IndustryFact `json:"industryLeaders"`
+	Laggards        []IndustryFact `json:"industryLaggards"`
+	Mainline        []IndustryFact `json:"industryMainline"`
+	IndustryCovered float64        `json:"industryCoveragePct"`
+	Top10Share      float64        `json:"top10TurnoverSharePct"`
+	Top50Share      float64        `json:"top50TurnoverSharePct"`
+	PrevTop50Share  *float64       `json:"prevTop50TurnoverSharePct,omitempty"`
+	Gainers         []Mover        `json:"topGainers"`
+	Losers          []Mover        `json:"topLosers"`
+	VolumeSpikes    []Mover        `json:"volumeSpikes"`
+	TurnoverLeaders []Mover        `json:"turnoverLeaders"`
+	StreakLeaders   []Mover        `json:"streakLeaders"`
+	New52wHigh      int            `json:"near52wHighCount"`
+	New52wHighList  []Mover        `json:"near52wHighSample"`
+	Heat            HeatFact       `json:"heat"`
+	Watch           []string       `json:"watchFacts"`
+	HistoryAsOf     string         `json:"historyAsOf,omitempty"`
+}
+
+func r2(v float64) float64            { return math.Round(v*100) / 100 }
+func p2(v float64) *float64           { x := r2(v); return &x }
+func clamp(v, lo, hi float64) float64 { return math.Max(lo, math.Min(hi, v)) }
+
+func mover(r *Row) Mover {
+	return Mover{Symbol: r.Symbol, Name: r.Name, Industry: r.Industry, ChangePct: r2(r.ChangePct), Turnover: math.Round(r.Turnover),
+		VolumeRatio: r.VolumeRatio, UpDays: r.UpDays, From52: roundPtr(r.From52)}
+}
+
+func roundPtr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	return p2(*p)
+}
+
+func prevSummary(ctx context.Context, db *sql.DB, market, tradeDate string) (*Summary, string) {
+	var js sql.NullString
+	var d string
+	_ = db.QueryRowContext(ctx, `SELECT trade_date, summary_json FROM market_heat_snapshot_meta WHERE market=? AND trade_date<? ORDER BY trade_date DESC LIMIT 1`, market, tradeDate).Scan(&d, &js)
+	if !js.Valid {
+		return nil, ""
+	}
+	var s Summary
+	if json.Unmarshal([]byte(js.String), &s) != nil {
+		return nil, ""
+	}
+	return &s, d
+}
+
+func buildSummary(ctx context.Context, db *sql.DB, market string, mc marketConf, tradeDate string, snap time.Time, progress float64, final bool,
+	rows []*Row, quotes map[string]Quote, stats map[string]symStats) *Summary {
+	s := &Summary{Market: market, Label: mc.Label, TradeDate: tradeDate, SnapTime: snap.Format("2006-01-02 15:04:05"), Final: final,
+		SessionProgress: r2(progress * 100)}
+	prev, prevDate := prevSummary(ctx, db, market, tradeDate)
+
+	// indices
+	for _, ix := range mc.Indices {
+		q, ok := quotes[ix.Code]
+		if !ok || q.Last <= 0 {
+			continue
+		}
+		f := IndexFact{Name: ix.Name, Symbol: ix.Symbol, Last: r2(q.Last), ChangePct: roundPtr(q.ChangePct)}
+		h := indexHistory(ctx, db, ix.Symbol, tradeDate, 60)
+		closes := []float64{}
+		for _, b := range h {
+			closes = append(closes, b.Close)
+		}
+		closes = append(closes, q.Last)
+		n := len(closes)
+		if n >= 20 {
+			m := mean(closes[n-20:])
+			f.MA20, f.VsMA20 = p2(m), p2((q.Last/m-1)*100)
+		}
+		if n >= 60 {
+			m := mean(closes[n-60:])
+			f.MA60, f.VsMA60 = p2(m), p2((q.Last/m-1)*100)
+		}
+		if n >= 10 {
+			hi, lo := closes[0], closes[0]
+			for _, c := range closes {
+				hi, lo = math.Max(hi, c), math.Min(lo, c)
+			}
+			f.High60, f.Low60 = p2(hi), p2(lo)
+			if hi > lo {
+				f.Pos60 = p2((q.Last - lo) / (hi - lo) * 100)
+			}
+		}
+		if n > 5 {
+			f.Chg5 = p2((q.Last/closes[n-6] - 1) * 100)
+		}
+		if n > 20 {
+			f.Chg20 = p2((q.Last/closes[n-21] - 1) * 100)
+		}
+		s.Indices = append(s.Indices, f)
+	}
+
+	// breadth & turnover
+	b := Breadth{LimitLabel: mc.LimitLabel}
+	changes := []float64{}
+	total, upT := 0.0, 0.0
+	for _, r := range rows {
+		if r.Volume <= 0 && r.Turnover <= 0 {
+			continue // 停牌/无成交
+		}
+		b.Total++
+		changes = append(changes, r.ChangePct)
+		switch {
+		case r.ChangePct > 0:
+			b.Advance++
+			upT += r.Turnover
+		case r.ChangePct < 0:
+			b.Decline++
+		default:
+			b.Flat++
+		}
+		if r.Limit == 1 {
+			b.LimitUp++
+		} else if r.Limit == -1 {
+			b.LimitDown++
+		}
+		if r.ChangePct >= 5 {
+			b.BigUp++
+		}
+		if r.ChangePct <= -5 {
+			b.BigDown++
+		}
+		total += r.Turnover
+	}
+	if b.Total > 0 {
+		b.AdvanceRatio = r2(float64(b.Advance) / float64(b.Total) * 100)
+		sort.Float64s(changes)
+		b.MedianChange = r2(changes[len(changes)/2])
+		b.MeanChange = r2(mean(changes))
+	}
+	if total > 0 {
+		b.ProfitEffect = r2(upT / total * 100)
+	}
+	s.Breadth = b
+
+	tf := TurnoverFact{Total: math.Round(total), Currency: mc.Currency}
+	// avg5: prefer our own previous final snapshots, else DB daily estimate
+	prevTotals := []float64{}
+	rs, err := db.QueryContext(ctx, `SELECT turnover_total FROM market_heat_snapshot_meta WHERE market=? AND trade_date<? AND is_final=1 AND turnover_total>0 ORDER BY trade_date DESC LIMIT 5`, market, tradeDate)
+	if err == nil {
+		for rs.Next() {
+			var v float64
+			if rs.Scan(&v) == nil {
+				prevTotals = append(prevTotals, v)
+			}
+		}
+		rs.Close()
+	}
+	if len(prevTotals) >= 3 {
+		a := mean(prevTotals)
+		tf.Avg5, tf.Avg5Source = &a, "snapshot"
+		tf.PrevTotal = &prevTotals[0]
+	} else if a, last, ok := dbTurnoverAvg5(stats, rows, tradeDate, mc.VolUnit); ok {
+		tf.Avg5, tf.Avg5Source = &a, "daily_kline_estimate"
+		tf.PrevTotal = &last
+	}
+	if tf.Avg5 != nil && *tf.Avg5 > 0 {
+		tf.RatioAvg5 = p2((total / *tf.Avg5 - 1) * 100)
+		if progress >= 0.05 {
+			tf.Pace = p2((total/(*tf.Avg5*progress) - 1) * 100)
+		}
+	}
+	s.Turnover = tf
+
+	// industries
+	type agg struct {
+		n, up, lim   int
+		sum, wsum, t float64
+		top          *Row
+	}
+	ag := map[string]*agg{}
+	covered := 0
+	for _, r := range rows {
+		if r.Industry == "" || (r.Volume <= 0 && r.Turnover <= 0) {
+			continue
+		}
+		covered++
+		a := ag[r.Industry]
+		if a == nil {
+			a = &agg{}
+			ag[r.Industry] = a
+		}
+		a.n++
+		a.sum += r.ChangePct
+		a.wsum += r.ChangePct * r.Turnover
+		a.t += r.Turnover
+		if r.ChangePct > 0 {
+			a.up++
+		}
+		if r.Limit == 1 {
+			a.lim++
+		}
+		if r.Turnover >= mc.LiquidMin/5 && (a.top == nil || r.ChangePct > a.top.ChangePct) {
+			a.top = r
+		}
+	}
+	if b.Total > 0 {
+		s.IndustryCovered = r2(float64(covered) / float64(b.Total) * 100)
+	}
+	inds := []IndustryFact{}
+	for name, a := range ag {
+		if a.n < 5 {
+			continue
+		}
+		f := IndustryFact{Name: name, Count: a.n, AvgChange: r2(a.sum / float64(a.n)), UpRatio: r2(float64(a.up) / float64(a.n) * 100), LimitUp: a.lim}
+		if a.t > 0 {
+			f.WeightedChange = r2(a.wsum / a.t)
+		}
+		if total > 0 {
+			f.TurnoverShare = r2(a.t / total * 100)
+		}
+		if a.top != nil {
+			f.TopName, f.TopChange = a.top.Name, r2(a.top.ChangePct)
+		}
+		inds = append(inds, f)
+	}
+	prevRank := map[string]int{}
+	if prev != nil {
+		for i, x := range prev.Leaders {
+			prevRank[x.Name] = i + 1
+		}
+	}
+	sort.Slice(inds, func(i, j int) bool { return inds[i].WeightedChange > inds[j].WeightedChange })
+	for i := 0; i < len(inds) && i < 5; i++ {
+		f := inds[i]
+		if pr, ok := prevRank[f.Name]; ok {
+			f.PrevRank = &pr
+		}
+		s.Leaders = append(s.Leaders, f)
+	}
+	for i := len(inds) - 1; i >= 0 && len(s.Laggards) < 5; i-- {
+		s.Laggards = append(s.Laggards, inds[i])
+	}
+	byT := append([]IndustryFact(nil), inds...)
+	sort.Slice(byT, func(i, j int) bool { return byT[i].TurnoverShare > byT[j].TurnoverShare })
+	for i := 0; i < len(byT) && i < 5; i++ {
+		s.Mainline = append(s.Mainline, byT[i])
+	}
+
+	// concentration & movers
+	sorted := append([]*Row(nil), rows...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Turnover > sorted[j].Turnover })
+	if total > 0 {
+		t10, t50 := 0.0, 0.0
+		for i, r := range sorted {
+			if i < 10 {
+				t10 += r.Turnover
+			}
+			if i < 50 {
+				t50 += r.Turnover
+			}
+		}
+		s.Top10Share, s.Top50Share = r2(t10/total*100), r2(t50/total*100)
+	}
+	if prev != nil && prev.Top50Share > 0 {
+		v := prev.Top50Share
+		s.PrevTop50Share = &v
+	}
+	for i := 0; i < len(sorted) && i < 8; i++ {
+		s.TurnoverLeaders = append(s.TurnoverLeaders, mover(sorted[i]))
+	}
+	liquid := []*Row{}
+	for _, r := range rows {
+		if r.Turnover >= mc.LiquidMin {
+			liquid = append(liquid, r)
+		}
+	}
+	sort.Slice(liquid, func(i, j int) bool { return liquid[i].ChangePct > liquid[j].ChangePct })
+	for i := 0; i < len(liquid) && i < 8; i++ {
+		s.Gainers = append(s.Gainers, mover(liquid[i]))
+	}
+	for i := len(liquid) - 1; i >= 0 && len(s.Losers) < 8; i-- {
+		s.Losers = append(s.Losers, mover(liquid[i]))
+	}
+	spikes := []*Row{}
+	for _, r := range liquid {
+		if r.VolumeRatio != nil && *r.VolumeRatio >= 2.5 {
+			spikes = append(spikes, r)
+		}
+	}
+	sort.Slice(spikes, func(i, j int) bool { return *spikes[i].VolumeRatio > *spikes[j].VolumeRatio })
+	for i := 0; i < len(spikes) && i < 8; i++ {
+		s.VolumeSpikes = append(s.VolumeSpikes, mover(spikes[i]))
+	}
+	streak := []*Row{}
+	near := []*Row{}
+	for _, r := range liquid {
+		if r.UpDays >= 3 {
+			streak = append(streak, r)
+		}
+		if r.From52 != nil && *r.From52 >= -1 {
+			near = append(near, r)
+		}
+	}
+	sort.Slice(streak, func(i, j int) bool {
+		if streak[i].UpDays != streak[j].UpDays {
+			return streak[i].UpDays > streak[j].UpDays
+		}
+		return streak[i].Turnover > streak[j].Turnover
+	})
+	for i := 0; i < len(streak) && i < 6; i++ {
+		s.StreakLeaders = append(s.StreakLeaders, mover(streak[i]))
+	}
+	s.New52wHigh = len(near)
+	sort.Slice(near, func(i, j int) bool { return near[i].Turnover > near[j].Turnover })
+	for i := 0; i < len(near) && i < 6; i++ {
+		s.New52wHighList = append(s.New52wHighList, mover(near[i]))
+	}
+
+	// market heat score
+	comp := map[string]float64{}
+	comp["breadth"] = r2(b.AdvanceRatio)
+	act := 50.0
+	if tf.Pace != nil {
+		act = clamp(50+*tf.Pace, 0, 100)
+	} else if tf.RatioAvg5 != nil {
+		act = clamp(50+*tf.RatioAvg5, 0, 100)
+	}
+	comp["activity"] = r2(act)
+	mom := 50.0
+	if len(s.Indices) > 0 && s.Indices[0].ChangePct != nil {
+		mom = clamp(50+*s.Indices[0].ChangePct*16.67, 0, 100)
+	}
+	comp["momentum"] = r2(mom)
+	str := 50.0
+	if b.Total > 0 {
+		str = clamp(50+float64(b.BigUp-b.BigDown)/float64(b.Total)*500, 0, 100)
+	}
+	comp["strength"] = r2(str)
+	weights := map[string]float64{"breadth": 0.3, "activity": 0.25, "momentum": 0.25, "strength": 0.2}
+	score := 0.0
+	for k, w := range weights {
+		score += comp[k] * w
+	}
+	s.Heat = HeatFact{Score: r2(score), Components: comp, Weights: weights}
+	if prev != nil {
+		ps := prev.Heat.Score
+		d := r2(score - ps)
+		s.Heat.PrevDate, s.Heat.PrevScore, s.Heat.Delta = prevDate, &ps, &d
+		s.Heat.CompDelta = map[string]float64{}
+		for k, v := range comp {
+			s.Heat.CompDelta[k] = r2(v - prev.Heat.Components[k])
+		}
+	}
+	s.Watch = watchFacts(s)
+	return s
+}
+
+func mean(v []float64) float64 {
+	if len(v) == 0 {
+		return 0
+	}
+	t := 0.0
+	for _, x := range v {
+		t += x
+	}
+	return t / float64(len(v))
+}
+
+// dbTurnoverAvg5 estimates the market's daily turnover from close*volume of
+// the last 5 well-covered DB dates before tradeDate.
+func dbTurnoverAvg5(stats map[string]symStats, rows []*Row, tradeDate string, unit float64) (float64, float64, bool) {
+	sum, cnt := map[string]float64{}, map[string]int{}
+	for _, r := range rows {
+		st, ok := stats[r.Symbol]
+		if !ok {
+			continue
+		}
+		u := unit
+		// vendor volume units differ per board (CN STAR 688/689 reports
+		// shares, the rest lots); infer from today's turnover/(price*volume).
+		if r.Turnover > 0 && r.Volume > 0 && r.Last > 0 {
+			if k := r.Turnover / (r.Last * r.Volume); k < 10 {
+				u = 1
+			} else {
+				u = 100
+			}
+		}
+		for _, b := range st.Bars {
+			if b.Date < tradeDate {
+				sum[b.Date] += b.Close * b.Volume * u
+				cnt[b.Date]++
+			}
+		}
+	}
+	maxc := 0
+	for _, c := range cnt {
+		if c > maxc {
+			maxc = c
+		}
+	}
+	dates := []string{}
+	for d, c := range cnt {
+		if float64(c) >= 0.8*float64(maxc) {
+			dates = append(dates, d)
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(dates)))
+	if len(dates) < 3 {
+		return 0, 0, false
+	}
+	if len(dates) > 5 {
+		dates = dates[:5]
+	}
+	t := 0.0
+	for _, d := range dates {
+		t += sum[d]
+	}
+	return t / float64(len(dates)), sum[dates[0]], true
+}

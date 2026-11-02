@@ -17,6 +17,7 @@
           clearable
           placeholder="代码 / 名称"
           prefix-icon="Search"
+          class="kw-input"
           style="width: 200px"
           @keyup.enter="onFilterChange"
           @clear="onFilterChange"
@@ -42,7 +43,29 @@
           <span class="panel-sub">最新价取自本地日K，非盘中实时</span>
         </div>
       </template>
-      <el-table v-loading="loading" :data="list" stripe empty-text="暂无标的">
+      <div v-if="isPhone" class="m-card-list st-mlist" v-loading="loading">
+        <div v-for="row in list" :key="row.market + row.symbol" class="m-card st-card" @click="goDetail(row)">
+          <div class="st-top">
+            <div class="st-name">
+              <b>{{ row.name || row.symbol }}</b>
+              <span class="sub"><span class="mono">{{ row.symbol }}</span> · {{ marketLabel(row.market) }}<template v-if="row.category"> · {{ categoryLabel(row.category) }}</template></span>
+            </div>
+            <div class="st-quote">
+              <b class="mono">{{ formatNum(row.price) }}</b>
+              <span class="chg-cell mono" :class="chgClass(row.changeRate)">{{ formatPct(row.changeRate) }}</span>
+            </div>
+          </div>
+          <div class="st-foot">
+            <span class="sub">最新日 {{ row.tradeDate || '--' }}</span>
+            <div class="st-acts">
+              <el-button size="small" @click.stop="goKline(row)">K线</el-button>
+              <el-button size="small" type="success" plain :loading="adding === row.symbol" @click.stop="addWatch(row)">加自选</el-button>
+            </div>
+          </div>
+        </div>
+        <el-empty v-if="!loading && !list.length" :image-size="64" description="暂无标的" />
+      </div>
+      <el-table v-else v-loading="loading" :data="list" stripe empty-text="暂无标的">
         <el-table-column prop="market" label="市场" width="80" align="center">
           <template #default="{ row }">
             <el-tag size="small" effect="plain">{{ marketLabel(row.market) }}</el-tag>
@@ -93,9 +116,11 @@
 
 <script setup name="MarketStocks">
 import { listInstrumentUniverse, addMarketWatchlist } from '@/api/market'
+import { useIsPhone } from '@/composables/useIsPhone'
 
 const route = useRoute()
 const router = useRouter()
+const isPhone = useIsPhone()
 const { proxy } = getCurrentInstance()
 
 const CAT = {
@@ -222,6 +247,7 @@ onMounted(() => {
 </script>
 
 <style scoped lang="scss">
+@use "@/assets/styles/mobile-mixins.scss" as m;
 .market-universe {
   --mc-up: var(--stat-up, #dc2626);
   --mc-down: var(--stat-down, #059669);
@@ -303,4 +329,34 @@ onMounted(() => {
 
 .chg-cell.up { color: var(--mc-up); font-weight: 600; }
 .chg-cell.down { color: var(--mc-down); font-weight: 600; }
+
+@include m.phone {
+  .mb16 { margin-bottom: 10px; }
+  .hero-card { padding: 14px; border-radius: 14px; gap: 10px; box-shadow: none;
+    .hero-title { font-size: var(--m-fs-xl); }
+    .hero-sub { font-size: var(--m-fs-sm); }
+  }
+  .hero-actions { width: 100%; display: grid; grid-template-columns: 1fr auto; gap: 8px;
+    .market-switch { grid-column: 1 / -1; display: flex; :deep(.el-radio-button) { flex: 1; } :deep(.el-radio-button__inner) { width: 100%; padding: 10px 0; } }
+    .kw-input { width: 100% !important; :deep(.el-input__wrapper) { min-height: var(--m-tap); } }
+    .el-button { margin-left: 0; height: var(--m-tap); }
+  }
+  .stat-card { padding: 10px 12px; margin-bottom: 8px; border-radius: 12px;
+    &:hover, &.active { transform: none; }
+    .stat-value { font-size: 18px; }
+  }
+  .panel-card :deep(.el-card__body) { padding: 8px !important; }
+  .panel-header { flex-wrap: wrap; gap: 2px 8px; }
+  .st-mlist { min-height: 100px; margin-bottom: 8px; }
+  .st-card { padding: 10px 12px; cursor: pointer; &:active { background: var(--el-fill-color-light); } }
+  .st-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .st-name { min-width: 0; display: flex; flex-direction: column; gap: 2px;
+    b { font-size: var(--m-fs-md); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  }
+  .sub { font-size: var(--m-fs-xs); color: var(--el-text-color-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .st-quote { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 2px; b { font-size: var(--m-fs-md); } }
+  .st-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px;
+    .st-acts { display: flex; gap: 6px; .el-button { margin-left: 0; min-height: 30px; } }
+  }
+}
 </style>

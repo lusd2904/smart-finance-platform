@@ -1,6 +1,6 @@
 # 部署指南
 
-默认生产栈是 **MySQL + Redis + InfluxDB + Go 服务 + Vue3 Nginx**（slim 路径不启 Python fat 容器），编排文件为 `docker-compose.sentiment.yml` + slim overlay。
+默认生产栈是 **MySQL + Redis + InfluxDB + FastAPI + Vue3 Nginx**，编排文件为 `docker-compose.sentiment.yml`。
 
 **15–16 GiB 云主机（cursor-1 等，与 grok2api 共存、无 swap）** 必须使用 **slim 叠加层**。**cursor-1 上 full-split 已弃用。** 详见 [SFP-TWO-HOST-DEPLOY.md](./SFP-TWO-HOST-DEPLOY.md)、[MEMORY-SLIM-AND-MIGRATION.md](./MEMORY-SLIM-AND-MIGRATION.md) 与 [SLIM-POST-MERGE.md](./SLIM-POST-MERGE.md)（slim overlay 与 compose 由 **PR #64** 落地）。大内存开发机仍可用全量拆分。
 
@@ -69,17 +69,15 @@ bash scripts/deploy_and_verify_slim.sh
 # bash scripts/influx_slim_steady.sh   # 仅长期 idle 后；冷开后保留 12g headroom
 ```
 
-Slim 合并方式（**对外路径不变，Go-only**）：
+Slim 合并方式（**对外路径不变**）：
 
-- `sentiment-data-api`：其余 `/market/` + `/quant/`（Go）
-- `sfp-intel`：`/sentiment/` + `/ai/` + `/open/`（除 `/open/sync/`）
-- `sentiment-trade-api`：`/trade/*`（Go）
-- `sfp-backend`：登录 / 系统 / dashboard / ws/jobs / open/sync
-- `sfp-scheduler`：Go 读 `sys_job` + cron，入 Redis DB 2
+- `sentiment-data`：`APP_MODULE=data`（remaining market + quant + WS）；热读走 `sentiment-market-read`
+- `sentiment-intel`：`APP_MODULE=intel`（sentiment + ai），含 `/open/`（除 `/open/sync/`）
+- `sentiment-trade`：**仍独立**，不与 LLM/采集共进程
+- `sfp-scheduler`：Go 读 `sys_job` + cron，入 Redis DB 2；Python `sentiment-jobs` 仅 profile `python-scheduler` 回滚（见 [SFP-SCHEDULER.md](./SFP-SCHEDULER.md)）
 - `sfp-market-worker` / `sfp-quant-worker` / `sfp-notify-worker`：Go 消费 market / quant / llm 队列（slim ~768m RSS 合计；full ~896m）
-- Python fat 容器已从仓库删除（见 [PYTHON-REMOVED.md](./PYTHON-REMOVED.md)）
 - 数据卷默认 bind 到 `$SFP_DATA_ROOT`（默认 `/workspace/sfp-data`）。`bash scripts/sfp_data_init.sh` 会创建目录；**空 `mysql/` 合法**（首次 init 或 Mac 分片上传后替换）。
-- **MySQL 未就绪**：`bash scripts/up_slim_influx_phase.sh` 仅起 Redis + Influx；登录/热度/任务需 Phase B 全栈（Go）。
+- **MySQL 未就绪**：`bash scripts/up_slim_influx_phase.sh` 仅起 Redis + Influx + `sentiment-data`（热度/分钟 K 线读）；登录/舆情/任务需全栈。
 
 验收内存（Influx healthy 后空闲 5 分钟）：
 
@@ -122,16 +120,16 @@ git pull --ff-only origin main
 只重建业务容器（先 API / jobs，再前端）：
 
 ```bash
-docker compose -f docker-compose.sentiment.yml -f docker-compose.sentiment.slim.yml \
-  up -d --no-deps --build \
-  sfp-backend sfp-intel sentiment-trade-api sentiment-data-api sentiment-market-read \
-  sfp-scheduler sfp-market-worker sfp-quant-worker sfp-notify-worker
+docker compose -f docker-compose.sentiment.yml up -d --no-deps --build \
+  sentiment-backend sentiment-trade sentiment-ai sentiment-news \
+  sentiment-market sentiment-market-read sentiment-quant \
+  sfp-scheduler sentiment-jobs-quant sentiment-jobs-llm \
+  sfp-market-worker sfp-quant-worker sfp-notify-worker
 
-docker compose -f docker-compose.sentiment.yml -f docker-compose.sentiment.slim.yml \
-  up -d --no-deps --build sentiment-frontend
+docker compose -f docker-compose.sentiment.yml up -d --no-deps --build sentiment-frontend
 ```
 
-或 `bash scripts/deploy_and_verify_slim.sh`（同样不碰 MySQL / Redis / Influx）。
+或 `bash scripts/deploy_and_verify.sh`（同样不碰 MySQL / Redis / Influx）。
 
 ### 验收
 
@@ -141,8 +139,8 @@ curl -sf http://127.0.0.1:19099/health && echo
 curl -sf http://127.0.0.1:12580/ -o /dev/null -w '%{http_code}\n'
 ```
 
-- slim：`sfp-backend` / `sentiment-trade-api` / `sentiment-data-api` / `sfp-intel` / `sfp-scheduler` / `sentiment-market-read` / `sfp-market-worker` / `sfp-quant-worker` / `sfp-notify-worker` / `sentiment-frontend` 应为 healthy。**不应**出现 `sentiment-backend` / `sentiment-data` / `sentiment-intel` / `sentiment-trade` / `sentiment-jobs`
-- full：大内存机仍可用 base compose；cursor-1 只用 slim
+- slim：`sentiment-backend` / `sentiment-trade` / `sentiment-data` / `sentiment-intel` / `sfp-scheduler` / `sentiment-market-read` / `sfp-market-worker` / `sfp-quant-worker` / `sfp-notify-worker` / `sentiment-frontend` 应为 healthy
+- full：`sentiment-backend` / `sentiment-trade` / `sentiment-frontend` + Go workers + `jobs-quant` / `jobs-llm` 应为 healthy
 - slim / full：`sentiment-market-read` 应为 healthy（行情只读 Go 服务，见 `services/market-read/README.md`）
 - 登录页能开；行情/量化在 Influx 未就绪时可能 502，等 `sentiment-influxdb` healthy 即可
 - 浏览器强刷一次前端静态资源
@@ -192,7 +190,7 @@ bash scripts/backup_data.sh
 ## 1. 环境变量
 
 ```bash
-cp .env.dockersentiment.example .env.dockersentiment
+cp ruoyi-fastapi-backend/.env.dockersentiment.example ruoyi-fastapi-backend/.env.dockersentiment
 cp ruoyi-fastapi-frontend/.env.docker.example ruoyi-fastapi-frontend/.env.docker
 ```
 
@@ -228,23 +226,24 @@ docker compose -f docker-compose.sentiment.yml up -d --build
 | notify worker | http://127.0.0.1:19095/health（仅本机回环） | Go 消费 llm 队列（feishu_push） |
 | MySQL / Redis / InfluxDB | 不暴露宿主端口 | 业务容器走内网访问；本机调试临时改映射 |
 
-Slim 生产进程（共享 MySQL / Redis / Influx，不分库）：
+同一套后端镜像，按环境变量拆进程（共享 MySQL / Redis / Influx，不分库）：
 
-- `sfp-backend`：登录 / 系统 / dashboard / 内部 job 路由
-- `sentiment-trade-api` / `sentiment-data-api` / `sfp-intel` / `sentiment-market-read`：板块 HTTP（Go）；热读 + 行情 WS 在 market-read
-- `sfp-scheduler`：Go 调度入队
+- `sentiment-backend`：`APP_ROLE=api`，只提供 HTTP
+- `sentiment-trade` / `market` / `market-read` / `quant` / `news` / `ai`：板块 API；`market-read` 为 Go 热读 + 行情 WS（**full / slim nginx 均 offload**；slim 上 `sentiment-data` 仍承接 `/quant/`、其余 `/market/`，不可删）
+- slim 合并：remaining market+quant→`sentiment-data`，sentiment+ai→`sentiment-intel`；热读与行情 WS 另起 `sentiment-market-read`
+- `sfp-scheduler`：Go 调度入队；Python `sentiment-jobs` 为 `python-scheduler` 回滚
 - `sfp-market-worker`：Go 消费 **market** 队列（full ~384m；slim 320m）
 - `sfp-quant-worker`：Go 消费 **quant** 队列（full ~256m；slim 224m）
 - `sfp-notify-worker`：Go 消费 **llm** 队列（full ~256m；slim 224m）
-- Python fat 与 `sentiment-jobs-*` 已从仓库删除
+- `sentiment-jobs-quant` / `llm`：full-split 备用 Python 消费组（**profile full-split**）
 
 **禁止 `compose down` 整栈，禁止改 grok2api。** 只加服务：
 
 ```bash
-docker compose -f docker-compose.sentiment.yml -f docker-compose.sentiment.slim.yml \
-  up -d --no-deps --build \
-  sfp-backend sfp-intel sentiment-trade-api sentiment-data-api sentiment-market-read \
-  sfp-scheduler sfp-market-worker sfp-quant-worker sfp-notify-worker sentiment-frontend
+docker compose -f docker-compose.sentiment.yml up -d --no-deps --build \
+  sfp-scheduler sentiment-jobs-quant sentiment-jobs-llm \
+  sfp-market-worker sfp-quant-worker sfp-notify-worker \
+  sentiment-trade sentiment-market sentiment-market-read sentiment-quant sentiment-news sentiment-ai sentiment-backend sentiment-frontend
 ```
 
 ### 增量 SQL（schema_version 登记制）
@@ -259,8 +258,8 @@ python3 scripts/sql_migrate.py status                   # 查看已登记/待执
 ```
 
 - 新环境：compose 首次挂载初始化全量基线后，迁移器自动预登记同一批基线文件，只补真正的增量。
-- 新增增量脚本：放进 `sql/*.sql`（kebab-case 命名、幂等可重放），下次 apply 自动消费；
-  细节见 `sql/README.md`。
+- 新增增量脚本：放进 `ruoyi-fastapi-backend/sql/*.sql`（kebab-case 命名、幂等可重放），下次 apply 自动消费；
+  细节见 `ruoyi-fastapi-backend/sql/README.md`。
 - 服务层不再运行时建表：代码依赖的表（如 `market_price_history_daily`）缺失时按日志提示执行迁移即可。
 - 量化读写已走 `market_watchlist`，旧表 `quant_watchlist` 保留只读历史（不 DROP）。
 
@@ -274,15 +273,15 @@ python3 scripts/sql_migrate.py status                   # 查看已登记/待执
 - **不要**把 `ruoyi-redis` / `sentiment-influxdb` / `sentiment-mysql` 和业务容器绑在一次 `up --build` 里「顺便重建」。数据层单独决策。
 - 自动交易扫描只入 `quant` 队列；是否真下单仍看该账户 `auto_trade_enabled`。平台不再做纸账户拦截，委托直接进配置的长桥账户（模拟或真实由凭据决定）。
 
-推荐滚动（先 API，再前端；脚本 `scripts/deploy_and_verify_slim.sh` 已按这个顺序）：
+推荐滚动（先 API，再前端；脚本 `scripts/deploy_and_verify.sh` 已按这个顺序）：
 
 ```bash
-docker compose -f docker-compose.sentiment.yml -f docker-compose.sentiment.slim.yml \
-  up -d --no-deps --build \
-  sfp-backend sfp-intel sentiment-trade-api sentiment-data-api sentiment-market-read \
-  sfp-scheduler sfp-market-worker sfp-quant-worker sfp-notify-worker
-docker compose -f docker-compose.sentiment.yml -f docker-compose.sentiment.slim.yml \
-  up -d --no-deps --build sentiment-frontend
+docker compose -f docker-compose.sentiment.yml up -d --no-deps --build \
+  sentiment-backend sentiment-trade sentiment-ai sentiment-news \
+  sentiment-market sentiment-quant \
+  sfp-scheduler sentiment-jobs-quant sentiment-jobs-llm \
+  sfp-market-worker sfp-quant-worker sfp-notify-worker
+docker compose -f docker-compose.sentiment.yml up -d --no-deps --build sentiment-frontend
 ```
 
 **cursor-1（slim）** 用 `bash scripts/deploy_and_verify_slim.sh`，不要跑上面 full 容器名列表。
@@ -291,7 +290,7 @@ docker compose -f docker-compose.sentiment.yml -f docker-compose.sentiment.slim.
 
 ### Influx 与登录
 
-- `sfp-backend`（登录/系统）、`sfp-intel`、`sfp-notify-worker` **不再** `depends_on` Influx healthy。
+- `sentiment-backend`（登录/系统）、`trade`、`news`、`ai`、`jobs`、`jobs-llm` **不再** `depends_on` Influx healthy。
 - 前端也不再等 `market`/`quant`。Influx 未就绪时：登录页可以开，行情/量化接口可能 502 或业务码 500。
 - 旧容器的 `depends_on` 只在**创建时**生效；正在跑的栈要按上面 `--no-deps` 重建业务容器后，新依赖才算数。
 
@@ -321,6 +320,8 @@ compose 现为 `redis:7-alpine`，AOF、`maxmemory 512mb`、`maxmemory-policy no
 
 - Web：后台标签页会停报价轮询；需求沟通只在有 `jobId` 时轮询。自选 overview 有约 10s Redis 缓存，刚分析完若列表未变，等一轮或手动刷新。
 - nginx `/docker-api/trade/ai/` 读超时 180s（必须写在通用 `/trade/` 30s 之前）。批量研判已入队，一般秒回。
+- Flutter **Debug**：默认 `http://127.0.0.1:12580`，Android 模拟器 `http://10.0.2.2:12580`，已存的模拟器地址**保留**。真机 Debug 请在网关页改成局域网 IP，不要用 `10.0.2.2`。
+- Flutter **Release**：默认 `https://sfp.luapi.top`；若还存着 `10.0.2.2`/`10.0.3.2` 会改回线上（避免调试残留带到生产包）。
 - 指数 WS 默认间隔 15s（对齐指数 30s 缓存）。客户端传 `interval=5` 仍允许，但会反复打同一份缓存。
 
 ### 美股盘前 / 盘后 / 夜盘
@@ -362,9 +363,21 @@ docker compose -f docker-compose.monitor.yml up -d
 
 ## 4. PostgreSQL（可选，不是默认栈）
 
-历史 `docker-compose.pg.yml` 与 Python PG 后端已随 FastAPI 树删除。`sql/ruoyi-fastapi-pg.sql` 仅作基线参考，**不会**被 MySQL 迁移器扫描。生产继续用 MySQL。
+`docker-compose.pg.yml` 与 `ruoyi-fastapi-backend/sql/ruoyi-fastapi-pg.sql` 已提供。  
+当前推荐生产仍用 MySQL；切换 Postgres 需要独立评估数据迁移，不要直接替换正在跑的 sentiment 栈。
 
-## 5. 回归
+## 5. 桌面端
+
+```bash
+cd desktop
+npm install
+npm start          # 开发：每次先配网关
+npm run dist:mac   # 安装包同样先配网关
+```
+
+网关填前端入口（本机 Docker 为 `http://127.0.0.1:12580`），不要填后端 `19099`。
+
+## 6. 回归
 
 ```bash
 npm install
@@ -372,9 +385,9 @@ npx playwright install chromium
 npm run e2e:web
 ```
 
-Go 后端单测：`cd services/<svc> && go test ./...`（CI 默认路径）。Python FastAPI 单测已随该树删除。
+后端单测在 `sentiment-backend` 容器内运行 `python -m pytest tests/ -q`。
 
-## 6. 需求清单对外接口
+## 7. 需求清单对外接口
 
 登录后（Web 会话 JWT）：
 
@@ -410,11 +423,11 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 4. 确认 `sfp-scheduler` 健康（`http://127.0.0.1:19098/health`），再在「任务中心 / 自动分析任务」启用自选小时分析、行情同步、因子日扫。长任务进 Redis 分队列，由对应消费组执行，不会打到 API 进程。
 5. 合并功能分支 PR，不要直接推 `main`。
 6. 云上日常更新按文首「云主机怎么部署」滚业务容器。过一遍 [§2.1 注意事项](#21-本次改动注意事项队列--influx--redis--客户端)：Influx 未就绪时只保证登录；Redis 重建会丢会话；研判看 ticket 不要等同步返回。
-7. Widget / 需求清单换令牌必须走传输层信封（与 `/open/sync/token` 相同）；重建 `sfp-intel` / `sfp-backend` 后 `.env.dockersentiment` 的 `TRANSPORT_CRYPTO_REQUIRED_PATHS` 才包含新路径。
+7. Widget / 需求清单换令牌必须走传输层信封（与 `/open/sync/token` 相同）；重建 `sentiment-news` / `sentiment-ai` 后 `.env.dockersentiment` 的 `TRANSPORT_CRYPTO_REQUIRED_PATHS` 才包含新路径。
 8. **cursor-1**：确认 slim 双文件 compose 已启用，整栈 RSS < 5.5 GiB；勿起 full-split。
 
 ## 9. 后续架构迁移
 
 行情热读（`market-read`）与 Redis 队列消费（workers）已在 slim / full 落地。HTTP 路径、WebSocket、任务 ticket 与侧栏功能说明**保持不变**；`sentiment-trade` 下单路径始终独立。
 
-`/quant/` 与其余 `/market/` 走 `sentiment-data-api`（Go）。Python `sentiment-data` 已从仓库删除。口径见 [SENTIMENT-DATA-OFFLOAD.md](./SENTIMENT-DATA-OFFLOAD.md) 与 [SLIM-POST-MERGE.md](./SLIM-POST-MERGE.md)。
+`sentiment-data` **仍不可删**（`/quant/`、其余 `/market/` 写/入队）。512m → 384m 需 cursor-1 实测。口径见 [SENTIMENT-DATA-OFFLOAD.md](./SENTIMENT-DATA-OFFLOAD.md) 与 [MEMORY-SLIM-AND-MIGRATION.md § market-read on slim](./MEMORY-SLIM-AND-MIGRATION.md#market-read-on-slim已落地)。

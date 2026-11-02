@@ -21,7 +21,8 @@ var (
 		401: true, 402: true, 403: true, 408: true,
 		502: true, 503: true, 524: true, 529: true,
 	}
-	codeBlockRe = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
+	trailingCommaRe = regexp.MustCompile(`,\s*([}\]])`)
+	codeBlockRe     = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
 )
 
 // ShouldFailover reports whether Analyze should try the next configured model.
@@ -195,19 +196,14 @@ func chatPayload(model string, messages []map[string]string, temperature float64
 
 func buildUserPrompt(news []NewsItem) string {
 	var b strings.Builder
-	b.WriteString("以下是最新采集的财经舆情快讯（含正文，请基于正文分析，不要只看标题）：\n\n")
+	b.WriteString("以下是最新采集的财经舆情快讯（含正文，请基于正文分析，不要只看标题；方括号内时间均为北京时间 UTC+8）：\n\n")
 	for i, n := range news {
-		title := n.Title
-		if len(title) > 200 {
-			title = title[:200]
-		}
+		title := TruncateRunes(n.Title, 200)
 		content := strings.TrimSpace(n.Content)
 		if content == "" {
 			content = title
 		}
-		if len(content) > 600 {
-			content = content[:600]
-		}
+		content = TruncateRunes(content, 600)
 		fmt.Fprintf(&b, "%d. [%s][%s] %s\n", i+1, n.PubTime, n.Source, title)
 		if content != "" && content != title {
 			fmt.Fprintf(&b, "   正文: %s\n", content)
@@ -225,13 +221,147 @@ func parseJSON(text string) (*AnalysisResult, error) {
 		start, end := strings.Index(cleaned, "{"), strings.LastIndex(cleaned, "}")
 		if start >= 0 && end > start {
 			cleaned = cleaned[start : end+1]
+		} else if start >= 0 {
+			cleaned = cleaned[start:]
 		}
 	}
 	var out AnalysisResult
-	if err := json.Unmarshal([]byte(cleaned), &out); err != nil {
+	err := json.Unmarshal([]byte(cleaned), &out)
+	if err != nil {
+		// 2026-10-30: 模型常见两类格式错：字符串里夹了未转义的英文双引号；少写一个 }（risk_events 落进 "a" 里）。
+		repaired := RepairJSON(cleaned)
+		var out2 AnalysisResult
+		if err2 := json.Unmarshal([]byte(repaired), &out2); err2 == nil {
+			out, err = out2, nil
+			if out.RiskEvents == "" {
+				var nested struct {
+					A struct {
+						RiskEvents string `json:"risk_events"`
+					} `json:"a"`
+				}
+				if json.Unmarshal([]byte(repaired), &nested) == nil {
+					out.RiskEvents = nested.A.RiskEvents
+				}
+			}
+		}
+	}
+	if err != nil {
 		return nil, fmt.Errorf("JSON解析失败: %w", err)
 	}
+	if out.Summary == "" && out.US.Direction == "" && out.HK.Direction == "" && out.A.Direction == "" {
+		return nil, fmt.Errorf("JSON解析失败: 结果字段为空")
+	}
 	return &out, nil
+}
+
+// RepairJSON fixes unescaped ASCII quotes inside string values (a quote is treated as the
+// closing quote only when the next non-space char is , } ] or :) and appends missing
+// closing brackets / quote when the output was cut short.
+func RepairJSON(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	var stack []byte
+	inStr := false
+	esc := false
+	rs := []rune(s)
+	for i := 0; i < len(rs); i++ {
+		c := rs[i]
+		if inStr {
+			if esc {
+				esc = false
+				b.WriteRune(c)
+				continue
+			}
+			switch c {
+			case '\\':
+				esc = true
+				b.WriteRune(c)
+			case '"':
+				j := i + 1
+				for j < len(rs) && (rs[j] == ' ' || rs[j] == '\n' || rs[j] == '\r' || rs[j] == '\t') {
+					j++
+				}
+				if j >= len(rs) || rs[j] == ',' || rs[j] == '}' || rs[j] == ']' || rs[j] == ':' {
+					inStr = false
+					b.WriteRune(c)
+				} else {
+					b.WriteString(`\"`)
+				}
+			case '\n':
+				b.WriteString(`\n`)
+			case '\r':
+			case '\t':
+				b.WriteString(`\t`)
+			default:
+				b.WriteRune(c)
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+			if len(stack) > 1 && isTopLevelKeyAt(rs, i) {
+				// 模型漏写了市场对象的 }：遇到顶层键时补齐
+				for len(stack) > 1 && stack[len(stack)-1] == '}' {
+					b.WriteString("},")
+					stack = stack[:len(stack)-1]
+				}
+			}
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		}
+		b.WriteRune(c)
+	}
+	if inStr {
+		b.WriteByte('"')
+	}
+	for i := len(stack) - 1; i >= 0; i-- {
+		b.WriteByte(stack[i])
+	}
+	return trailingCommaRe.ReplaceAllString(b.String(), "$1")
+}
+
+var topLevelKeys = map[string]bool{"summary": true, "us": true, "hk": true, "a": true, "risk_events": true}
+
+// isTopLevelKeyAt reports whether rs[i] opens one of the top-level object keys ("key":).
+func isTopLevelKeyAt(rs []rune, i int) bool {
+	j := i + 1
+	for j < len(rs) && rs[j] != '"' && j-i < 20 {
+		j++
+	}
+	if j >= len(rs) || rs[j] != '"' {
+		return false
+	}
+	key := string(rs[i+1 : j])
+	if !topLevelKeys[key] {
+		return false
+	}
+	k := j + 1
+	for k < len(rs) && (rs[k] == ' ' || rs[k] == '\n' || rs[k] == '\r' || rs[k] == '\t') {
+		k++
+	}
+	return k < len(rs) && rs[k] == ':'
+}
+
+// TruncateRunes cuts s to at most n runes (never splits a UTF-8 character).
+func TruncateRunes(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
 }
 
 func truncate(s string, n int) string {

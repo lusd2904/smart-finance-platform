@@ -89,7 +89,7 @@ WHERE del_flag='0' AND status='0' ORDER BY user_id`)
 
 func (s *Store) ListReqBots(ctx context.Context) ([]ReqBot, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT bot_id, model_id, user_name, nick_name, is_decider, enabled, sort_order
+SELECT bot_id, model_id, display_name, display_name, is_decider, enabled, sort_order
 FROM ai_req_bot ORDER BY sort_order, bot_id`)
 	if err != nil {
 		return nil, err
@@ -122,9 +122,9 @@ func (s *Store) ReplaceReqBots(ctx context.Context, bots []ReqBot) error {
 	}
 	for _, b := range bots {
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO ai_req_bot (model_id, user_name, nick_name, is_decider, enabled, sort_order)
-VALUES (?, ?, ?, ?, ?, ?)`,
-			b.ModelID, b.UserName, b.NickName, b.IsDecider, b.Enabled, b.SortOrder); err != nil {
+INSERT INTO ai_req_bot (model_id, display_name, is_decider, enabled, sort_order, create_time, update_time)
+VALUES (?, ?, ?, ?, ?, NOW(), NOW())`,
+			b.ModelID, reqBotDisplayName(b), b.IsDecider, b.Enabled, b.SortOrder); err != nil {
 			return err
 		}
 	}
@@ -316,4 +316,14 @@ func FormatReqRoom(members []map[string]interface{}, bots []ReqBot) map[string]i
 	return map[string]interface{}{
 		"roomId": 1, "name": "需求沟通群", "members": all,
 	}
+}
+
+func reqBotDisplayName(b ReqBot) string {
+	if n := strings.TrimSpace(b.NickName); n != "" {
+		return n
+	}
+	if n := strings.TrimSpace(b.UserName); n != "" {
+		return n
+	}
+	return fmt.Sprintf("AI-%d", b.ModelID)
 }

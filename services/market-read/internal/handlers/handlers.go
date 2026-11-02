@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"database/sql"
+	"encoding/json"
+	"sync"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -101,7 +103,88 @@ func (s *Server) SymbolHistory(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// OPS 2026-11-01: the board source key is ~8MB in Redis on v4 and refreshes
+// about every 10 min; every request used to re-read and re-encode it. Keep the
+// encoded data per (category, market, lite) for 15s, with one loader at a time.
+// lite=1 (desktop 行情台) drops the duplicated "quotes" list and per-row fields
+// the page never reads; without lite the payload is unchanged.
+type boardEntry struct {
+	raw json.RawMessage
+	at  time.Time
+}
+
+var (
+	boardMu    sync.Mutex
+	boardCache = map[string]boardEntry{}
+)
+
+const boardCacheTTL = 15 * time.Second
+
+var boardLiteFields = []string{"bars", "high", "low", "open", "prevClose", "source", "volume"}
+
+func liteBoard(payload map[string]interface{}) map[string]interface{} {
+	out := map[string]interface{}{}
+	for k, v := range payload {
+		if k != "quotes" {
+			out[k] = v
+		}
+	}
+	trim := func(v interface{}) interface{} {
+		list, ok := v.([]map[string]interface{})
+		if !ok {
+			return v
+		}
+		res := make([]map[string]interface{}, len(list))
+		for i, q := range list {
+			m := make(map[string]interface{}, len(q))
+			for k, x := range q {
+				m[k] = x
+			}
+			for _, f := range boardLiteFields {
+				delete(m, f)
+			}
+			res[i] = m
+		}
+		return res
+	}
+	out["rows"] = trim(out["rows"])
+	out["indices"] = trim(out["indices"])
+	return out
+}
+
 func (s *Server) BoardQuotes(w http.ResponseWriter, r *http.Request) {
+	key := r.URL.Query().Get("category") + "|" + r.URL.Query().Get("market") + "|" + r.URL.Query().Get("lite")
+	boardMu.Lock()
+	defer boardMu.Unlock()
+	if e, ok := boardCache[key]; ok && time.Since(e.at) < boardCacheTTL {
+		response.Success(w, e.raw)
+		return
+	}
+	rec := &boardRecorder{}
+	s.boardQuotesUncached(rec, r)
+	if rec.payload != nil && rec.cacheable {
+		if r.URL.Query().Get("lite") == "1" {
+			rec.payload = liteBoard(rec.payload)
+		}
+		if raw, err := json.Marshal(rec.payload); err == nil {
+			boardCache[key] = boardEntry{raw: raw, at: time.Now()}
+			response.Success(w, json.RawMessage(raw))
+			return
+		}
+	}
+	if rec.payload != nil {
+		response.Success(w, rec.payload)
+		return
+	}
+	response.Error(w, "看板读取失败")
+}
+
+type boardRecorder struct {
+	payload   map[string]interface{}
+	cacheable bool
+}
+
+func (s *Server) boardQuotesUncached(rec *boardRecorder, r *http.Request) {
 	category := r.URL.Query().Get("category")
 	market := r.URL.Query().Get("market")
 	ctx := r.Context()
@@ -113,7 +196,7 @@ func (s *Server) BoardQuotes(w http.ResponseWriter, r *http.Request) {
 			payload["source"] = "cache"
 		}
 		payload["stale"] = false
-		response.Success(w, payload)
+		rec.payload, rec.cacheable = payload, true
 		return
 	}
 	scheduled, err := s.Cache.GetJSON(ctx, cache.ScheduledBoard)
@@ -122,10 +205,10 @@ func (s *Server) BoardQuotes(w http.ResponseWriter, r *http.Request) {
 		payload := cache.FilterBoardPayload(adapted, category, market)
 		payload["source"] = "scheduled"
 		payload["stale"] = true
-		response.Success(w, payload)
+		rec.payload, rec.cacheable = payload, true
 		return
 	}
-	response.Success(w, map[string]interface{}{
+	rec.payload = (map[string]interface{}{
 		"quotes":  []interface{}{},
 		"indices": []interface{}{},
 		"rows":    []interface{}{},
@@ -183,8 +266,18 @@ func (s *Server) HeatDaily(w http.ResponseWriter, r *http.Request) {
 	}
 	top50 := store.SerializeTop50(top50Rows)
 	s.Heat.FillMissingLastFromDaily(ctx, market, heatRow.TradeDate, top50)
-	board, _ := s.Cache.GetJSON(ctx, cache.BoardQuotesKey)
-	cache.EnrichTop50Last(top50, board, market)
+	// board quotes cache is ~8MB; only load it when some Top50 row still lacks a price.
+	needBoard := false
+	for _, item := range top50 {
+		if item["last"] == nil {
+			needBoard = true
+			break
+		}
+	}
+	if needBoard {
+		board, _ := s.Cache.GetJSON(ctx, cache.BoardQuotesKey)
+		cache.EnrichTop50Last(top50, board, market)
+	}
 
 	user := auth.UserFrom(ctx)
 	if user != nil {

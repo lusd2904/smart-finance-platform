@@ -18,7 +18,7 @@ sh(`docker exec sentiment-redis redis-cli -n 2 SET sys_config:sys.account.captch
 sh(`docker exec sentiment-redis redis-cli SET sys_config:sys.account.captchaEnabled false`)
 
 async function loginApi() {
-  const body = new URLSearchParams({ username: 'admin', password: 'admin123', code: '', uuid: '' })
+  const body = new URLSearchParams({ username: 'admin', password: process.env.SFP_ADMIN_PASSWORD || '', code: '', uuid: '' })
   const res = await fetch(`${API}/login`, { method: 'POST', body, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } })
   const j = await res.json()
   if (!j.token) throw new Error('login failed: ' + JSON.stringify(j).slice(0, 200))

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,6 +33,10 @@ var marketJobTypes = map[string]bool{
 	"listings_sync":       true,
 	"klines_slow":         true,
 	"mysql_to_influx":     true,
+	"earnings_calendar_sync": true,
+	"market_heat_snapshot":   true,
+	"symbol_detail_snapshot": true,
+	"split_adjust":           true,
 }
 
 type Job struct {
@@ -45,6 +50,20 @@ type Job struct {
 
 type Handler func(ctx context.Context, job Job) (interface{}, error)
 
+// slowJobTypes run in a separate in-process lane so a long backfill
+// (e.g. a 52-day eod_kline_sync, ~1.5h) cannot starve the 5-minute
+// heat snapshots and other short jobs that share the market queue.
+var slowJobTypes = map[string]bool{
+	"eod_kline_sync":  true,
+	"klines_slow":     true,
+	"mysql_to_influx": true,
+	"listings_sync":   true,
+	"symbol_detail_snapshot": true,
+	"split_adjust":           true,
+}
+
+const slowLaneBuffer = 32
+
 type Consumer struct {
 	redis              *redis.Client
 	handler            Handler
@@ -53,6 +72,9 @@ type Consumer struct {
 	pollInterval       time.Duration
 	reclaimInterval    time.Duration
 	logger             *slog.Logger
+
+	slow     chan string
+	inflight sync.Map // jobID -> struct{}; claims heart-beaten, never reclaimed
 }
 
 func NewConsumer(rdb *redis.Client, handler Handler, visibility time.Duration, maxRetries int, poll, reclaim time.Duration, logger *slog.Logger) *Consumer {
@@ -64,6 +86,7 @@ func NewConsumer(rdb *redis.Client, handler Handler, visibility time.Duration, m
 		pollInterval:      poll,
 		reclaimInterval:   reclaim,
 		logger:            logger,
+		slow:              make(chan string, slowLaneBuffer),
 	}
 }
 
@@ -103,7 +126,9 @@ func Encode(jobType string, payload map[string]interface{}) (string, error) {
 }
 
 func (c *Consumer) Run(ctx context.Context) error {
-	c.logger.Info("market worker consumer started", "queue", QueueKeyMarket)
+	c.logger.Info("market worker consumer started", "queue", QueueKeyMarket, "slowLane", true)
+	go c.slowLane(ctx)
+	go c.heartbeat(ctx)
 	nextReclaim := time.Now()
 	for {
 		if ctx.Err() != nil {
@@ -125,7 +150,55 @@ func (c *Consumer) Run(ctx context.Context) error {
 			time.Sleep(time.Second)
 			continue
 		}
+		if job, derr := Decode(raw); derr == nil && job != nil && slowJobTypes[job.Type] {
+			c.inflight.Store(job.JobID, struct{}{})
+			_ = c.redis.HSet(ctx, ClaimsKey, job.JobID, time.Now().Unix()).Err()
+			select {
+			case c.slow <- raw:
+				c.logger.Info("job dispatched to slow lane", "type", job.Type, "jobId", job.JobID)
+				continue
+			default:
+				// lane buffer full: fall back to the old inline behaviour
+				c.inflight.Delete(job.JobID)
+			}
+		}
 		c.runOne(ctx, raw)
+	}
+}
+
+// slowLane runs long jobs one at a time, in arrival order.
+func (c *Consumer) slowLane(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case raw := <-c.slow:
+			c.runOne(ctx, raw)
+			if job, err := Decode(raw); err == nil && job != nil {
+				c.inflight.Delete(job.JobID)
+			}
+		}
+	}
+}
+
+// heartbeat refreshes the claim timestamp of jobs owned by this process so
+// recoverStale never re-queues a job that is still running or waiting in the
+// slow lane. If the process dies, heartbeats stop and the normal visibility
+// timeout reclaims them.
+func (c *Consumer) heartbeat(ctx context.Context) {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			now := time.Now().Unix()
+			c.inflight.Range(func(k, _ any) bool {
+				_ = c.redis.HSet(ctx, ClaimsKey, k.(string), now).Err()
+				return true
+			})
+		}
 	}
 }
 
@@ -221,6 +294,9 @@ func (c *Consumer) recoverStale(ctx context.Context) error {
 	for _, raw := range entries {
 		job, err := Decode(raw)
 		if err != nil || job == nil {
+			continue
+		}
+		if _, mine := c.inflight.Load(job.JobID); mine {
 			continue
 		}
 		claimedAtStr := claims[job.JobID]

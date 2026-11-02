@@ -1,5 +1,10 @@
 <template>
-  <div class="app-container">
+  <div class="app-container sentiment-news">
+    <!-- 手机：一行搜索 + 筛选开关 -->
+    <div v-if="isPhone" class="m-search-bar">
+      <el-input v-model="queryParams.title" placeholder="搜索标题" clearable prefix-icon="Search" @keyup.enter="handleQuery" @clear="handleQuery" />
+      <el-button :type="showSearch ? 'primary' : 'default'" icon="Filter" @click="showSearch = !showSearch">筛选</el-button>
+    </div>
     <el-form :model="queryParams" ref="queryRef" :inline="true" v-show="showSearch">
       <el-form-item label="来源" prop="source">
         <el-select v-model="queryParams.source" placeholder="资讯来源" clearable style="width: 160px">
@@ -11,7 +16,7 @@
           <el-option label="金十数据" value="jin10" />
         </el-select>
       </el-form-item>
-      <el-form-item label="标题" prop="title">
+      <el-form-item v-if="!isPhone" label="标题" prop="title">
         <el-input
           v-model="queryParams.title"
           placeholder="请输入标题"
@@ -54,7 +59,7 @@
           v-hasPermi="['sentiment:news:collect']"
         >手动采集</el-button>
       </el-col>
-      <el-col :span="1.5">
+      <el-col :span="1.5" v-if="!isPhone">
         <el-button
           type="danger"
           plain
@@ -67,7 +72,21 @@
       <right-toolbar v-model:showSearch="showSearch" @queryTable="getList"></right-toolbar>
     </el-row>
 
-    <el-table v-loading="loading" :data="newsList" @selection-change="handleSelectionChange">
+    <!-- 手机：卡片列表 -->
+    <div v-if="isPhone" v-loading="loading" class="m-card-list news-cards">
+      <div v-for="row in newsList" :key="row.newsId" class="m-card news-card" @click="openContent(row)">
+        <div class="news-card-title">{{ row.title }}</div>
+        <div class="news-card-preview" v-if="row.content && row.content !== row.title">{{ contentPreview(row.content) }}</div>
+        <div class="news-card-meta">
+          <span class="src">{{ sourceLabel(row.source) }}</span>
+          <span class="time">{{ formatBeijingTime(row.pubTime) || formatBeijingTime(row.createTime) }}</span>
+          <span class="ana" :class="String(row.analyzed) === '1' ? 'done' : 'todo'">{{ String(row.analyzed) === '1' ? '已分析' : '未分析' }}</span>
+        </div>
+      </div>
+      <el-empty v-if="!loading && !newsList.length" description="暂无资讯" :image-size="72" />
+    </div>
+
+    <el-table v-else v-loading="loading" :data="newsList" @selection-change="handleSelectionChange">
       <el-table-column type="selection" width="55" align="center" />
       <el-table-column label="编号" align="center" prop="newsId" width="80" />
       <el-table-column label="来源" align="center" prop="source" width="110">
@@ -124,7 +143,7 @@
     <el-drawer
       v-model="drawerVisible"
       :title="currentNews.title || '资讯详情'"
-      size="520px"
+      :size="isPhone ? '100%' : '520px'"
       direction="rtl"
       destroy-on-close
     >
@@ -158,12 +177,15 @@
 <script setup name="SentimentNews">
 import { listNews, delNews, collectNews } from '@/api/sentiment';
 import { formatBeijingTime } from '@/utils/beijingTime';
+import { useIsPhone } from '@/composables/useIsPhone';
 
 const { proxy } = getCurrentInstance();
 
 const newsList = ref([]);
 const loading = ref(true);
-const showSearch = ref(true);
+const isPhone = useIsPhone();
+// 手机上默认收起筛选表单，只留一行标题搜索
+const showSearch = ref(!isPhone.value);
 const collectLoading = ref(false);
 const ids = ref([]);
 const multiple = ref(true);
@@ -276,7 +298,64 @@ function handleDelete(row) {
 getList();
 </script>
 
-<style scoped>
+<style scoped lang="scss">
+@use "@/assets/styles/mobile-mixins.scss" as m;
+.m-search-bar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+  .el-input { flex: 1; min-width: 0; }
+  :deep(.el-input__wrapper) { min-height: 36px; }
+  .el-button { min-height: 36px; }
+}
+.news-card {
+  cursor: pointer;
+  &:active { background: var(--surface-hover, #eef2ff); }
+}
+.news-card-title {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--text-emphasis, #303133);
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.news-card-preview {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary, #606266);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.news-card-meta {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted, #909399);
+  .src {
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--surface-muted, #f4f4f5);
+    color: var(--text-secondary, #606266);
+  }
+  .ana {
+    margin-left: auto;
+    &.done { color: var(--el-color-success, #67c23a); }
+  }
+}
+@include m.phone {
+  .news-drawer .drawer-title { font-size: 17px; }
+  .news-drawer .drawer-body { font-size: 15px; }
+}
 .content-preview {
   color: #606266;
   font-size: 13px;

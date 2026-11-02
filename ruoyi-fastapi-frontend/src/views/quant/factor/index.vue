@@ -326,7 +326,7 @@ function loadSnapshots() {
 }
 
 function handleExport() {
-  proxy.download.zip('/quant/factor/snapshots/export', 'factor_snapshots.csv')
+  proxy.$download.zip('/quant/factor/snapshots/export', 'factor_snapshots.csv')
 }
 
 async function handleScan() {

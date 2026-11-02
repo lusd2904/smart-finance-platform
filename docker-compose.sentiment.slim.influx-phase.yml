@@ -1,4 +1,4 @@
-# Optional third overlay: start Redis + Influx before MySQL shard upload.
+# Optional third overlay: start market/heat/minute-kline reads before MySQL shard upload.
 #
 # Phase A (Influx 18G on disk at $SFP_DATA_ROOT/influx/, MySQL not ready):
 #   source scripts/docker_host.sh
@@ -8,7 +8,7 @@
 #     -f docker-compose.sentiment.yml \
 #     -f docker-compose.sentiment.slim.yml \
 #     -f docker-compose.sentiment.slim.influx-phase.yml \
-#     up -d ruoyi-redis sentiment-influxdb
+#     up -d ruoyi-redis sentiment-influxdb --profile influx-phase sentiment-data
 #
 # Phase B (after mysql/ populated or empty dir ready for init):
 #   bash scripts/sfp_data_init.sh
@@ -21,7 +21,13 @@ services:
   sentiment-mysql:
     profiles: [mysql-ready]
 
+  sentiment-backend:
+    profiles: [mysql-ready]
+
   sfp-backend:
+    profiles: [mysql-ready]
+
+  sentiment-intel:
     profiles: [mysql-ready]
 
   sfp-intel:
@@ -31,6 +37,9 @@ services:
     profiles: [mysql-ready]
 
   sentiment-data-api:
+    profiles: [mysql-ready]
+
+  sentiment-jobs:
     profiles: [mysql-ready]
 
   sfp-scheduler:
@@ -51,3 +60,10 @@ services:
   # market-read fatals without MySQL; keep it off during Influx-only Phase A.
   sentiment-market-read:
     profiles: [mysql-ready]
+
+  sentiment-data:
+    depends_on: !override
+      ruoyi-redis:
+        condition: service_healthy
+      sentiment-influxdb:
+        condition: service_healthy

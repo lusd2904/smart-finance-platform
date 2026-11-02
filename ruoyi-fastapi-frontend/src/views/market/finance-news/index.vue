@@ -1,7 +1,7 @@
 <template>
   <div class="app-container finance-news">
     <div class="toolbar">
-      <el-radio-group v-model="market" size="default" @change="loadData">
+      <el-radio-group v-model="market" size="default" class="mkt-radio" @change="loadData">
         <el-radio-button label="">全部</el-radio-button>
         <el-radio-button label="US">美股</el-radio-button>
         <el-radio-button label="CN">A股</el-radio-button>
@@ -11,10 +11,11 @@
         v-model="keyword"
         clearable
         placeholder="关键词过滤标题/摘要/标的"
+        class="kw-input"
         style="width: 260px; margin-left: 12px"
         @keyup.enter="filterLocal"
       />
-      <el-button type="primary" icon="Refresh" :loading="loading" style="margin-left: 12px" @click="handleRefresh" v-hasPermi="['market:finance:list']">
+      <el-button type="primary" icon="Refresh" :loading="loading" class="refresh-btn" style="margin-left: 12px" @click="handleRefresh" v-hasPermi="['market:finance:list']">
         刷新简报
       </el-button>
     </div>
@@ -62,7 +63,7 @@
       </div>
     </div>
 
-    <el-drawer v-model="drawerVisible" :title="currentItem.headline || '资讯详情'" size="520px" destroy-on-close>
+    <el-drawer v-model="drawerVisible" :title="currentItem.headline || '资讯详情'" :size="isPhone ? '85%' : '520px'" :direction="isPhone ? 'btt' : 'rtl'" destroy-on-close>
       <div class="news-drawer" v-if="currentItem">
         <div class="meta-row">
           <el-tag size="small" effect="plain">{{ marketLabel(currentItem.market) }}</el-tag>
@@ -82,6 +83,8 @@
 
 <script setup name="MarketFinanceNewsIndex">
 import { getFinanceBriefings } from '@/api/market'
+import { useIsPhone } from '@/composables/useIsPhone'
+const isPhone = useIsPhone()
 
 const { proxy } = getCurrentInstance()
 
@@ -167,6 +170,7 @@ onMounted(() => loadData(false))
 </script>
 
 <style lang="scss" scoped>
+@use "@/assets/styles/mobile-mixins.scss" as m;
 .finance-news {
   .mb16 {
     margin-bottom: 16px;
@@ -275,6 +279,29 @@ onMounted(() => loadData(false))
       font-size: 12px;
       color: #909399;
     }
+  }
+}
+
+@include m.phone {
+  .finance-news {
+    .mb16 { margin-bottom: 10px; }
+    .toolbar { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-bottom: 10px;
+      .mkt-radio { grid-column: 1 / -1; display: flex; :deep(.el-radio-button) { flex: 1; } :deep(.el-radio-button__inner) { width: 100%; padding: 10px 0; } }
+      .kw-input { width: 100% !important; margin-left: 0 !important; :deep(.el-input__wrapper) { min-height: var(--m-tap); } }
+      .refresh-btn { margin-left: 0 !important; height: var(--m-tap); }
+    }
+    .scan-row { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin-left: 0 !important; margin-right: 0 !important; gap: 8px;
+      &::-webkit-scrollbar { display: none; }
+      > .el-col { flex: 0 0 78%; max-width: 78%; padding: 0 !important; }
+    }
+    .scan-card { margin-bottom: 0; height: 100%;
+      .scan-score { margin-bottom: 4px; .score-num { font-size: 22px; } }
+      .scan-summary { min-height: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+    }
+    .news-card { padding: 12px; margin-bottom: 8px; border-radius: 12px; }
+    .news-title :deep(.el-link__inner) { font-size: var(--m-fs-md); line-height: 1.45; }
+    .news-summary { font-size: 13px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+    .news-meta { flex-wrap: wrap; gap: 4px 10px; font-size: var(--m-fs-xs); }
   }
 }
 </style>

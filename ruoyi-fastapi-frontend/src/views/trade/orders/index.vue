@@ -35,6 +35,7 @@
 <script setup name="TradeOrders">
 import { getTradeOrders, cancelTradeOrder } from '@/api/trade'
 import { startAdaptivePoll } from '@/composables/useAdaptivePoll'
+import { confirmOrders } from '@/utils/orderConfirm'
 const {proxy}=getCurrentInstance()
 const scope=ref('today'); const loading=ref(false); const list=ref([])
 const OPEN_STATUS=new Set(['submitted','new','wait_to_new','waittonew','partial_filled','partialfilled','wait_to_cancel','waittocancel','pending','partial','open','not_reported','notreported'])
@@ -55,10 +56,17 @@ async function load(silent=false){
 const poll=startAdaptivePoll({ tick:()=>load(true), isBusy:ordersBusy, busyMs:5000, idleMs:30000, hiddenStop:true })
 async function loadAndPoll(silent=false){ try{ await load(silent) } finally{ poll.start() } }
 async function cancel(row){
-  await proxy.$modal.confirm('确认撤单 '+row.orderId+'？')
-  const res=await cancelTradeOrder(row.orderId)
-  const d=res.data||{}
-  if(d.ok) proxy.$modal.msgSuccess(d.message||'已撤'); else proxy.$modal.msgError(d.message||'失败')
+  try{
+    await confirmOrders({
+      title:'确认撤单', intro:'将向券商撤销以下委托：', confirmText:'确认撤单',
+      orders:[{ symbol:row.symbol, market:row.market, side:row.side, quantity:row.quantity, price:row.price||'市价', orderType:row.orderType, orderId:row.orderId }]
+    })
+  }catch{ return }
+  try{
+    const res=await cancelTradeOrder(row.orderId)
+    const d=res.data||{}
+    if(d.ok) proxy.$modal.msgSuccess(d.message||'已撤'); else proxy.$modal.msgError(d.message||'失败')
+  }catch{ /* 错误提示已由请求拦截器弹出 */ }
   loadAndPoll()
 }
 onMounted(()=>loadAndPoll())
