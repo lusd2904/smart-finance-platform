@@ -381,11 +381,11 @@ npm run dist:mac   # 安装包同样先配网关
 
 ```bash
 npm install
-npx playwright install chromium
-npm run e2e:web
+npm run test:ws-url        # 前端 helper 单测
+(cd ruoyi-fastapi-frontend && npm run test:mobile)
 ```
 
-后端单测在 `sentiment-backend` 容器内运行 `python -m pytest tests/ -q`。
+后端单测：各 Go 服务目录下 `go test ./...`（CI 同样执行）。
 
 ## 7. 需求清单对外接口
 
