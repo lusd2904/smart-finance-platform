@@ -244,7 +244,7 @@ async function loadSenti() {
   try {
     const r = unwrapList(await getAlgoSymbolSentiment({ symbol: code.value }))[0]
     senti.value = r && Number(r.newsCount) > 0 ? { score: Number(r.score), newsCount: Number(r.newsCount) } : null
-  } catch (e) { senti.value = null }
+  } catch (_e) { senti.value = null }
 }
 onMounted(() => { load(); loadSenti() })
 </script>

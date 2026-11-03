@@ -70,7 +70,7 @@ const btLine = computed(() => {
   return `次日命中 ${Math.round(Number(r.hitRate))}%`
 })
 async function loadBacktest() {
-  try { backtest.value = unwrapList(await getAlgoBacktest()) } catch (e) {}
+  try { backtest.value = unwrapList(await getAlgoBacktest()) } catch { /* ignore */ }
 }
 
 function recTone(rec) {

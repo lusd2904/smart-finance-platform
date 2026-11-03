@@ -34,7 +34,7 @@ let timer = 0
 let seq = 0
 function already(row) { return isWatchlisted(watchItems.value, row.symbol, row.market) }
 async function loadWatch() {
-  try { watchItems.value = unwrapRows(await listMarketWatchlist({ pageNum: 1, pageSize: 500, enabled: '1' })) } catch (e) {}
+  try { watchItems.value = unwrapRows(await listMarketWatchlist({ pageNum: 1, pageSize: 500, enabled: '1' })) } catch { /* ignore */ }
 }
 async function searchNow() {
   const kw = keyword.value.trim()

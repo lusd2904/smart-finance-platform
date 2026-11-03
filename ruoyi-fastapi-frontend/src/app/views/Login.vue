@@ -132,7 +132,7 @@ async function loadCaptcha(manual = false) {
       form.uuid = ''
     }
     captchaRetry = 0
-  } catch (e) {
+  } catch (_e) {
     codeUrl.value = ''
     form.uuid = ''
     captchaEnabled.value = true

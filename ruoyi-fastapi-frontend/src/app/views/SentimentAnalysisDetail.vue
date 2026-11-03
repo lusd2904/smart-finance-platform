@@ -59,7 +59,7 @@ async function load() {
   try {
     const data = unwrapData(await getAnalysis(route.params.id))
     if (data && typeof data === 'object') d.value = data
-  } catch (e) {
+  } catch (_e) {
     error.value = true
   } finally {
     loading.value = false
