@@ -3,6 +3,7 @@ package influx
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/klineread"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/kline"
@@ -97,7 +98,7 @@ func TestGetKlineSeriesRoutesDailyVsMinute(t *testing.T) {
 
 func TestGetKlineSeriesDoesNotCallInflux(t *testing.T) {
 	mem := klineread.NewMemStore()
-	mem.UpsertDaily(klineread.DailyRow{Symbol: "AAPL", Market: "US", TradeDate: "2026-09-11", Close: 190})
+	mem.UpsertDaily(klineread.DailyRow{Symbol: "AAPL", Market: "US", TradeDate: time.Now().AddDate(0, 0, -3).Format("2006-01-02"), Close: 190})
 	influx := &boomInflux{t: t}
 	c := NewWithSource(mysqlFirst{mysql: klineread.New(mem), influx: influx})
 	bars, err := c.GetKlineSeries(context.Background(), "US", "AAPL", "daily", "-30d", "now()", nil)

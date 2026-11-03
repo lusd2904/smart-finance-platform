@@ -232,7 +232,7 @@ async function refresh() {
 let savedScroll = 0
 function openDetail(row) {
   savedScroll = window.scrollY || document.documentElement.scrollTop || 0
-  try { sessionStorage.setItem('app-research-scroll', String(savedScroll)) } catch (e) {}
+  try { sessionStorage.setItem('app-research-scroll', String(savedScroll)) } catch { /* ignore */ }
   const q = row.batchId ? { batchId: row.batchId } : {}
   router.push({ path: '/app/research/' + encodeURIComponent(row.symbol), query: q })
 }

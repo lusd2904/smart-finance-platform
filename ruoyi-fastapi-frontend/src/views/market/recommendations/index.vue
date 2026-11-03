@@ -459,7 +459,7 @@ async function loadBacktest() {
   try {
     const res = await getAlgoBacktest()
     btRaw.value = Array.isArray(res?.data) ? res.data : []
-  } catch (e) {}
+  } catch { /* ignore */ }
 }
 // 2026-11-02 自学习权重（读 algo_model_versions / algo_learner_runs）
 const lrnRows = ref([])
@@ -473,13 +473,13 @@ async function loadLearner() {
     for (const v of (Array.isArray(m?.data) ? m.data : [])) {
       if (!Number(v.active)) continue
       let p = {}
-      try { p = JSON.parse(v.params || '{}') } catch (e) {}
+      try { p = JSON.parse(v.params || '{}') } catch { /* ignore */ }
       const last = runs.find((x) => x.market === v.market && x.mode === 'tune')
       rows.push({ market: v.market, version: v.version, preset: presetText(p.preset), rule: p.scoringRule === 'legacy' ? '旧规则' : '新规则', activatedAt: v.activatedAt, runAt: last?.runAt, decision: last ? (decisionText[last.decision] || last.decision) : '', reason: last?.reason })
     }
     const order = { CN: 0, HK: 1, US: 2 }
     lrnRows.value = rows.sort((a, b) => order[a.market] - order[b.market])
-  } catch (e) {}
+  } catch { /* ignore */ }
 }
 onMounted(() => { loadAll(); loadBacktest(); loadLearner() })
 </script>

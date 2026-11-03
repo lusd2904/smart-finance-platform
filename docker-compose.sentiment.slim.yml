@@ -91,7 +91,8 @@ services:
     image: sfp-intel:latest
     container_name: sfp-intel
     env_file:
-      - ./ruoyi-fastapi-backend/.env.dockersentiment
+      - path: ./ruoyi-fastapi-backend/.env.dockersentiment
+        required: false  # 线上主机有该密钥文件；CI/新克隆无此文件时跳过
     environment:
       LISTEN_ADDR: ":8080"
       DB_HOST: sentiment-mysql

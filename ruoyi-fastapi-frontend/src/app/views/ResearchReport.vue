@@ -138,11 +138,11 @@ async function loadAlgo() {
   try {
     const r = unwrapList(await getAlgoSymbolSentiment({ symbol: symbol.value }))[0]
     if (r && Number(r.newsCount) > 0) parts.push(`舆情 ${r.score > 0 ? '+' : ''}${Math.round(r.score)} · ${r.newsCount}条/72h`)
-  } catch (e) {}
+  } catch { /* ignore */ }
   try {
     const c = unwrapList(await getAlgoRatingChanges({ symbol: symbol.value }))[0]
     if (c) parts.push(`${(c.changeTime || '').slice(5, 10)} ${c.oldRating}→${c.newRating}`)
-  } catch (e) {}
+  } catch { /* ignore */ }
   algoLine.value = parts.join(' · ')
 }
 
@@ -156,7 +156,7 @@ async function load() {
     const res = await getResearchDetail(symbol.value, q)
     data.value = res.data
     window.scrollTo(0, 0)
-  } catch (e) {
+  } catch (_e) {
     error.value = true
   } finally {
     loading.value = false

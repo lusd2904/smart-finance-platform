@@ -37,7 +37,7 @@ async function reload() {
     const res = await listNews({ newsId: route.params.id, pageNum: 1, pageSize: 1 })
     const hit = unwrapRows(res).find((r) => String(r.newsId) === String(route.params.id))
     if (hit) row.value = hit
-  } catch (e) {}
+  } catch { /* ignore */ }
 }
 if (!row.value) reload()
 onMounted(() => window.scrollTo(0, 0))
