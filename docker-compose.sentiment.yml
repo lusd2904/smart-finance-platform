@@ -107,7 +107,8 @@ services:
     image: sfp-backend:latest
     container_name: sfp-backend
     env_file:
-      - ./ruoyi-fastapi-backend/.env.dockersentiment
+      - path: ./ruoyi-fastapi-backend/.env.dockersentiment
+        required: false
     environment:
       LISTEN_ADDR: ":9099"
       DB_HOST: sentiment-mysql
@@ -198,7 +199,8 @@ services:
     image: sentiment-market-read:latest
     container_name: sentiment-market-read
     env_file:
-      - ./ruoyi-fastapi-backend/.env.dockersentiment
+      - path: ./ruoyi-fastapi-backend/.env.dockersentiment
+        required: false
     environment:
       LISTEN_ADDR: ":8080"
       DB_HOST: sentiment-mysql
@@ -225,7 +227,8 @@ services:
     image: sentiment-trade-api:latest
     container_name: sentiment-trade-api
     env_file:
-      - ./ruoyi-fastapi-backend/.env.dockersentiment
+      - path: ./ruoyi-fastapi-backend/.env.dockersentiment
+        required: false
     environment:
       LISTEN_ADDR: ":8080"
       DB_HOST: sentiment-mysql
@@ -258,7 +261,8 @@ services:
     image: sentiment-data-api:latest
     container_name: sentiment-data-api
     env_file:
-      - ./ruoyi-fastapi-backend/.env.dockersentiment
+      - path: ./ruoyi-fastapi-backend/.env.dockersentiment
+        required: false
     environment:
       LISTEN_ADDR: ":8081"
       DB_HOST: sentiment-mysql
@@ -480,7 +484,8 @@ services:
     image: sfp-quant-worker:latest
     container_name: sfp-quant-worker
     env_file:
-      - ./ruoyi-fastapi-backend/.env.dockersentiment
+      - path: ./ruoyi-fastapi-backend/.env.dockersentiment
+        required: false
     ports:
       - "127.0.0.1:19096:9097"
     environment:
@@ -508,7 +513,7 @@ services:
       LONGPORT_REGION: ${LONGPORT_REGION:-cn}
       JOB_VISIBILITY_TIMEOUT_S: "900"
       JOB_MAX_RETRIES: "3"
-    depends_on: *data-depends
+    depends_on: *core-depends  # quant-worker 只读 MySQL，不等 Influx
     networks:
       - sentiment-network
     restart: unless-stopped
