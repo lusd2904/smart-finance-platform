@@ -118,6 +118,7 @@ func registerAIRoutes(mux *http.ServeMux, mw *middleware.Middleware, srv *handle
 func registerOpenRoutes(mux *http.ServeMux, srv *handlers.Server) {
 	mux.HandleFunc("/open/token", srv.OpenToken)
 	mux.HandleFunc("/open/requirements", srv.OpenRequirements)
+	mux.Handle("/open/sentiment/", handlers.NewOpenSentiment(srv.Store))
 }
 
 func routeChatConfig(mw *middleware.Middleware, srv *handlers.Server) http.Handler {
