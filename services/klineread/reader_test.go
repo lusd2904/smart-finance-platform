@@ -74,7 +74,7 @@ func TestEmptyHSIMinute(t *testing.T) {
 
 func TestNoSilentRemapShangzhengToPingan(t *testing.T) {
 	mem := NewMemStore()
-	mem.UpsertDaily(DailyRow{Symbol: "000001.SZ", Market: "CN", TradeDate: "2026-09-11", Close: 12.3})
+	mem.UpsertDaily(DailyRow{Symbol: "000001.SZ", Market: "CN", TradeDate: recentDay(3), Close: 12.3})
 	r := New(mem)
 	bars, err := r.QueryDaily(context.Background(), "CN", "000001", "-30d", "now()", nil)
 	if err != nil {
@@ -107,8 +107,8 @@ func TestRelativeRangeAndLimit(t *testing.T) {
 
 func TestQueryDailyManyAndLatest(t *testing.T) {
 	mem := NewMemStore()
-	mem.UpsertDaily(DailyRow{Symbol: "QQQ", Market: "US", TradeDate: "2026-09-10", Close: 400})
-	mem.UpsertDaily(DailyRow{Symbol: "DIA", Market: "US", TradeDate: "2026-09-10", Close: 350})
+	mem.UpsertDaily(DailyRow{Symbol: "QQQ", Market: "US", TradeDate: recentDay(4), Close: 400})
+	mem.UpsertDaily(DailyRow{Symbol: "DIA", Market: "US", TradeDate: recentDay(4), Close: 350})
 	r := New(mem)
 	grouped, err := r.QueryLatestDailyValues(context.Background(), "US", []string{"QQQ", "DIA", "MISSING"}, 2, "-30d")
 	if err != nil {
@@ -166,3 +166,6 @@ func TestDailyPageSQL(t *testing.T) {
 		t.Fatalf("args=%v", args)
 	}
 }
+
+// recentDay returns a trade date N days ago so relative ranges like -30d stay valid over time.
+func recentDay(n int) string { return time.Now().AddDate(0, 0, -n).Format("2006-01-02") }
