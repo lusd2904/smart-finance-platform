@@ -1,0 +1,300 @@
+package handlers
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"math"
+	"net/http"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
+)
+
+// 只读舆情开放接口 GET /open/sentiment/{market,news,symbols}
+// 鉴权：请求头 X-Sentiment-Token，与环境变量 OPEN_SENTIMENT_TOKEN_SHA256（令牌的 SHA-256 十六进制）比对；
+// 未配置则接口返回 503。服务端 60s 缓存，按令牌整体限流（默认 60 次/分钟，OPEN_SENTIMENT_RATE_PER_MIN）。
+
+type OpenSentiment struct {
+	Store   *store.Store
+	hash    []byte
+	rate    int
+	mu      sync.Mutex
+	cache   map[string]cacheEntry
+	buckets map[string]*bucket
+}
+
+type cacheEntry struct {
+	body []byte
+	exp  time.Time
+}
+type bucket struct {
+	n     int
+	reset time.Time
+}
+
+const openCacheTTL = 60 * time.Second
+
+func NewOpenSentiment(st *store.Store) *OpenSentiment {
+	o := &OpenSentiment{Store: st, rate: 60, cache: map[string]cacheEntry{}, buckets: map[string]*bucket{}}
+	if h, err := hex.DecodeString(strings.TrimSpace(strings.ToLower(os.Getenv("OPEN_SENTIMENT_TOKEN_SHA256")))); err == nil && len(h) == sha256.Size {
+		o.hash = h
+	}
+	if v, err := strconv.Atoi(os.Getenv("OPEN_SENTIMENT_RATE_PER_MIN")); err == nil && v > 0 {
+		o.rate = v
+	}
+	return o
+}
+
+func openJSON(w http.ResponseWriter, code int, v interface{}) {
+	b, _ := json.Marshal(v)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_, _ = w.Write(b)
+}
+
+func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		openJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"code": 405, "msg": "only GET"})
+		return
+	}
+	if o.hash == nil {
+		openJSON(w, http.StatusServiceUnavailable, map[string]interface{}{"code": 503, "msg": "open sentiment api disabled"})
+		return
+	}
+	tok := strings.TrimSpace(r.Header.Get("X-Sentiment-Token"))
+	sum := sha256.Sum256([]byte(tok))
+	if tok == "" || subtle.ConstantTimeCompare(sum[:], o.hash) != 1 {
+		openJSON(w, http.StatusUnauthorized, map[string]interface{}{"code": 401, "msg": "invalid or missing X-Sentiment-Token"})
+		return
+	}
+	now := time.Now()
+	o.mu.Lock()
+	ip := "token" // 出口 IP 可能轮换（如 WARP），按令牌整体限流
+	b := o.buckets[ip]
+	if b == nil || now.After(b.reset) {
+		if len(o.buckets) > 1000 {
+			o.buckets = map[string]*bucket{}
+		}
+		b = &bucket{reset: now.Add(time.Minute)}
+		o.buckets[ip] = b
+	}
+	b.n++
+	over := b.n > o.rate
+	key := r.URL.Path + "?" + canonicalQuery(r)
+	ce, hit := o.cache[key]
+	o.mu.Unlock()
+	if over {
+		w.Header().Set("Retry-After", strconv.Itoa(int(time.Until(b.reset).Seconds())+1))
+		openJSON(w, http.StatusTooManyRequests, map[string]interface{}{"code": 429, "msg": "rate limited"})
+		return
+	}
+	if hit && now.Before(ce.exp) {
+		w.Header().Set("X-Cache", "HIT")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(ce.body)
+		return
+	}
+	var data interface{}
+	var err error
+	switch strings.TrimSuffix(r.URL.Path, "/") {
+	case "/open/sentiment/market":
+		data, err = o.market(r)
+	case "/open/sentiment/news":
+		data, err = o.news(r)
+	case "/open/sentiment/symbols":
+		data, err = o.symbols(r)
+	default:
+		openJSON(w, http.StatusNotFound, map[string]interface{}{"code": 404, "msg": "use /open/sentiment/{market,news,symbols}"})
+		return
+	}
+	if err != nil {
+		openJSON(w, http.StatusBadGateway, map[string]interface{}{"code": 502, "msg": "query failed"})
+		return
+	}
+	body, _ := json.Marshal(map[string]interface{}{"code": 200, "generatedAt": now.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02T15:04:05+08:00"), "cacheTtlSec": int(openCacheTTL.Seconds()), "data": data})
+	o.mu.Lock()
+	if len(o.cache) > 500 {
+		o.cache = map[string]cacheEntry{}
+	}
+	o.cache[key] = cacheEntry{body: body, exp: now.Add(openCacheTTL)}
+	o.mu.Unlock()
+	w.Header().Set("X-Cache", "MISS")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(body)
+}
+
+func canonicalQuery(r *http.Request) string {
+	q := r.URL.Query()
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var sb strings.Builder
+	for _, k := range keys {
+		sb.WriteString(k + "=" + strings.Join(q[k], ",") + "&")
+	}
+	return sb.String()
+}
+
+func intParam(r *http.Request, k string, def, min, max int) int {
+	v, err := strconv.Atoi(r.URL.Query().Get(k))
+	if err != nil {
+		return def
+	}
+	if v < min {
+		return min
+	}
+	if v > max {
+		return max
+	}
+	return v
+}
+
+func avg(bs []store.OpenBatch, since time.Time, live bool) (*float64, int) {
+	var s float64
+	n := 0
+	for _, b := range bs {
+		if b.USScore == nil || (live && b.Backfill) {
+			continue
+		}
+		t, _ := time.Parse("2006-01-02T15:04:05-07:00", b.Time)
+		if t.Before(since) {
+			continue
+		}
+		s += *b.USScore
+		n++
+	}
+	if n == 0 {
+		return nil, 0
+	}
+	v := math.Round(s/float64(n)*100) / 100
+	return &v, n
+}
+
+// GET /open/sentiment/market  — 最新一批（非补分析）AI 舆情研判 + 近 1h/6h/24h 美股分均值
+func (o *OpenSentiment) market(r *http.Request) (interface{}, error) {
+	now := time.Now()
+	bs, err := o.Store.OpenBatches(r.Context(), now.Add(-24*time.Hour), 300, true)
+	if err != nil {
+		return nil, err
+	}
+	var latest *store.OpenBatch
+	for i := range bs {
+		if !bs[i].Backfill {
+			latest = &bs[i]
+			break
+		}
+	}
+	a1, n1 := avg(bs, now.Add(-time.Hour), true)
+	a6, n6 := avg(bs, now.Add(-6*time.Hour), true)
+	a24, n24 := avg(bs, now.Add(-24*time.Hour), true)
+	recent := []map[string]interface{}{}
+	for _, b := range bs {
+		if b.Backfill {
+			continue
+		}
+		recent = append(recent, map[string]interface{}{"time": b.Time, "usScore": b.USScore, "usDirection": b.USDirection, "newsCount": b.NewsCount})
+		if len(recent) >= 12 {
+			break
+		}
+	}
+	return map[string]interface{}{
+		"scoreRange": "-10~10（us/hk/a 分别为美股/港股/A股）",
+		"latest":     latest,
+		"usAvg":      map[string]interface{}{"1h": a1, "1hBatches": n1, "6h": a6, "6hBatches": n6, "24h": a24, "24hBatches": n24},
+		"recent":     recent,
+	}, nil
+}
+
+// GET /open/sentiment/news?hours=6&limit=50&market=US — 近 N 小时 AI 研判批次（含风险事件）+ 资讯标题 + 个股资讯突增事件
+func (o *OpenSentiment) news(r *http.Request) (interface{}, error) {
+	hours := intParam(r, "hours", 6, 1, 48)
+	limit := intParam(r, "limit", 50, 1, 200)
+	market := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("market")))
+	if market != "" && market != "US" && market != "HK" && market != "CN" {
+		market = ""
+	}
+	since := time.Now().Add(-time.Duration(hours) * time.Hour)
+	bs, err := o.Store.OpenBatches(r.Context(), since, 40, true)
+	if err != nil {
+		return nil, err
+	}
+	batches := []store.OpenBatch{}
+	for _, b := range bs {
+		if !b.Backfill {
+			batches = append(batches, b)
+		}
+	}
+	news, err := o.Store.OpenNewsSince(r.Context(), since, limit)
+	if err != nil {
+		return nil, err
+	}
+	if news == nil {
+		news = []store.OpenNews{}
+	}
+	ev, err := o.Store.OpenEvents(r.Context(), time.Now().Add(-48*time.Hour).In(time.FixedZone("CST", 8*3600)).Format("2006-01-02"), market, 30)
+	if err != nil {
+		return nil, err
+	}
+	if ev == nil {
+		ev = []store.OpenEvent{}
+	}
+	return map[string]interface{}{"hours": hours, "since": store.BJ(since.UTC()), "batches": batches, "news": news, "events": ev}, nil
+}
+
+var symRe = regexp.MustCompile(`^[A-Z0-9.\-]{1,16}$`)
+
+// GET /open/sentiment/symbols?symbols=AAPL,MRVL  或 ?market=US&limit=30 — 个股舆情分（-100~100，近72h时间衰减，约30分钟更新）
+func (o *OpenSentiment) symbols(r *http.Request) (interface{}, error) {
+	var syms []string
+	seen := map[string]bool{}
+	for _, s := range strings.Split(r.URL.Query().Get("symbols"), ",") {
+		s = strings.ToUpper(strings.TrimSpace(s))
+		if s == "" || seen[s] || !symRe.MatchString(s) {
+			continue
+		}
+		seen[s] = true
+		syms = append(syms, s)
+		if strings.HasSuffix(s, ".US") {
+			syms = append(syms, strings.TrimSuffix(s, ".US"))
+		} else if !strings.Contains(s, ".") {
+			syms = append(syms, s+".US")
+		}
+		if len(syms) >= 100 {
+			break
+		}
+	}
+	market := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("market")))
+	if market != "US" && market != "HK" && market != "CN" {
+		market = ""
+	}
+	limit := intParam(r, "limit", 30, 1, 100)
+	rows, asOf, err := o.Store.OpenSymbols(r.Context(), syms, market, limit)
+	if err != nil {
+		return nil, err
+	}
+	found := map[string]bool{}
+	for _, x := range rows {
+		found[strings.TrimSuffix(x.Symbol, ".US")] = true
+	}
+	missing := []string{}
+	for s := range seen {
+		if !found[strings.TrimSuffix(s, ".US")] {
+			missing = append(missing, s)
+		}
+	}
+	sort.Strings(missing)
+	return map[string]interface{}{"asOf": asOf, "scoreRange": "-100~100", "items": rows, "missing": missing}, nil
+}
