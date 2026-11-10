@@ -90,7 +90,7 @@ func (s *Service) countPendingSentimentNews(ctx context.Context, windowMinutes i
 	var count int
 	err := s.db.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM sentiment_news
-WHERE analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
+WHERE skip_analysis = 0 AND analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
   AND pub_time >= DATE_SUB(NOW(), INTERVAL ? HOUR)`, windowMinutes, liveMaxPubAgeHours).Scan(&count)
 	return count, err
 }
@@ -311,7 +311,7 @@ func (s *Service) listUnanalyzedNews(ctx context.Context, limit int, windowMinut
 	rows, err := s.db.QueryContext(ctx, `
 SELECT news_id, source, title, COALESCE(content, ''), pub_time
 FROM sentiment_news
-WHERE analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
+WHERE skip_analysis = 0 AND analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
   AND pub_time >= DATE_SUB(NOW(), INTERVAL ? HOUR)
 ORDER BY pub_time DESC LIMIT ?`, windowMinutes, liveMaxPubAgeHours, limit)
 	if err != nil {

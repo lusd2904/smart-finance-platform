@@ -216,7 +216,7 @@ func (b *sentimentBackfill) plan(ctx context.Context) ([]backfillBatch, error) {
 	rows, err := b.s.db.QueryContext(ctx, `
 SELECT news_id, source, title, COALESCE(content,''), pub_time
 FROM sentiment_news
-WHERE analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? DAY)
+WHERE skip_analysis = 0 AND analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? DAY)
   AND NOT (create_time >= DATE_SUB(NOW(), INTERVAL 40 MINUTE) AND pub_time >= DATE_SUB(NOW(), INTERVAL ? HOUR))
 ORDER BY pub_time DESC LIMIT ?`, b.maxAgeDays, liveMaxPubAgeHours, b.batchSize*b.conc*3)
 	if err != nil {
@@ -328,8 +328,8 @@ func (b *sentimentBackfill) statsLoop(ctx context.Context) {
 		case <-t.C:
 		}
 		var remaining, older int64
-		_ = b.s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sentiment_news WHERE analyzed='0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? DAY)`, b.maxAgeDays).Scan(&remaining)
-		_ = b.s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sentiment_news WHERE analyzed='0' AND create_time < DATE_SUB(NOW(), INTERVAL ? DAY)`, b.maxAgeDays).Scan(&older)
+		_ = b.s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sentiment_news WHERE skip_analysis = 0 AND analyzed='0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? DAY)`, b.maxAgeDays).Scan(&remaining)
+		_ = b.s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sentiment_news WHERE skip_analysis = 0 AND analyzed='0' AND create_time < DATE_SUB(NOW(), INTERVAL ? DAY)`, b.maxAgeDays).Scan(&older)
 		done := b.doneBatch.Load()
 		avg := int64(0)
 		if done > 0 {
@@ -351,7 +351,7 @@ func (b *sentimentBackfill) dropStale(ctx context.Context) {
 	res, err := b.s.db.ExecContext(ctx, `
 INSERT IGNORE INTO sentiment_news_dropped (news_id, source, title, content, url, pub_time, uniq_hash, create_time, drop_reason, drop_time)
 SELECT news_id, source, title, content, url, pub_time, uniq_hash, create_time, 'expired', NOW()
-FROM sentiment_news WHERE analyzed='0' AND create_time < DATE_SUB(NOW(), INTERVAL ? DAY)`, b.maxAgeDays)
+FROM sentiment_news WHERE skip_analysis = 0 AND analyzed='0' AND create_time < DATE_SUB(NOW(), INTERVAL ? DAY)`, b.maxAgeDays)
 	if err != nil {
 		b.logger.Warn("sentiment dropStale archive failed", "err", err)
 		return

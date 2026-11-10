@@ -30,12 +30,21 @@ func TestOpenSentimentAuth(t *testing.T) {
 			t.Fatalf("token %q: got %d", tok, rec.Code)
 		}
 	}
+	// Bearer accepted
 	rec = httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/open/sentiment/nope", nil)
-	req.Header.Set("X-Sentiment-Token", "test-token")
+	req.Header.Set("Authorization", "Bearer test-token")
 	o.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
-		t.Fatalf("unknown path: got %d", rec.Code)
+		t.Fatalf("bearer unknown path: got %d", rec.Code)
+	}
+	// X-API-Token accepted
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/open/sentiment/nope", nil)
+	req.Header.Set("X-API-Token", "test-token")
+	o.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("x-api-token unknown path: got %d", rec.Code)
 	}
 	rec = httptest.NewRecorder()
 	o.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/open/sentiment/market", nil))

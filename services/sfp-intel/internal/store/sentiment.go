@@ -64,7 +64,7 @@ func (s *Store) ListNews(ctx context.Context, q NewsQuery) ([]NewsRow, int64, er
 	if q.PageSize < 1 {
 		q.PageSize = 10
 	}
-	where, args := []string{"1=1"}, []interface{}{}
+	where, args := []string{"skip_analysis = 0"}, []interface{}{}
 	if q.Source != "" {
 		where = append(where, "source = ?")
 		args = append(args, q.Source)
@@ -133,14 +133,14 @@ func (s *Store) CountNews(ctx context.Context) (map[string]int64, error) {
 	var e1, e2, e3 error
 	var wg sync.WaitGroup
 	wg.Add(3)
-	go func() { defer wg.Done(); e1 = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news").Scan(&total) }()
+	go func() { defer wg.Done(); e1 = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news WHERE skip_analysis = 0").Scan(&total) }()
 	go func() {
 		defer wg.Done()
-		e2 = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news WHERE analyzed = '0'").Scan(&unanalyzed)
+		e2 = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news WHERE skip_analysis = 0 AND analyzed = '0'").Scan(&unanalyzed)
 	}()
 	go func() {
 		defer wg.Done()
-		e3 = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news WHERE create_time >= ?", timeutil.TodayBeijingStart()).Scan(&today)
+		e3 = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news WHERE skip_analysis = 0 AND create_time >= ?", timeutil.TodayBeijingStart()).Scan(&today)
 	}()
 	wg.Wait()
 	for _, err := range []error{e1, e2, e3} {
