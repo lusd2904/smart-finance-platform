@@ -1,11 +1,14 @@
 # syntax=docker/dockerfile:1
 
+# Build stage (repo-root build context)
 FROM golang:1.22-alpine AS build
 WORKDIR /src
 RUN apk add --no-cache git ca-certificates
-COPY go.mod go.sum ./
+COPY services/sfpshared /src/services/sfpshared
+COPY services/sfp-scheduler/go.mod services/sfp-scheduler/go.sum /src/services/sfp-scheduler/
+WORKDIR /src/services/sfp-scheduler
 RUN go mod download
-COPY . .
+COPY services/sfp-scheduler /src/services/sfp-scheduler
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/sfp-scheduler ./cmd/sfp-scheduler
 
 FROM alpine:3.20

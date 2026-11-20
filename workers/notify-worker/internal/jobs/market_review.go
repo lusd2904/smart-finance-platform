@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/factor"
+	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 )
 
@@ -101,20 +101,17 @@ func (s *Service) analyzeMarketReview(ctx context.Context, marketName string) (m
 
 func (s *Service) collectMarketReviewContext(ctx context.Context, marketName string) (map[string]interface{}, error) {
 	benches := marketBenchmarks[marketName]
-	symbols := []string{}
-	for _, b := range benches {
-		symbols = append(symbols, b.Symbol)
-	}
+	symbols := benchmarkQuerySymbols(benches)
 	reader := s.influxReader()
 	grouped, err := reader.QueryLatestKlines(ctx, marketName, symbols, 2, "-60d")
 	if err != nil {
 		return nil, err
 	}
 	benchmarks := []map[string]interface{}{}
-	tradeDate := nowBeijing().Format("2006-%m-%d")
+	tradeDate := nowBeijing().Format("2006-01-02")
 	for _, b := range benches {
-		quote := quoteFromBars(grouped[b.Symbol])
-		if td := stringFrom(quote["tradeDate"]); td != "" {
+		quote := quoteFromBars(resolveBenchmarkBars(grouped, b.Symbol))
+		if td := stringFrom(quote["tradeDate"]); len(td) >= 10 {
 			tradeDate = td[:10]
 		}
 		benchmarks = append(benchmarks, map[string]interface{}{

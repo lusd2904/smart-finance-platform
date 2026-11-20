@@ -21,6 +21,8 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/config"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/influx"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/middleware"
+	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/response"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
@@ -53,11 +55,20 @@ func main() {
 		DB:     db,
 		Queue:  jobqueue.New(cacheClient.Client()),
 		Flow:   flow.New(cacheClient),
-		Broker: tradeexec.NewSDKBroker(),
 	}
+	srv.Broker = tradeexec.NewSDKBrokerWithHalt(srv.BrokerHaltCheck)
+
+	reg := metrics.New("data-api")
+	reg.AttachDB(db.SQL())
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", handlers.Health)
+	mux.Handle("/metrics", reg.Handler())
+	mux.Handle("/readyz", metrics.ReadyzHandler(
+		"data-api",
+		metrics.Check{Name: "mysql", Fn: func(ctx context.Context) error { return db.SQL().PingContext(ctx) }},
+		metrics.Check{Name: "redis", Fn: cacheClient.Ping},
+	))
 
 	// Jobs
 	mux.Handle("/market/jobs/", mw.RequirePerms(
@@ -87,7 +98,7 @@ func main() {
 	mux.Handle("/market/watchlist", mw.RequirePerms("market:watchlist:add")(http.HandlerFunc(routeWatchlistRoot(srv))))
 	mux.Handle("/market/watchlist/analyze", mw.RequirePerms("market:watchlist:analyze")(http.HandlerFunc(srv.WatchlistAnalyze)))
 	mux.Handle("/market/watchlist/", mw.RequirePerms("market:watchlist:list", "market:watchlist:remove")(http.HandlerFunc(routeWatchlistSub(srv))))
-	mux.Handle("/market/symbols/", mw.RequirePerms("market:symbol:overview", "market:ai:analyze", "market:kline:list")(http.HandlerFunc(routeSymbols(srv))))
+	mux.Handle("/market/symbols/", mw.RequirePerms("market:symbol:overview", "market:ai:analyze", "market:kline:list", "market:symbol:content")(http.HandlerFunc(routeSymbols(srv))))
 	mux.Handle("/market/flow/board", mw.RequirePerms("market:flow:list", "market:heat:list")(http.HandlerFunc(srv.FlowBoard)))
 	mux.Handle("/market/tradingview/config", mw.RequirePerms("market:kline:list")(http.HandlerFunc(srv.TradingViewConfig)))
 	mux.Handle("/market/tradingview/symbols", mw.RequirePerms("market:kline:list")(http.HandlerFunc(srv.TradingViewSymbols)))
@@ -152,7 +163,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           mux,
+		Handler:           reg.Middleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -184,24 +195,50 @@ func routeWatchlistRoot(srv *handlers.Server) http.HandlerFunc {
 	}
 }
 
+func requireSubPerms(w http.ResponseWriter, r *http.Request, perms ...string) bool {
+	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "认证失败，无法访问系统资源")
+		return false
+	}
+	if !user.HasPerm(perms...) {
+		response.Forbidden(w, "该用户无此接口权限")
+		return false
+	}
+	return true
+}
+
 func routeWatchlistSub(srv *handlers.Server) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		if r.Method == http.MethodDelete && strings.HasPrefix(path, "/market/watchlist/") {
+			if !requireSubPerms(w, r, "market:watchlist:remove") {
+				return
+			}
 			srv.WatchlistDelete(w, r)
 			return
 		}
-		if r.Method == http.MethodGet && strings.HasSuffix(path, "/analysis") {
-			srv.WatchlistAnalysis(w, r)
-			return
-		}
-		if r.Method == http.MethodGet && strings.HasSuffix(path, "/backtest") {
-			srv.WatchlistBacktest(w, r)
-			return
-		}
-		if r.Method == http.MethodGet && strings.HasSuffix(path, "/correlation") {
-			srv.WatchlistCorrelation(w, r)
-			return
+		if r.Method == http.MethodGet {
+			switch {
+			case strings.HasSuffix(path, "/analysis"):
+				if !requireSubPerms(w, r, "market:watchlist:list") {
+					return
+				}
+				srv.WatchlistAnalysis(w, r)
+				return
+			case strings.HasSuffix(path, "/backtest"):
+				if !requireSubPerms(w, r, "market:watchlist:list") {
+					return
+				}
+				srv.WatchlistBacktest(w, r)
+				return
+			case strings.HasSuffix(path, "/correlation"):
+				if !requireSubPerms(w, r, "market:watchlist:list") {
+					return
+				}
+				srv.WatchlistCorrelation(w, r)
+				return
+			}
 		}
 		http.NotFound(w, r)
 	}
@@ -211,18 +248,30 @@ func routeSymbols(srv *handlers.Server) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		if r.Method == http.MethodGet && strings.HasSuffix(path, "/overview") {
+			if !requireSubPerms(w, r, "market:symbol:overview", "market:kline:list") {
+				return
+			}
 			srv.SymbolOverview(w, r)
 			return
 		}
 		if r.Method == http.MethodGet && strings.HasSuffix(path, "/ai/latest") {
+			if !requireSubPerms(w, r, "market:ai:analyze", "market:symbol:overview", "market:kline:list") {
+				return
+			}
 			srv.SymbolAILatest(w, r)
 			return
 		}
 		if r.Method == http.MethodPost && strings.HasSuffix(path, "/ai-analyze") {
+			if !requireSubPerms(w, r, "market:ai:analyze") {
+				return
+			}
 			srv.SymbolAIAnalyze(w, r)
 			return
 		}
 		if r.Method == http.MethodGet && strings.HasSuffix(path, "/content") {
+			if !requireSubPerms(w, r, "market:symbol:content", "market:symbol:overview", "market:kline:list") {
+				return
+			}
 			srv.SymbolContent(w, r)
 			return
 		}

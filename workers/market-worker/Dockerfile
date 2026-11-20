@@ -1,11 +1,13 @@
-# syntax=docker/dockerfile:1
-
+# Build with compose context: . (repo root). go.mod replace points at
+# ../../services/{quantfactor,sfpshared}.
 FROM golang:1.22-alpine AS build
-WORKDIR /src
+WORKDIR /src/workers/market-worker
 RUN apk add --no-cache git ca-certificates
-COPY go.mod go.sum ./
+COPY workers/market-worker/go.mod workers/market-worker/go.sum ./
+COPY services/quantfactor /src/services/quantfactor
+COPY services/sfpshared /src/services/sfpshared
 RUN go mod download
-COPY . .
+COPY workers/market-worker .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/market-worker ./cmd/market-worker
 
 FROM alpine:3.20

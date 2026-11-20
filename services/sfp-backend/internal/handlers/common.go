@@ -1,27 +1,38 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/guides"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/response"
 )
 
-var allowedUploadExt = map[string]bool{
-	".bmp": true, ".gif": true, ".jpg": true, ".jpeg": true, ".png": true,
-	".doc": true, ".docx": true, ".xls": true, ".xlsx": true, ".ppt": true, ".pptx": true,
-	".html": true, ".htm": true, ".txt": true, ".rar": true, ".zip": true, ".gz": true, ".bz2": true,
-	".mp4": true, ".avi": true, ".rmvb": true, ".pdf": true,
-}
+const maxUploadBytes = 20 << 20
+
+var (
+	errInvalidPath = errors.New("invalid path")
+
+	allowedUploadExt = map[string]bool{
+		".bmp": true, ".gif": true, ".jpg": true, ".jpeg": true, ".png": true,
+		".doc": true, ".docx": true, ".xls": true, ".xlsx": true, ".ppt": true, ".pptx": true,
+		".txt": true, ".rar": true, ".zip": true, ".gz": true, ".bz2": true,
+		".mp4": true, ".avi": true, ".rmvb": true, ".pdf": true,
+	}
+)
 
 func (s *Server) CommonUpload(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
 		response.Error(w, "上传失败")
 		return
 	}
@@ -31,7 +42,9 @@ func (s *Server) CommonUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
-	ext := strings.ToLower(filepath.Ext(header.Filename))
+
+	origBase := sanitizeOriginalName(header.Filename)
+	ext := strings.ToLower(filepath.Ext(origBase))
 	if !allowedUploadExt[ext] {
 		response.Warn(w, "文件类型不合法")
 		return
@@ -43,23 +56,27 @@ func (s *Server) CommonUpload(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "创建上传目录失败")
 		return
 	}
-	base := strings.TrimSuffix(header.Filename, ext)
-	filename := fmt.Sprintf("%s_%s%04d%s", base, now.Format("20060102150405"), now.Nanosecond()%10000, ext)
+	filename := strings.ReplaceAll(uuid.NewString(), "-", "") + ext
 	target := filepath.Join(dir, filename)
-	out, err := os.Create(target)
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
 	if err != nil {
 		response.Error(w, "保存文件失败")
 		return
 	}
 	if _, err := io.Copy(out, file); err != nil {
-		out.Close()
+		_ = out.Close()
+		_ = os.Remove(target)
 		response.Error(w, "保存文件失败")
 		return
 	}
-	out.Close()
+	if err := out.Close(); err != nil {
+		_ = os.Remove(target)
+		response.Error(w, "保存文件失败")
+		return
+	}
 	webPath := fmt.Sprintf("%s/%s/%s", s.Config.UploadPrefix, relative, filename)
 	response.SuccessModel(w, "上传成功", map[string]interface{}{
-		"fileName": webPath, "newFileName": filename, "originalFilename": header.Filename,
+		"fileName": webPath, "newFileName": filename, "originalFilename": origBase,
 		"url": joinURL(r, strings.TrimPrefix(webPath, "/")),
 	})
 }
@@ -76,33 +93,122 @@ func (s *Server) CommonGuide(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) CommonDownload(w http.ResponseWriter, r *http.Request) {
-	fileName := r.URL.Query().Get("fileName")
-	if fileName == "" || strings.Contains(fileName, "..") {
+	fileName := strings.TrimSpace(r.URL.Query().Get("fileName"))
+	realPath, err := resolveSafePath(s.Config.DownloadPath, fileName, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			response.Warn(w, "文件不存在")
+			return
+		}
 		response.Warn(w, "文件名称不合法")
 		return
 	}
-	path := filepath.Join(s.Config.DownloadPath, fileName)
-	if _, err := os.Stat(path); err != nil {
-		response.Warn(w, "文件不存在")
-		return
-	}
-	w.Header().Set("Content-Disposition", "attachment; filename="+filepath.Base(fileName))
-	http.ServeFile(w, r, path)
+	serveAttachment(w, r, realPath)
 }
 
 func (s *Server) CommonDownloadResource(w http.ResponseWriter, r *http.Request) {
 	resource := strings.TrimSpace(r.URL.Query().Get("resource"))
-	if resource == "" || strings.Contains(resource, "..") {
+	realPath, err := resolveSafePath(s.Config.UploadPath, resource, true)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			response.Warn(w, "文件不存在")
+			return
+		}
 		response.Warn(w, "资源路径不合法")
 		return
 	}
-	path := filepath.Join(s.Config.UploadPath, strings.TrimPrefix(resource, "/"))
-	if _, err := os.Stat(path); err != nil {
-		response.Warn(w, "文件不存在")
-		return
+	serveAttachment(w, r, realPath)
+}
+
+func sanitizeOriginalName(name string) string {
+	clean := strings.ReplaceAll(name, "\\", "/")
+	clean = filepath.Base(clean)
+	if clean == "." || clean == "/" || clean == ".." {
+		return ""
 	}
-	w.Header().Set("Content-Disposition", "attachment; filename="+filepath.Base(path))
-	http.ServeFile(w, r, path)
+	return clean
+}
+
+func resolveSafePath(baseDir, rawPath string, allowLeadingSlash bool) (string, error) {
+	if rawPath == "" || strings.ContainsAny(rawPath, "\x00\r\n\\") {
+		return "", errInvalidPath
+	}
+	relInput := rawPath
+	if allowLeadingSlash {
+		relInput = strings.TrimLeft(relInput, "/")
+	} else if strings.HasPrefix(relInput, "/") || filepath.IsAbs(relInput) {
+		return "", errInvalidPath
+	}
+	if relInput == "" {
+		return "", errInvalidPath
+	}
+	for _, seg := range strings.Split(relInput, "/") {
+		if seg == ".." {
+			return "", errInvalidPath
+		}
+	}
+
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", errInvalidPath
+	}
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", os.ErrNotExist
+		}
+		return "", errInvalidPath
+	}
+
+	candidate := filepath.Join(realBase, relInput)
+	absCandidate, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", errInvalidPath
+	}
+	if !isWithinBase(realBase, absCandidate) {
+		return "", errInvalidPath
+	}
+
+	realPath, err := filepath.EvalSymlinks(absCandidate)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", os.ErrNotExist
+		}
+		return "", errInvalidPath
+	}
+	if !isWithinBase(realBase, realPath) {
+		return "", errInvalidPath
+	}
+	info, err := os.Stat(realPath)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return "", errInvalidPath
+	}
+	return realPath, nil
+}
+
+func isWithinBase(baseDir, target string) bool {
+	rel, err := filepath.Rel(baseDir, target)
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) {
+		return false
+	}
+	if strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
+func serveAttachment(w http.ResponseWriter, r *http.Request, realPath string) {
+	disp := mime.FormatMediaType("attachment", map[string]string{
+		"filename": filepath.Base(realPath),
+	})
+	if disp != "" {
+		w.Header().Set("Content-Disposition", disp)
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeFile(w, r, realPath)
 }
 
 func joinURL(r *http.Request, path string) string {

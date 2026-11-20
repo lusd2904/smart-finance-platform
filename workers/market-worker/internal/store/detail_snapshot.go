@@ -246,46 +246,6 @@ WHERE symbol IN (` + strings.Join(ph, ",") + `) AND trade_date>=? AND trade_date
 	return out, rows.Err()
 }
 
-var splitRatios = []float64{2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 100}
-
-// splitAdjust: 读时复权（不改库）。prev_close/open 与 prev_close/close 同时贴近拆/合股比例时，
-// 把之前的 K 按比例换算。返回说明串。
-func splitAdjust(b []dBar) string {
-	var notes []string
-	for i := len(b) - 1; i >= 1; i-- {
-		pc, o, c := b[i-1].C, b[i].O, b[i].C
-		if pc <= 0 || o <= 0 || c <= 0 {
-			continue
-		}
-		f := matchSplit(pc/o, pc/c)
-		if f == 0 {
-			continue
-		}
-		for j := 0; j < i; j++ {
-			b[j].O /= f
-			b[j].H /= f
-			b[j].L /= f
-			b[j].C /= f
-			b[j].V *= f
-		}
-		notes = append(notes, fmt.Sprintf("%s:%g", b[i].D, roundN(f, 4)))
-	}
-	return strings.Join(notes, ",")
-}
-
-func matchSplit(ro, rc float64) float64 {
-	for _, n := range splitRatios {
-		if math.Abs(ro-n)/n < 0.04 && math.Abs(rc-n)/n < 0.15 {
-			return n
-		}
-		inv := 1 / n
-		if math.Abs(ro-inv)/inv < 0.04 && math.Abs(rc-inv)/inv < 0.15 {
-			return inv
-		}
-	}
-	return 0
-}
-
 type detailRow struct {
 	Market, Symbol, TradeDate, PrevDate     string
 	O, H, L, C, PrevClose, V, T             float64
@@ -457,7 +417,6 @@ func maxHigh(b []dBar, from, to int) float64 {
 }
 
 func computeDetail(market, sym string, b []dBar, session string) detailRow {
-	split := splitAdjust(b)
 	n := len(b)
 	last, prev := b[n-1], b[n-2]
 	c := make([]float64, n)
@@ -466,7 +425,7 @@ func computeDetail(market, sym string, b []dBar, session string) detailRow {
 	}
 	r := detailRow{Market: market, Symbol: sym, TradeDate: last.D, PrevDate: prev.D,
 		O: last.O, H: last.H, L: last.L, C: last.C, PrevClose: prev.C, V: last.V, T: last.T,
-		Bars: n, Split: clipNote(split, 250), Session: session}
+		Bars: n, Session: session}
 	r.ChangeAmt = roundN(last.C-prev.C, 4)
 	if prev.C > 0 {
 		r.ChangePct = roundN((last.C/prev.C-1)*100, 4)
@@ -522,9 +481,6 @@ func computeDetail(market, sym string, b []dBar, session string) detailRow {
 	}
 	if math.Abs(r.ChangePct) > 3 {
 		sig["bigMove"] = r.ChangePct
-	}
-	if split != "" {
-		sig["splitAdjusted"] = split
 	}
 	js, _ := json.Marshal(sig)
 	r.Signals = string(js)

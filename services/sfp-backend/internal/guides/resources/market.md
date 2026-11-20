@@ -9,9 +9,8 @@
 - 登录账号须有「行情中心」菜单。无入口找管理员开菜单，不要改别人账号。
 - 智能选股 / 自选分析读「AI 管理 → 模型管理」里适用范围为 **行情中心 (market)** 的模型，默认 Grok 4.6（OpenRouter 编码 `x-ai/grok-4.6`，直连 xAI 填 `grok-4.6`）。未配则回退全局 / 助手。
 - 自选与量化扫描池都走当前账号的 `market_watchlist`，账号之间隔离。
-- Influx 未就绪时登录仍可用，K 线 / 热度可能 502，等时序库起来再刷。
-- **16 GiB slim 栈**：热读与行情 WS 走 Go `sentiment-market-read`；其余 `/market/`、`/quant/` 仍在合并进程 `sentiment-data`（`APP_MODULE=data`）。对外路径不变（见 `docs/SFP-TWO-HOST-DEPLOY.md`、`docs/SENTIMENT-DATA-OFFLOAD.md`）。Influx 已有数据、MySQL 未上传时可先跑 `bash scripts/up_slim_influx_phase.sh` 只起 Python 热度/分钟 K 线读路径（Phase A 不启 market-read）。
-- 行情 **热读 + WS**（K 线、热度、看板、指数条、live quotes、`/ws/market/quotes`）由 Go 服务 `sentiment-market-read` 承接（full / slim nginx 均 offload）；写路径与采集仍在 Python（full：`sentiment-market`；slim：`sentiment-data`）。
+- 日 K 线、复权因子与市场热度已全面存储于 MySQL（`market_price_history_daily` / `market_adj_factor`），不再依赖 InfluxDB。
+- 行情 **热读 + WS**（K 线、热度、看板、指数条、live quotes、`/ws/market/quotes`）由 Go 服务 `sentiment-market-read` 承接；扩展写路径/基本面/资金日历走 Go `sentiment-data-api`；采集定时任务由 `sfp-market-worker` 执行。
 
 ## 操作步骤
 
@@ -31,13 +30,13 @@
 - 自动交易默认纸面（开关关闭只扫描不下单）。打开后按本账户长桥凭据下到模拟或真实账户。
 - A 股不参与自动交易扫描与下单。
 - 策略档（保守 / 均衡 / 进取）按登录账户绑定；行情自选也按账号隔离。
-- 运维更新不要 `compose down`，不要重建 MySQL / Redis / Influx。16 GiB 主机用 slim 双文件 compose（见 `docs/SFP-TWO-HOST-DEPLOY.md`），滚动 `bash scripts/deploy_and_verify_slim.sh`。
+- 运维更新不要 `compose down`，不要重建 MySQL / Redis 卷。16 GiB 主机用 slim 双文件 compose，滚动 `bash scripts/deploy_and_verify_slim.sh`。
 - 涨跌颜色：涨红跌绿。
 - 手机底栏是 **自选 / 行情 / 选股 / 持仓 / 我的**（舆情在「我的」）。
 
 ## 常见问题
 
-1. **热度是空的？** 收盘采集任务还没跑，或 Influx 未就绪。看「任务中心 → 自动分析任务」里 A/港/美收盘热度是否启用、上次是否成功，页面点刷新。
+1. **热度是空的？** 收盘采集任务还没跑，或上游数据源限流。看「任务中心 → 自动分析任务」里 A/港/美收盘热度是否启用、上次是否成功，页面点刷新。
 2. **全部股票的最新价怎么不动？** 该页走本地日 K。盘中现价看行情台、自选清单、交易台或手机自选（行情 WS）。
 3. **为什么看不到同事的自选？** 按登录账号隔离，不会混池。
 4. **⌘K 搜不到某个菜单？** 当前角色没有该菜单权限。

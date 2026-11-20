@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/crypto"
+	crypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/newscollect"
 )
@@ -233,14 +233,11 @@ func (s *Service) RunSentimentAnalyze(ctx context.Context) (map[string]interface
 	}
 	llmNews := make([]llm.NewsItem, 0, len(newsRows))
 	newsIDs := make([]int64, 0, len(newsRows))
-	seenTitle := map[string]bool{}
+	dedup := newTitleDeduper()
 	for _, row := range newsRows {
 		newsIDs = append(newsIDs, row.NewsID)
-		if k := newsDedupKey(row.Title); k != "" {
-			if seenTitle[k] {
-				continue // 相似标题（多源转载）只发一次给模型，ID 仍一起标记已分析
-			}
-			seenTitle[k] = true
+		if dedup.SeenOrAdd(row.Title) {
+			continue // 相似标题（多源转载）只发一次给模型，ID 仍一起标记已分析
 		}
 		llmNews = append(llmNews, llm.NewsItem{
 			Source: row.Source, Title: row.Title, Content: row.Content, PubTime: row.PubTime,

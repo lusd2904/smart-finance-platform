@@ -1,4 +1,4 @@
-/** Independent phone App route tree at /app. Parallel to /m; does not replace it. */
+/** Independent phone App route tree at /app. */
 
 export const appRoutes = [
   {

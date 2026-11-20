@@ -1,38 +1,464 @@
 package autoscan
 
 import (
+	"bufio"
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
-	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/internaljobs"
+	"github.com/lusd2904/smart-finance-platform/services/klineread"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/platform"
+	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
+	"github.com/redis/go-redis/v9"
 )
 
-func TestStrategyEvaluatorUsesInternalJobs(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"signals": []map[string]interface{}{
-				{"symbol": "AAPL", "market": "US", "signal": "buy", "score": 81.0, "confidence": 72.0, "reason": "ok", "price": 190.0},
-			},
-		})
-	}))
-	defer srv.Close()
+// --- in-memory RESP2 Redis test server over net.Pipe (zero TCP sockets) ---
 
-	eval := &StrategyEvaluator{Jobs: internaljobs.New(srv.URL, "tok")}
-	got, err := eval.Evaluate(context.Background(), "balanced", 1, []platform.Target{{Symbol: "AAPL", Market: "US"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 || got[0].Symbol != "AAPL" || got[0].Signal != "BUY" {
-		t.Fatalf("%+v", got)
+type memRedis struct {
+	mu      sync.Mutex
+	kv      map[string]string
+	failGet bool
+	failSet bool
+}
+
+func newMemRedisClient(t *testing.T) (*redis.Client, *memRedis) {
+	t.Helper()
+	srv := &memRedis{kv: map[string]string{}}
+	rdb := redis.NewClient(&redis.Options{
+		Addr:     "mempipe:6379",
+		Protocol: 2,
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			cConn, sConn := net.Pipe()
+			go srv.serveConn(sConn)
+			return cConn, nil
+		},
+	})
+	t.Cleanup(func() { _ = rdb.Close() })
+	return rdb, srv
+}
+
+func (m *memRedis) serveConn(conn net.Conn) {
+	defer conn.Close()
+	r := bufio.NewReader(conn)
+	for {
+		args, err := readRESPArray(r)
+		if err != nil {
+			return
+		}
+		if len(args) == 0 {
+			continue
+		}
+		cmd := strings.ToUpper(args[0])
+		switch cmd {
+		case "HELLO":
+			_, _ = conn.Write([]byte("-ERR unknown command 'HELLO'\r\n"))
+		case "PING":
+			_, _ = conn.Write([]byte("+PONG\r\n"))
+		case "CLIENT", "SELECT":
+			_, _ = conn.Write([]byte("+OK\r\n"))
+		case "GET":
+			m.mu.Lock()
+			if m.failGet {
+				m.mu.Unlock()
+				_, _ = conn.Write([]byte("-ERR simulated redis failure\r\n"))
+				continue
+			}
+			v, ok := m.kv[args[1]]
+			m.mu.Unlock()
+			if !ok {
+				_, _ = conn.Write([]byte("$-1\r\n"))
+			} else {
+				_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(v), v)
+			}
+		case "SET":
+			nx := false
+			for i := 3; i < len(args); i++ {
+				if strings.EqualFold(args[i], "NX") {
+					nx = true
+				}
+			}
+			m.mu.Lock()
+			if m.failSet {
+				m.mu.Unlock()
+				_, _ = conn.Write([]byte("-ERR simulated redis failure\r\n"))
+				continue
+			}
+			_, exists := m.kv[args[1]]
+			if nx && exists {
+				m.mu.Unlock()
+				_, _ = conn.Write([]byte("$-1\r\n"))
+			} else {
+				m.kv[args[1]] = args[2]
+				m.mu.Unlock()
+				_, _ = conn.Write([]byte("+OK\r\n"))
+			}
+		case "DEL":
+			m.mu.Lock()
+			deleted := 0
+			for _, k := range args[1:] {
+				if _, ok := m.kv[k]; ok {
+					delete(m.kv, k)
+					deleted++
+				}
+			}
+			m.mu.Unlock()
+			_, _ = fmt.Fprintf(conn, ":%d\r\n", deleted)
+		case "EVAL":
+			// Handles unlock script: args = [EVAL script numkeys key val]
+			m.mu.Lock()
+			deleted := 0
+			if len(args) >= 5 && m.kv[args[3]] == args[4] {
+				delete(m.kv, args[3])
+				deleted = 1
+			}
+			m.mu.Unlock()
+			_, _ = fmt.Fprintf(conn, ":%d\r\n", deleted)
+		default:
+			_, _ = conn.Write([]byte("+OK\r\n"))
+		}
 	}
 }
 
-func TestStrategyEvaluatorRequiresClient(t *testing.T) {
-	if _, err := (&StrategyEvaluator{}).Evaluate(context.Background(), "balanced", 1, nil); err == nil {
-		t.Fatal("expected unconfigured client")
+func readRESPArray(r *bufio.Reader) ([]string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	line = strings.TrimRight(line, "\r\n")
+	if !strings.HasPrefix(line, "*") {
+		return strings.Fields(line), nil
+	}
+	n, err := strconv.Atoi(line[1:])
+	if err != nil {
+		return nil, err
+	}
+	args := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		hdr, err := r.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		hdr = strings.TrimRight(hdr, "\r\n")
+		sz, err := strconv.Atoi(strings.TrimPrefix(hdr, "$"))
+		if err != nil {
+			return nil, err
+		}
+		buf := make([]byte, sz+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		args = append(args, string(buf[:sz]))
+	}
+	return args, nil
+}
+
+// --- fakes ---
+
+type fakeKlineSource struct {
+	byMarket map[string]map[string][]klineread.Bar
+	calls    []string
+}
+
+func (f *fakeKlineSource) QueryDailyMany(ctx context.Context, market string, symbols []string, start string, limit int) (map[string][]klineread.Bar, error) {
+	f.calls = append(f.calls, market)
+	return f.byMarket[market], nil
+}
+
+type fakeStore struct {
+	settings    tradeexec.UserSettings
+	creds       tradeexec.Creds
+	targets     []platform.Target
+	todayOrders int
+	todayBuyUSD float64
+	todayBought map[string]struct{}
+	decisions   []string
+	runLogs     int
+}
+
+func (f *fakeStore) BoundProfile(ctx context.Context, userID int, override string) string {
+	if override != "" {
+		return override
+	}
+	return "balanced"
+}
+func (f *fakeStore) LoadSettings(ctx context.Context, userID int) tradeexec.UserSettings {
+	return f.settings
+}
+func (f *fakeStore) LoadCreds(ctx context.Context, userID int, _, _, _ string) (tradeexec.Creds, error) {
+	return f.creds, nil
+}
+func (f *fakeStore) HeatUniverse(ctx context.Context) ([]platform.Target, error) {
+	return f.targets, nil
+}
+func (f *fakeStore) EnabledWatchlist(ctx context.Context, userID int) ([]platform.Target, error) {
+	return nil, nil
+}
+func (f *fakeStore) TodayStats(ctx context.Context, userID int) (int, float64, error) {
+	return f.todayOrders, f.todayBuyUSD, nil
+}
+func (f *fakeStore) TodayBought(ctx context.Context, userID int) (map[string]struct{}, error) {
+	return f.todayBought, nil
+}
+func (f *fakeStore) InsertDecision(ctx context.Context, userID int, cycleID, symbol, market, side string, qty int, price float64, confidence int, status, reason, source, orderID, errText string) error {
+	f.decisions = append(f.decisions, fmt.Sprintf("%s:%s:%s:%d:%.2f:%s", symbol, market, side, qty, price, status))
+	return nil
+}
+func (f *fakeStore) InsertRunLog(ctx context.Context, userID int, row map[string]interface{}) error {
+	f.runLogs++
+	return nil
+}
+
+type fakeBroker struct {
+	account      tradeexec.Account
+	positions    []tradeexec.Position
+	todayOrders  []tradeexec.Order
+	quotesByMkt  map[string][]tradeexec.Quote
+	quoteCalls   []string
+	submitted    []tradeexec.SubmitReq
+}
+
+func (b *fakeBroker) AccountBalance(context.Context, tradeexec.Creds) (tradeexec.Account, error) {
+	return b.account, nil
+}
+func (b *fakeBroker) Positions(context.Context, tradeexec.Creds) ([]tradeexec.Position, error) {
+	return b.positions, nil
+}
+func (b *fakeBroker) TodayOrders(context.Context, tradeexec.Creds) ([]tradeexec.Order, error) {
+	return b.todayOrders, nil
+}
+func (b *fakeBroker) HistoryOrders(context.Context, tradeexec.Creds, int) ([]tradeexec.Order, error) {
+	return nil, nil
+}
+func (b *fakeBroker) FindOrder(context.Context, tradeexec.Creds, string) (tradeexec.Order, string, bool, error) {
+	return tradeexec.Order{}, "", false, nil
+}
+func (b *fakeBroker) CancelOrder(context.Context, tradeexec.Creds, string) (bool, string) {
+	return true, "ok"
+}
+func (b *fakeBroker) RealtimeQuotes(_ context.Context, _ tradeexec.Creds, symbols []string, market string) ([]tradeexec.Quote, error) {
+	b.quoteCalls = append(b.quoteCalls, market+":"+strings.Join(symbols, ","))
+	return b.quotesByMkt[market], nil
+}
+func (b *fakeBroker) SubmitOrder(_ context.Context, _ tradeexec.Creds, req tradeexec.SubmitReq) tradeexec.SubmitResult {
+	b.submitted = append(b.submitted, req)
+	return tradeexec.SubmitResult{Configured: true, OK: true, OrderID: "ORD-" + req.Symbol, Symbol: req.Symbol}
+}
+
+type fakeStrategyRunner struct {
+	signals []StrategySignal
+}
+
+func (f *fakeStrategyRunner) Evaluate(context.Context, string, int, []platform.Target) ([]StrategySignal, error) {
+	return f.signals, nil
+}
+
+func makeTrendBars(start, step float64, n int) []klineread.Bar {
+	out := make([]klineread.Bar, n)
+	for i := 0; i < n; i++ {
+		c := start + float64(i)*step
+		o := c - step*0.3
+		h := c + 0.5
+		l := c - 0.5
+		v := 100000.0 + float64(i)*1000
+		out[i] = klineread.Bar{
+			Date:   time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i).Format("2006-01-02"),
+			Open:   &o,
+			High:   &h,
+			Low:    &l,
+			Close:  &c,
+			Volume: &v,
+		}
+	}
+	return out
+}
+
+func TestLocalQuantfactorStrategyEvaluator(t *testing.T) {
+	klines := &fakeKlineSource{
+		byMarket: map[string]map[string][]klineread.Bar{
+			"US": {"AAPL": makeTrendBars(100, 1.0, 65)},
+			"HK": {"0700": makeTrendBars(400, -3.0, 65)},
+		},
+	}
+	eval := &StrategyEvaluator{Klines: klines}
+	sigs, err := eval.Evaluate(context.Background(), "balanced", 1, []platform.Target{
+		{Symbol: "AAPL", Market: "US"},
+		{Symbol: "0700.HK", Market: "HK"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sigs) != 2 {
+		t.Fatalf("expected 2 signals, got %d", len(sigs))
+	}
+	if sigs[0].Symbol != "AAPL" || sigs[0].Signal != "BUY" || sigs[0].Confidence < 65 {
+		t.Fatalf("expected AAPL BUY signal, got %+v", sigs[0])
+	}
+	if sigs[1].Symbol != "0700" || sigs[1].Market != "HK" || sigs[1].Signal != "SELL" {
+		t.Fatalf("expected 0700 HK SELL signal, got %+v", sigs[1])
+	}
+}
+
+func TestStrategyEvaluatorRequiresKlineSource(t *testing.T) {
+	if _, err := (&StrategyEvaluator{}).Evaluate(context.Background(), "balanced", 1, []platform.Target{{Symbol: "AAPL", Market: "US"}}); err == nil {
+		t.Fatal("expected missing kline source error")
+	}
+}
+
+func TestRunWatchlistCycleDoesNotStarveSellWhenLowCashAndFullGross(t *testing.T) {
+	rdb, _ := newMemRedisClient(t)
+	store := &fakeStore{
+		settings: tradeexec.UserSettings{UserID: 2, AutoTradeEnabled: true, DailyBuyRatio: 0.20, MaxSymbolPositionPct: 0.10},
+		creds:    tradeexec.Creds{UserID: 2, AppKey: "ak", AppSecret: "sk", AccessToken: "tok"},
+		targets:  []platform.Target{{Symbol: "AAPL", Market: "US"}, {Symbol: "0700", Market: "HK"}},
+	}
+	broker := &fakeBroker{
+		account: tradeexec.Account{
+			Configured: true,
+			Balances:   []tradeexec.Balance{{Currency: "USD", NetAssets: 10000, AvailableCash: 10}}, // low cash!
+		},
+		positions: []tradeexec.Position{
+			{Symbol: "AAPL.US", Quantity: 50, AvailableQuantity: 50, MarketValue: 10000, Currency: "USD"}, // full exposure!
+			{Symbol: "0700.HK", Quantity: 100, AvailableQuantity: 100, LastPrice: 300, MarketValue: 30000, Currency: "HKD"},
+		},
+		quotesByMkt: map[string][]tradeexec.Quote{
+			"US": {{Symbol: "USDHKD", LastDone: 7.80}, {Symbol: "AAPL.US", LastDone: 200}},
+			"HK": {{Symbol: "0700.HK", LastDone: 300}},
+		},
+	}
+	strat := &fakeStrategyRunner{
+		signals: []StrategySignal{
+			{Symbol: "NVDA", Market: "US", Signal: "BUY", Score: 90, Confidence: 90, Price: 100},
+			{Symbol: "0700", Market: "HK", Signal: "SELL", Score: 25, Confidence: 80, Price: 300},
+		},
+	}
+
+	out, err := runWatchlistCycle(context.Background(), store, broker, strat, rdb, Keys{}, RunInput{
+		UserID: 2, Source: "test", CustomSymbols: []platform.Target{{Symbol: "NVDA", Market: "US"}, {Symbol: "0700", Market: "HK"}},
+		CustomConfig: map[string]interface{}{"max_symbols": 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["submittedOrdersCount"] != 1 {
+		t.Fatalf("expected 1 SELL order submitted despite low cash & max_symbols=1, got %v (decisions=%v)", out["submittedOrdersCount"], store.decisions)
+	}
+	if len(broker.submitted) != 1 || broker.submitted[0].Symbol != "0700" || broker.submitted[0].Side != "SELL" {
+		t.Fatalf("expected 0700 SELL order with CollarLimitPrice, got %+v", broker.submitted)
+	}
+	if broker.submitted[0].OrderType != "LO" || broker.submitted[0].Price >= 300 {
+		t.Fatalf("expected collared LO sell price < 300, got %+v", broker.submitted[0])
+	}
+	// Verify HK quote was requested under HK market (not "US").
+	foundHKQuoteCall := false
+	for _, qc := range broker.quoteCalls {
+		if strings.HasPrefix(qc, "HK:") {
+			foundHKQuoteCall = true
+		}
+	}
+	if !foundHKQuoteCall {
+		t.Fatalf("expected quote fetch grouped under HK market, got %v", broker.quoteCalls)
+	}
+}
+
+func TestRunWatchlistCycleFilterBeforeTruncateAndUSDAccounting(t *testing.T) {
+	rdb, _ := newMemRedisClient(t)
+	store := &fakeStore{
+		settings: tradeexec.UserSettings{UserID: 3, AutoTradeEnabled: true, DailyBuyRatio: 0.30, MaxSymbolPositionPct: 0.20},
+		creds:    tradeexec.Creds{UserID: 3, AppKey: "ak", AppSecret: "sk", AccessToken: "tok"},
+		targets:  []platform.Target{{Symbol: "AAPL", Market: "US"}, {Symbol: "0700", Market: "HK"}},
+	}
+	broker := &fakeBroker{
+		account: tradeexec.Account{
+			Configured: true,
+			Balances:   []tradeexec.Balance{{Currency: "USD", NetAssets: 100000, AvailableCash: 50000}},
+		},
+		positions: []tradeexec.Position{
+			// AAPL is already held -> should be filtered BEFORE truncating to max_symbols=1!
+			{Symbol: "AAPL.US", Quantity: 10, AvailableQuantity: 10, MarketValue: 2000, Currency: "USD"},
+		},
+		quotesByMkt: map[string][]tradeexec.Quote{
+			"US": {{Symbol: "USDHKD", LastDone: 7.80}},
+			"HK": {{Symbol: "0700.HK", LastDone: 390}}, // 390 HKD = 50 USD -> 100 shares = $5000 USD
+		},
+	}
+	strat := &fakeStrategyRunner{
+		signals: []StrategySignal{
+			{Symbol: "AAPL", Market: "US", Signal: "BUY", Score: 92, Confidence: 95, Price: 200},
+			{Symbol: "0700", Market: "HK", Signal: "BUY", Score: 85, Confidence: 85, Price: 390},
+		},
+	}
+
+	out, err := runWatchlistCycle(context.Background(), store, broker, strat, rdb, Keys{}, RunInput{
+		UserID: 3, Source: "test", CustomSymbols: store.targets,
+		CustomConfig: map[string]interface{}{"max_symbols": 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["submittedOrdersCount"] != 1 {
+		t.Fatalf("expected 1 order after filtering held AAPL before max_symbols=1 truncation, got %v", out["submittedOrdersCount"])
+	}
+	if len(broker.submitted) != 1 || broker.submitted[0].Symbol != "0700" {
+		t.Fatalf("expected 0700 BUY submitted, got %+v", broker.submitted)
+	}
+}
+
+func TestRunWatchlistCycleFailClosedOnRedisError(t *testing.T) {
+	rdb, mem := newMemRedisClient(t)
+	mem.failGet = true
+	store := &fakeStore{
+		settings: tradeexec.UserSettings{UserID: 4, AutoTradeEnabled: true, DailyBuyRatio: 0.20, MaxSymbolPositionPct: 0.10},
+		creds:    tradeexec.Creds{UserID: 4, AppKey: "ak", AppSecret: "sk", AccessToken: "tok"},
+	}
+	broker := &fakeBroker{
+		account: tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 50000, AvailableCash: 50000}}},
+	}
+	strat := &fakeStrategyRunner{
+		signals: []StrategySignal{{Symbol: "AAPL", Market: "US", Signal: "BUY", Score: 90, Confidence: 90, Price: 100}},
+	}
+	out, err := runWatchlistCycle(context.Background(), store, broker, strat, rdb, Keys{}, RunInput{
+		UserID: 4, CustomSymbols: []platform.Target{{Symbol: "AAPL", Market: "US"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["submitAllowed"] != false || len(broker.submitted) != 0 {
+		t.Fatalf("expected Fail-Closed halt on redis error, got out=%v submitted=%v", out, broker.submitted)
+	}
+}
+
+func TestRunWatchlistCycleUserLockBlocksConcurrentSubmit(t *testing.T) {
+	rdb, mem := newMemRedisClient(t)
+	mem.mu.Lock()
+	mem.kv["sfp:trade:lock:user:5"] = "other-worker"
+	mem.mu.Unlock()
+	store := &fakeStore{
+		settings: tradeexec.UserSettings{UserID: 5, AutoTradeEnabled: true, DailyBuyRatio: 0.20, MaxSymbolPositionPct: 0.10},
+		creds:    tradeexec.Creds{UserID: 5, AppKey: "ak", AppSecret: "sk", AccessToken: "tok"},
+	}
+	broker := &fakeBroker{
+		account: tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 50000, AvailableCash: 50000}}},
+	}
+	strat := &fakeStrategyRunner{
+		signals: []StrategySignal{{Symbol: "AAPL", Market: "US", Signal: "BUY", Score: 90, Confidence: 90, Price: 100}},
+	}
+	out, err := runWatchlistCycle(context.Background(), store, broker, strat, rdb, Keys{}, RunInput{
+		UserID: 5, CustomSymbols: []platform.Target{{Symbol: "AAPL", Market: "US"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["submitAllowed"] != false || len(broker.submitted) != 0 {
+		t.Fatalf("expected user lock to block concurrent orders, got out=%v", out)
+	}
+	if !errors.Is(nil, nil) {
+		t.Fatal("unreachable")
 	}
 }

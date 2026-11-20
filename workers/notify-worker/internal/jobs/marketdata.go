@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
-	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/crypto"
-	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/factor"
+	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
+	crypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/influx"
+	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
 
@@ -18,13 +20,53 @@ var marketsAll = []string{"CN", "HK", "US"}
 
 var marketLabels = map[string]string{"US": "美股", "HK": "港股", "CN": "A股"}
 
-var marketBenchmarks = map[string][]struct {
+type benchmarkSpec struct {
 	Symbol string
 	Name   string
-}{
+}
+
+var marketBenchmarks = map[string][]benchmarkSpec{
 	"US": {{"^DJI", "道指"}, {"^GSPC", "标普500"}, {"^IXIC", "纳指"}},
-	"HK": {{"0700.HK", "腾讯"}, {"9988.HK", "阿里"}, {"3690.HK", "美团"}, {"0005.HK", "汇丰"}},
-	"CN": {{"600519", "茅台"}, {"300750", "宁德时代"}, {"601318", "平安"}, {"000858", "五粮液"}},
+	"HK": {{"^HSI", "恒生指数"}, {"HSCEI", "国企指数"}, {"HSTECH", "恒生科技"}},
+	"CN": {{"000001.SH", "上证指数"}, {"399001", "深证成指"}, {"399006", "创业板指"}},
+}
+
+var benchmarkSymbolAliases = map[string][]string{
+	"^HSI":      {"^HSI", "HSI", "HSI.HK"},
+	"000001.SH": {"000001.SH", "^SSEC"},
+	"^SSEC":     {"^SSEC", "000001.SH"},
+	"399001":    {"399001", "399001.SZ"},
+	"399006":    {"399006", "399006.SZ"},
+}
+
+func benchmarkQuerySymbols(benches []benchmarkSpec) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(benches)*2)
+	for _, b := range benches {
+		candidates := benchmarkSymbolAliases[b.Symbol]
+		if len(candidates) == 0 {
+			candidates = []string{b.Symbol}
+		}
+		for _, sym := range candidates {
+			if !seen[sym] {
+				seen[sym] = true
+				out = append(out, sym)
+			}
+		}
+	}
+	return out
+}
+
+func resolveBenchmarkBars(grouped map[string][]influx.KlineBar, sym string) []influx.KlineBar {
+	if bars := grouped[sym]; len(bars) > 0 {
+		return bars
+	}
+	for _, alias := range benchmarkSymbolAliases[sym] {
+		if bars := grouped[alias]; len(bars) > 0 {
+			return bars
+		}
+	}
+	return nil
 }
 
 var marketNewsKeywords = map[string][]string{
@@ -35,8 +77,7 @@ var marketNewsKeywords = map[string][]string{
 
 func (s *Service) influxReader() *influx.Reader {
 	if s.influx == nil {
-		s.influx = influx.NewReader(s.cfg)
-		s.influx.SetDB(s.db)
+		s.influx = influx.NewReader(s.db)
 	}
 	return s.influx
 }
@@ -209,16 +250,13 @@ func (s *Service) loadIndexQuotes(ctx context.Context, openMarkets []string) []m
 		if len(benches) == 0 {
 			continue
 		}
-		symbols := []string{}
-		for _, b := range benches {
-			symbols = append(symbols, b.Symbol)
-		}
+		symbols := benchmarkQuerySymbols(benches)
 		grouped, err := reader.QueryLatestKlines(ctx, mkt, symbols, 2, "-60d")
 		if err != nil {
 			continue
 		}
 		for _, b := range benches {
-			quote := buildQuoteFromKlines(grouped[b.Symbol])
+			quote := buildQuoteFromKlines(resolveBenchmarkBars(grouped, b.Symbol))
 			if quote == nil {
 				continue
 			}
@@ -353,9 +391,21 @@ ORDER BY as_of ASC`
 	return out, nil
 }
 
-func (s *Service) scoreSymbolRow(symbol, name, marketName string, bars []factor.Bar, mood moodPayload) map[string]interface{} {
-	pm := s.activePickModel(context.Background(), marketName)
-	res := factor.ComputeFromKlines(bars, "balanced", copyWeights(pm.Weights))
+// resolveSymbolSentiment100 maps per-symbol algo_symbol_sentiment to [0, 100];
+// uncovered symbols fall back to neutral 50.0, matching learner.go backtest semantics.
+func resolveSymbolSentiment100(symSent map[string]float64, symbol string) float64 {
+	if symSent != nil {
+		if v, ok := symSent[symbol]; ok {
+			vv := v
+			return market.NormalizeSymbolSentiment(&vv)
+		}
+	}
+	return 50.0
+}
+
+func (s *Service) scoreSymbolRow(ctx context.Context, symbol, name, marketName string, bars []factor.Bar, mood moodPayload) map[string]interface{} {
+	pm := s.activePickModel(ctx, marketName)
+	res := factor.ComputeCoreFromKlines(bars, "balanced", copyWeights(pm.Weights), marketName)
 	if !res.OK {
 		return nil
 	}
@@ -387,12 +437,18 @@ func (s *Service) scoreSymbolRow(symbol, name, marketName string, bars []factor.
 			idxChg = &v
 		}
 	}
+	symSent, err := s.loadSymbolSentiment(ctx, marketName, []string{symbol}, "")
+	if err != nil {
+		slog.Warn("loadSymbolSentiment", "market", marketName, "symbol", symbol, "err", err)
+		symSent = nil
+	}
 	factorTotal := res.Score.Total
-	sent100 := market.NormalizeSentiment(sentRaw)
+	sent100 := resolveSymbolSentiment100(symSent, symbol)
 	pickScore := market.CombinePickScore(&factorTotal, &sent100, opened)
 	exp := market.ExposureScale(heatScore, idxChg, opened)
 	reco, stance := market.RecoFromSignalThreshold(decision.Signal, pickScore, market.BuyThresholdForExposure(exp))
 	if pm.ScoringRule == "legacy" {
+		sent100 = market.NormalizeSentiment(sentRaw)
 		pickScore = market.CombinePickScoreLegacy(&factorTotal, sentRaw, heatScore, idxChg, opened)
 		reco, stance = market.RecoFromSignal(decision.Signal, pickScore)
 	}
@@ -408,7 +464,7 @@ func (s *Service) scoreSymbolRow(symbol, name, marketName string, bars []factor.
 	metrics := map[string]interface{}{
 		"rsi14": res.Metrics.Get("rsi14", 0), "macdHist": res.Metrics.Get("macdHist", 0),
 		"ma20": res.Metrics.Get("ma20", 0), "volumeRatio20": res.Metrics.Get("volumeRatio20", 0),
-		"return20": res.Metrics.Get("return20", 0),
+		"return20": res.Metrics.Get("return20", 0), "sentimentScore": sent100, "exposureScale": exp,
 	}
 	return map[string]interface{}{
 		"symbol": symbol, "name": name, "market": marketName,
@@ -418,7 +474,7 @@ func (s *Service) scoreSymbolRow(symbol, name, marketName string, bars []factor.
 		"reason": decision.Reason, "summary": decision.Reason,
 		"indicatorReview": strings.Join(tags, "、"), "sentimentReview": stringFrom(mood.Sentiment["summary"]),
 		"operationAdvice": reco, "riskWarning": "无", "tags": tags, "source": "rule", "metrics": metrics,
-		"klineCount": len(bars),
+		"klineCount": len(bars), "sentimentScore": sent100, "exposureScale": exp,
 	}
 }
 
@@ -457,7 +513,7 @@ func (s *Service) enrichWithAI(ctx context.Context, rows []map[string]interface{
 }
 
 func llmGatewayFailover(code int) bool {
-	return code == 502 || code == 503 || code == 524
+	return llm.ShouldFailover(code)
 }
 
 func (s *Service) listTop50(ctx context.Context, marketName, tradeDate string) ([]market.Candidate, error) {
@@ -510,11 +566,86 @@ func containsString(items []string, target string) bool {
 }
 
 func dumpJSON(v interface{}, limit int) string {
-	b, _ := json.Marshal(v)
-	if len(b) > limit {
-		return string(b[:limit])
+	if limit <= 0 {
+		return "{}"
 	}
-	return string(b)
+	b, err := json.Marshal(v)
+	if err != nil {
+		b = []byte(`{}`)
+	}
+	if len(b) <= limit {
+		return string(b)
+	}
+	for _, maxStr := range []int{2000, 500, 120} {
+		if shrunk := shrinkJSONValue(v, maxStr, 16); shrunk != nil {
+			if sb, err := json.Marshal(shrunk); err == nil && len(sb) <= limit {
+				return string(sb)
+			}
+		}
+	}
+	if limit < 2 {
+		return ""
+	}
+	best := "{}"
+	if limit >= 19 {
+		best = `{"_truncated":true}`
+	}
+	previewRunes := []rune(string(b))
+	lo, hi := 0, len(previewRunes)
+	if hi > limit {
+		hi = limit
+	}
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		cand, _ := json.Marshal(map[string]interface{}{
+			"_truncated": true,
+			"preview":    string(previewRunes[:mid]),
+		})
+		if len(cand) <= limit {
+			best = string(cand)
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best
+}
+
+func shrinkJSONValue(v interface{}, maxStrRunes, maxSlice int) interface{} {
+	switch x := v.(type) {
+	case string:
+		return llm.TruncateRunes(x, maxStrRunes)
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(x))
+		for k, val := range x {
+			out[k] = shrinkJSONValue(val, maxStrRunes, maxSlice)
+		}
+		return out
+	case []interface{}:
+		n := len(x)
+		if n > maxSlice {
+			n = maxSlice
+		}
+		out := make([]interface{}, n)
+		for i := 0; i < n; i++ {
+			out[i] = shrinkJSONValue(x[i], maxStrRunes, maxSlice)
+		}
+		return out
+	case []map[string]interface{}:
+		n := len(x)
+		if n > maxSlice {
+			n = maxSlice
+		}
+		out := make([]map[string]interface{}, n)
+		for i := 0; i < n; i++ {
+			if m, ok := shrinkJSONValue(x[i], maxStrRunes, maxSlice).(map[string]interface{}); ok {
+				out[i] = m
+			}
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func normalizeMarketReviewResult(parsed map[string]interface{}, fallback map[string]interface{}) map[string]interface{} {

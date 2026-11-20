@@ -2,6 +2,7 @@ package heat
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -84,5 +85,5 @@ func IsWeekday(dateStr string) bool {
 }
 
 func round4(v float64) float64 {
-	return float64(int(v*10000+0.5)) / 10000
+	return math.Round(v*10000) / 10000
 }

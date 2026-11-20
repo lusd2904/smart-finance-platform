@@ -3,6 +3,7 @@ import { ElMessageBox } from 'element-plus'
 import { login, logout, getInfo } from '@/api/login'
 import { getToken, setToken, removeToken } from '@/utils/auth'
 import { isHttp, isEmpty } from "@/utils/validate"
+import { isMobileLocation } from '@/app/guard'
 import defAva from '@/assets/images/profile.jpg'
 
 const useUserStore = defineStore(
@@ -54,8 +55,8 @@ const useUserStore = defineStore(
             this.name = user.userName
             this.nickName = user.nickName
             this.avatar = avatar
-            const onMobile = typeof location !== 'undefined' && location.pathname.startsWith('/m')
-            /* 初始密码提示（PC 管理台）；移动壳无改密页，不打断 /m */
+            const onMobile = isMobileLocation()
+            /* 初始密码提示（PC 管理台）；移动壳无改密页，不打断 /app */
             if(res.isDefaultModifyPwd && !onMobile) {
               ElMessageBox.confirm('您的密码还是初始密码，请修改密码！',  '安全提示', {  confirmButtonText: '确定',  cancelButtonText: '取消',  type: 'warning' }).then(() => {
                 router.push({ name: 'Profile', params: { activeTab: 'resetPwd' } })

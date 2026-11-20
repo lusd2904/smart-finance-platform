@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -15,10 +16,20 @@ import (
 )
 
 const (
-	BoardQuotesKey = "sfp:cache:board:quotes"
-	IndexQuotesKey = "market:index:quotes:v3"
-	ScheduledBoard = "readmodel:scheduled:board"
+	BoardQuotesKey       = "sfp:cache:board:quotes"
+	BoardQuotesKeyPrefix = "sfp:cache:board:quotes:"
+	IndexQuotesKey       = "market:index:quotes:v3"
+	ScheduledBoard       = "readmodel:scheduled:board"
 )
+
+// BoardQuotesMarketKey returns the per-market sharded board quotes Redis key.
+func BoardQuotesMarketKey(market string) string {
+	mkt := strings.ToUpper(strings.TrimSpace(market))
+	if mkt == "" {
+		return BoardQuotesKey
+	}
+	return BoardQuotesKeyPrefix + mkt
+}
 
 type Cache struct {
 	rdb *redis.Client
@@ -30,6 +41,11 @@ func New(cfg *config.Config) *Cache {
 		Password: cfg.RedisPassword,
 		DB:       cfg.RedisDB,
 	})}
+}
+
+// NewWithClient wraps an existing go-redis client, primarily for dependency injection and testing.
+func NewWithClient(rdb *redis.Client) *Cache {
+	return &Cache{rdb: rdb}
 }
 
 func (c *Cache) Ping(ctx context.Context) error { return c.rdb.Ping(ctx).Err() }
@@ -89,7 +105,7 @@ func (c *Cache) ResolveHeatWeights(ctx context.Context) map[string]float64 {
 }
 
 func round4(v float64) float64 {
-	return float64(int(v*10000+0.5)) / 10000
+	return math.Round(v*10000) / 10000
 }
 
 func QuoteLastPrice(quote map[string]interface{}) *float64 {

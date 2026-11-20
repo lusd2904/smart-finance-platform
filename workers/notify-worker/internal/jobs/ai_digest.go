@@ -23,6 +23,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	mktscore "github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
 
 const digestTaskDDL = `CREATE TABLE IF NOT EXISTS symbol_ai_digest_task (
@@ -333,7 +335,10 @@ func (s *Service) StartDigestLane(ctx context.Context, logger *slog.Logger) {
 	}
 	// 自动排程：指标跑完且到了该市场的 AI 开始时间（北京时间 A股16:00 / 港股17:10 / 美股次日06:00）就排当天任务。
 	// sys_job 的 symbol_ai_digest 只是兜底（llm 队列积压时也不依赖它）。
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		t := time.NewTicker(2 * time.Minute)
 		defer t.Stop()
 		for {
@@ -346,7 +351,9 @@ func (s *Service) StartDigestLane(ctx context.Context, logger *slog.Logger) {
 		}
 	}()
 	for i := 0; i < n; i++ {
+		wg.Add(1)
 		go func(w int) {
+			defer wg.Done()
 			for ctx.Err() == nil {
 				id, ok := s.claimDigestTask(ctx)
 				if !ok {
@@ -362,6 +369,7 @@ func (s *Service) StartDigestLane(ctx context.Context, logger *slog.Logger) {
 			}
 		}(i)
 	}
+	wg.Wait()
 }
 
 func (s *Service) claimDigestTask(ctx context.Context) (int64, bool) {
@@ -484,7 +492,7 @@ func (s *Service) digestOne(ctx context.Context, market, symbol, sess, reason st
 	if len(bars) == 0 {
 		return nil, 0, "", fmt.Errorf("no klines")
 	}
-	row := s.scoreSymbolRow(symbol, name, market, bars, mood)
+	row := s.scoreSymbolRow(ctx, symbol, name, market, bars, mood)
 	if row == nil {
 		return nil, 0, "", fmt.Errorf("klines insufficient")
 	}
@@ -508,7 +516,7 @@ func (s *Service) digestOne(ctx context.Context, market, symbol, sess, reason st
 		res := s.llm.AnalyzeStockPick(ctx, model.BaseURL, model.APIKey, model.ModelCode, row, contextData, temp)
 		modelName = model.ModelCode
 		if res.OK {
-			marketApplyAIResult(row, res.Result)
+			mktscore.ApplyAIResult(row, res.Result)
 			ok = true
 			break
 		}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# MySQL + Influx 备份到本地目录（默认仓库 backups/，可用 BACKUP_DIR 覆盖）。
-# 不写入 git。不 down 容器、不删命名卷。
+# MySQL 逻辑备份到本地目录（默认仓库 backups/，可用 BACKUP_DIR 覆盖）。
+# InfluxDB 已下线，不再执行 influx backup。不 down 容器、不删命名卷。
 # SKIP_CD=1：不切到仓库根（容器内只挂载 scripts/ 时使用）。
 set -euo pipefail
 if [ "${SKIP_CD:-}" != "1" ]; then
@@ -22,14 +22,9 @@ if [ -z "$MYSQL_PWD_VAL" ]; then
   exit 1
 fi
 
-echo "==> MySQL dump"
+echo "==> MySQL dump (gzip)"
 docker exec -e MYSQL_PWD="$MYSQL_PWD_VAL" sentiment-mysql \
-  mysqldump -uroot --single-transaction --routines "sentiment-ai" \
-  > "$OUT/mysql-$STAMP.sql"
+  mysqldump -uroot --single-transaction --routines --triggers "sentiment-ai" \
+  | gzip > "$OUT/mysql-$STAMP.sql.gz"
 
-echo "==> Influx backup"
-docker exec sentiment-influxdb influx backup "/tmp/influx-$STAMP" >/dev/null
-docker cp "sentiment-influxdb:/tmp/influx-$STAMP" "$OUT/influx-$STAMP"
-docker exec sentiment-influxdb rm -rf "/tmp/influx-$STAMP"
-
-echo "完成: $OUT/mysql-$STAMP.sql  $OUT/influx-$STAMP"
+echo "完成: $OUT/mysql-$STAMP.sql.gz"

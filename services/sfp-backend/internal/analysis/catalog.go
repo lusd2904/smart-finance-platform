@@ -25,7 +25,7 @@ var CategoryLabels = map[string]string{
 
 var Catalog = []JobSpec{
 	{100, "sentiment_collect", "sentiment", "舆情采集与AI分析", "采集财经资讯并调用模型给出美/港/A 影响研判。", "module_task.sentiment_task.collect_and_analyze_job", "0 0/10 * * * ?", "每 10 分钟", true, "sentiment_collect", "0"},
-	{101, "market_sync", "market", "行情数据每日同步", "收盘后增量同步目标标的近十年行情到 InfluxDB。", "module_task.market_task.sync_market_job", "0 30 5 * * ?", "每天 05:30", true, "market_sync", "0"},
+	{101, "market_sync", "market", "行情数据每日同步", "收盘后增量同步目标标的近十年行情到 MySQL 日K线表。", "module_task.market_task.sync_market_job", "0 30 5 * * ?", "每天 05:30", true, "market_sync", "0"},
 	{102, "quant_strategy", "quant", "量化策略每日运行", "对自选池按策略档位扫描并生成买卖信号。", "module_task.quant_task.run_strategy_job", "0 0 6 * * ?", "每天 06:00", true, "strategy_run", "1"},
 	{103, "finance_briefings", "market", "财经资讯简报刷新", "聚合内部简报与外部新闻，写入财经资讯流。", "module_task.market_task.refresh_finance_briefings_job", "0 15 * * * ?", "每小时第 15 分钟", false, "finance_briefings", "0"},
 	{104, "symbol_content", "market", "标的内容缓存刷新", "刷新热门标的公告、资讯与讨论缓存，需长桥凭证。", "module_task.market_task.refresh_symbol_content_job", "0 0/30 * * * ?", "每 30 分钟", false, "symbol_content", "1"},
@@ -42,9 +42,9 @@ var Catalog = []JobSpec{
 	{117, "feishu_push", "trade", "飞书策略摘要推送", "按用户时区与交易日历推送次日策略摘要到飞书。", "module_task.trade_task.run_feishu_push_job", "0 0/5 * * * ?", "每 5 分钟", false, "feishu_push", "0"},
 	{118, "daily_list_open", "trade", "开盘执行排队模拟单", "A股开盘后把排队的长桥模拟开仓送到券商。", "module_task.quant_task.run_daily_list_open_job", "0 31 1 * * ?", "每天 01:31", true, "daily_list_open", "0"},
 	{119, "stock_pick_run", "market", "全市场智能选股", "结合指标、舆情与开盘指数生成选股单。", "module_task.market_task.run_stock_pick_job", "0 50 7,8,21 * * ?", "每天 15:50 / 16:50 / 05:50 北京时间", true, "stock_pick_run", "0"},
-	{121, "eod_kline_cn", "market", "A股收盘拉日K与分时", "15:00 收盘后增量日K与分时写入时序库。", "module_task.market_task.eod_kline_sync_cn_job", "0 25 7 * * ?", "每天 15:25 北京时间", true, "eod_kline_sync", "0"},
-	{122, "eod_kline_hk", "market", "港股收盘拉日K与分时", "16:00 收盘后增量日K与分时写入时序库。", "module_task.market_task.eod_kline_sync_hk_job", "0 25 8 * * ?", "每天 16:25 北京时间", true, "eod_kline_sync", "0"},
-	{123, "eod_kline_us", "market", "美股收盘拉日K与分时", "美股收盘后增量日K与分时写入时序库。", "module_task.market_task.eod_kline_sync_us_job", "0 25 21 * * ?", "每天 05:25 北京时间", true, "eod_kline_sync", "0"},
+	{121, "eod_kline_cn", "market", "A股收盘拉日K与分时", "15:00 收盘后增量日K与分时写入 MySQL。", "module_task.market_task.eod_kline_sync_cn_job", "0 25 7 * * ?", "每天 15:25 北京时间", true, "eod_kline_sync", "0"},
+	{122, "eod_kline_hk", "market", "港股收盘拉日K与分时", "16:00 收盘后增量日K与分时写入 MySQL。", "module_task.market_task.eod_kline_sync_hk_job", "0 25 8 * * ?", "每天 16:25 北京时间", true, "eod_kline_sync", "0"},
+	{123, "eod_kline_us", "market", "美股收盘拉日K与分时", "美股收盘后增量日K与分时写入 MySQL。", "module_task.market_task.eod_kline_sync_us_job", "0 25 21 * * ?", "每天 05:25 北京时间", true, "eod_kline_sync", "0"},
 }
 
 var ByID = map[int]JobSpec{}

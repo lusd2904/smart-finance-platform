@@ -7,7 +7,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/factor"
+	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
+	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 )
 
 func (s *Service) RunAIBatch(ctx context.Context, payload map[string]interface{}) (map[string]interface{}, error) {
@@ -59,9 +60,7 @@ VALUES (?, ?, 0, '0', '任务执行中', ?)`, cycle, len(symbols), nowBeijing())
 				summary = stringFrom(flat["message"])
 			}
 		}
-		if len(summary) > 2000 {
-			summary = summary[:2000]
-		}
+		summary = llm.TruncateRunes(summary, 2000)
 		_, _ = s.db.ExecContext(ctx, `
 INSERT INTO plat_ai_batch_item (batch_id, symbol, market, decision, confidence, summary, status, create_time)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, batchID, sym, marketName, decision, confidence, summary, itemStatus, nowBeijing())

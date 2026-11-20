@@ -21,8 +21,8 @@
 <script setup name="AppWatchAdd">
 import PageBar from '../components/PageBar.vue'
 import { addMarketWatchlist, getMarketWatchlistOverview } from '@/api/market'
-import { unwrapData } from '@/mobile/utils/payload'
-import { overviewGroups, watchlistAddBody } from '@/mobile/utils/watchlist'
+import { unwrapData } from '@/app/utils/payload'
+import { overviewGroups, watchlistAddBody } from '@/app/utils/watchlist'
 const route = useRoute()
 const router = useRouter()
 const symbol = String(route.query.symbol || '')

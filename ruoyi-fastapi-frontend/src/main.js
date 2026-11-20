@@ -1,4 +1,4 @@
-import { createApp } from 'vue'
+import { createApp, defineAsyncComponent } from 'vue'
 
 import Cookies from 'js-cookie'
 
@@ -40,8 +40,8 @@ import { parseTime, resetForm, addDateRange, handleTree, selectDictLabel, select
 import Pagination from '@/components/Pagination'
 // 自定义表格工具组件
 import RightToolbar from '@/components/RightToolbar'
-// 富文本组件
-import Editor from "@/components/Editor"
+// 富文本组件（含 @vueup/vue-quill，改为异步懒加载，避免进入首屏入口包）
+const Editor = defineAsyncComponent(() => import("@/components/Editor"))
 // 文件上传组件
 import FileUpload from "@/components/FileUpload"
 // 图片上传组件

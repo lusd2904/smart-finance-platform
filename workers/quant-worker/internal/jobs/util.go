@@ -3,9 +3,19 @@ package jobs
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
 
-	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/tradeexec"
+	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/redis/go-redis/v9"
+)
+
+const (
+	stopLossCooldownTTL = 4 * time.Hour
+	userTradeLockTTL    = 60 * time.Second
 )
 
 type EncKeys struct {
@@ -14,23 +24,60 @@ type EncKeys struct {
 	AppEnv        string
 }
 
+type kvStore interface {
+	Get(ctx context.Context, key string) *redis.StringCmd
+	SetNX(ctx context.Context, key string, value interface{}, expiration time.Duration) *redis.BoolCmd
+	Set(ctx context.Context, key string, value interface{}, expiration time.Duration) *redis.StatusCmd
+	Exists(ctx context.Context, keys ...string) *redis.IntCmd
+	Eval(ctx context.Context, script string, keys []string, args ...interface{}) *redis.Cmd
+}
+
+func wrapRedis(rdb *redis.Client) kvStore {
+	if rdb == nil {
+		return nil
+	}
+	return rdb
+}
+
+func userTradeLockKey(userID int) string {
+	return fmt.Sprintf("sfp:trade:lock:user:%d", userID)
+}
+
+func stopLossCooldownKey(userID int, symbol, market string) string {
+	lb := tradeexec.ToLongbridgeSymbol(symbol, market)
+	if lb == "" {
+		lb = strings.ToUpper(strings.TrimSpace(symbol))
+	}
+	return fmt.Sprintf("sfp:trade:stoploss:cool:%d:%s", userID, lb)
+}
+
 func round4(v float64) float64 {
-	return float64(int(v*10000+0.5)) / 10000
+	return math.Round(v*10000) / 10000
 }
 
 func jsonBytes(v interface{}) ([]byte, error) {
 	return json.Marshal(v)
 }
 
+// readHaltFailClosed checks sfp:trade:halt with Fail-Closed semantics:
+// missing Redis client or Redis errors are treated as halted so orders are blocked.
+func readHaltFailClosed(ctx context.Context, kv kvStore) (tradeexec.HaltState, error) {
+	if kv == nil {
+		return tradeexec.HaltState{Halted: true, Reason: "停机状态校验服务未就绪(Fail-Closed)"}, errors.New("redis client is nil")
+	}
+	raw, err := kv.Get(ctx, tradeexec.HaltRedisKey).Result()
+	if errors.Is(err, redis.Nil) {
+		return tradeexec.HaltState{}, nil
+	}
+	if err != nil {
+		return tradeexec.HaltState{Halted: true, Reason: "停机状态校验异常(Fail-Closed)"}, err
+	}
+	return tradeexec.ParseHalt(raw), nil
+}
+
 func readHalt(ctx context.Context, rdb *redis.Client) tradeexec.HaltState {
-	if rdb == nil {
-		return tradeexec.HaltState{}
-	}
-	raw, err := rdb.Get(ctx, tradeexec.HaltRedisKey).Result()
-	if err != nil || raw == "" {
-		return tradeexec.HaltState{}
-	}
-	return tradeexec.ParseHalt(raw)
+	st, _ := readHaltFailClosed(ctx, wrapRedis(rdb))
+	return st
 }
 
 func payloadInt(payload map[string]interface{}, key string) int {

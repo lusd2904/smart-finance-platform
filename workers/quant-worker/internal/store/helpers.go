@@ -7,8 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/factor"
-	mwinflux "github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/influx"
+	"github.com/lusd2904/smart-finance-platform/services/klineread"
+	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
+	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
 const (
@@ -20,10 +21,10 @@ const (
 	stopLossPct = -8.0
 )
 
-func toFactorBars(bars []mwinflux.KlineBar) []factor.Bar {
-	out := make([]factor.Bar, len(bars))
+func toFactorBars(bars []klineread.ValueBar) []quantfactor.Bar {
+	out := make([]quantfactor.Bar, len(bars))
 	for i, b := range bars {
-		out[i] = factor.Bar{Date: b.Date, Open: b.Open, High: b.High, Low: b.Low, Close: b.Close, Volume: b.Volume}
+		out[i] = quantfactor.Bar{Date: b.Date, Open: b.Open, High: b.High, Low: b.Low, Close: b.Close, Volume: b.Volume}
 	}
 	return out
 }
@@ -70,15 +71,15 @@ type symbolMarket struct {
 	market string
 }
 
-func (s *Service) prefetchKlines(ctx context.Context, items []symbolMarket, start string, limit int) (map[string][]mwinflux.KlineBar, []string) {
+func (s *Service) prefetchKlines(ctx context.Context, items []symbolMarket, start string, limit int) (map[string][]klineread.ValueBar, []string) {
 	byMarket := map[string][]string{}
 	for _, it := range items {
 		byMarket[it.market] = append(byMarket[it.market], it.symbol)
 	}
-	out := map[string][]mwinflux.KlineBar{}
+	out := map[string][]klineread.ValueBar{}
 	var failedMarkets []string
 	for market, symbols := range byMarket {
-		fetched, err := s.reader.QueryKlinesMany(ctx, market, unique(symbols), start, limit)
+		fetched, err := s.reader.QueryDailyManyValues(ctx, market, unique(symbols), start, limit)
 		if err != nil {
 			failedMarkets = append(failedMarkets, market)
 			continue
@@ -136,25 +137,76 @@ func payloadInt(payload map[string]any, key string) int {
 	return 0
 }
 
-func payloadSymbols(payload map[string]any) []string {
+func payloadTargets(payload map[string]any) []symbolMarket {
+	defaultMkt := strings.ToUpper(payloadString(payload, "market"))
+	if defaultMkt == "" {
+		defaultMkt = "US"
+	}
 	raw, ok := payload["symbols"]
 	if !ok || raw == nil {
 		return nil
 	}
+	var out []symbolMarket
+	appendSym := func(sym, mkt string) {
+		sym = strings.ToUpper(strings.TrimSpace(sym))
+		if sym == "" || sym == "<NIL>" {
+			return
+		}
+		mkt = strings.ToUpper(strings.TrimSpace(mkt))
+		if mkt == "" || mkt == "<NIL>" {
+			_, mkt = tradeexec.ParseSymbolMarket(sym, defaultMkt)
+		}
+		out = append(out, symbolMarket{symbol: sym, market: mkt})
+	}
 	switch xs := raw.(type) {
 	case []any:
-		out := []string{}
 		for _, v := range xs {
-			s := strings.TrimSpace(strings.ToUpper(fmt.Sprint(v)))
-			if s != "" && s != "<NIL>" {
-				out = append(out, s)
+			switch item := v.(type) {
+			case map[string]any:
+				sym := fmt.Sprint(item["symbol"])
+				mkt := ""
+				if item["market"] != nil {
+					mkt = fmt.Sprint(item["market"])
+				}
+				appendSym(sym, mkt)
+			case map[string]string:
+				appendSym(item["symbol"], item["market"])
+			case string:
+				appendSym(item, "")
+			default:
+				appendSym(fmt.Sprint(v), "")
 			}
 		}
-		return out
+	case []map[string]string:
+		for _, item := range xs {
+			appendSym(item["symbol"], item["market"])
+		}
+	case []map[string]any:
+		for _, item := range xs {
+			mkt := ""
+			if item["market"] != nil {
+				mkt = fmt.Sprint(item["market"])
+			}
+			appendSym(fmt.Sprint(item["symbol"]), mkt)
+		}
 	case []string:
-		return xs
+		for _, s := range xs {
+			appendSym(s, "")
+		}
 	}
-	return nil
+	return out
+}
+
+func payloadSymbols(payload map[string]any) []string {
+	targets := payloadTargets(payload)
+	if len(targets) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(targets))
+	for _, t := range targets {
+		out = append(out, t.symbol)
+	}
+	return out
 }
 
 func truncate(s string, n int) string {

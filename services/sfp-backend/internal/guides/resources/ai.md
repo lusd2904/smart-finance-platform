@@ -11,8 +11,7 @@
 - 智能选股 / 自选分析：适用范围选 **行情中心 (market)**，默认 Grok 4.6（OpenRouter `x-ai/grok-4.6`，直连 xAI `grok-4.6`）。未配行情模型时回退全局 / 助手。
 - 舆情分析优先 `sentiment`。AI 对话用 `chat` 或全局。同一编码不要重复启用。
 - 需求沟通「发送 / 总结」立即返回 `jobId`，由后台消费组调模型。离开页签会停轮询。
-- **16 GiB 生产（cursor-1）**：slim 栈将舆情采集与 AI API 合并为 `sentiment-intel`；`/ai/`、`/open/` 路径不变。
-- **后续（计划）**：`llm` 队列消费可迁至 Go/Rust worker；研判 ticket 与模型配置页行为不变。
+- **生产栈（纯 Go）**：AI 开放接口与对话控制由 `sentiment-intel` 提供，后台异步生成/研判/选股任务入 `llm` 队列由 `sfp-notify-worker` 消费；`/ai/`、`/open/` 路径不变。
 
 ## 操作步骤
 
@@ -27,7 +26,7 @@
 
 - 紧急停机（Halt）只拦新单，不拦撤单。
 - 自动交易默认纸面；A 股不参与自动交易扫描。策略档按登录账户绑定。
-- 运维更新不要 `compose down`，不要重建 MySQL / Redis / Influx。16 GiB slim 栈：本模块在 `sentiment-intel`（与舆情 API 同进程）；长任务仍入 `llm` 队列由 `sentiment-jobs` 消费。
+- 运维更新不要 `compose down`，不要重建 MySQL / Redis 卷。AI 与舆情 API 在 `sentiment-intel`，后台长任务入 `llm` 队列由 `sfp-notify-worker` 消费。
 - 涨跌颜色：涨红跌绿。
 - 手机底栏是 **自选 / 行情 / 选股 / 持仓 / 我的**。
 - 研判 / 发送 / 总结在后台跑，页面刷新看结果。

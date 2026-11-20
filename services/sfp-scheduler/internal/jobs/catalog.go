@@ -8,78 +8,42 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 )
 
-type QueueName string
+type QueueName = jobspec.QueueName
 
 const (
-	QueueMarket QueueName = "market"
-	QueueQuant  QueueName = "quant"
-	QueueLLM    QueueName = "llm"
+	QueueMarket = jobspec.QueueMarket
+	QueueQuant  = jobspec.QueueQuant
+	QueueLLM    = jobspec.QueueLLM
 )
 
-var queueKeys = map[QueueName]string{
-	QueueMarket: "sfp:job:queue:market",
-	QueueQuant:  "sfp:job:queue:quant",
-	QueueLLM:    "sfp:job:queue:llm",
-}
-
 func QueueKey(q QueueName) string {
-	return queueKeys[q]
+	return jobspec.QueueKey(q)
 }
 
 type Spec struct {
-	JobType  string
-	Queue    QueueName
-	Payload  map[string]any
-	Known    bool
-}
-
-var jobGroups = map[string]QueueName{
-	"market_sync":         QueueMarket,
-	"finance_briefings":   QueueMarket,
-	"board_warmup":        QueueMarket,
-	"symbol_content":      QueueMarket,
-	"market_heat_collect": QueueMarket,
-	"eod_kline_sync":      QueueMarket,
-	"listings_sync":       QueueMarket,
-	"klines_slow":         QueueMarket,
-	"mysql_to_influx":     QueueMarket,
-	"factor_scan":         QueueQuant,
-	"factor_qc":           QueueQuant,
-	"indicator_refresh":   QueueQuant,
-	"strategy_run":        QueueQuant,
-	"position_monitor":    QueueQuant,
-	"daily_list_scan":     QueueQuant,
-	"daily_list_open":     QueueQuant,
-	"auto_trade_scan":     QueueQuant,
-	"sentiment_collect":   QueueLLM,
-	"sentiment_analyze":   QueueLLM,
-	"watchlist_analyze":   QueueLLM,
-	"daily_review":        QueueLLM,
-	"req_send":            QueueLLM,
-	"req_summarize":       QueueLLM,
-	"feishu_push":         QueueLLM,
-	"stock_pick_run":      QueueLLM,
-	"market_review":       QueueLLM,
-	"ai_analyze":          QueueLLM,
-	"ai_batch":            QueueLLM,
-	"user_notice":         QueueLLM,
+	JobType string
+	Queue   QueueName
+	Payload map[string]any
+	Known   bool
 }
 
 // EnabledProductionIDs are the sys_job ids currently enabled on cursor-1.
 var EnabledProductionIDs = []int{101, 103, 104, 107, 113, 114, 115, 117, 121, 122, 123}
 
 func GroupFor(jobType string) QueueName {
-	if q, ok := jobGroups[jobType]; ok {
-		return q
-	}
-	return QueueMarket
+	return jobspec.GroupFor(jobType)
 }
 
 func KnownType(jobType string) bool {
-	_, ok := jobGroups[jobType]
-	return ok
+	return jobspec.KnownType(jobType)
+}
+
+func AllTypes() []string {
+	return jobspec.AllTypes()
 }
 
 // Resolve maps a Python invoke_target plus optional sys_job args/kwargs
@@ -223,7 +187,11 @@ func resolveGoKey(target string, args []string, kwargs map[string]any) (Spec, bo
 		}
 		return Spec{JobType: target, Payload: payload}, true
 	default:
-		return Spec{JobType: target, Payload: map[string]any{}}, true
+		payload := map[string]any{}
+		for k, v := range kwargs {
+			payload[k] = v
+		}
+		return Spec{JobType: target, Payload: payload}, true
 	}
 }
 

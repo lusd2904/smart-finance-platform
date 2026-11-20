@@ -239,13 +239,13 @@ ORDER BY pub_time DESC LIMIT ?`, b.maxAgeDays, liveMaxPubAgeHours, b.batchSize*b
 	defer b.mu.Unlock()
 	var out []backfillBatch
 	var cur *backfillBatch
-	seen := map[string]bool{}
+	dedup := newTitleDeduper()
 	flush := func() {
 		if cur != nil && len(cur.News) > 0 {
 			out = append(out, *cur)
 		}
 		cur = nil
-		seen = map[string]bool{}
+		dedup = newTitleDeduper()
 	}
 	for _, n := range list {
 		if b.inflight[n.ID] || b.fails[n.ID] >= 3 {
@@ -260,11 +260,11 @@ ORDER BY pub_time DESC LIMIT ?`, b.maxAgeDays, liveMaxPubAgeHours, b.batchSize*b
 		b.inflight[n.ID] = true
 		cur.IDs = append(cur.IDs, n.ID)
 		cur.MinAt = n.Pub
-		key := newsDedupKey(n.Title)
-		if seen[key] {
-			continue // 批内重复标题：只记 ID，不重复发给模型
+		if key := newsDedupKey(n.Title); key != "" {
+			if dedup.SeenOrAdd(n.Title) {
+				continue // 批内重复/近重复标题：只记 ID，不重复发给模型
+			}
 		}
-		seen[key] = true
 		cur.News = append(cur.News, llm.NewsItem{Source: n.Source, Title: n.Title, Content: llm.TruncateRunes(n.Content, 800), PubTime: formatBeijing(n.Pub)})
 	}
 	flush()

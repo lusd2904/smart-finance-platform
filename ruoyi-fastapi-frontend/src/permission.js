@@ -15,11 +15,11 @@ import {
   shellForceRedirect,
   mobileLoginPath,
   mobileHomePath
-} from '@/mobile/guard'
+} from '@/app/guard'
 
 // 顶部 NProgress 进度条已移除：纯动画，登录/切页时一直在顶部跑，没有实际作用
 
-const whiteList = ['/login', '/register', '/m/login', '/app/login']
+const whiteList = ['/login', '/register', '/app/login']
 const isWhiteList = (path) => {
   return whiteList.some(pattern => isPathMatch(pattern, path))
 }
@@ -38,7 +38,7 @@ async function ensureSession(to, onFailPath) {
         }
       })
     } catch (menuErr) {
-      // /m and /app constant routes are already registered; a menu fetch failure must not block the phone shell.
+      // /app constant routes are already registered; a menu fetch failure must not block the phone shell.
       if (!isMobilePath(to.path)) throw menuErr
     }
     return { ...to, replace: true }
@@ -46,7 +46,7 @@ async function ensureSession(to, onFailPath) {
     isRelogin.show = false
     await useUserStore().logOut()
     ElMessage.error(err)
-    if (isMobilePath(to.path) && to.path !== '/m/login' && to.path !== '/app/login') {
+    if (isMobilePath(to.path) && to.path !== '/app/login') {
       return { path: onFailPath, query: { redirect: to.fullPath } }
     }
     return { path: onFailPath }
@@ -68,12 +68,12 @@ router.beforeEach(async (to) => {
     const homePath = mobileHomePath(to.path)
     if (getToken()) {
       to.meta.title && useSettingsStore().setTitle(to.meta.title)
-      if (to.path === '/m/login' || to.path === '/app/login') {
+      if (to.path === '/app/login') {
         return { path: homePath }
       }
       return ensureSession(to, loginPath)
     }
-    if (to.path === '/m/login' || to.path === '/app/login') {
+    if (to.path === '/app/login') {
       return true
     }
     return `${loginPath}?redirect=${encodeURIComponent(to.fullPath)}`

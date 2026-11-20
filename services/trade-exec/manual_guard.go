@@ -1,6 +1,10 @@
 package tradeexec
 
-import "context"
+import (
+	"context"
+	"fmt"
+	"math"
+)
 
 // ManualEvalInput is the portal manual-order guard context.
 type ManualEvalInput struct {
@@ -16,10 +20,10 @@ type ManualEvalInput struct {
 
 // ManualEvalResult matches Python evaluate_manual_order return shape.
 type ManualEvalResult struct {
-	OK      bool    `json:"ok"`
-	Blocked bool    `json:"blocked"`
-	Message string  `json:"message"`
-	Reason  string  `json:"reason,omitempty"`
+	OK       bool    `json:"ok"`
+	Blocked  bool    `json:"blocked"`
+	Message  string  `json:"message"`
+	Reason   string  `json:"reason,omitempty"`
 	Notional float64 `json:"notional,omitempty"`
 }
 
@@ -45,36 +49,56 @@ func EvaluateManualOrder(
 	if in.Market != "" {
 		mkt = in.Market
 	}
+	// Fat-finger price collar: reject limit orders deviating > 15% from live reference price.
+	if lastPrice > 0 && in.Price > 0 {
+		dev := math.Abs(in.Price-lastPrice) / lastPrice
+		if dev > 0.15 {
+			return RejectManual(fmt.Sprintf("委托价 %.4f 偏离当前参考价 %.4f 超过 15%%，已触发乌龙指保护", in.Price, lastPrice))
+		}
+	}
 	if NormalizeSide(in.Side) == "sell" {
 		pos := MatchPosition(positions, code, mkt)
-		avail := PositionQuantity(pos)
+		avail := PositionQuantity(pos) - OpenSellQuantity(todayOrders, code, mkt)
+		if avail < 0 {
+			avail = 0
+		}
 		if reason := SellBlockedReason(in.Quantity, avail); reason != "" {
 			return RejectManual(reason)
 		}
 		return ManualEvalResult{OK: true, Blocked: false, Message: ""}
 	}
-	px := lastPrice
+	px := in.Price
 	if px <= 0 {
-		px = in.Price
+		// Market buy order: reserve 5% slippage buffer on top of live reference price.
+		px = lastPrice * 1.05
+	} else if lastPrice > px {
+		// Prevent artificially low limit price from bypassing notional risk caps.
+		px = lastPrice
 	}
-	_, todayNotional := TodayBuyNotionalFromOrders(todayOrders)
-	netAssets := PickNetAssets(account, in.Fx)
-	availableCash := PickAvailableCash(account, in.Fx)
+	fx := in.Fx
+	if fx.USDHKD <= 0 || fx.USDCNY <= 0 {
+		fx = NewFxRates()
+	}
+	_, todayNotionalUSD := TodayBuyNotionalFromOrdersUSD(todayOrders, fx)
+	netAssets := PickNetAssets(account, fx)
+	availableCash := PickAvailableCash(account, fx)
 	lastPrices := map[string]float64{}
-	if px > 0 {
+	if lastPrice > 0 {
+		lastPrices[code] = lastPrice
+	} else if px > 0 {
 		lastPrices[code] = px
 	}
-	totalMV := TotalPositionMarketValue(positions, &in.Fx, lastPrices)
+	totalMV := TotalPositionMarketValue(positions, &fx, lastPrices)
 	pos := MatchPosition(positions, code, mkt)
-	existingMV := ExistingPositionMarketValue(pos, px, &in.Fx)
-	notional := OrderNotional(in.Quantity, px)
+	existingMV := ExistingPositionMarketValue(pos, lastPrices[code], &fx)
+	notionalUSD := fx.OrderNotionalUSD(in.Quantity, px, mkt)
 	if reason := BuyBlockedReason(
-		notional, netAssets, availableCash, totalMV, existingMV, todayNotional,
+		notionalUSD, netAssets, availableCash, totalMV, existingMV, todayNotionalUSD,
 		in.Settings.DailyBuyRatio, in.Settings.MaxSymbolPositionPct,
 	); reason != "" {
 		return RejectManual(reason)
 	}
-	return ManualEvalResult{OK: true, Blocked: false, Message: "", Notional: notional}
+	return ManualEvalResult{OK: true, Blocked: false, Message: "", Notional: notionalUSD}
 }
 
 // BrokerSnapshot loads account/positions/orders for manual guard (testable).

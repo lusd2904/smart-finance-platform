@@ -9,6 +9,10 @@
 
 if [ -n "${DOCKER_HOST:-}" ]; then
   :
+elif docker info >/dev/null 2>&1; then
+  :
+elif [ -S "${HOME}/.docker/run/docker.sock" ]; then
+  export DOCKER_HOST="unix://${HOME}/.docker/run/docker.sock"
 elif [ -S /var/run/docker.sock ]; then
   if ! docker info >/dev/null 2>&1; then
     if command -v sudo >/dev/null 2>&1 && sudo docker info >/dev/null 2>&1; then

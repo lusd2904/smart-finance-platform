@@ -1,10 +1,12 @@
 # Build with compose context: . (repo root). go.mod replace points at
-# ../../services/klineread — a worker-only context cannot see that path,
-# which left live images on the pre-#113 Flux client (lookup sentiment-influxdb).
+# ../../services/{klineread,trade-exec,quantfactor,sfpshared}.
 FROM golang:1.24-alpine AS build
 WORKDIR /src/workers/quant-worker
 COPY workers/quant-worker/go.mod workers/quant-worker/go.sum ./
 COPY services/klineread /src/services/klineread
+COPY services/trade-exec /src/services/trade-exec
+COPY services/quantfactor /src/services/quantfactor
+COPY services/sfpshared /src/services/sfpshared
 RUN go mod download
 COPY workers/quant-worker .
 RUN CGO_ENABLED=0 go build -o /quant-worker ./cmd/quant-worker

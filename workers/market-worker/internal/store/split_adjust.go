@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"regexp"
@@ -126,12 +127,18 @@ func (s *Service) SplitAdjust(ctx context.Context, payload map[string]any) (map[
 	out["refixSymbols"] = len(affected)
 
 	// ---- ② 候选 ----
-	known := map[string]string{} // sym|ex -> status
-	if rows, err := s.db.QueryContext(ctx, `SELECT symbol,ex_date,status FROM market_split_event WHERE market=?`, market); err == nil {
+	known := map[string]string{}     // sym|ex -> status
+	cliffCooldown := map[string]bool{} // rejected within 15 days
+	if rows, err := s.db.QueryContext(ctx, `SELECT symbol,ex_date,status,updated_at FROM market_split_event WHERE market=?`, market); err == nil {
+		cutoff := time.Now().Add(-15 * 24 * time.Hour)
 		for rows.Next() {
 			var a, b, c string
-			if rows.Scan(&a, &b, &c) == nil {
+			var upd sql.NullTime
+			if rows.Scan(&a, &b, &c, &upd) == nil {
 				known[a+"|"+b] = c
+				if c == "rejected" && upd.Valid && upd.Time.After(cutoff) {
+					cliffCooldown[a] = true
+				}
 			}
 		}
 		rows.Close()
@@ -153,7 +160,7 @@ func (s *Service) SplitAdjust(ctx context.Context, payload map[string]any) (map[
 		logf("-", "", "cliff_scan_error", 0, err.Error())
 	}
 	for sym, c := range cliffs {
-		if known[sym+"|"+c] == "" {
+		if known[sym+"|"+c] == "" && !cliffCooldown[sym] {
 			add(sym, "cliff")
 		}
 	}
@@ -174,7 +181,8 @@ func (s *Service) SplitAdjust(ctx context.Context, payload map[string]any) (map[
 	for k := range cand {
 		syms = append(syms, k)
 	}
-	sort.Strings(syms)
+	liquidity := s.loadRecentLiquidity(ctx, market)
+	sortSplitCandidates(syms, cand, liquidity)
 	out["candidates"] = len(syms)
 	if len(syms) > maxYahoo {
 		logf("-", "", "candidates_capped", len(syms), fmt.Sprintf("候选 %d 超过上限 %d，余下下次运行", len(syms), maxYahoo))
@@ -273,15 +281,39 @@ func (s *Service) SplitAdjust(ctx context.Context, payload map[string]any) (map[
 		if !found {
 			for _, w := range cand[sym] {
 				if w == "cliff" {
-					logf(sym, cliffs[sym], "cliff_no_yahoo", 0, "库内价格断崖但 Yahoo 无拆股事件，仅记录")
+					ex := cliffs[sym]
+					if !dry && ex != "" {
+						s.upsertSplitEvent(ctx, market, sym, splitEv{Ex: ex, Ratio: 1, Label: "cliff_no_yahoo"}, "rejected", "cliff_no_yahoo", "库内价格断崖但 Yahoo 无拆股事件(15日冷却)", 0)
+						known[sym+"|"+ex] = "rejected"
+						cliffCooldown[sym] = true
+					}
+					rejected++
+					logf(sym, ex, "cliff_no_yahoo", 0, "库内价格断崖但 Yahoo 无拆股事件，已标记 rejected(15日冷却)")
+					break
 				}
 			}
 		}
 	}
-	_ = rejected
-	out["confirmed"], out["pending"] = confirmed, pending
+	out["confirmed"], out["pending"], out["rejected"] = confirmed, pending, rejected
 	if len(details) > 0 {
 		out["details"] = details
+	}
+
+	// Best-effort sync of market_adj_factor for all affected symbols (non-fatal).
+	if !dry && len(affected) > 0 {
+		adjSynced := 0
+		for sym := range affected {
+			if ctx.Err() != nil {
+				break
+			}
+			if nAdj, adjErr := s.syncAdjFactorBestEffort(ctx, market, sym); adjErr != nil {
+				slog.Warn("market_adj_factor sync failed (best-effort)", "market", market, "symbol", sym, "err", adjErr)
+				logf(sym, "", "adj_factor_warn", 0, adjErr.Error())
+			} else if nAdj > 0 {
+				adjSynced += nAdj
+			}
+		}
+		out["adjFactorRows"] = adjSynced
 	}
 
 	// ---- ⑤ 快照 + AI ----
@@ -447,19 +479,35 @@ ON DUPLICATE KEY UPDATE status=IF(status IN ('applied','rejected','skipped'),sta
 		market, sym, e.Ex, e.Ratio, e.Label, status, src, truncateNote(note), n, status)
 }
 
-// refixUntagged: 对 trade_date < 某已确认 ex_date 且 source 不含 '|' 的行（被补拉/重拉覆盖回原始价）按分段因子重新前复权。
-func (s *Service) refixUntagged(ctx context.Context, runID int64, market, sym string, evs []splitEv, dry bool) (int, error) {
-	sort.Slice(evs, func(i, j int) bool { return evs[i].Ex < evs[j].Ex })
-	total := 0
+type splitSegment struct {
+	Lo     string
+	Hi     string
+	Factor float64
+}
+
+func buildSplitSegments(evs []splitEv) []splitSegment {
+	sorted := append([]splitEv(nil), evs...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Ex < sorted[j].Ex })
+	segs := make([]splitSegment, 0, len(sorted))
 	lo := ""
-	for k := range evs {
+	for k := range sorted {
 		f := 1.0
-		for _, e := range evs[k:] {
+		for _, e := range sorted[k:] {
 			f *= e.Ratio
 		}
-		hi := evs[k].Ex
+		hi := sorted[k].Ex
+		segs = append(segs, splitSegment{Lo: lo, Hi: hi, Factor: f})
+		lo = hi
+	}
+	return segs
+}
+
+// refixUntagged: 对 trade_date < 某已确认 ex_date 且 source 不含 '|' 的行（被补拉/重拉覆盖回原始价）按分段因子重新前复权。
+func (s *Service) refixUntagged(ctx context.Context, runID int64, market, sym string, evs []splitEv, dry bool) (int, error) {
+	total := 0
+	for _, seg := range buildSplitSegments(evs) {
 		where := `market=? AND symbol=? AND trade_date<? AND trade_date>=? AND source NOT LIKE '%|%'`
-		args := []any{market, sym, hi, lo}
+		args := []any{market, sym, seg.Hi, seg.Lo}
 		// 先 COUNT：无未标记行则跳过事务（避免 1689 标的空 BeginTx 拖死慢车道）
 		var n int
 		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM market_price_history_daily WHERE `+where, args...).Scan(&n); err != nil {
@@ -471,15 +519,148 @@ func (s *Service) refixUntagged(ctx context.Context, runID int64, market, sym st
 		if dry {
 			total += n
 		} else {
-			n2, err := s.adjustRows(ctx, runID, where, args, f)
+			n2, err := s.adjustRows(ctx, runID, where, args, seg.Factor)
 			if err != nil {
 				return total, err
 			}
 			total += n2
 		}
-		lo = hi
 	}
 	return total, nil
+}
+
+func sortSplitCandidates(syms []string, cand map[string][]string, liquidity map[string]float64) {
+	hasWhy := func(sym, target string) bool {
+		for _, w := range cand[sym] {
+			if w == target {
+				return true
+			}
+		}
+		return false
+	}
+	sort.Slice(syms, func(i, j int) bool {
+		mi, mj := hasWhy(syms[i], "manual"), hasWhy(syms[j], "manual")
+		if mi != mj {
+			return mi
+		}
+		li, lj := liquidity[syms[i]], liquidity[syms[j]]
+		if li != lj {
+			return li > lj
+		}
+		return syms[i] < syms[j]
+	})
+}
+
+func (s *Service) loadRecentLiquidity(ctx context.Context, market string) map[string]float64 {
+	out := map[string]float64{}
+	if s.db == nil {
+		return out
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT symbol, SUM(IF(IFNULL(turnover,0)>0, turnover, IFNULL(close_price,0)*IFNULL(volume,0)))
+FROM market_price_history_daily
+WHERE market=? AND trade_date>=DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 45 DAY),'%Y-%m-%d')
+GROUP BY symbol`, market)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sym string
+		var liq sql.NullFloat64
+		if rows.Scan(&sym, &liq) == nil && liq.Valid {
+			out[sym] = liq.Float64
+		}
+	}
+	return out
+}
+
+type adjFactorRow struct {
+	Market         string
+	Symbol         string
+	TradeDate      string
+	SplitFactor    float64
+	TotalAdjFactor float64
+}
+
+func computeAdjFactorRows(market, sym string, dates []string, evs []splitEv) []adjFactorRow {
+	sorted := append([]splitEv(nil), evs...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Ex < sorted[j].Ex })
+	out := make([]adjFactorRow, 0, len(dates))
+	for _, d := range dates {
+		f := 1.0
+		for _, e := range sorted {
+			if e.Ratio > 0 && d < e.Ex {
+				f /= e.Ratio
+			}
+		}
+		out = append(out, adjFactorRow{
+			Market:         market,
+			Symbol:         sym,
+			TradeDate:      d,
+			SplitFactor:    f,
+			TotalAdjFactor: f,
+		})
+	}
+	return out
+}
+
+func (s *Service) syncAdjFactorBestEffort(ctx context.Context, market, sym string) (int, error) {
+	if s.db == nil {
+		return 0, nil
+	}
+	evRows, err := s.db.QueryContext(ctx, `SELECT ex_date,ratio,IFNULL(label,'') FROM market_split_event WHERE market=? AND symbol=? AND status='applied' ORDER BY ex_date`, market, sym)
+	if err != nil {
+		return 0, err
+	}
+	var evs []splitEv
+	for evRows.Next() {
+		var e splitEv
+		if evRows.Scan(&e.Ex, &e.Ratio, &e.Label) == nil && e.Ratio > 0 {
+			evs = append(evs, e)
+		}
+	}
+	evRows.Close()
+	if len(evs) == 0 {
+		return 0, nil
+	}
+	dRows, err := s.db.QueryContext(ctx, `SELECT DISTINCT trade_date FROM market_price_history_daily WHERE market=? AND symbol=? ORDER BY trade_date`, market, sym)
+	if err != nil {
+		return 0, err
+	}
+	var dates []string
+	for dRows.Next() {
+		var d string
+		if dRows.Scan(&d) == nil && d != "" {
+			dates = append(dates, d)
+		}
+	}
+	dRows.Close()
+	if len(dates) == 0 {
+		return 0, nil
+	}
+	adjRows := computeAdjFactorRows(market, sym, dates, evs)
+	const chunk = 200
+	written := 0
+	for start := 0; start < len(adjRows); start += chunk {
+		end := start + chunk
+		if end > len(adjRows) {
+			end = len(adjRows)
+		}
+		ph := make([]string, 0, end-start)
+		args := make([]any, 0, (end-start)*6)
+		for _, r := range adjRows[start:end] {
+			ph = append(ph, "(?,?,?,?,?,?)")
+			args = append(args, r.Market, r.Symbol, r.TradeDate, r.SplitFactor, r.TotalAdjFactor, "split_adjust")
+		}
+		sqlStr := `INSERT INTO market_adj_factor (market, symbol, trade_date, split_factor, total_adj_factor, source) VALUES ` +
+			strings.Join(ph, ",") +
+			` ON DUPLICATE KEY UPDATE split_factor=VALUES(split_factor), total_adj_factor=VALUES(total_adj_factor), source=VALUES(source), update_time=NOW()`
+		if _, err := s.db.ExecContext(ctx, sqlStr, args...); err != nil {
+			return written, err
+		}
+		written += end - start
+	}
+	return written, nil
 }
 
 // adjustRows backs up then adjusts matching rows in one short transaction (per symbol segment, ≤ 数千行).

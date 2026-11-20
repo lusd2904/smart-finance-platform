@@ -6,6 +6,8 @@ require (
 	github.com/fernet/fernet-go v0.0.0-20240119011108-303da6aec611
 	github.com/go-sql-driver/mysql v1.8.1
 	github.com/lusd2904/smart-finance-platform/services/market-read v0.0.0
+	github.com/lusd2904/smart-finance-platform/services/quantfactor v0.0.0
+	github.com/lusd2904/smart-finance-platform/services/sfpshared v0.0.0
 	github.com/lusd2904/smart-finance-platform/services/trade-exec v0.0.0
 	github.com/redis/go-redis/v9 v9.6.1
 )
@@ -15,6 +17,10 @@ replace github.com/lusd2904/smart-finance-platform/services/market-read => ../ma
 replace github.com/lusd2904/smart-finance-platform/services/trade-exec => ../trade-exec
 
 replace github.com/lusd2904/smart-finance-platform/services/klineread => ../klineread
+
+replace github.com/lusd2904/smart-finance-platform/services/quantfactor => ../quantfactor
+
+replace github.com/lusd2904/smart-finance-platform/services/sfpshared => ../sfpshared
 
 require (
 	filippo.io/edwards25519 v1.1.0 // indirect

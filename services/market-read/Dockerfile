@@ -1,9 +1,11 @@
-# Build stage
+# Build stage (repo-root build context)
 FROM golang:1.22-alpine AS builder
-WORKDIR /src
-COPY go.mod go.sum ./
+WORKDIR /src/services/market-read
+COPY services/market-read/go.mod services/market-read/go.sum ./
+COPY services/klineread /src/services/klineread
+COPY services/sfpshared /src/services/sfpshared
 RUN go mod download
-COPY . .
+COPY services/market-read .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /market-read ./cmd/market-read
 
 # Runtime

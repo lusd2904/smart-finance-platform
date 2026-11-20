@@ -8,6 +8,7 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/jobs"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/response"
+	sharedcrypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
 )
 
 type InternalJobs struct {
@@ -28,7 +29,7 @@ func (h *InternalJobs) Run(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "INTERNAL_JOB_TOKEN not configured")
 		return
 	}
-	if strings.TrimSpace(r.Header.Get("X-Internal-Token")) != token {
+	if !sharedcrypto.ConstantTimeEqual(strings.TrimSpace(r.Header.Get("X-Internal-Token")), token) {
 		response.Unauthorized(w, "invalid internal token")
 		return
 	}

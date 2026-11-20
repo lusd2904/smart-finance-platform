@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -13,8 +14,9 @@ import (
 )
 
 type Writer struct {
-	cfg    config.Config
-	client *http.Client
+	cfg     config.Config
+	client  *http.Client
+	enabled bool
 }
 
 type Bar struct {
@@ -28,12 +30,12 @@ type Bar struct {
 }
 
 func NewWriter(cfg config.Config) (*Writer, error) {
-	if cfg.InfluxToken == "" {
-		return nil, fmt.Errorf("INFLUX_TOKEN is required")
-	}
+	url := strings.TrimSpace(cfg.InfluxURL)
+	enabled := strings.TrimSpace(cfg.InfluxToken) != "" && url != "" && !strings.EqualFold(url, "off")
 	return &Writer{
-		cfg:    cfg,
-		client: &http.Client{Timeout: 45 * time.Second},
+		cfg:     cfg,
+		client:  &http.Client{Timeout: 45 * time.Second},
+		enabled: enabled,
 	}, nil
 }
 
@@ -54,8 +56,8 @@ func (w *Writer) WriteMinute(ctx context.Context, market string, rows []Bar) (in
 }
 
 func (w *Writer) write(ctx context.Context, market, measurement string, rows []Bar) (int, error) {
-	if len(rows) == 0 || w.cfg.InfluxURL == "off" {
-		return 0, nil // Influx retired: MySQL is the only store
+	if w == nil || !w.enabled || len(rows) == 0 || strings.EqualFold(strings.TrimSpace(w.cfg.InfluxURL), "off") {
+		return 0, nil // Influx is optional/retired by default: MySQL is the source of truth
 	}
 	bucket := w.cfg.BucketForMarket(market)
 	mkt := strings.ToUpper(market)
@@ -79,18 +81,21 @@ func (w *Writer) write(ctx context.Context, market, measurement string, rows []B
 	)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(buf.Bytes()))
 	if err != nil {
-		return 0, err
+		slog.Warn("influx build request failed (non-fatal)", "measurement", measurement, "market", mkt, "err", err)
+		return 0, nil
 	}
 	req.Header.Set("Authorization", "Token "+w.cfg.InfluxToken)
 	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
 	resp, err := w.client.Do(req)
 	if err != nil {
-		return 0, err
+		slog.Warn("influx write failed (non-fatal)", "measurement", measurement, "market", mkt, "err", err)
+		return 0, nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(resp.Body)
-		return 0, fmt.Errorf("influx write %d: %s", resp.StatusCode, string(body))
+		slog.Warn("influx write non-2xx (non-fatal)", "measurement", measurement, "market", mkt, "status", resp.StatusCode, "body", string(body))
+		return 0, nil
 	}
 	return len(rows), nil
 }

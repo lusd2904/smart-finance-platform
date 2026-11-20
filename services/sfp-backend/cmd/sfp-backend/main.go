@@ -26,6 +26,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/store"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/transportcrypto"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/ws"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 )
 
 func main() {
@@ -73,6 +74,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("transport crypto: %v", err)
 	}
+	cryptoProvider.WithRedis(cacheClient.Client())
 	srv.Crypto = cryptoProvider
 	cryptoMW := transportcrypto.NewMiddleware(
 		cryptoProvider,
@@ -85,10 +87,19 @@ func main() {
 		Sync:   opensync.New(cfg, db, cacheClient.Client()),
 		Jobs:   internaljobs.New(cfg.InternalJobToken, cfg.IntelJobsURL, cfg.StrategyEvalURL, enqueuer),
 	}
-	jobsWS := &ws.JobsGateway{Auth: authSvc, Scheduler: sched}
+	jobsWS := &ws.JobsGateway{Auth: authSvc, Scheduler: sched, AllowedOrigins: cfg.WSAllowedOrigins}
+
+	reg := metrics.New("sfp-backend")
+	reg.AttachDB(db.DB)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", srv.Health)
+	mux.Handle("/metrics", reg.Handler())
+	mux.Handle("/readyz", metrics.ReadyzHandler(
+		"sfp-backend",
+		metrics.Check{Name: "mysql", Fn: func(ctx context.Context) error { return db.PingContext(ctx) }},
+		metrics.Check{Name: "redis", Fn: func(ctx context.Context) error { return cacheClient.Ping(ctx) }},
+	))
 	mux.HandleFunc("/captchaImage", srv.CaptchaImage)
 	mux.HandleFunc("/login", methodPOST(srv.Login))
 	mux.HandleFunc("/register", methodPOST(srv.Register))
@@ -121,7 +132,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           mux,
+		Handler:           reg.Middleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

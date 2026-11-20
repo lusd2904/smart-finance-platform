@@ -1,0 +1,162 @@
+package platform
+
+import (
+	"fmt"
+	"math"
+	"testing"
+
+	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
+)
+
+func TestWeightedReturnsSingleAndTwoHoldingsBelowTwentyPositions(t *testing.T) {
+	// Regression: previously `length := len(series)` caused weightedReturns to always
+	// return nil whenever the portfolio held fewer than 20 symbols.
+	dates := make([]string, 25)
+	aapl := map[string]float64{}
+	msft := map[string]float64{}
+	for i := 0; i < 25; i++ {
+		d := fmt.Sprintf("2024-03-%02d", i+1)
+		dates[i] = d
+		aapl[d] = 0.01
+		msft[d] = 0.03
+	}
+
+	single := weightedReturns(map[string]map[string]float64{"AAPL": aapl}, map[string]float64{"AAPL": 10000})
+	if len(single) != 25 {
+		t.Fatalf("expected 25 returns for 1 holding, got %d", len(single))
+	}
+	if math.Abs(single[0]-0.01) > 1e-9 {
+		t.Fatalf("expected 0.01 return, got %v", single[0])
+	}
+
+	two := weightedReturns(
+		map[string]map[string]float64{"AAPL": aapl, "MSFT": msft},
+		map[string]float64{"AAPL": 5000, "MSFT": 5000},
+	)
+	if len(two) != 25 {
+		t.Fatalf("expected 25 returns for 2 holdings, got %d", len(two))
+	}
+	for i, r := range two {
+		if math.Abs(r-0.02) > 1e-9 {
+			t.Fatalf("day %d return=%v, want 0.02", i, r)
+		}
+	}
+}
+
+func TestWeightedReturnsCrossMarketDateAlignment(t *testing.T) {
+	// US symbol closed on day 10 (2024-04-10); HK symbol closed on day 15 (2024-04-15).
+	// On every shared day, US returns +0.04 and HK returns -0.04 -> equal-weight portfolio must be 0.00.
+	// On US holiday (day 10), only HK trades (-0.04 * 0.5 = -0.02).
+	// On HK holiday (day 15), only US trades (+0.04 * 0.5 = +0.02).
+	us := map[string]float64{}
+	hk := map[string]float64{}
+	for i := 1; i <= 25; i++ {
+		d := fmt.Sprintf("2024-04-%02d", i)
+		if i != 10 {
+			us[d] = 0.04
+		}
+		if i != 15 {
+			hk[d] = -0.04
+		}
+	}
+	port := weightedReturns(
+		map[string]map[string]float64{"AAPL": us, "0700": hk},
+		map[string]float64{"AAPL": 10000, "0700": 10000},
+	)
+	if len(port) != 25 {
+		t.Fatalf("expected 25 aligned calendar dates, got %d", len(port))
+	}
+	// Index 9 corresponds to 2024-04-10 (US holiday), index 14 corresponds to 2024-04-15 (HK holiday).
+	if math.Abs(port[9]-(-0.02)) > 1e-9 {
+		t.Fatalf("day 10 (US holiday) return=%v, want -0.02", port[9])
+	}
+	if math.Abs(port[14]-0.02) > 1e-9 {
+		t.Fatalf("day 15 (HK holiday) return=%v, want +0.02", port[14])
+	}
+	// All other days must cancel cleanly to 0 without index shifting!
+	for i, r := range port {
+		if i == 9 || i == 14 {
+			continue
+		}
+		if math.Abs(r) > 1e-9 {
+			t.Fatalf("aligned day %d return=%v, want 0 (index shifted!)", i, r)
+		}
+	}
+}
+
+func TestComputeMetricsSharpeAndSortinoDenominators(t *testing.T) {
+	// 20 returns: 19 days of +0.01 and 1 day of -0.02.
+	rets := make([]float64, 20)
+	for i := 0; i < 19; i++ {
+		rets[i] = 0.01
+	}
+	rets[19] = -0.02
+
+	m := computeMetrics(rets)
+	mean := (19*0.01 - 0.02) / 20.0
+	varSum := 0.0
+	for _, r := range rets {
+		d := r - mean
+		varSum += d * d
+	}
+	wantSigma := math.Sqrt(varSum / 19.0) // n-1 denominator
+	wantSharpe := math.Round(mean/wantSigma*math.Sqrt(252)*10000) / 10000
+
+	// Sortino downside variance must divide by total sample count n=20 (NOT len(down)=1).
+	wantDownSigma := math.Sqrt((0.02 * 0.02) / 20.0)
+	wantSortino := math.Round(mean/wantDownSigma*math.Sqrt(252)*10000) / 10000
+
+	gotSharpe, _ := m["sharpe"].(float64)
+	gotSortino, _ := m["sortino"].(float64)
+	if math.Abs(gotSharpe-wantSharpe) > 1e-9 {
+		t.Fatalf("sharpe=%v, want %v (must use n-1 denominator)", gotSharpe, wantSharpe)
+	}
+	if math.Abs(gotSortino-wantSortino) > 1e-9 {
+		t.Fatalf("sortino=%v, want %v (must use n=20 denominator)", gotSortino, wantSortino)
+	}
+}
+
+func TestEvaluateRiskRulesByRealRuleType(t *testing.T) {
+	rules := []map[string]interface{}{
+		{"ruleId": 1, "ruleName": "单票仓位上限", "ruleType": "max_position", "threshold": 20.0, "enabled": "1"},
+		{"ruleId": 2, "ruleName": "集中度限制", "ruleType": "concentration", "threshold": 40.0, "enabled": "1"},
+		{"ruleId": 3, "ruleName": "单日亏损熔断", "ruleType": "daily_loss", "threshold": 5.0, "enabled": "1"},
+		{"ruleId": 4, "ruleName": "回撤告警", "ruleType": "drawdown", "threshold": 8.0, "enabled": "1"},
+	}
+	fx := tradeexec.FxRates{USDHKD: 7.80, USDCNY: 7.20}
+	account := tradeexec.Account{
+		Configured: true,
+		Balances: []tradeexec.Balance{
+			{Currency: "USD", NetAssets: 10000, AvailableCash: 2000},
+		},
+	}
+	// AAPL = $4500 (45% of NAV -> triggers max_position > 20% and concentration > 40%), down 6% today (triggers daily_loss >= 5%).
+	// 0700.HK = 15600 HKD = $2000 USD (20% of NAV -> does NOT exceed 20%), down 10% from cost (triggers drawdown >= 8%).
+	positions := []tradeexec.Position{
+		{Symbol: "AAPL.US", Quantity: 30, CostPrice: 150, LastPrice: 150, MarketValue: 4500, Currency: "USD"},
+		{Symbol: "0700.HK", Quantity: 100, CostPrice: 180, LastPrice: 156, MarketValue: 15600, Currency: "HKD"},
+	}
+	quotes := []tradeexec.Quote{
+		{Symbol: "AAPL.US", LastDone: 150, PrevClose: 160}, // -6.25% daily
+		{Symbol: "0700.HK", LastDone: 156, PrevClose: 156}, // 0% daily, -13.33% vs cost 180
+	}
+	dd := -0.10 // 10% portfolio drawdown (>= 8%)
+
+	hits := evaluateRiskRules(rules, account, positions, quotes, fx, &dd, nil)
+	byRule := map[int]int{}
+	for _, h := range hits {
+		byRule[h.RuleID]++
+	}
+	if byRule[1] != 1 {
+		t.Fatalf("expected 1 max_position hit (AAPL 45%% > 20%%, 0700.HK 20%% USD ok), got %d hits: %+v", byRule[1], hits)
+	}
+	if byRule[2] != 1 {
+		t.Fatalf("expected 1 concentration hit (AAPL 45%% > 40%%), got %d hits: %+v", byRule[2], hits)
+	}
+	if byRule[3] != 1 {
+		t.Fatalf("expected 1 daily_loss hit (AAPL -6.25%% >= 5%%), got %d hits: %+v", byRule[3], hits)
+	}
+	if byRule[4] < 2 {
+		t.Fatalf("expected portfolio drawdown (-10%%) + 0700.HK cost drawdown (-13.33%%) hits, got %d hits: %+v", byRule[4], hits)
+	}
+}

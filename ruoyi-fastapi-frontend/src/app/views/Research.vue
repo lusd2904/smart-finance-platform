@@ -92,9 +92,9 @@
 
 <script setup name="AppResearch">
 import { listResearch, listResearchBatches, getResearchSectors } from '@/api/market/research'
-import PullRefresh from '@/mobile/components/PullRefresh.vue'
-import EmptyState from '@/mobile/components/EmptyState.vue'
-import Skeleton from '@/mobile/components/Skeleton.vue'
+import PullRefresh from '@/app/components/PullRefresh.vue'
+import EmptyState from '@/app/components/EmptyState.vue'
+import Skeleton from '@/app/components/Skeleton.vue'
 
 const RATING_ORDER = ['建议买入', '逢低关注', '持有观望', '不建议买入']
 

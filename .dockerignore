@@ -1,0 +1,11 @@
+.git
+**/node_modules
+**/dist
+.env
+.env.*
+!.env*.example
+backups
+logs
+output
+*.log
+.DS_Store

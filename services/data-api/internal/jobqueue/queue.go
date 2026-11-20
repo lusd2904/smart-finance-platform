@@ -7,62 +7,35 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/redis/go-redis/v9"
 )
 
 const TicketTTLSeconds = 3600
 
-const (
-	QueueMarket = "sfp:job:queue:market"
-	QueueQuant  = "sfp:job:queue:quant"
-	QueueLLM    = "sfp:job:queue:llm"
+var (
+	QueueMarket = jobspec.QueueKey(jobspec.QueueMarket)
+	QueueQuant  = jobspec.QueueKey(jobspec.QueueQuant)
+	QueueLLM    = jobspec.QueueKey(jobspec.QueueLLM)
 )
 
 var QueueKeys = map[string]string{
-	"market": QueueMarket,
-	"quant":  QueueQuant,
-	"llm":    QueueLLM,
+	string(jobspec.QueueMarket): QueueMarket,
+	string(jobspec.QueueQuant):  QueueQuant,
+	string(jobspec.QueueLLM):    QueueLLM,
 }
 
-var JobGroups = map[string]string{
-	"market_sync":         "market",
-	"finance_briefings":   "market",
-	"board_warmup":        "market",
-	"symbol_content":      "market",
-	"market_heat_collect": "market",
-	"factor_scan":         "quant",
-	"factor_qc":           "quant",
-	"indicator_refresh":   "quant",
-	"strategy_run":        "quant",
-	"position_monitor":    "quant",
-	"sentiment_collect":   "llm",
-	"sentiment_analyze":   "llm",
-	"watchlist_analyze":   "llm",
-	"daily_review":        "llm",
-	"req_send":            "llm",
-	"req_summarize":       "llm",
-	"daily_list_scan":     "quant",
-	"daily_list_open":     "quant",
-	"auto_trade_scan":     "quant",
-	"feishu_push":         "llm",
-	"stock_pick_run":      "llm",
-	"eod_kline_sync":      "market",
-	"market_review":       "llm",
-	"ai_analyze":          "llm",
-	"ai_batch":            "llm",
-	"listings_sync":       "market",
-	"klines_slow":         "market",
-	"mysql_to_influx":     "market",
-	"user_notice":         "llm",
-}
-
+var JobGroups map[string]string
 var KnownJobs map[string]struct{}
 
 func init() {
-	KnownJobs = make(map[string]struct{}, len(JobGroups))
-	for k := range JobGroups {
+	JobGroups = make(map[string]string, len(jobspec.JobGroups))
+	KnownJobs = make(map[string]struct{}, len(jobspec.JobGroups))
+	for k, v := range jobspec.JobGroups {
+		JobGroups[k] = string(v)
 		KnownJobs[k] = struct{}{}
 	}
 }
@@ -76,14 +49,11 @@ func New(rdb *redis.Client) *Queue {
 }
 
 func GroupFor(jobType string) string {
-	if g, ok := JobGroups[jobType]; ok {
-		return g
-	}
-	return "market"
+	return string(jobspec.GroupFor(jobType))
 }
 
 func QueueKeyFor(jobType string) string {
-	key := QueueKeys[GroupFor(jobType)]
+	key := jobspec.QueueKey(jobspec.GroupFor(jobType))
 	if key == "" {
 		return QueueMarket
 	}
@@ -104,8 +74,8 @@ type Job struct {
 }
 
 func Encode(jobType string, payload map[string]interface{}, jobID string) (string, error) {
-	jobType = trim(jobType)
-	if _, ok := KnownJobs[jobType]; !ok {
+	jobType = strings.TrimSpace(jobType)
+	if !jobspec.KnownType(jobType) {
 		return "", fmt.Errorf("未知任务类型: %s", jobType)
 	}
 	if jobID == "" {
@@ -136,7 +106,7 @@ func Decode(raw string) (*Job, error) {
 	if err := json.Unmarshal([]byte(raw), &job); err != nil {
 		return nil, err
 	}
-	if _, ok := KnownJobs[job.Type]; !ok {
+	if !jobspec.KnownType(job.Type) {
 		return nil, errors.New("unknown job type")
 	}
 	return &job, nil
@@ -199,16 +169,6 @@ func (q *Queue) GetTicket(ctx context.Context, jobID string) (map[string]interfa
 		return nil, nil
 	}
 	return ticket, nil
-}
-
-func trim(s string) string {
-	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t') {
-		s = s[1:]
-	}
-	for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t') {
-		s = s[:len(s)-1]
-	}
-	return s
 }
 
 func newJobID() string {

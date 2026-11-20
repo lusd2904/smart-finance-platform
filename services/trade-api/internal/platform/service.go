@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/backtest"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/influx"
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/kline"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/queue"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/redis/go-redis/v9"
@@ -95,9 +97,32 @@ func (s *Service) RunBacktest(ctx context.Context, userID int, symbol, market st
 		if b.Close == nil || *b.Close <= 0 {
 			continue
 		}
-		klines = append(klines, backtest.Kline{Date: b.Date, Close: *b.Close})
+		closePx := *b.Close
+		openPx := closePx
+		if b.Open != nil && *b.Open > 0 {
+			openPx = *b.Open
+		}
+		highPx := math.Max(openPx, closePx)
+		if b.High != nil && *b.High > 0 {
+			highPx = *b.High
+		}
+		lowPx := math.Min(openPx, closePx)
+		if b.Low != nil && *b.Low > 0 {
+			lowPx = *b.Low
+		}
+		vol := 0.0
+		if b.Volume != nil && *b.Volume > 0 {
+			vol = *b.Volume
+		}
+		klines = append(klines, backtest.Kline{
+			Date: b.Date, Open: openPx, High: highPx, Low: lowPx, Close: closePx, Volume: vol,
+		})
 	}
-	signals := backtest.FactorSignals(klines, profile, nil)
+	var customCfg map[string]interface{}
+	if s.Repo != nil {
+		customCfg = s.Repo.GetStrategyProfileConfig(ctx, userID, profile)
+	}
+	signals := backtest.FactorSignalsForMarket(klines, profile, market, nil, customCfg)
 	sim := backtest.SimulateLongOnly(klines, signals, 100000, backtest.DefaultFee, backtest.DefaultSlip)
 	strategyName := "factor-8family:" + profile
 	equityJSON, _ := json.Marshal(trimEquity(sim.Equity, 60))
@@ -115,8 +140,11 @@ func (s *Service) RunBacktest(ctx context.Context, userID int, symbol, market st
 		"success", "backtest")
 	return map[string]interface{}{
 		"id": id, "symbol": symbol, "market": market, "days": days,
-		"trades": sim.Trades, "returnPct": sim.ReturnPct, "finalEquity": sim.FinalEquity,
-		"maxDrawdown": sim.MaxDrawdown, "winRate": sim.WinRate, "equity": sim.Equity,
+		"trades": sim.Trades, "roundTrips": sim.RoundTrips,
+		"returnPct": sim.ReturnPct, "annualReturnPct": sim.AnnualReturnPct,
+		"finalEquity": sim.FinalEquity, "maxDrawdown": sim.MaxDrawdown, "winRate": sim.WinRate,
+		"sharpe": sim.Sharpe, "sortino": sim.Sortino, "calmar": sim.Calmar, "turnover": sim.Turnover,
+		"equity": sim.Equity,
 		"message": fmt.Sprintf("回测完成（%s）", strategyName), "ok": true,
 	}, nil
 }
@@ -282,44 +310,66 @@ func (s *Service) ListRiskEvents(ctx context.Context, userID, limit int, status 
 
 func (s *Service) EvaluateRisk(ctx context.Context, userID int) (map[string]interface{}, error) {
 	if userID <= 0 {
-		return map[string]interface{}{"created": 0, "rules": 0, "signalsChecked": 0, "message": "无法识别当前用户"}, nil
+		return map[string]interface{}{"created": 0, "rules": 0, "signalsChecked": 0, "positionsChecked": 0, "message": "无法识别当前用户"}, nil
 	}
 	rules, err := s.ListRiskRules(ctx)
 	if err != nil {
 		return nil, err
 	}
 	enabled := filterEnabledRules(rules)
-	signals, _ := s.Repo.ListRecentStrategySignals(ctx, userID, 30)
-	created := 0
-	for i, sig := range signals {
-		if i >= 20 {
-			break
-		}
-		for _, rule := range enabled {
-			thr := num(rule["threshold"])
-			if thr > 0 && thr <= 100 && sig.Score > 0 && sig.Score < math.Min(thr, 55) {
-				rid := intNum(rule["ruleId"])
-				var ruleID *int
-				if rid > 0 {
-					ruleID = &rid
-				}
-				if err := s.Repo.AddRiskEvent(ctx, userID, ruleID, "warn",
-					fmt.Sprintf("%s · %s", rule["ruleName"], sig.Symbol),
-					fmt.Sprintf("标的 %s 综合分 %.2f 触发规则阈值 %.0f（signal=%s）", sig.Symbol, sig.Score, thr, sig.Signal),
-					sig.Symbol, "pending_review", "0"); err == nil {
-					created++
-				}
-				break
+	if len(enabled) == 0 {
+		return map[string]interface{}{"created": 0, "rules": 0, "signalsChecked": 0, "positionsChecked": 0}, nil
+	}
+
+	var account tradeexec.Account
+	var positions []tradeexec.Position
+	var quotes []tradeexec.Quote
+	fx := tradeexec.NewFxRates()
+	if s.Broker != nil {
+		if creds, cerr := s.Repo.LoadCreds(ctx, userID, s.CredentialKey, s.JWTSecret, s.AppEnv); cerr == nil && creds.Configured() {
+			if acc, aerr := s.Broker.AccountBalance(ctx, creds); aerr == nil {
+				account = acc
 			}
+			if pos, perr := s.Broker.Positions(ctx, creds); perr == nil {
+				positions = pos
+			}
+			quotes, fx = s.fetchPositionQuotesAndFx(ctx, creds, positions)
+		}
+	}
+
+	var portDrawdown *float64
+	if hasRuleType(enabled, "drawdown") && len(positions) > 0 && s.Influx != nil {
+		if dd := s.computePortfolioDrawdown(ctx, positions, quotes, fx, 60); dd != nil {
+			portDrawdown = dd
+		}
+	}
+
+	signals, _ := s.Repo.ListRecentStrategySignals(ctx, userID, 30)
+	hits := evaluateRiskRules(enabled, account, positions, quotes, fx, portDrawdown, signals)
+	created := 0
+	for _, hit := range hits {
+		var ruleID *int
+		if hit.RuleID > 0 {
+			rid := hit.RuleID
+			ruleID = &rid
+		}
+		if err := s.Repo.AddRiskEvent(ctx, userID, ruleID, hit.Level, hit.Title, hit.Content, hit.Symbol, "pending_review", "0"); err == nil {
+			created++
 		}
 	}
 	if created > 0 {
 		_ = s.Repo.AddNotification(ctx, userID, fmt.Sprintf("风控扫描产生 %d 条事件", created), "请查看风控事件列表", "warning", "risk")
 	}
-	return map[string]interface{}{"created": created, "rules": len(enabled), "signalsChecked": len(signals)}, nil
+	return map[string]interface{}{
+		"created":          created,
+		"rules":            len(enabled),
+		"positionsChecked": len(positions),
+		"signalsChecked":   len(signals),
+	}, nil
 }
 
 func (s *Service) UpdateRiskEventStatus(ctx context.Context, userID, eventID int, payload map[string]interface{}, operator string) (map[string]interface{}, error) {
+	_, _ = s.Repo.ExpireOverdueRiskEvents(ctx, userID, 24)
 	event, err := s.Repo.GetRiskEvent(ctx, userID, eventID)
 	if err != nil {
 		return nil, err
@@ -327,7 +377,6 @@ func (s *Service) UpdateRiskEventStatus(ctx context.Context, userID, eventID int
 	if event == nil {
 		return nil, fmt.Errorf("风控事件不存在")
 	}
-	_, _ = s.Repo.ExpireOverdueRiskEvents(ctx, userID, 24)
 	current := effectiveStatus(event.ReviewStatus, event.Handled, event.CreateTime, time.Now())
 	target := str(payload["reviewStatus"])
 	if target == "" {
@@ -348,13 +397,13 @@ func (s *Service) UpdateRiskEventStatus(ctx context.Context, userID, eventID int
 	if err != nil {
 		return nil, err
 	}
-	ok, err := s.Repo.UpdateRiskEventStatus(ctx, userID, eventID, change.Handled, change.ReviewStatus,
+	ok, err := s.Repo.UpdateRiskEventStatus(ctx, userID, eventID, event.ReviewStatus, change.Handled, change.ReviewStatus,
 		change.HandleRemark, change.HandledBy, change.HandleTime)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("更新风控状态失败")
+		return nil, fmt.Errorf("风控事件状态已变更，请刷新后重试")
 	}
 	_ = s.Repo.AddNotification(ctx, userID, fmt.Sprintf("风控事件已%s", statusLabel(change.ReviewStatus)),
 		fmt.Sprintf("事件 #%d %s · %s", eventID, event.Symbol, change.HandleRemark), "warning", "risk")
@@ -584,7 +633,7 @@ func (s *Service) RiskTearsheet(ctx context.Context, userID int, days int) (map[
 			"days": 0, "positions": 0, "message": "当前没有持仓，无法计算组合指标",
 		}, nil
 	}
-	quotes, _ := s.Broker.RealtimeQuotes(ctx, creds, collectSymbols(positions), "US")
+	quotes, fx := s.fetchPositionQuotesAndFx(ctx, creds, positions)
 	weights := map[string]float64{}
 	markets := map[string]string{}
 	names := map[string]string{}
@@ -597,14 +646,11 @@ func (s *Service) RiskTearsheet(ctx context.Context, userID int, days int) (map[
 		if last <= 0 {
 			last = tradeexec.QuoteLastForSymbol(quotes, code, mkt, len(positions))
 		}
-		mv := pos.MarketValue
-		if mv <= 0 {
-			mv = pos.Quantity * last
-		}
-		if mv <= 0 {
+		mvUSD := tradeexec.ExistingPositionMarketValue(&pos, last, &fx)
+		if mvUSD <= 0 {
 			continue
 		}
-		weights[code] += mv
+		weights[code] += mvUSD
 		markets[code] = mkt
 		names[code] = pos.SymbolName
 	}
@@ -613,37 +659,32 @@ func (s *Service) RiskTearsheet(ctx context.Context, userID int, days int) (map[
 			"days": 0, "positions": len(positions), "message": "持仓缺少市值/价格，无法计算",
 		}, nil
 	}
-	series := map[string][]float64{}
+	series := map[string]map[string]float64{}
 	for symbol, market := range markets {
 		if s.Influx == nil {
 			continue
 		}
-		bars, err := s.Influx.QueryKlines(ctx, market, symbol, fmt.Sprintf("-%dd", window+20), "now()", &window)
+		bars, err := s.Influx.QueryKlines(ctx, market, symbol, fmt.Sprintf("-%dd", window+45), "now()", nil)
 		if err != nil || len(bars) == 0 {
 			continue
 		}
-		closes := make([]float64, 0, len(bars))
-		for _, b := range bars {
-			if b.Close != nil && *b.Close > 0 {
-				closes = append(closes, *b.Close)
-			}
-		}
-		rets := dailyReturns(closes)
+		rets := dailyReturnsByDate(bars)
 		if len(rets) >= minReturns {
-			if len(rets) > window {
-				rets = rets[len(rets)-window:]
-			}
 			series[symbol] = rets
 		}
 	}
 	port := weightedReturns(series, weights)
+	if len(port) > window {
+		port = port[len(port)-window:]
+	}
 	metrics := computeMetrics(port)
 	covered := make([]string, 0)
 	for sym := range weights {
-		if series[sym] != nil {
+		if len(series[sym]) > 0 {
 			covered = append(covered, sym)
 		}
 	}
+	sort.Strings(covered)
 	totalW := 0.0
 	for _, sym := range covered {
 		totalW += weights[sym]
@@ -657,7 +698,7 @@ func (s *Service) RiskTearsheet(ctx context.Context, userID int, days int) (map[
 		nlist = append(nlist, names[sym])
 	}
 	msg := ""
-	if len(covered) == 0 {
+	if len(covered) == 0 || len(port) < minReturns {
 		msg = "持仓日 K 不足，无法计算组合指标"
 	}
 	return map[string]interface{}{
@@ -717,16 +758,24 @@ func postFeishu(webhook string, payload map[string]interface{}) (bool, string) {
 	return true, "ok"
 }
 
-func dailyReturns(closes []float64) []float64 {
-	out := make([]float64, 0, len(closes))
+func dailyReturnsByDate(bars []kline.Bar) map[string]float64 {
+	out := make(map[string]float64, len(bars))
 	var prev float64
-	for _, px := range closes {
-		if prev > 0 && px > 0 {
-			out = append(out, px/prev-1)
+	for _, b := range bars {
+		if b.Close == nil || *b.Close <= 0 {
+			continue
 		}
-		if px > 0 {
-			prev = px
+		px := *b.Close
+		if prev > 0 {
+			date := strings.TrimSpace(b.Date)
+			if len(date) > 10 {
+				date = date[:10]
+			}
+			if date != "" {
+				out[date] = px/prev - 1
+			}
 		}
+		prev = px
 	}
 	return out
 }
@@ -745,33 +794,21 @@ func computeMetrics(rets []float64) map[string]interface{} {
 	}
 	mean /= float64(n)
 	variance := 0.0
+	downVar := 0.0
 	for _, r := range rets {
 		variance += (r - mean) * (r - mean)
-	}
-	variance /= float64(n)
-	sigma := math.Sqrt(variance)
-	down := make([]float64, 0)
-	for _, r := range rets {
 		if r < 0 {
-			down = append(down, r)
+			downVar += r * r
 		}
 	}
-	downVar := 0.0
-	for _, r := range down {
-		downVar += r * r
+	if n > 1 {
+		variance /= float64(n - 1)
 	}
-	if len(down) > 0 {
-		downVar /= float64(len(down))
-	}
+	sigma := math.Sqrt(variance)
+	downVar /= float64(n)
 	downSigma := math.Sqrt(downVar)
 	ordered := append([]float64{}, rets...)
-	for i := 0; i < len(ordered); i++ {
-		for j := i + 1; j < len(ordered); j++ {
-			if ordered[j] < ordered[i] {
-				ordered[i], ordered[j] = ordered[j], ordered[i]
-			}
-		}
-	}
+	sort.Float64s(ordered)
 	idx := int(float64(n) * 0.05)
 	if idx >= n {
 		idx = n - 1
@@ -829,39 +866,381 @@ func maxDrawdown(rets []float64) float64 {
 	return worst
 }
 
-func weightedReturns(series map[string][]float64, weights map[string]float64) []float64 {
+// weightedReturns aligns per-symbol trade_date return maps within the common active date range
+// [maxFirstDate, minLastDate], keeping holiday closures at 0 return instead of shifting array indices.
+func weightedReturns(series map[string]map[string]float64, weights map[string]float64) []float64 {
 	if len(series) == 0 {
 		return nil
 	}
-	length := len(series)
-	for _, vals := range series {
-		if len(vals) < length {
-			length = len(vals)
+	active := make(map[string]map[string]float64, len(series))
+	totalW := 0.0
+	maxFirst := ""
+	minLast := ""
+	dateSet := map[string]struct{}{}
+
+	for sym, dm := range series {
+		w := weights[sym]
+		if w <= 0 || len(dm) == 0 {
+			continue
+		}
+		symFirst := ""
+		symLast := ""
+		for d := range dm {
+			if symFirst == "" || d < symFirst {
+				symFirst = d
+			}
+			if symLast == "" || d > symLast {
+				symLast = d
+			}
+			dateSet[d] = struct{}{}
+		}
+		if maxFirst == "" || symFirst > maxFirst {
+			maxFirst = symFirst
+		}
+		if minLast == "" || symLast < minLast {
+			minLast = symLast
+		}
+		active[sym] = dm
+		totalW += w
+	}
+	if len(active) == 0 || totalW <= 0 || maxFirst == "" || maxFirst > minLast {
+		return nil
+	}
+	dates := make([]string, 0, len(dateSet))
+	for d := range dateSet {
+		if d >= maxFirst && d <= minLast {
+			dates = append(dates, d)
 		}
 	}
-	if length < minReturns {
+	if len(dates) < minReturns {
 		return nil
 	}
-	totalW := 0.0
-	for sym := range series {
-		totalW += weights[sym]
-	}
-	if totalW <= 0 {
-		return nil
-	}
-	out := make([]float64, 0, length)
-	for i := 0; i < length; i++ {
+	sort.Strings(dates)
+
+	out := make([]float64, 0, len(dates))
+	for _, d := range dates {
 		acc := 0.0
-		for sym, vals := range series {
-			w := weights[sym]
-			if w <= 0 || i >= len(vals) {
-				continue
+		for sym, dm := range active {
+			if r, ok := dm[d]; ok {
+				acc += (weights[sym] / totalW) * r
 			}
-			acc += (w / totalW) * vals[i]
 		}
 		out = append(out, acc)
 	}
 	return out
+}
+
+type riskHit struct {
+	RuleID  int
+	Level   string
+	Title   string
+	Content string
+	Symbol  string
+}
+
+func (s *Service) fetchPositionQuotesAndFx(ctx context.Context, creds tradeexec.Creds, positions []tradeexec.Position) ([]tradeexec.Quote, tradeexec.FxRates) {
+	fx := tradeexec.NewFxRates()
+	if s.Broker == nil || !creds.Configured() {
+		return nil, fx
+	}
+	if fxQuotes, err := s.Broker.RealtimeQuotes(ctx, creds, []string{"USDHKD", "USDCNH"}, "US"); err == nil {
+		fx.USDHKD, fx.Sources["USDHKD"] = tradeexec.PickRateFromQuotes(fxQuotes, "USDHKD", tradeexec.FallbackUSDHKD)
+		fx.USDCNY, fx.Sources["USDCNH"] = tradeexec.PickRateFromQuotes(fxQuotes, "USDCNH", tradeexec.FallbackUSDCNY)
+	}
+	byMarket := map[string][]string{}
+	seen := map[string]struct{}{}
+	for _, pos := range positions {
+		if pos.Symbol == "" {
+			continue
+		}
+		code, mkt := tradeexec.ParseSymbolMarket(pos.Symbol, "US")
+		lb := tradeexec.ToLongbridgeSymbol(code, mkt)
+		key := mkt + "|" + lb
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		byMarket[mkt] = append(byMarket[mkt], lb)
+	}
+	var allQuotes []tradeexec.Quote
+	for mkt, syms := range byMarket {
+		if q, err := s.Broker.RealtimeQuotes(ctx, creds, syms, mkt); err == nil {
+			allQuotes = append(allQuotes, q...)
+		}
+	}
+	return allQuotes, fx
+}
+
+func (s *Service) computePortfolioDrawdown(ctx context.Context, positions []tradeexec.Position, quotes []tradeexec.Quote, fx tradeexec.FxRates, window int) *float64 {
+	weights := map[string]float64{}
+	markets := map[string]string{}
+	for i, pos := range positions {
+		if i >= maxPositionsTearsheet {
+			break
+		}
+		code, mkt := tradeexec.ParseSymbolMarket(pos.Symbol, "US")
+		last := pos.LastPrice
+		if last <= 0 {
+			last = tradeexec.QuoteLastForSymbol(quotes, code, mkt, len(positions))
+		}
+		mvUSD := tradeexec.ExistingPositionMarketValue(&pos, last, &fx)
+		if mvUSD <= 0 {
+			continue
+		}
+		weights[code] += mvUSD
+		markets[code] = mkt
+	}
+	series := map[string]map[string]float64{}
+	for sym, mkt := range markets {
+		bars, err := s.Influx.QueryKlines(ctx, mkt, sym, fmt.Sprintf("-%dd", window+45), "now()", nil)
+		if err != nil || len(bars) == 0 {
+			continue
+		}
+		if dm := dailyReturnsByDate(bars); len(dm) >= minReturns {
+			series[sym] = dm
+		}
+	}
+	port := weightedReturns(series, weights)
+	if len(port) < minReturns {
+		return nil
+	}
+	dd := maxDrawdown(port)
+	return &dd
+}
+
+func hasRuleType(rules []map[string]interface{}, target string) bool {
+	for _, r := range rules {
+		if normalizeRiskRuleType(str(r["ruleType"])) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeRiskRuleType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "position", "max_position":
+		return "max_position"
+	case "concentration":
+		return "concentration"
+	case "loss", "daily_loss":
+		return "daily_loss"
+	case "drawdown", "max_drawdown":
+		return "drawdown"
+	case "factor", "score", "signal":
+		return "factor"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func evaluateRiskRules(
+	rules []map[string]interface{},
+	account tradeexec.Account,
+	positions []tradeexec.Position,
+	quotes []tradeexec.Quote,
+	fx tradeexec.FxRates,
+	portDrawdown *float64,
+	signals []StrategySignal,
+) []riskHit {
+	type posMetric struct {
+		code        string
+		market      string
+		qty         float64
+		cost        float64
+		last        float64
+		prevClose   float64
+		mvUSD       float64
+		dailyPnlUSD float64
+	}
+	if fx.USDHKD <= 0 || fx.USDCNY <= 0 {
+		fx = tradeexec.NewFxRates()
+	}
+	posMetrics := make([]posMetric, 0, len(positions))
+	totalMV := 0.0
+	totalDailyPnlUSD := 0.0
+	for _, pos := range positions {
+		code, mkt := tradeexec.ParseSymbolMarket(pos.Symbol, "US")
+		last := pos.LastPrice
+		prevClose := 0.0
+		for _, q := range quotes {
+			if tradeexec.QuoteLastForSymbol([]tradeexec.Quote{q}, code, mkt, 1) > 0 &&
+				len(tradeexec.SymbolMatchKeys(q.Symbol)) > 0 &&
+				keysIntersect(tradeexec.SymbolMatchKeys(pos.Symbol), tradeexec.SymbolMatchKeys(q.Symbol)) {
+				if last <= 0 {
+					last = q.LastDone
+					if last <= 0 {
+						last = q.Last
+					}
+				}
+				prevClose = q.PrevClose
+				break
+			}
+		}
+		if last <= 0 {
+			last = pos.CostPrice
+		}
+		mvUSD := tradeexec.ExistingPositionMarketValue(&pos, last, &fx)
+		qty := tradeexec.PositionQuantity(&pos)
+		dailyPnl := 0.0
+		if prevClose > 0 && last > 0 && qty > 0 {
+			dailyPnl = fx.ToUSD((last-prevClose)*qty, fx.OrderCurrency(mkt))
+		}
+		totalMV += mvUSD
+		totalDailyPnlUSD += dailyPnl
+		posMetrics = append(posMetrics, posMetric{
+			code: code, market: mkt, qty: qty, cost: pos.CostPrice, last: last,
+			prevClose: prevClose, mvUSD: mvUSD, dailyPnlUSD: dailyPnl,
+		})
+	}
+	netAssets := tradeexec.PickNetAssets(account, fx)
+	if netAssets <= 0 {
+		netAssets = totalMV
+	}
+
+	var hits []riskHit
+	for _, rule := range rules {
+		thr := num(rule["threshold"])
+		if thr <= 0 {
+			continue
+		}
+		ruleID := intNum(rule["ruleId"])
+		ruleName := strOr(rule["ruleName"], "风控规则")
+		ruleSym := strings.ToUpper(strings.TrimSpace(str(rule["symbol"])))
+		typ := normalizeRiskRuleType(str(rule["ruleType"]))
+
+		switch typ {
+		case "max_position":
+			if netAssets <= 0 {
+				continue
+			}
+			for _, pm := range posMetrics {
+				if ruleSym != "" && pm.code != ruleSym {
+					continue
+				}
+				pct := pm.mvUSD / netAssets * 100
+				if pct > thr {
+					lvl := "warn"
+					if pct > thr*1.5 {
+						lvl = "danger"
+					}
+					hits = append(hits, riskHit{
+						RuleID: ruleID, Level: lvl, Symbol: pm.code,
+						Title:   fmt.Sprintf("%s · %s", ruleName, pm.code),
+						Content: fmt.Sprintf("标的 %s 持仓占比 %.2f%% 超过单票上限 %.2f%%（市值 $%.2f / 净资产 $%.2f）", pm.code, pct, thr, pm.mvUSD, netAssets),
+					})
+				}
+			}
+		case "concentration":
+			denom := netAssets
+			if denom <= 0 {
+				denom = totalMV
+			}
+			if denom <= 0 {
+				continue
+			}
+			for _, pm := range posMetrics {
+				if ruleSym != "" && pm.code != ruleSym {
+					continue
+				}
+				pct := pm.mvUSD / denom * 100
+				if pct > thr {
+					hits = append(hits, riskHit{
+						RuleID: ruleID, Level: "warn", Symbol: pm.code,
+						Title:   fmt.Sprintf("%s · %s", ruleName, pm.code),
+						Content: fmt.Sprintf("标的 %s 集中度 %.2f%% 超过警戒线 %.2f%%（市值 $%.2f）", pm.code, pct, thr, pm.mvUSD),
+					})
+				}
+			}
+		case "daily_loss":
+			triggered := false
+			if ruleSym == "" && netAssets > 0 && totalDailyPnlUSD < 0 {
+				portLossPct := (-totalDailyPnlUSD / netAssets) * 100
+				if portLossPct >= thr {
+					triggered = true
+					hits = append(hits, riskHit{
+						RuleID: ruleID, Level: "danger", Symbol: "PORTFOLIO",
+						Title:   fmt.Sprintf("%s · 组合", ruleName),
+						Content: fmt.Sprintf("组合当日亏损 %.2f%%（-$%.2f）触发 %.2f%% 亏损熔断阈值", portLossPct, -totalDailyPnlUSD, thr),
+					})
+				}
+			}
+			if !triggered {
+				for _, pm := range posMetrics {
+					if ruleSym != "" && pm.code != ruleSym {
+						continue
+					}
+					lossPct := 0.0
+					basis := "当日跌幅"
+					if pm.prevClose > 0 && pm.last > 0 {
+						lossPct = (pm.prevClose - pm.last) / pm.prevClose * 100
+					} else if pm.cost > 0 && pm.last > 0 {
+						basis = "持仓浮亏"
+						lossPct = (pm.cost - pm.last) / pm.cost * 100
+					}
+					if lossPct >= thr {
+						hits = append(hits, riskHit{
+							RuleID: ruleID, Level: "danger", Symbol: pm.code,
+							Title:   fmt.Sprintf("%s · %s", ruleName, pm.code),
+							Content: fmt.Sprintf("标的 %s %s %.2f%% 触发 %.2f%% 亏损阈值", pm.code, basis, lossPct, thr),
+						})
+					}
+				}
+			}
+		case "drawdown":
+			if ruleSym == "" && portDrawdown != nil {
+				ddPct := -(*portDrawdown) * 100
+				if ddPct >= thr {
+					hits = append(hits, riskHit{
+						RuleID: ruleID, Level: "danger", Symbol: "PORTFOLIO",
+						Title:   fmt.Sprintf("%s · 组合", ruleName),
+						Content: fmt.Sprintf("组合最大回撤 %.2f%% 超过 %.2f%% 回撤阈值", ddPct, thr),
+					})
+				}
+			}
+			for _, pm := range posMetrics {
+				if ruleSym != "" && pm.code != ruleSym {
+					continue
+				}
+				if pm.cost > 0 && pm.last > 0 {
+					ddPct := (pm.cost - pm.last) / pm.cost * 100
+					if ddPct >= thr {
+						hits = append(hits, riskHit{
+							RuleID: ruleID, Level: "warn", Symbol: pm.code,
+							Title:   fmt.Sprintf("%s · %s", ruleName, pm.code),
+							Content: fmt.Sprintf("标的 %s 相对成本回撤 %.2f%% 超过 %.2f%% 阈值", pm.code, ddPct, thr),
+						})
+					}
+				}
+			}
+		case "factor":
+			for i, sig := range signals {
+				if i >= 20 {
+					break
+				}
+				if ruleSym != "" && strings.ToUpper(sig.Symbol) != ruleSym {
+					continue
+				}
+				if sig.Score > 0 && sig.Score < thr {
+					hits = append(hits, riskHit{
+						RuleID: ruleID, Level: "warn", Symbol: sig.Symbol,
+						Title:   fmt.Sprintf("%s · %s", ruleName, sig.Symbol),
+						Content: fmt.Sprintf("标的 %s 综合分 %.2f 低于因子阈值 %.0f（signal=%s）", sig.Symbol, sig.Score, thr, sig.Signal),
+					})
+				}
+			}
+		}
+	}
+	return hits
+}
+
+func keysIntersect(a, b map[string]struct{}) bool {
+	for k := range a {
+		if _, ok := b[k]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func collectSymbols(positions []tradeexec.Position) []string {

@@ -2,7 +2,11 @@ package quotes
 
 import (
 	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/tencent"
 )
@@ -65,5 +69,113 @@ func TestLiveQuotesEmpty(t *testing.T) {
 	out := svc.LiveQuotes(context.Background(), nil)
 	if out["source"] != "empty" {
 		t.Fatalf("%#v", out)
+	}
+}
+
+type memJSONCache struct {
+	mu      sync.Mutex
+	entries map[string]struct {
+		val map[string]interface{}
+		ttl int
+	}
+}
+
+func newMemJSONCache() *memJSONCache {
+	return &memJSONCache{entries: map[string]struct {
+		val map[string]interface{}
+		ttl int
+	}{}}
+}
+
+func (m *memJSONCache) GetJSON(_ context.Context, key string) (map[string]interface{}, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.entries[key]
+	if !ok {
+		return nil, errors.New("miss")
+	}
+	return cloneMap(e.val), nil
+}
+
+func (m *memJSONCache) SetJSON(_ context.Context, key string, value interface{}, ttlSeconds int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mp, _ := value.(map[string]interface{})
+	m.entries[key] = struct {
+		val map[string]interface{}
+		ttl int
+	}{val: cloneMap(mp), ttl: ttlSeconds}
+	return nil
+}
+
+type countingFetcher struct {
+	calls int32
+	delay time.Duration
+	resp  map[string]tencent.Quote
+}
+
+func (c *countingFetcher) FetchBatch(_ context.Context, _ []string) (map[string]tencent.Quote, error) {
+	atomic.AddInt32(&c.calls, 1)
+	if c.delay > 0 {
+		time.Sleep(c.delay)
+	}
+	return c.resp, nil
+}
+
+func TestLiveCacheHashOrderIndependent(t *testing.T) {
+	h1 := liveCacheHash([]Pair{{Symbol: "AAPL", Market: "US"}, {Symbol: "TSLA", Market: "US"}, {Symbol: "00700", Market: "HK"}})
+	h2 := liveCacheHash([]Pair{{Symbol: "00700", Market: "HK"}, {Symbol: "TSLA", Market: "US"}, {Symbol: "AAPL", Market: "US"}})
+	if h1 != h2 {
+		t.Fatalf("expected identical hash regardless of input order: %s vs %s", h1, h2)
+	}
+}
+
+func TestLiveQuotesNegativeCacheAndSingleflight(t *testing.T) {
+	mc := newMemJSONCache()
+	cf := &countingFetcher{delay: 25 * time.Millisecond, resp: map[string]tencent.Quote{}}
+	svc := &Service{CacheStore: mc, Fetcher: cf}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = svc.LiveQuotes(context.Background(), []Pair{{Symbol: "UNKNOWN", Market: "US"}})
+		}()
+	}
+	wg.Wait()
+	if calls := atomic.LoadInt32(&cf.calls); calls != 1 {
+		t.Fatalf("expected 1 upstream fetch under singleflight, got %d", calls)
+	}
+
+	// Second call must hit 3s negative cache and avoid upstream completely.
+	res := svc.LiveQuotes(context.Background(), []Pair{{Symbol: "UNKNOWN", Market: "US"}})
+	if res["cached"] != true {
+		t.Fatalf("expected cached=true from negative cache, got %#v", res)
+	}
+	if calls := atomic.LoadInt32(&cf.calls); calls != 1 {
+		t.Fatalf("expected negative cache hit without second fetch, got %d", calls)
+	}
+	mc.mu.Lock()
+	for _, e := range mc.entries {
+		if e.ttl != LiveEmptyTTLSeconds {
+			t.Fatalf("expected negative cache ttl=%d, got %d", LiveEmptyTTLSeconds, e.ttl)
+		}
+	}
+	mc.mu.Unlock()
+}
+
+func TestRound2NegativeNumbers(t *testing.T) {
+	if got := round2(-0.336); got != -0.34 {
+		t.Fatalf("round2(-0.336) = %v, want -0.34", got)
+	}
+	if got := round2(-1.256); got != -1.26 {
+		t.Fatalf("round2(-1.256) = %v, want -1.26", got)
+	}
+	if got := round2(-1.254); got != -1.25 {
+		t.Fatalf("round2(-1.254) = %v, want -1.25", got)
+	}
+	if got := round2(2.345); got != 2.35 {
+		t.Fatalf("round2(2.345) = %v, want 2.35", got)
 	}
 }

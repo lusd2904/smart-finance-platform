@@ -23,6 +23,9 @@ type Server struct {
 	Queue *queue.Enqueuer
 	Redis *redis.Client
 	Runs  *llm.RunRegistry
+
+	openKV   openKV
+	openAuth openUserAuth
 }
 
 func (s *Server) Health(w http.ResponseWriter, _ *http.Request) {

@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS market_price_history_daily (
   update_time DATETIME NULL,
   PRIMARY KEY (id),
   UNIQUE KEY uniq_symbol_trade_date (symbol, trade_date),
-  KEY ix_symbol (symbol),
+  KEY ix_mphd_market_sym_date (market, symbol, trade_date),
+  KEY ix_mphd_market_date_sym (market, trade_date, symbol),
   KEY ix_trade_date (trade_date)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='日K历史行情表(存量迁移用)';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='日K历史行情表';

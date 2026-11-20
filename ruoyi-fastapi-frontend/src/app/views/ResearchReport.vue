@@ -70,7 +70,7 @@ import { MarkdownRender } from 'markstream-vue'
 import 'markstream-vue/index.css'
 import { getResearchDetail } from '@/api/market/research'
 import { getAlgoSymbolSentiment, getAlgoRatingChanges } from '@/api/market'
-import { unwrapList } from '@/mobile/utils/payload'
+import { unwrapList } from '@/app/utils/payload'
 
 const route = useRoute()
 const router = useRouter()

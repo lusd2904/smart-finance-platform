@@ -20,7 +20,8 @@ import (
 const disclaimer = "本内容为量化策略摘要，不构成投资建议或荐股，过往表现不代表未来。交易有风险，决策请独立判断。"
 
 type Service struct {
-	db *sql.DB
+	db    *sql.DB
+	ownDB bool
 }
 
 func NewService(cfg mwcfg.Config) (*Service, error) {
@@ -32,12 +33,23 @@ func NewService(cfg mwcfg.Config) (*Service, error) {
 	}
 	db.SetMaxOpenConns(4)
 	if err := db.Ping(); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
-	return &Service{db: db}, nil
+	return &Service{db: db, ownDB: true}, nil
 }
 
-func (s *Service) Close() error { return s.db.Close() }
+// NewServiceWithDB creates a store Service sharing an existing *sql.DB pool.
+func NewServiceWithDB(db *sql.DB) *Service {
+	return &Service{db: db, ownDB: false}
+}
+
+func (s *Service) Close() error {
+	if s == nil || s.db == nil || !s.ownDB {
+		return nil
+	}
+	return s.db.Close()
+}
 
 func (s *Service) RunFeishuPush(ctx context.Context) (map[string]interface{}, error) {
 	if !timeutil.IsCNTradingDay(time.Now()) {
@@ -146,8 +158,8 @@ func buildCard(list map[string]interface{}, items []map[string]interface{}, trad
 			break
 		}
 		reason := fmt.Sprint(item["reason"])
-		if len(reason) > 40 {
-			reason = reason[:40]
+		if rs := []rune(reason); len(rs) > 40 {
+			reason = string(rs[:40])
 		}
 		lines = append(lines, fmt.Sprintf("%v %v  %v  评分%v  %s", item["symbol"], item["market"], item["signal"], item["score"], reason))
 	}

@@ -1,316 +1,85 @@
-# Slim overlay for 15–16 GiB hosts (~4–5 GiB steady RSS after Influx healthy, no swap).
+# Slim overlay for 8–16 GiB hosts (Go-only + sfp-algo + MySQL + Redis; InfluxDB 已移除).
+# 稳态整栈 RSS ~2.5–3.5 GiB，为 MySQL Buffer Pool 留足内存并修复 Redis 内存上限倒挂。
 #
-# Influx COLD_OPEN (18G restore, ~2992 shards): mem_limit ≥12g / GOMEMLIMIT 10GiB (integer only).
-# cursor-1 SUCCESS: service-level binds → $SFP_DATA_ROOT/influx, mem_limit 12g, GOMEMLIMIT 10GiB,
-# 4G loop swap, peak ~11.7GiB → healthy. 6g/8g/10g without swap OOM. vfs: service-level binds required.
-# Do NOT drop to influx-steady (3g) immediately after cold open — leave headroom until full-stack stable.
-# Optional later: docker-compose.sentiment.slim.influx-steady.yml → 3g / 2560MiB
-#
-# cursor-1 production (ONLY this overlay after merge — see docs/SLIM-POST-MERGE.md):
-#   cd /workspace/sfp-slim-64
-#   source scripts/docker_host.sh
+# 启动命令：
 #   export SFP_DATA_ROOT=/workspace/sfp-data
-#   sudo docker compose -f docker-compose.sentiment.yml -f docker-compose.sentiment.slim.yml up -d --build
-#   # daily roll: bash scripts/deploy_and_verify_slim.sh
-#
-# Data bind (default SFP_DATA_ROOT=/workspace/sfp-data). cursor-1 restored layout:
-#
-#   Host path                          → Container mount
-#   $SFP_DATA_ROOT/mysql               → /var/lib/mysql
-#   $SFP_DATA_ROOT/redis               → /data
-#   $SFP_DATA_ROOT/influx              → /var/lib/influxdb2  (influxd.bolt, engine/, ~18G)
-#   $SFP_DATA_ROOT/influx-config       → /etc/influxdb2
-#
-#   mkdir -p "$SFP_DATA_ROOT"/{mysql,redis,influx,influx-config}
-#   bash scripts/sfp_data_init.sh
-#
-#   ⚠️  Do NOT use influx/data or influx/config — those paths hide the restored volume.
-#
-# cursor-1 Docker uses storage driver **vfs** — named volumes with driver_opts bind
-# do NOT mount (empty _data). Slim overlay uses **service-level binds** below.
-#
-# MySQL shard not uploaded yet (Influx-only heat/kline reads):
-#   bash scripts/up_slim_influx_phase.sh
-#   (+ docker-compose.sentiment.slim.influx-phase.yml)
-#
-# Full split stack (large dev machines):
-#   docker compose -f docker-compose.sentiment.yml --profile full-split up -d --build
-#
-# Verify (Influx healthy, idle ~5 min):
-#   docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}'
-
-x-slim-pool-env: &slim-pool-env
-  DB_POOL_SIZE: "4"
-  DB_MAX_OVERFLOW: "2"
-
-x-slim-api-health: &slim-api-health
-  test:
-    [
-      "CMD",
-      "python",
-      "-c",
-      "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9099/health', timeout=3)",
-    ]
-  interval: 15s
-  timeout: 5s
-  retries: 8
-  start_period: 25s
+#   docker compose -f docker-compose.sentiment.yml -f docker-compose.sentiment.slim.yml up -d --build
 
 services:
-  # --- disable full-split API / worker containers when slim overlay is active ---
-  sentiment-market:
-    profiles: [full-split]
-  sentiment-quant:
-    profiles: [full-split]
-  sentiment-news:
-    profiles: [full-split]
-  sentiment-ai:
-    profiles: [full-split]
-  sentiment-jobs-quant:
-    profiles: [full-split]
-  sentiment-jobs-llm:
-    profiles: [full-split]
-
-  # Go hot-read + WS/live quotes on slim. 320m covers WS fan-out + Tencent fetch.
-  # Remaining /market/ + /quant/ → sentiment-data-api (Go). Python sentiment-data optional (legacy-data profile).
   sentiment-market-read:
     mem_limit: 320m
     cpus: 0.5
-    depends_on:
-      sentiment-mysql:
-        condition: service_healthy
-      ruoyi-redis:
-        condition: service_healthy
-      sentiment-influxdb:
-        condition: service_healthy
 
   sfp-intel:
-    build:
-      context: ./services/sfp-intel
-      dockerfile: Dockerfile
-    image: sfp-intel:latest
-    container_name: sfp-intel
-    env_file:
-      - path: ./ruoyi-fastapi-backend/.env.dockersentiment
-        required: false  # 线上主机有该密钥文件；CI/新克隆无此文件时跳过
-    environment:
-      LISTEN_ADDR: ":8080"
-      DB_HOST: sentiment-mysql
-      REDIS_HOST: ruoyi-redis
-      INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN:?请在 .env 中设置 INTERNAL_JOB_TOKEN}
-    networks:
-      - sentiment-network
-    restart: unless-stopped
     mem_limit: 320m
     cpus: 0.5
-    depends_on:
-      sentiment-mysql:
-        condition: service_healthy
-      ruoyi-redis:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/health"]
-      interval: 15s
-      timeout: 5s
-      retries: 8
-      start_period: 10s
 
   sentiment-data-api:
     mem_limit: 256m
     cpus: 0.5
-    depends_on:
-      sentiment-mysql:
-        condition: service_healthy
-      ruoyi-redis:
-        condition: service_healthy
-      sentiment-influxdb:
-        condition: service_healthy
-
-  # Backup loops on docker.sock; on tight RAM hosts run scripts/backup_data.sh via cron instead.
-  sfp-backup:
-    profiles: [full-backup]
-
-  # --- optional Python fallback: Longbridge / pandas / SSE (see docs/SENTIMENT-DATA-OFFLOAD.md) ---
-  sentiment-data:
-    profiles: [legacy-data, influx-phase]
-    build:
-      context: ./ruoyi-fastapi-backend
-      dockerfile: Dockerfile.sentiment
-    image: sentiment-backend:latest
-    container_name: sentiment-data
-    volumes:
-      - ./ruoyi-fastapi-backend/.env.dockersentiment:/app/.env.dockersentiment:ro
-    networks:
-      - sentiment-network
-    restart: unless-stopped
-    environment:
-      <<: *slim-pool-env
-      APP_ROLE: api
-      APP_MODULE: data
-      APP_JOB_GROUP: none
-      APP_NAME: "Data API (market+quant)"
-      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
-    depends_on:
-      sentiment-mysql:
-        condition: service_healthy
-      ruoyi-redis:
-        condition: service_healthy
-      sentiment-influxdb:
-        condition: service_healthy
-    # Follow-up: after WS offload is proven on cursor-1, consider 384m.
-    # Still owns /quant/ + remaining /market/ writes — 384 not yet measured.
-    mem_limit: 512m
-    cpus: 1.0
-    healthcheck: *slim-api-health
-
-  # Optional rollback target only (profile intel-python-fallback). Default slim uses Go sfp-intel.
-  sentiment-intel:
-    profiles: [intel-python-fallback, influx-phase]
-    build:
-      context: ./ruoyi-fastapi-backend
-      dockerfile: Dockerfile.sentiment
-    image: sentiment-backend:latest
-    container_name: sentiment-intel
-    volumes:
-      - ./ruoyi-fastapi-backend/.env.dockersentiment:/app/.env.dockersentiment:ro
-    networks:
-      - sentiment-network
-    restart: unless-stopped
-    environment:
-      <<: *slim-pool-env
-      APP_ROLE: api
-      APP_MODULE: intel
-      APP_JOB_GROUP: none
-      APP_NAME: "Intel API (sentiment+ai)"
-      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
-    depends_on:
-      sentiment-mysql:
-        condition: service_healthy
-      ruoyi-redis:
-        condition: service_healthy
-    mem_limit: 512m
-    cpus: 1.0
-    healthcheck: *slim-api-health
-
-  sentiment-backend:
-    profiles: [python-platform-fallback]
-    environment:
-      <<: *slim-pool-env
-    mem_limit: 384m
-    # 默认 slim 不启动 Python platform；紧急回退：--profile python-platform-fallback
-    # 并改 nginx catch-all 回 sentiment-backend（见 docs/SFP-BACKEND-ROLLOUT.md）。
 
   sfp-backend:
-    environment:
-      INTEL_JOBS_URL: http://sfp-intel:8080
     mem_limit: 256m
     cpus: 0.5
-    ports:
-      - "127.0.0.1:19099:9099"
-
-  sentiment-trade:
-    profiles: [trade-python-fallback]
-    environment:
-      <<: *slim-pool-env
-    mem_limit: 512m
 
   sentiment-trade-api:
-    mem_limit: 512m
-    cpus: 0.35
-    depends_on: !override
-      sentiment-mysql:
-        condition: service_healthy
-      ruoyi-redis:
-        condition: service_healthy
-      sentiment-influxdb:
-        condition: service_healthy
-
-  sentiment-jobs:
-    environment:
-      <<: *slim-pool-env
-      APP_ROLE: scheduler
-      APP_JOB_GROUP: none
-      APP_NAME: "Sentiment Jobs (slim scheduler)"
     mem_limit: 384m
     cpus: 0.5
 
   sfp-scheduler:
-    mem_limit: 64m
+    mem_limit: 96m
     cpus: 0.25
 
-  # Go queue consumers: sfp-scheduler + three workers.
   sfp-market-worker:
     mem_limit: 320m
     cpus: 0.5
 
   sfp-quant-worker:
-    mem_limit: 224m
+    mem_limit: 256m
     cpus: 0.25
 
   sfp-notify-worker:
-    mem_limit: 224m
+    mem_limit: 256m
     cpus: 0.25
-    # Ensure Influx query env survives slim overlay / partial recreates (job109 watchlist_analyze).
-    environment:
-      INFLUX_URL: http://sentiment-influxdb:8086
-      INFLUX_TOKEN: ${INFLUXDB_TOKEN}
-      INFLUX_ORG: longbridge
-      INFLUX_BUCKET_US: market_us
-      INFLUX_BUCKET_CN: market_data
 
-  sentiment-influxdb:
-    environment:
-      # COLD_OPEN: ≥12g / 10GiB for ~2992 shards (18G restore). cursor-1: 12g + 4G loop swap,
-      # peak ~11.7GiB → healthy. vfs service-level binds required. No decimal GOMEMLIMIT.
-      # Do NOT apply influx-steady (3g) right after cold open.
-      GOMEMLIMIT: "10GiB"
-      INFLUXD_STORAGE_CACHE_MAX_MEMORY_SIZE: "134217728"
-      INFLUXD_STORAGE_CACHE_SNAPSHOT_MEMORY_SIZE: "16777216"
-      INFLUXD_STORAGE_MAX_CONCURRENT_COMPACTIONS: "1"
-      INFLUXD_STORAGE_SERIES_ID_SET_CACHE_SIZE: "0"
-      INFLUXD_QUERY_CONCURRENCY: "1"
-      INFLUXD_QUERY_QUEUE_SIZE: "2"
-    mem_limit: 12g
-    cpus: 1.0
-    volumes: !override
-      - ${SFP_DATA_ROOT:-/workspace/sfp-data}/influx:/var/lib/influxdb2
-      - ${SFP_DATA_ROOT:-/workspace/sfp-data}/influx-config:/etc/influxdb2
+  sfp-algo:
+    mem_limit: 192m
+    cpus: 0.25
 
   sentiment-mysql:
     command: >
       --character-set-server=utf8mb4
       --collation-server=utf8mb4_general_ci
       --skip-character-set-client-handshake=1
-      --max-connections=80
-      --innodb-buffer-pool-size=192M
-      --innodb-log-buffer-size=8M
-      --table-open-cache=256
-    mem_limit: 512m
+      --max-connections=200
+      --innodb-buffer-pool-size=1G
+      --innodb-log-buffer-size=16M
+      --table-open-cache=512
+    mem_limit: 2g
     volumes: !override
       - ${SFP_DATA_ROOT:-/workspace/sfp-data}/mysql:/var/lib/mysql
-      - ./ruoyi-fastapi-backend/sql/ruoyi-fastapi.sql:/docker-entrypoint-initdb.d/01-ruoyi-fastapi.sql
-      - ./ruoyi-fastapi-backend/sql/sentiment-menu.sql:/docker-entrypoint-initdb.d/02-sentiment-menu.sql
-      - ./ruoyi-fastapi-backend/sql/market-menu.sql:/docker-entrypoint-initdb.d/03-market-menu.sql
-      - ./ruoyi-fastapi-backend/sql/quant-menu.sql:/docker-entrypoint-initdb.d/04-quant-menu.sql
-      - ./ruoyi-fastapi-backend/sql/auto-trade.sql:/docker-entrypoint-initdb.d/05-auto-trade.sql
-      - ./ruoyi-fastapi-backend/sql/full-feature-menu.sql:/docker-entrypoint-initdb.d/06-full-feature-menu.sql
-      - ./ruoyi-fastapi-backend/sql/deep-feature-menu.sql:/docker-entrypoint-initdb.d/07-deep-feature-menu.sql
-      - ./ruoyi-fastapi-backend/sql/risk-event-workflow.sql:/docker-entrypoint-initdb.d/09-risk-event-workflow.sql
-      - ./ruoyi-fastapi-backend/sql/quant-phase2-snapshots.sql:/docker-entrypoint-initdb.d/10-quant-phase2-snapshots.sql
-      - ./ruoyi-fastapi-backend/sql/quant-factor-qc.sql:/docker-entrypoint-initdb.d/11-quant-factor-qc.sql
-      - ./ruoyi-fastapi-backend/sql/market-watchlist.sql:/docker-entrypoint-initdb.d/12-market-watchlist.sql
-      - ./ruoyi-fastapi-backend/sql/web-polish.sql:/docker-entrypoint-initdb.d/13-web-polish.sql
-      - ./ruoyi-fastapi-backend/sql/analysis-scheduler.sql:/docker-entrypoint-initdb.d/14-analysis-scheduler.sql
-      - ./ruoyi-fastapi-backend/sql/quant-longbridge-user.sql:/docker-entrypoint-initdb.d/15-quant-longbridge-user.sql
-      - ./ruoyi-fastapi-backend/sql/ai-requirement-board.sql:/docker-entrypoint-initdb.d/16-ai-requirement-board.sql
-      - ./ruoyi-fastapi-backend/sql/ai-req-bots.sql:/docker-entrypoint-initdb.d/17-ai-req-bots.sql
-      - ./ruoyi-fastapi-backend/sql/quant-daily-list.sql:/docker-entrypoint-initdb.d/18-quant-daily-list.sql
-      - ./ruoyi-fastapi-backend/sql/plat-feishu-push.sql:/docker-entrypoint-initdb.d/19-plat-feishu-push.sql
+      - ./sql/ruoyi-fastapi.sql:/docker-entrypoint-initdb.d/01-ruoyi-fastapi.sql:ro
+      - ./sql/sentiment-menu.sql:/docker-entrypoint-initdb.d/02-sentiment-menu.sql:ro
+      - ./sql/market-menu.sql:/docker-entrypoint-initdb.d/03-market-menu.sql:ro
+      - ./sql/quant-menu.sql:/docker-entrypoint-initdb.d/04-quant-menu.sql:ro
+      - ./sql/auto-trade.sql:/docker-entrypoint-initdb.d/05-auto-trade.sql:ro
+      - ./sql/full-feature-menu.sql:/docker-entrypoint-initdb.d/06-full-feature-menu.sql:ro
+      - ./sql/deep-feature-menu.sql:/docker-entrypoint-initdb.d/07-deep-feature-menu.sql:ro
+      - ./sql/risk-event-workflow.sql:/docker-entrypoint-initdb.d/09-risk-event-workflow.sql:ro
+      - ./sql/quant-phase2-snapshots.sql:/docker-entrypoint-initdb.d/10-quant-phase2-snapshots.sql:ro
+      - ./sql/quant-factor-qc.sql:/docker-entrypoint-initdb.d/11-quant-factor-qc.sql:ro
+      - ./sql/market-watchlist.sql:/docker-entrypoint-initdb.d/12-market-watchlist.sql:ro
+      - ./sql/web-polish.sql:/docker-entrypoint-initdb.d/13-web-polish.sql:ro
+      - ./sql/analysis-scheduler.sql:/docker-entrypoint-initdb.d/14-analysis-scheduler.sql:ro
+      - ./sql/quant-longbridge-user.sql:/docker-entrypoint-initdb.d/15-quant-longbridge-user.sql:ro
+      - ./sql/ai-requirement-board.sql:/docker-entrypoint-initdb.d/16-ai-requirement-board.sql:ro
+      - ./sql/ai-req-bots.sql:/docker-entrypoint-initdb.d/17-ai-req-bots.sql:ro
+      - ./sql/quant-daily-list.sql:/docker-entrypoint-initdb.d/18-quant-daily-list.sql:ro
+      - ./sql/plat-feishu-push.sql:/docker-entrypoint-initdb.d/19-plat-feishu-push.sql:ro
 
   ruoyi-redis:
-    mem_limit: 128m
+    # 修复原 mem_limit: 128m < --maxmemory 256mb 倒挂导致的 OOM Killer 风险
+    mem_limit: 384m
     command:
       [
         "redis-server",
@@ -329,15 +98,4 @@ services:
   sentiment-frontend:
     mem_limit: 64m
     volumes:
-      - ./ruoyi-fastapi-frontend/bin/nginx.dockersentiment.slim.conf:/etc/nginx/conf.d/default.conf
-    depends_on: !override
-      sfp-backend:
-        condition: service_healthy
-      sentiment-trade-api:
-        condition: service_healthy
-      sentiment-data-api:
-        condition: service_healthy
-      sfp-intel:
-        condition: service_healthy
-      sentiment-market-read:
-        condition: service_healthy
+      - ./ruoyi-fastapi-frontend/bin/nginx.dockersentiment.slim.conf:/etc/nginx/conf.d/default.conf:ro

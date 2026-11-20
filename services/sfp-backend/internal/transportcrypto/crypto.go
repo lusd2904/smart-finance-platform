@@ -2,6 +2,7 @@ package transportcrypto
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -12,26 +13,49 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
+	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 const (
 	EnvelopeVersion           = "1"
 	ResponseEnvelopeAlgorithm = "AES_256_GCM"
+	ReplayWindowSeconds       = 300
+	ReplayNonceKeyPrefix      = "trans:nonce:"
 )
+
+// NonceStore records seen envelope nonces to prevent replay within the validity window.
+type NonceStore interface {
+	AcquireNonce(ctx context.Context, key string, ttl time.Duration) (bool, error)
+}
+
+type redisNonceStore struct {
+	rdb *redis.Client
+}
+
+func (r redisNonceStore) AcquireNonce(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	return r.rdb.SetNX(ctx, key, "1", ttl).Result()
+}
 
 type KeyPair struct {
 	KID        string
 	PrivatePEM string
 	PublicPEM  string
+	PrivateKey *rsa.PrivateKey
 }
 
 type Provider struct {
-	current string
-	pairs   map[string]KeyPair
-	enabled bool
-	mode    string
-	algo    string
+	current    string
+	pairs      map[string]KeyPair
+	enabled    bool
+	mode       string
+	algo       string
+	nonceStore NonceStore
+	nowFn      func() time.Time
 }
 
 func NewProvider(enabled bool, mode, algo, kid, privatePEM, publicPEM, legacyJSON string) (*Provider, error) {
@@ -41,6 +65,7 @@ func NewProvider(enabled bool, mode, algo, kid, privatePEM, publicPEM, legacyJSO
 		mode:    mode,
 		algo:    algo,
 		pairs:   map[string]KeyPair{},
+		nowFn:   time.Now,
 	}
 	if !enabled || mode == "off" {
 		return p, nil
@@ -50,7 +75,11 @@ func NewProvider(enabled bool, mode, algo, kid, privatePEM, publicPEM, legacyJSO
 	if priv == "" || pub == "" {
 		return nil, fmt.Errorf("transport crypto keys are required when enabled")
 	}
-	p.pairs[kid] = KeyPair{KID: kid, PrivatePEM: priv, PublicPEM: pub}
+	rsaKey, err := parseRSAPrivateKey(priv)
+	if err != nil {
+		return nil, fmt.Errorf("invalid transport crypto private key: %w", err)
+	}
+	p.pairs[kid] = KeyPair{KID: kid, PrivatePEM: priv, PublicPEM: pub, PrivateKey: rsaKey}
 	if legacyJSON != "" && legacyJSON != "[]" {
 		var items []map[string]string
 		if err := json.Unmarshal([]byte(legacyJSON), &items); err != nil {
@@ -62,24 +91,13 @@ func NewProvider(enabled bool, mode, algo, kid, privatePEM, publicPEM, legacyJSO
 			if lkid == "" || lpriv == "" {
 				return nil, fmt.Errorf("legacy key pair must include kid and privateKey")
 			}
+			lKey, err := parseRSAPrivateKey(lpriv)
+			if err != nil {
+				return nil, fmt.Errorf("invalid legacy private key %s: %w", lkid, err)
+			}
 			lpub := normalizePEM(item["publicKey"])
 			if lpub == "" {
-				block, _ := pem.Decode([]byte(lpriv))
-				if block == nil {
-					return nil, fmt.Errorf("invalid legacy private key")
-				}
-				key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-				if err != nil {
-					key, err = x509.ParsePKCS1PrivateKey(block.Bytes)
-				}
-				if err != nil {
-					return nil, err
-				}
-				rsaKey, ok := key.(*rsa.PrivateKey)
-				if !ok {
-					return nil, fmt.Errorf("legacy key is not RSA")
-				}
-				pubBytes, err := x509.MarshalPKIXPublicKey(&rsaKey.PublicKey)
+				pubBytes, err := x509.MarshalPKIXPublicKey(&lKey.PublicKey)
 				if err != nil {
 					return nil, err
 				}
@@ -88,10 +106,33 @@ func NewProvider(enabled bool, mode, algo, kid, privatePEM, publicPEM, legacyJSO
 					Bytes: pubBytes,
 				}))
 			}
-			p.pairs[lkid] = KeyPair{KID: lkid, PrivatePEM: lpriv, PublicPEM: lpub}
+			p.pairs[lkid] = KeyPair{KID: lkid, PrivatePEM: lpriv, PublicPEM: lpub, PrivateKey: lKey}
 		}
 	}
 	return p, nil
+}
+
+// WithRedis attaches a Redis client for SETNX trans:nonce:{nonce} anti-replay checks.
+func (p *Provider) WithRedis(rdb *redis.Client) *Provider {
+	if p != nil && rdb != nil {
+		p.nonceStore = redisNonceStore{rdb: rdb}
+	}
+	return p
+}
+
+// WithNonceStore attaches a custom NonceStore (for testing or alternative backends).
+func (p *Provider) WithNonceStore(ns NonceStore) *Provider {
+	if p != nil {
+		p.nonceStore = ns
+	}
+	return p
+}
+
+func (p *Provider) now() time.Time {
+	if p != nil && p.nowFn != nil {
+		return p.nowFn()
+	}
+	return time.Now()
 }
 
 func (p *Provider) Enabled() bool { return p.enabled && p.mode != "off" }
@@ -124,6 +165,12 @@ type DecryptedEnvelope struct {
 }
 
 func (p *Provider) DecryptEnvelope(envelope map[string]interface{}, method, path string) (*DecryptedEnvelope, error) {
+	return p.DecryptEnvelopeContext(context.Background(), envelope, method, path)
+}
+
+// DecryptEnvelopeContext validates version, timestamp window (<=300s), nonce anti-replay,
+// and AAD, then unwraps the RSA-OAEP AES key and AES-GCM payload.
+func (p *Provider) DecryptEnvelopeContext(ctx context.Context, envelope map[string]interface{}, method, path string) (*DecryptedEnvelope, error) {
 	if p.algo != "" && envelope["alg"] != nil && fmt.Sprint(envelope["alg"]) != p.algo {
 		return nil, fmt.Errorf("unsupported algorithm")
 	}
@@ -134,6 +181,18 @@ func (p *Provider) DecryptEnvelope(envelope map[string]interface{}, method, path
 		if envelope[field] == nil || fmt.Sprint(envelope[field]) == "" {
 			return nil, fmt.Errorf("missing field %s", field)
 		}
+	}
+	tsSec, err := parseTimestampSeconds(envelope["ts"])
+	if err != nil {
+		return nil, err
+	}
+	nowSec := float64(p.now().UnixMilli()) / 1000.0
+	if math.Abs(nowSec-tsSec) > ReplayWindowSeconds {
+		return nil, fmt.Errorf("envelope timestamp expired")
+	}
+	nonce := strings.TrimSpace(fmt.Sprint(envelope["nonce"]))
+	if nonce == "" || len(nonce) > 128 || strings.ContainsAny(nonce, " \t\r\n") {
+		return nil, fmt.Errorf("invalid nonce")
 	}
 	kid := fmt.Sprint(envelope["kid"])
 	pair, ok := p.pairs[kid]
@@ -151,7 +210,7 @@ func (p *Provider) DecryptEnvelope(envelope map[string]interface{}, method, path
 	if aad["method"] != strings.ToUpper(method) || aad["path"] != path {
 		return nil, fmt.Errorf("aad mismatch")
 	}
-	aesKey, err := decryptRequestKey(pair.PrivatePEM, fmt.Sprint(envelope["ek"]))
+	aesKey, err := decryptRequestKeyWithKey(pair.PrivateKey, pair.PrivatePEM, fmt.Sprint(envelope["ek"]))
 	if err != nil {
 		return nil, err
 	}
@@ -175,10 +234,57 @@ func (p *Provider) DecryptEnvelope(envelope map[string]interface{}, method, path
 	if err != nil {
 		return nil, err
 	}
+	if p.nonceStore != nil {
+		acquired, err := p.nonceStore.AcquireNonce(ctx, ReplayNonceKeyPrefix+nonce, ReplayWindowSeconds*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("nonce check failed: %w", err)
+		}
+		if !acquired {
+			return nil, fmt.Errorf("replay nonce rejected")
+		}
+	}
 	return &DecryptedEnvelope{KID: kid, AESKey: aesKey, AAD: aad, Plaintext: plaintext}, nil
 }
 
-func decryptRequestKey(privatePEM, ek string) ([]byte, error) {
+func parseTimestampSeconds(raw interface{}) (float64, error) {
+	var val float64
+	switch v := raw.(type) {
+	case float64:
+		val = v
+	case float32:
+		val = float64(v)
+	case int:
+		val = float64(v)
+	case int64:
+		val = float64(v)
+	case uint64:
+		val = float64(v)
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return 0, fmt.Errorf("invalid timestamp")
+		}
+		val = f
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid timestamp")
+		}
+		val = f
+	default:
+		return 0, fmt.Errorf("invalid timestamp")
+	}
+	if math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+		return 0, fmt.Errorf("invalid timestamp")
+	}
+	// Support both Unix seconds (~1.7e9) and milliseconds (~1.7e12).
+	if val >= 1e11 {
+		val /= 1000.0
+	}
+	return val, nil
+}
+
+func parseRSAPrivateKey(privatePEM string) (*rsa.PrivateKey, error) {
 	block, _ := pem.Decode([]byte(privatePEM))
 	if block == nil {
 		return nil, fmt.Errorf("invalid private key")
@@ -193,6 +299,17 @@ func decryptRequestKey(privatePEM, ek string) ([]byte, error) {
 	rsaKey, ok := key.(*rsa.PrivateKey)
 	if !ok {
 		return nil, fmt.Errorf("not RSA key")
+	}
+	return rsaKey, nil
+}
+
+func decryptRequestKeyWithKey(rsaKey *rsa.PrivateKey, privatePEM, ek string) ([]byte, error) {
+	if rsaKey == nil {
+		var err error
+		rsaKey, err = parseRSAPrivateKey(privatePEM)
+		if err != nil {
+			return nil, err
+		}
 	}
 	enc, err := urlsafeB64Decode(ek)
 	if err != nil {

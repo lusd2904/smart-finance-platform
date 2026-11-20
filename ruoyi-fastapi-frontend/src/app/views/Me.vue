@@ -27,8 +27,8 @@
 <script setup name="AppMe">
 import useUserStore from '@/store/modules/user'
 import { removeToken } from '@/utils/auth'
-import PullRefresh from '@/mobile/components/PullRefresh.vue'
-import EmptyState from '@/mobile/components/EmptyState.vue'
+import PullRefresh from '@/app/components/PullRefresh.vue'
+import EmptyState from '@/app/components/EmptyState.vue'
 
 const userStore = useUserStore()
 const router = useRouter()

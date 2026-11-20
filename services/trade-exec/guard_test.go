@@ -1,6 +1,7 @@
 package tradeexec
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
@@ -143,5 +144,40 @@ func TestRoundLimitPrice(t *testing.T) {
 	}
 	if got := RoundLimitPrice(0.1234, "HK"); got < 0.123-1e-9 || got > 0.123+1e-9 {
 		t.Fatalf("hk tick %v", got)
+	}
+	// HKEX tiered spread table: 100..200 -> 0.10, 200..500 -> 0.20
+	if got := RoundLimitPrice(385.13, "HK"); math.Abs(got-385.20) > 1e-6 {
+		t.Fatalf("hk 200-500 tick got %v, want 385.20", got)
+	}
+	if got := RoundLimitPrice(52.13, "HK"); math.Abs(got-52.15) > 1e-6 {
+		t.Fatalf("hk 20-100 tick got %v, want 52.15", got)
+	}
+}
+
+func TestSizingAndMultiCurrencyGuards(t *testing.T) {
+	fx := FxRates{USDHKD: 7.8, USDCNY: 7.2}
+	// Budget $60 cannot buy 1 share at $500 -> must return 0 (never force 1 share)
+	if qty := BuyQuantityFromUSD(60, 500, "US", fx); qty != 0 {
+		t.Fatalf("expected 0 when unaffordable, got %d", qty)
+	}
+	// HK board lot rounding: $2000 = 15600 HKD at 100 HKD/share -> 100 shares (not 156)
+	if qty := BuyQuantityFromUSD(2000, 100, "HK", fx); qty != 100 {
+		t.Fatalf("expected 100 HK lot, got %d", qty)
+	}
+	// Zero net assets daily list sizing must return 0 (never force 1 lot)
+	if qty := SizeDailyListOrder(Account{}, "HK", 100, 100, fx); qty != 0 {
+		t.Fatalf("expected 0 on empty account, got %d", qty)
+	}
+	// PascalCase partial-filled cancelled order contributes executed notional in USD
+	cnt, usd := TodayBuyNotionalFromOrdersUSD([]Order{
+		{Symbol: "0700.HK", Side: "Buy", Status: "PartialWithdrawalStatus", Currency: "HKD", Quantity: 200, Price: 390, ExecutedQuantity: 100, ExecutedPrice: 390},
+		{Symbol: "AAPL.US", Side: "Buy", Status: "CanceledStatus", Currency: "USD", Quantity: 10, Price: 200},
+	}, fx)
+	if cnt != 1 || math.Abs(usd-5000.0) > 0.05 {
+		t.Fatalf("partial-filled HKD USD conversion got cnt=%d usd=%v, want 1 / 5000", cnt, usd)
+	}
+	// Corrupt halt JSON must Fail-Closed
+	if h := ParseHalt("{corrupt"); !h.Halted {
+		t.Fatalf("corrupt halt payload must fail-closed, got %+v", h)
 	}
 }

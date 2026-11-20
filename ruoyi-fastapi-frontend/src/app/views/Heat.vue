@@ -122,15 +122,15 @@
 
 <script setup name="AppHeat">
 import { getMarketHeatDaily, getMarketIndexQuotes, getMarketWatchlistOverview, listMarketWatchlist, delMarketWatchlist } from '@/api/market'
-import PullRefresh from '@/mobile/components/PullRefresh.vue'
-import QuoteRow from '@/mobile/components/QuoteRow.vue'
-import SwipeQuoteRow from '@/mobile/components/SwipeQuoteRow.vue'
-import EmptyState from '@/mobile/components/EmptyState.vue'
-import Skeleton from '@/mobile/components/Skeleton.vue'
-import { changeTone, fmtAmount, fmtPct, fmtTime } from '@/mobile/utils/format'
-import { unwrapData, unwrapList, num, str } from '@/mobile/utils/payload'
-import { inferMarket } from '@/mobile/utils/ticketQty'
-import { filterItemsByGroup, isWatchlisted, itemGroups, overviewGroups, overviewStats, sameWatch, watchIdsParam } from '@/mobile/utils/watchlist'
+import PullRefresh from '@/app/components/PullRefresh.vue'
+import QuoteRow from '@/app/components/QuoteRow.vue'
+import SwipeQuoteRow from '@/app/components/SwipeQuoteRow.vue'
+import EmptyState from '@/app/components/EmptyState.vue'
+import Skeleton from '@/app/components/Skeleton.vue'
+import { changeTone, fmtAmount, fmtPct, fmtTime } from '@/app/utils/format'
+import { unwrapData, unwrapList, num, str } from '@/app/utils/payload'
+import { inferMarket } from '@/app/utils/ticketQty'
+import { filterItemsByGroup, isWatchlisted, itemGroups, overviewGroups, overviewStats, sameWatch, watchIdsParam } from '@/app/utils/watchlist'
 
 const markets = [
   { key: 'US', label: '美股' },

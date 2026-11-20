@@ -1,10 +1,6 @@
 # cursor-1 vfs: named-volume driver_opts bind does not actually mount.
 # Use service-level binds instead.
 services:
-  sentiment-influxdb:
-    volumes:
-      - ${SFP_DATA_ROOT:-/workspace/sfp-data}/influx:/var/lib/influxdb2
-      - ${SFP_DATA_ROOT:-/workspace/sfp-data}/influx-config:/etc/influxdb2
   ruoyi-redis:
     volumes:
       - ${SFP_DATA_ROOT:-/workspace/sfp-data}/redis:/data

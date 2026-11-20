@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	mktscore "github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
 
 func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, useAI bool, name string) (map[string]interface{}, error) {
@@ -36,7 +38,7 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 	if err != nil {
 		return nil, err
 	}
-	row := s.scoreSymbolRow(symbol, name, marketName, bars, mood)
+	row := s.scoreSymbolRow(ctx, symbol, name, marketName, bars, mood)
 	if row == nil {
 		return map[string]interface{}{
 			"ok": false, "available": true,
@@ -103,45 +105,7 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 }
 
 func marketApplyAIResult(row map[string]interface{}, parsed map[string]interface{}) {
-	if parsed == nil {
-		return
-	}
-	row["source"] = "ai"
-	if v := parsed["stance"]; v != nil && v != "" {
-		row["stance"] = v
-	}
-	if v := parsed["recommendation"]; v != nil && v != "" {
-		row["recommendation"] = v
-	}
-	if v := parsed["confidence"]; v != nil {
-		row["confidence"] = clampConfidence(v)
-	}
-	if v := parsed["summary"]; v != nil && v != "" {
-		row["summary"] = v
-	}
-	if v := parsed["indicator_review"]; v != nil && v != "" {
-		row["indicatorReview"] = v
-	}
-	if v := parsed["sentiment_review"]; v != nil && v != "" {
-		row["sentimentReview"] = v
-	}
-	if v := parsed["operation_advice"]; v != nil && v != "" {
-		row["operationAdvice"] = v
-	}
-	if v := parsed["risk_warning"]; v != nil && v != "" {
-		row["riskWarning"] = v
-	}
-}
-
-func clampConfidence(v interface{}) int {
-	n := int(intFrom(v))
-	if n < 0 {
-		return 0
-	}
-	if n > 100 {
-		return 100
-	}
-	return n
+	mktscore.ApplyAIResult(row, parsed)
 }
 
 func flattenPickAnalysis(data map[string]interface{}) map[string]interface{} {

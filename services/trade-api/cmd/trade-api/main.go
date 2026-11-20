@@ -12,13 +12,14 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 
+	"github.com/lusd2904/smart-finance-platform/services/klineread"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/autoscan"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/cache"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/config"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/handlers"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/influx"
-	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/internaljobs"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/middleware"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/platform"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/queue"
@@ -58,16 +59,17 @@ func main() {
 		JWTSecret:     cfg.JWTSecret,
 		AppEnv:        cfg.AppEnv,
 	}
-	broker := tradeexec.NewSDKBroker()
+	tradeSvc := &service.Trade{
+		Repo:  tradeRepo,
+		Redis: cacheClient.Client(),
+	}
+	broker := tradeexec.NewSDKBrokerWithHalt(tradeSvc.BrokerHaltCheck)
+	tradeSvc.Broker = broker
 	defer tradeexec.CloseQuoteSessions()
 	platformRepo := &platform.Repo{DB: db}
 
 	srv := &handlers.Server{
-		Trade: &service.Trade{
-			Broker: broker,
-			Repo:   tradeRepo,
-			Redis:  cacheClient.Client(),
-		},
+		Trade: tradeSvc,
 		Quotes: &service.Quotes{
 			Broker: tradeRepo,
 			Influx: influx.New(cfg, db),
@@ -83,7 +85,10 @@ func main() {
 			JWTSecret:     cfg.JWTSecret,
 			AppEnv:        cfg.AppEnv,
 		},
-		AutoScan: &autoscan.StrategyEvaluator{Jobs: internaljobs.New(cfg.InternalJobsURL, cfg.InternalJobToken)},
+		AutoScan: &autoscan.StrategyEvaluator{
+			Klines:   klineread.NewSQL(db),
+			Profiles: platformRepo,
+		},
 		AutoKeys: autoscan.Keys{
 			CredentialKey: cfg.CredentialKey,
 			JWTSecret:     cfg.JWTSecret,
@@ -98,59 +103,68 @@ func main() {
 	router := &handlers.TradeRouter{
 		Fallback: http.HandlerFunc(handlers.NotImplementedFallback),
 		Native: map[string]http.Handler{
-			"GET /trade/account": wrap([]string{"trade:account:list"}, srv.Account),
-			"GET /trade/positions": wrap([]string{"trade:position:list"}, srv.Positions),
-			"GET /trade/orders": wrap([]string{"trade:order:list"}, srv.Orders),
-			"GET /trade/order/{id}": wrap([]string{"trade:order:list"}, srv.OrderDetail),
-			"POST /trade/order": wrap([]string{"trade:order:submit"}, srv.SubmitOrder),
-			"POST /trade/order/{id}/cancel": wrap([]string{"trade:order:cancel"}, srv.CancelOrder),
-			"GET /trade/quote/realtime": wrap([]string{"trade:position:list"}, srv.QuoteRealtime),
-			"GET /trade/quote/depth": wrap([]string{"trade:account:list"}, srv.QuoteDepth),
-			"GET /trade/quote/trades": wrap([]string{"trade:account:list"}, srv.QuoteTrades),
-			"GET /trade/quote/kline": wrap([]string{"trade:account:list"}, srv.QuoteKline),
-			"GET /trade/quote/snapshot": wrap([]string{"trade:account:list"}, srv.QuoteSnapshot),
-			"GET /trade/halt": wrap([]string{"trade:order:submit", "trade:account:list", "trade:aitrade:list"}, srv.GetHalt),
-			"PUT /trade/halt": wrap([]string{"trade:aitrade:run", "trade:risk:edit"}, srv.PutHalt),
-			"GET /trade/auto/status": wrap([]string{"trade:aitrade:list", "quant:strategy:list", "quant:dailylist:list"}, srv.AutoStatus),
-			"PUT /trade/auto/settings": wrap([]string{"trade:aitrade:run", "quant:strategy:list"}, srv.AutoSettings),
-			"POST /trade/auto/run": wrap([]string{"trade:aitrade:run"}, srv.AutoRun),
-			"GET /trade/notifications": wrap([]string{"trade:notice:list"}, srv.Notifications),
-			"POST /trade/notifications/read": wrap([]string{"trade:notice:list"}, srv.NotificationsRead),
-			"POST /trade/backtest/run": wrap([]string{"trade:backtest:run"}, srv.BacktestRun),
-			"GET /trade/backtest/list": wrap([]string{"trade:backtest:list"}, srv.BacktestList),
-			"GET /trade/backtest/{id}": wrap([]string{"trade:backtest:list"}, srv.BacktestDetail),
-			"GET /trade/ai-trade-runs": wrap([]string{"trade:aitrade:list"}, srv.AiTradeRuns),
-			"GET /trade/auto/decisions": wrap([]string{"trade:aitrade:list"}, srv.AutoDecisions),
-			"GET /trade/coverage": wrap([]string{"market:kline:list"}, srv.Coverage),
-			"GET /trade/strategy-profiles": wrap([]string{"quant:strategy:list"}, srv.StrategyProfiles),
+			"GET /trade/account":                  wrap([]string{"trade:account:list"}, srv.Account),
+			"GET /trade/positions":                wrap([]string{"trade:position:list"}, srv.Positions),
+			"GET /trade/orders":                   wrap([]string{"trade:order:list"}, srv.Orders),
+			"GET /trade/order/{id}":               wrap([]string{"trade:order:list"}, srv.OrderDetail),
+			"POST /trade/order":                   wrap([]string{"trade:order:submit"}, srv.SubmitOrder),
+			"POST /trade/order/{id}/cancel":       wrap([]string{"trade:order:cancel"}, srv.CancelOrder),
+			"GET /trade/quote/realtime":           wrap([]string{"trade:position:list"}, srv.QuoteRealtime),
+			"GET /trade/quote/depth":              wrap([]string{"trade:account:list"}, srv.QuoteDepth),
+			"GET /trade/quote/trades":             wrap([]string{"trade:account:list"}, srv.QuoteTrades),
+			"GET /trade/quote/kline":              wrap([]string{"trade:account:list"}, srv.QuoteKline),
+			"GET /trade/quote/snapshot":           wrap([]string{"trade:account:list"}, srv.QuoteSnapshot),
+			"GET /trade/halt":                     wrap([]string{"trade:order:submit", "trade:account:list", "trade:aitrade:list"}, srv.GetHalt),
+			"PUT /trade/halt":                     wrap([]string{"trade:aitrade:run", "trade:risk:edit", "trade:halt:global"}, srv.PutHalt),
+			"GET /trade/auto/status":              wrap([]string{"trade:aitrade:list", "quant:strategy:list", "quant:dailylist:list"}, srv.AutoStatus),
+			"PUT /trade/auto/settings":            wrap([]string{"trade:aitrade:run", "quant:strategy:list"}, srv.AutoSettings),
+			"POST /trade/auto/run":                wrap([]string{"trade:aitrade:run"}, srv.AutoRun),
+			"GET /trade/notifications":            wrap([]string{"trade:notice:list"}, srv.Notifications),
+			"POST /trade/notifications/read":      wrap([]string{"trade:notice:list"}, srv.NotificationsRead),
+			"POST /trade/backtest/run":            wrap([]string{"trade:backtest:run"}, srv.BacktestRun),
+			"GET /trade/backtest/list":            wrap([]string{"trade:backtest:list"}, srv.BacktestList),
+			"GET /trade/backtest/{id}":            wrap([]string{"trade:backtest:list"}, srv.BacktestDetail),
+			"GET /trade/ai-trade-runs":            wrap([]string{"trade:aitrade:list"}, srv.AiTradeRuns),
+			"GET /trade/auto/decisions":           wrap([]string{"trade:aitrade:list"}, srv.AutoDecisions),
+			"GET /trade/coverage":                 wrap([]string{"market:kline:list"}, srv.Coverage),
+			"GET /trade/strategy-profiles":        wrap([]string{"quant:strategy:list"}, srv.StrategyProfiles),
 			"PUT /trade/strategy-profiles/{code}": wrap([]string{"quant:strategy:list"}, srv.SaveStrategyProfile),
-			"PUT /trade/strategy-bind": wrap([]string{"quant:strategy:list"}, srv.BindStrategy),
-			"GET /trade/risk/tearsheet": wrap([]string{"trade:risk:list", "trade:position:list"}, srv.RiskTearsheet),
-			"GET /trade/risk/rules": wrap([]string{"trade:risk:list"}, srv.RiskRules),
-			"POST /trade/risk/rules": wrap([]string{"trade:risk:edit"}, srv.RiskRules),
-			"DELETE /trade/risk/rules/{id}": wrap([]string{"trade:risk:edit"}, srv.DeleteRiskRule),
-			"GET /trade/risk/events": wrap([]string{"trade:risk:list"}, srv.RiskEvents),
-			"POST /trade/risk/evaluate": wrap([]string{"trade:risk:edit"}, srv.RiskEvaluate),
-			"PUT /trade/risk/events/{id}/status": wrap([]string{"trade:risk:edit"}, srv.UpdateRiskEventStatus),
-			"GET /trade/notices": wrap([]string{"trade:notice:list"}, srv.Notices),
-			"POST /trade/notices/read": wrap([]string{"trade:notice:list"}, srv.NoticesRead),
-			"POST /trade/ai/batch": wrap([]string{"market:ai:analyze"}, srv.SubmitAiBatch),
-			"GET /trade/ai/batches": wrap([]string{"market:ai:analyze"}, srv.AiBatches),
-			"GET /trade/ai/batches/{id}/items": wrap([]string{"market:ai:analyze"}, srv.AiBatchItems),
-			"GET /trade/feishu/config": wrap([]string{"trade:feishu:query"}, srv.GetFeishuConfig),
-			"PUT /trade/feishu/config": wrap([]string{"trade:feishu:edit"}, srv.PutFeishuConfig),
-			"POST /trade/feishu/test": wrap([]string{"trade:feishu:test"}, srv.TestFeishu),
+			"PUT /trade/strategy-bind":            wrap([]string{"quant:strategy:list"}, srv.BindStrategy),
+			"GET /trade/risk/tearsheet":           wrap([]string{"trade:risk:list", "trade:position:list"}, srv.RiskTearsheet),
+			"GET /trade/risk/rules":               wrap([]string{"trade:risk:list"}, srv.RiskRules),
+			"POST /trade/risk/rules":              wrap([]string{"trade:risk:edit"}, srv.RiskRules),
+			"DELETE /trade/risk/rules/{id}":       wrap([]string{"trade:risk:edit"}, srv.DeleteRiskRule),
+			"GET /trade/risk/events":              wrap([]string{"trade:risk:list"}, srv.RiskEvents),
+			"POST /trade/risk/evaluate":           wrap([]string{"trade:risk:edit"}, srv.RiskEvaluate),
+			"PUT /trade/risk/events/{id}/status":  wrap([]string{"trade:risk:edit"}, srv.UpdateRiskEventStatus),
+			"GET /trade/notices":                  wrap([]string{"trade:notice:list"}, srv.Notices),
+			"POST /trade/notices/read":            wrap([]string{"trade:notice:list"}, srv.NoticesRead),
+			"POST /trade/ai/batch":                wrap([]string{"market:ai:analyze"}, srv.SubmitAiBatch),
+			"GET /trade/ai/batches":               wrap([]string{"market:ai:analyze"}, srv.AiBatches),
+			"GET /trade/ai/batches/{id}/items":    wrap([]string{"market:ai:analyze"}, srv.AiBatchItems),
+			"GET /trade/feishu/config":            wrap([]string{"trade:feishu:query"}, srv.GetFeishuConfig),
+			"PUT /trade/feishu/config":            wrap([]string{"trade:feishu:edit"}, srv.PutFeishuConfig),
+			"POST /trade/feishu/test":             wrap([]string{"trade:feishu:test"}, srv.TestFeishu),
 		},
 	}
 
+	reg := metrics.New("trade-api")
+	reg.AttachDB(db)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", srv.Health)
+	mux.Handle("/metrics", reg.Handler())
+	mux.Handle("/readyz", metrics.ReadyzHandler(
+		"trade-api",
+		metrics.Check{Name: "mysql", Fn: func(ctx context.Context) error { return db.PingContext(ctx) }},
+		metrics.Check{Name: "redis", Fn: func(ctx context.Context) error { return cacheClient.Ping(ctx) }},
+	))
 	mux.Handle("/trade/", router)
 	mux.Handle("/trade", router)
 
 	server := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           mux,
+		Handler:           reg.Middleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

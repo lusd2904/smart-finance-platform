@@ -300,6 +300,23 @@ WHERE i.item_id = ? AND l.user_id = ?`, itemID, userID).Scan(
 	}, nil
 }
 
+func (d *DB) ClaimDailyListItem(ctx context.Context, itemID, userID int64) (bool, error) {
+	res, err := d.sql.ExecContext(ctx, `
+UPDATE quant_daily_list_item i
+JOIN quant_daily_list l ON l.list_id = i.list_id
+SET i.status = 'submitting', i.selected = '1', i.update_time = NOW()
+WHERE i.item_id = ? AND l.user_id = ? AND i.status IN ('listed', 'queued', 'rejected')`,
+		itemID, userID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 func (d *DB) UpdateDailyListItem(ctx context.Context, itemID int64, status string, orderID, errText string, qty int) error {
 	_, err := d.sql.ExecContext(ctx, `
 UPDATE quant_daily_list_item SET status = ?, order_id = ?, error = ?, quantity = ?, selected = '1', update_time = NOW()

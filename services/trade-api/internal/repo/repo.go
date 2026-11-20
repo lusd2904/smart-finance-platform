@@ -65,3 +65,16 @@ SET auto_trade_enabled = ?, daily_buy_ratio = ?, max_symbol_position_pct = ?
 WHERE user_id = ?`, flag, tradeexec.ClampDailyBuyRatio(dailyBuyRatio), tradeexec.ClampMaxSymbolPositionPct(maxSymbolPct), userID)
 	return err
 }
+
+func (r *Repo) RecordOrderIntent(ctx context.Context, clientOrderID string, userID int, market, symbol, side, orderType string, qty, price float64, status, brokerOrderID, message string) error {
+	if r == nil || r.DB == nil || strings.TrimSpace(clientOrderID) == "" {
+		return nil
+	}
+	_, err := r.DB.ExecContext(ctx, `
+INSERT INTO trade_order_intent (client_order_id, user_id, market, symbol, side, order_type, quantity, price, status, broker_order_id, message)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON DUPLICATE KEY UPDATE status=VALUES(status), broker_order_id=COALESCE(NULLIF(VALUES(broker_order_id),''), broker_order_id), message=VALUES(message)`,
+		clientOrderID, userID, strings.ToUpper(market), strings.ToUpper(symbol), strings.ToUpper(side), strings.ToUpper(orderType),
+		qty, price, status, brokerOrderID, message)
+	return err
+}

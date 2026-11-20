@@ -169,3 +169,30 @@ func TestDailyPageSQL(t *testing.T) {
 
 // recentDay returns a trade date N days ago so relative ranges like -30d stay valid over time.
 func recentDay(n int) string { return time.Now().AddDate(0, 0, -n).Format("2006-01-02") }
+
+func TestDailyBatchAndKeysetSQL(t *testing.T) {
+	q, args := dailyBatchSQL("US", []string{"AAPL", "NVDA"}, "2026-01-01", "2026-11-01")
+	if !strings.Contains(q, "symbol IN (?,?)") || len(args) != 5 {
+		t.Fatalf("unexpected batch sql: %s args=%v", q, args)
+	}
+	kq, kargs := dailyPageKeysetSQL("US", "2026-01-01", "2026-05-01", "AAPL", 500)
+	if !strings.Contains(kq, "(trade_date > ? OR (trade_date = ? AND symbol > ?))") || len(kargs) != 6 {
+		t.Fatalf("unexpected keyset sql: %s args=%v", kq, kargs)
+	}
+}
+
+func TestApplyAdjFactors(t *testing.T) {
+	c1, c2 := 200.0, 100.0
+	v1, v2 := 1000.0, 2000.0
+	bars := []Bar{
+		{Date: "2026-06-01", Close: &c1, Volume: &v1},
+		{Date: "2026-06-02", Close: &c2, Volume: &v2},
+	}
+	adj := ApplyAdjFactors(bars, map[string]float64{"2026-06-01": 0.5, "2026-06-02": 1.0})
+	if deref(adj[0].Close) != 100.0 || deref(adj[0].Volume) != 2000.0 {
+		t.Fatalf("expected 2:1 forward adjust, got close=%v vol=%v", deref(adj[0].Close), deref(adj[0].Volume))
+	}
+	if deref(adj[1].Close) != 100.0 {
+		t.Fatalf("latest bar should remain 100, got %v", deref(adj[1].Close))
+	}
+}

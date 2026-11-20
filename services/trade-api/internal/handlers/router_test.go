@@ -1,9 +1,23 @@
 package handlers
 
 import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
+
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/auth"
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/service"
+	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
+	"github.com/redis/go-redis/v9"
 )
 
 func TestUnknownTradeRouteDoesNotProxy(t *testing.T) {
@@ -19,5 +33,114 @@ func TestUnknownTradeRouteDoesNotProxy(t *testing.T) {
 	}
 	if rec.Body.String() != "route not implemented\n" {
 		t.Fatalf("body %q", rec.Body.String())
+	}
+}
+
+func newPipeRedis(t *testing.T) (*redis.Client, map[string]string, *sync.Mutex) {
+	t.Helper()
+	var mu sync.Mutex
+	kv := map[string]string{}
+	rdb := redis.NewClient(&redis.Options{
+		Addr:     "mempipe:6379",
+		Protocol: 2,
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			cConn, sConn := net.Pipe()
+			go func() {
+				defer sConn.Close()
+				r := bufio.NewReader(sConn)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					line = strings.TrimRight(line, "\r\n")
+					var args []string
+					if strings.HasPrefix(line, "*") {
+						n, _ := strconv.Atoi(line[1:])
+						for i := 0; i < n; i++ {
+							hdr, err := r.ReadString('\n')
+							if err != nil {
+								return
+							}
+							sz, _ := strconv.Atoi(strings.TrimPrefix(strings.TrimRight(hdr, "\r\n"), "$"))
+							buf := make([]byte, sz+2)
+							if _, err := io.ReadFull(r, buf); err != nil {
+								return
+							}
+							args = append(args, string(buf[:sz]))
+						}
+					}
+					if len(args) == 0 {
+						continue
+					}
+					switch strings.ToUpper(args[0]) {
+					case "HELLO":
+						_, _ = sConn.Write([]byte("-ERR unknown command 'HELLO'\r\n"))
+					case "PING":
+						_, _ = sConn.Write([]byte("+PONG\r\n"))
+					case "GET":
+						mu.Lock()
+						v, ok := kv[args[1]]
+						mu.Unlock()
+						if !ok {
+							_, _ = sConn.Write([]byte("$-1\r\n"))
+						} else {
+							_, _ = fmt.Fprintf(sConn, "$%d\r\n%s\r\n", len(v), v)
+						}
+					case "SET":
+						mu.Lock()
+						kv[args[1]] = args[2]
+						mu.Unlock()
+						_, _ = sConn.Write([]byte("+OK\r\n"))
+					default:
+						_, _ = sConn.Write([]byte("+OK\r\n"))
+					}
+				}
+			}()
+			return cConn, nil
+		},
+	})
+	t.Cleanup(func() { _ = rdb.Close() })
+	return rdb, kv, &mu
+}
+
+func TestPutHaltPermissionSeparation(t *testing.T) {
+	rdb, kv, mu := newPipeRedis(t)
+	srv := &Server{Trade: &service.Trade{Redis: rdb}}
+
+	// 1. Normal user without trade:halt:global trying global halt -> 403 Forbidden
+	req := httptest.NewRequest(http.MethodPut, "/trade/halt", strings.NewReader(`{"halted":true,"scope":"global"}`))
+	req = req.WithContext(auth.WithUser(req.Context(), &auth.User{UserID: 10, Permissions: []string{"trade:aitrade:run"}}))
+	rec := httptest.NewRecorder()
+	srv.PutHalt(rec, req)
+	var body map[string]interface{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if int(body["code"].(float64)) != 403 {
+		t.Fatalf("expected 403 for non-admin global halt, got %+v", body)
+	}
+
+	// 2. Normal user without scope -> writes user-level key only
+	req2 := httptest.NewRequest(http.MethodPut, "/trade/halt", strings.NewReader(`{"halted":true,"reason":"pause mine"}`))
+	req2 = req2.WithContext(auth.WithUser(req2.Context(), &auth.User{UserID: 10, Permissions: []string{"trade:aitrade:run"}}))
+	rec2 := httptest.NewRecorder()
+	srv.PutHalt(rec2, req2)
+	mu.Lock()
+	_, hasGlobal := kv[tradeexec.HaltRedisKey]
+	_, hasUser := kv[service.UserHaltRedisKey(10)]
+	mu.Unlock()
+	if hasGlobal || !hasUser {
+		t.Fatalf("normal user must write user halt key only: hasGlobal=%v hasUser=%v", hasGlobal, hasUser)
+	}
+
+	// 3. Admin (*:*:*) without explicit scope -> writes global key (backward compatible)
+	req3 := httptest.NewRequest(http.MethodPut, "/trade/halt", strings.NewReader(`{"halted":true,"reason":"emergency"}`))
+	req3 = req3.WithContext(auth.WithUser(req3.Context(), &auth.User{UserID: 1, Permissions: []string{"*:*:*"}}))
+	rec3 := httptest.NewRecorder()
+	srv.PutHalt(rec3, req3)
+	mu.Lock()
+	_, hasGlobal = kv[tradeexec.HaltRedisKey]
+	mu.Unlock()
+	if !hasGlobal {
+		t.Fatalf("admin call must write global halt key")
 	}
 }

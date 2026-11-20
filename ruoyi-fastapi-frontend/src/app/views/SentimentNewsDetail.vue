@@ -21,7 +21,7 @@
 import PageBar from '../components/PageBar.vue'
 import { getDetail } from '../utils/detailCache'
 import { listNews } from '@/api/sentiment'
-import { unwrapRows } from '@/mobile/utils/payload'
+import { unwrapRows } from '@/app/utils/payload'
 import { formatBeijingTime } from '@/utils/beijingTime'
 import { sourceLabel } from '../components/sentiment/direction'
 const route = useRoute()

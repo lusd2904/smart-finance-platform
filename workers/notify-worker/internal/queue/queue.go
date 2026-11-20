@@ -10,23 +10,54 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/redis/go-redis/v9"
 )
 
 const (
-	QueueKeyLLM = "sfp:job:queue:llm"
-	ClaimsKey   = "sfp:job:claims:llm"
-	group       = "llm"
+	QueueKeyLLM      = "sfp:job:queue:llm"
+	ClaimsKey        = "sfp:job:claims:llm"
+	TicketKeyFmt     = "sfp:job:ticket:%s"
+	TicketTTLSeconds = 3600
+	maxDeadLetters   = 1000
+	defaultRetryBase = 2 * time.Second
+	maxRetryBackoff  = 60 * time.Second
+	group            = string(jobspec.QueueLLM)
 )
 
-var llmJobTypes = map[string]bool{
-	"sentiment_collect": true, "sentiment_analyze": true, "watchlist_analyze": true,
-	"daily_review": true, "req_send": true, "req_summarize": true, "feishu_push": true,
-	"stock_pick_run": true,
-	"learner_run":    true, "market_review": true, "ai_analyze": true, "ai_batch": true, "user_notice": true,
-	"research_reanalyze": true,
-	"symbol_ai_digest": true,
+func isValidLLMJob(jobType string) bool {
+	return jobspec.KnownType(jobType) && jobspec.GroupFor(jobType) == jobspec.QueueLLM
 }
+
+var (
+	promoteScript = redis.NewScript(`
+local n = redis.call("LREM", KEYS[1], 1, ARGV[1])
+if n == 1 then
+	redis.call("LPUSH", KEYS[2], ARGV[1])
+	if ARGV[2] ~= "" then
+		redis.call("HSET", KEYS[3], ARGV[2], ARGV[3])
+	end
+end
+return n
+`)
+	rollbackPromoteScript = redis.NewScript(`
+local n = redis.call("LREM", KEYS[2], 1, ARGV[1])
+if n == 1 then
+	redis.call("RPUSH", KEYS[1], ARGV[1])
+	if ARGV[2] ~= "" then
+		redis.call("HDEL", KEYS[3], ARGV[2])
+	end
+end
+return n
+`)
+	redeferScript = redis.NewScript(`
+local n = redis.call("LREM", KEYS[1], 1, ARGV[1])
+if n == 1 then
+	redis.call("LPUSH", KEYS[2], ARGV[1])
+end
+return n
+`)
+)
 
 // slowJobTypes run in a separate in-process lane (one at a time) so a long
 // stock pick run (many LLM calls) never blocks sentiment_collect /
@@ -45,6 +76,7 @@ type Job struct {
 	Queue      string                 `json:"queue"`
 	EnqueuedAt string                 `json:"enqueuedAt"`
 	Retries    int                    `json:"retries"`
+	NotBefore  int64                  `json:"notBefore,omitempty"`
 }
 
 type Handler func(ctx context.Context, job Job) (interface{}, error)
@@ -56,17 +88,22 @@ type Consumer struct {
 	maxRetries        int
 	pollInterval      time.Duration
 	reclaimInterval   time.Duration
+	retryBase         time.Duration
 	logger            *slog.Logger
 
 	slow     chan string
-	inflight sync.Map // jobID -> struct{}; claims heart-beaten while waiting/running in slow lane
+	inflight sync.Map // jobID -> struct{}; claims heart-beaten while waiting/running locally
 }
 
 func NewConsumer(rdb *redis.Client, handler Handler, visibility time.Duration, maxRetries int, poll, reclaim time.Duration, logger *slog.Logger) *Consumer {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Consumer{redis: rdb, handler: handler, visibilityTimeout: visibility, maxRetries: maxRetries, pollInterval: poll, reclaimInterval: reclaim, logger: logger, slow: make(chan string, slowLaneBuffer)}
+	return &Consumer{
+		redis: rdb, handler: handler, visibilityTimeout: visibility, maxRetries: maxRetries,
+		pollInterval: poll, reclaimInterval: reclaim, retryBase: defaultRetryBase, logger: logger,
+		slow: make(chan string, slowLaneBuffer),
+	}
 }
 
 func processingKey() string { return fmt.Sprintf("sfp:job:processing:%s", group) }
@@ -77,13 +114,32 @@ func decode(raw string) (*Job, error) {
 	if err := json.Unmarshal([]byte(raw), &job); err != nil {
 		return nil, err
 	}
-	if !llmJobTypes[job.Type] {
-		return nil, fmt.Errorf("unknown job type: %s", job.Type)
+	if !isValidLLMJob(job.Type) {
+		return nil, fmt.Errorf("unknown llm job type: %s", job.Type)
 	}
 	if job.Payload == nil {
 		job.Payload = map[string]interface{}{}
 	}
 	return &job, nil
+}
+
+func (c *Consumer) retryBackoff(retries int) time.Duration {
+	if retries <= 0 {
+		return 0
+	}
+	base := c.retryBase
+	if base <= 0 {
+		base = defaultRetryBase
+	}
+	shift := retries - 1
+	if shift > 10 {
+		shift = 10
+	}
+	d := base << shift
+	if d > maxRetryBackoff {
+		d = maxRetryBackoff
+	}
+	return d
 }
 
 func (c *Consumer) Run(ctx context.Context) error {
@@ -112,15 +168,28 @@ func (c *Consumer) Run(ctx context.Context) error {
 			time.Sleep(time.Second)
 			continue
 		}
-		if job, derr := decode(raw); derr == nil && job != nil && slowJobTypes[job.Type] && job.JobID != "" {
-			c.inflight.Store(job.JobID, struct{}{})
-			_ = c.redis.HSet(ctx, ClaimsKey, job.JobID, time.Now().Unix()).Err()
-			select {
-			case c.slow <- raw:
-				c.logger.Info("job dispatched to slow lane", "type", job.Type, "jobId", job.JobID)
+		if job, derr := decode(raw); derr == nil && job != nil {
+			if rem := job.NotBefore - time.Now().UnixMilli(); rem > 0 {
+				_, _ = redeferScript.Run(ctx, c.redis, []string{processingKey(), QueueKeyLLM}, raw).Result()
+				sleep := c.pollInterval
+				if d := time.Duration(rem) * time.Millisecond; d < sleep {
+					sleep = d
+				}
+				if sleep > 0 {
+					time.Sleep(sleep)
+				}
 				continue
-			default:
-				c.inflight.Delete(job.JobID)
+			}
+			if slowJobTypes[job.Type] && job.JobID != "" {
+				c.inflight.Store(job.JobID, struct{}{})
+				_ = c.redis.HSet(ctx, ClaimsKey, job.JobID, time.Now().Unix()).Err()
+				select {
+				case c.slow <- raw:
+					c.logger.Info("job dispatched to slow lane", "type", job.Type, "jobId", job.JobID)
+					continue
+				default:
+					c.inflight.Delete(job.JobID)
+				}
 			}
 		}
 		c.runOne(ctx, raw)
@@ -149,29 +218,32 @@ func (c *Consumer) promoteOnce(ctx context.Context) int {
 		return 0
 	}
 	n := 0
+	nowUnix := time.Now().Unix()
+	nowMilli := time.Now().UnixMilli()
 	for _, raw := range items {
 		job, derr := decode(raw)
 		if derr != nil || job == nil || !slowJobTypes[job.Type] || job.JobID == "" {
 			continue
 		}
+		if job.NotBefore > nowMilli {
+			continue
+		}
 		if len(c.slow) >= cap(c.slow) {
 			return n
 		}
-		removed, rerr := c.redis.LRem(ctx, QueueKeyLLM, 1, raw).Result()
-		if rerr != nil || removed != 1 {
+		c.inflight.Store(job.JobID, struct{}{})
+		moved, perr := promoteScript.Run(ctx, c.redis, []string{QueueKeyLLM, processingKey(), ClaimsKey}, raw, job.JobID, nowUnix).Int64()
+		if perr != nil || moved != 1 {
+			c.inflight.Delete(job.JobID)
 			continue
 		}
-		_ = c.redis.LPush(ctx, processingKey(), raw).Err()
-		c.inflight.Store(job.JobID, struct{}{})
-		_ = c.redis.HSet(ctx, ClaimsKey, job.JobID, time.Now().Unix()).Err()
 		select {
 		case c.slow <- raw:
 			n++
 			c.logger.Info("job promoted to slow lane", "type", job.Type, "jobId", job.JobID, "enqueuedAt", job.EnqueuedAt)
 		default:
 			c.inflight.Delete(job.JobID)
-			_ = c.redis.LRem(ctx, processingKey(), 1, raw).Err()
-			_ = c.redis.RPush(ctx, QueueKeyLLM, raw).Err()
+			_, _ = rollbackPromoteScript.Run(ctx, c.redis, []string{QueueKeyLLM, processingKey(), ClaimsKey}, raw, job.JobID).Result()
 			return n
 		}
 	}
@@ -186,14 +258,14 @@ func (c *Consumer) slowLane(ctx context.Context) {
 			return
 		case raw := <-c.slow:
 			c.runOne(ctx, raw)
-			if job, err := decode(raw); err == nil && job != nil {
+			if job, err := decode(raw); err == nil && job != nil && job.JobID != "" {
 				c.inflight.Delete(job.JobID)
 			}
 		}
 	}
 }
 
-// heartbeat refreshes claims of slow-lane jobs so recoverStale never requeues
+// heartbeat refreshes claims of in-process jobs so recoverStale never requeues
 // a job that is still waiting or running in this process.
 func (c *Consumer) heartbeat(ctx context.Context) {
 	t := time.NewTicker(30 * time.Second)
@@ -219,26 +291,80 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 		_ = c.redis.LRem(ctx, processingKey(), 1, raw).Err()
 		return
 	}
+	if job.JobID != "" {
+		c.inflight.Store(job.JobID, struct{}{})
+		defer c.inflight.Delete(job.JobID)
+	}
 	c.claim(ctx, job)
+	c.writeTicket(ctx, job, "running", "", nil)
 	c.logger.Info("job started", "jobId", job.JobID, "type", job.Type)
-	_, runErr := c.handler(ctx, *job)
-	_ = c.redis.LRem(ctx, processingKey(), 1, raw).Err()
+	result, runErr := c.handler(ctx, *job)
+	removed, remErr := c.redis.LRem(ctx, processingKey(), 1, raw).Result()
 	c.unclaim(ctx, job)
 	if runErr == nil {
+		c.writeTicket(ctx, job, "done", "", result)
 		c.logger.Info("job succeeded", "jobId", job.JobID, "type", job.Type)
 		return
 	}
 	c.logger.Error("job failed", "jobId", job.JobID, "type", job.Type, "error", runErr)
+	if remErr != nil || removed <= 0 {
+		c.logger.Warn("skipping retry/dead-letter because job already removed from processing", "jobId", job.JobID, "type", job.Type)
+		return
+	}
 	if job.Retries < c.maxRetries {
 		job.Retries++
+		job.NotBefore = time.Now().Add(c.retryBackoff(job.Retries)).UnixMilli()
+		c.writeTicket(ctx, job, "retrying", runErr.Error(), nil)
 		retryRaw, _ := json.Marshal(job)
 		_ = c.redis.LPush(ctx, QueueKeyLLM, retryRaw).Err()
 		c.logger.Warn("job will retry", "jobId", job.JobID, "type", job.Type, "retries", job.Retries, "error", runErr)
 		return
 	}
-	deadRaw, _ := json.Marshal(map[string]interface{}{"job": job, "error": runErr.Error()})
-	_ = c.redis.LPush(ctx, deadKey(), deadRaw).Err()
+	c.writeTicket(ctx, job, "failed", runErr.Error(), nil)
+	deadRaw, _ := json.Marshal(map[string]interface{}{
+		"job":      job,
+		"error":    truncateRunes(runErr.Error(), 500),
+		"failedAt": time.Now().Format("2006-01-02 15:04:05"),
+	})
+	c.pushDeadLetter(ctx, deadRaw)
 	c.logger.Error("job dead-lettered", "jobId", job.JobID, "type", job.Type, "error", runErr)
+}
+
+func (c *Consumer) pushDeadLetter(ctx context.Context, deadRaw []byte) {
+	pipe := c.redis.TxPipeline()
+	pipe.LPush(ctx, deadKey(), deadRaw)
+	pipe.LTrim(ctx, deadKey(), 0, maxDeadLetters-1)
+	_, _ = pipe.Exec(ctx)
+}
+
+func buildTicketPayload(job *Job, status, errText string, result interface{}) map[string]interface{} {
+	ticket := map[string]interface{}{
+		"accepted":   true,
+		"jobId":      job.JobID,
+		"type":       job.Type,
+		"queue":      group,
+		"status":     status,
+		"enqueuedAt": job.EnqueuedAt,
+		"retries":    job.Retries,
+	}
+	if job.NotBefore > 0 {
+		ticket["notBefore"] = job.NotBefore
+	}
+	if result != nil {
+		ticket["resultPreview"] = truncateRunes(fmt.Sprint(result), 240)
+	}
+	if errText != "" {
+		ticket["error"] = truncateRunes(errText, 500)
+	}
+	return ticket
+}
+
+func (c *Consumer) writeTicket(ctx context.Context, job *Job, status, errText string, result interface{}) {
+	if job == nil || job.JobID == "" {
+		return
+	}
+	raw, _ := json.Marshal(buildTicketPayload(job, status, errText, result))
+	_ = c.redis.SetEx(ctx, fmt.Sprintf(TicketKeyFmt, job.JobID), raw, time.Duration(TicketTTLSeconds)*time.Second).Err()
 }
 
 func (c *Consumer) claim(ctx context.Context, job *Job) {
@@ -272,11 +398,17 @@ func (c *Consumer) recoverStale(ctx context.Context) error {
 			_ = c.redis.LRem(ctx, processingKey(), 1, raw).Err()
 			continue
 		}
+		if job.JobID != "" {
+			if _, mine := c.inflight.Load(job.JobID); mine {
+				continue
+			}
+		}
 		if !isStaleClaim(claims[job.JobID], now, c.visibilityTimeout) {
 			continue
 		}
-		c.requeueOrDead(ctx, raw, job, "visibility timeout reclaim")
-		reclaimed++
+		if c.requeueOrDead(ctx, raw, job, "visibility timeout reclaim") {
+			reclaimed++
+		}
 	}
 	if reclaimed > 0 {
 		c.logger.Info("reclaimed stale processing jobs", "count", reclaimed)
@@ -295,20 +427,31 @@ func isStaleClaim(claimedAtStr string, now int64, visibility time.Duration) bool
 	return now-claimedAt > int64(visibility.Seconds())
 }
 
-func (c *Consumer) requeueOrDead(ctx context.Context, raw string, job *Job, reason string) {
-	_ = c.redis.LRem(ctx, processingKey(), 1, raw).Err()
+func (c *Consumer) requeueOrDead(ctx context.Context, raw string, job *Job, reason string) bool {
+	removed, err := c.redis.LRem(ctx, processingKey(), 1, raw).Result()
+	if err != nil || removed <= 0 {
+		return false
+	}
 	c.unclaim(ctx, job)
 	next := job.Retries + 1
 	if next > c.maxRetries {
-		deadRaw, _ := json.Marshal(map[string]interface{}{"job": job, "error": reason})
-		_ = c.redis.LPush(ctx, deadKey(), deadRaw).Err()
+		c.writeTicket(ctx, job, "failed", reason, nil)
+		deadRaw, _ := json.Marshal(map[string]interface{}{
+			"job":      job,
+			"error":    truncateRunes(reason, 500),
+			"failedAt": time.Now().Format("2006-01-02 15:04:05"),
+		})
+		c.pushDeadLetter(ctx, deadRaw)
 		c.logger.Error("stale job dead-lettered", "jobId", job.JobID, "type", job.Type, "error", reason)
-		return
+		return true
 	}
 	job.Retries = next
+	job.NotBefore = time.Now().Add(c.retryBackoff(next)).UnixMilli()
+	c.writeTicket(ctx, job, "retrying", reason, nil)
 	retryRaw, _ := json.Marshal(job)
 	_ = c.redis.LPush(ctx, QueueKeyLLM, retryRaw).Err()
 	c.logger.Warn("stale job requeued", "jobId", job.JobID, "type", job.Type, "retries", job.Retries, "error", reason)
+	return true
 }
 
 func (c *Consumer) QueueDepth(ctx context.Context) int64 {
@@ -317,7 +460,24 @@ func (c *Consumer) QueueDepth(ctx context.Context) int64 {
 }
 
 func Encode(jobType string, payload map[string]interface{}) (string, error) {
+	if !isValidLLMJob(jobType) {
+		return "", fmt.Errorf("unknown llm job type: %s", jobType)
+	}
+	if payload == nil {
+		payload = map[string]interface{}{}
+	}
 	job := Job{Type: jobType, Payload: payload, JobID: strings.ReplaceAll(uuid.NewString(), "-", ""), Queue: group, EnqueuedAt: time.Now().Format("2006-01-02 15:04:05")}
 	raw, err := json.Marshal(job)
 	return string(raw), err
+}
+
+func truncateRunes(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
 }

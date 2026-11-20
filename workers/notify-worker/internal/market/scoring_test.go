@@ -45,3 +45,46 @@ func TestIsInSessionWeekend(t *testing.T) {
 		t.Fatal("US should be closed on Saturday")
 	}
 }
+
+func TestRound2NegativeAndPositive(t *testing.T) {
+	cases := []struct {
+		in, want float64
+	}{
+		{1.234, 1.23},
+		{1.235, 1.24},
+		{-1.234, -1.23},
+		{-1.236, -1.24},
+		{0.0, 0.0},
+	}
+	for _, tc := range cases {
+		if got := round2(tc.in); got != tc.want {
+			t.Fatalf("round2(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestApplyAIResultWhitelist(t *testing.T) {
+	row := map[string]interface{}{"stance": "中性", "recommendation": "观望"}
+	ApplyAIResult(row, map[string]interface{}{
+		"stance":         "bullish_invalid",
+		"recommendation": "全仓梭哈",
+		"confidence":     150,
+	})
+	if row["stance"] != "中性" {
+		t.Fatalf("invalid stance should be ignored, got %v", row["stance"])
+	}
+	if row["recommendation"] != "观望" {
+		t.Fatalf("invalid recommendation should be ignored, got %v", row["recommendation"])
+	}
+	if row["confidence"] != 100 {
+		t.Fatalf("confidence should clamp to 100, got %v", row["confidence"])
+	}
+	ApplyAIResult(row, map[string]interface{}{
+		"stance":         "偏多",
+		"recommendation": "买入",
+		"confidence":     82,
+	})
+	if row["stance"] != "偏多" || row["recommendation"] != "买入" || row["confidence"] != 82 {
+		t.Fatalf("valid AI fields not applied: %+v", row)
+	}
+}

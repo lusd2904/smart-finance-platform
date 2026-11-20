@@ -1,13 +1,14 @@
 package handlers
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
-	"sync"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/auth"
@@ -20,12 +21,38 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/store"
 )
 
+// BoardCacheStore abstracts Redis JSON reads for BoardQuotes/HeatDaily testability.
+type BoardCacheStore interface {
+	GetJSON(ctx context.Context, key string) (map[string]interface{}, error)
+}
+
 type Server struct {
-	Auth   *auth.Authenticator
-	Influx *influx.Client
-	Heat   *store.HeatStore
-	Cache  *cache.Cache
-	Quotes *quotes.Service
+	Auth       *auth.Authenticator
+	Influx     *influx.Client
+	Heat       *store.HeatStore
+	Cache      *cache.Cache
+	BoardStore BoardCacheStore
+	Quotes     *quotes.Service
+
+	boardOnce sync.Once
+	boardMem  *boardMemCache
+}
+
+func (s *Server) boardStore() BoardCacheStore {
+	if s.BoardStore != nil {
+		return s.BoardStore
+	}
+	if s.Cache != nil {
+		return s.Cache
+	}
+	return nil
+}
+
+func (s *Server) boardCache() *boardMemCache {
+	s.boardOnce.Do(func() {
+		s.boardMem = newBoardMemCache(boardCacheTTL, maxBoardCacheEntries)
+	})
+	return s.boardMem
 }
 
 func (s *Server) Health(w http.ResponseWriter, _ *http.Request) {
@@ -53,7 +80,7 @@ func (s *Server) Kline(w http.ResponseWriter, r *http.Request) {
 	}
 	bars, err := s.Influx.GetKlineSeries(r.Context(), market, symbol, period, start, stop, limit)
 	if err != nil {
-		response.Error(w, "InfluxDB 查询K线失败")
+		response.Error(w, "查询K线失败")
 		return
 	}
 	response.Success(w, map[string]interface{}{
@@ -89,7 +116,7 @@ func (s *Server) SymbolHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	bars, err := s.Influx.GetKlineSeries(r.Context(), market, symbol, "daily", "-2y", "now()", &limit)
 	if err != nil {
-		response.Error(w, "InfluxDB 查询K线失败")
+		response.Error(w, "查询K线失败")
 		return
 	}
 	if len(bars) > limit {
@@ -105,22 +132,173 @@ func (s *Server) SymbolHistory(w http.ResponseWriter, r *http.Request) {
 
 // OPS 2026-11-01: the board source key is ~8MB in Redis on v4 and refreshes
 // about every 10 min; every request used to re-read and re-encode it. Keep the
-// encoded data per (category, market, lite) for 15s, with one loader at a time.
+// encoded data per (category, market, lite) for 15s, with per-key singleflight
+// and bounded capacity so Redis I/O never blocks concurrent cache hits and
+// arbitrary query parameters cannot cause unbounded memory growth.
 // lite=1 (desktop 行情台) drops the duplicated "quotes" list and per-row fields
 // the page never reads; without lite the payload is unchanged.
 type boardEntry struct {
-	raw json.RawMessage
-	at  time.Time
+	raw        json.RawMessage
+	at         time.Time
+	lastAccess time.Time
 }
 
-var (
-	boardMu    sync.Mutex
-	boardCache = map[string]boardEntry{}
+type boardSFCall struct {
+	wg      sync.WaitGroup
+	raw     json.RawMessage
+	payload map[string]interface{}
+}
+
+type boardMemCache struct {
+	mu       sync.RWMutex
+	entries  map[string]boardEntry
+	ttl      time.Duration
+	maxItems int
+
+	sfMu     sync.Mutex
+	inflight map[string]*boardSFCall
+}
+
+func newBoardMemCache(ttl time.Duration, maxItems int) *boardMemCache {
+	if maxItems <= 0 {
+		maxItems = maxBoardCacheEntries
+	}
+	return &boardMemCache{
+		entries:  map[string]boardEntry{},
+		ttl:      ttl,
+		maxItems: maxItems,
+		inflight: map[string]*boardSFCall{},
+	}
+}
+
+func (c *boardMemCache) get(key string) (json.RawMessage, bool) {
+	c.mu.RLock()
+	e, ok := c.entries[key]
+	c.mu.RUnlock()
+	if !ok || time.Since(e.at) >= c.ttl {
+		return nil, false
+	}
+	return e.raw, true
+}
+
+func (c *boardMemCache) set(key string, raw json.RawMessage) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Evict expired entries first before enforcing hard capacity cap.
+	if len(c.entries) >= c.maxItems {
+		if _, exists := c.entries[key]; !exists {
+			for k, v := range c.entries {
+				if now.Sub(v.at) >= c.ttl {
+					delete(c.entries, k)
+				}
+			}
+		}
+	}
+	for len(c.entries) >= c.maxItems {
+		if _, exists := c.entries[key]; exists {
+			break
+		}
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for k, v := range c.entries {
+			if first || v.lastAccess.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = v.lastAccess
+				first = false
+			}
+		}
+		if oldestKey != "" {
+			delete(c.entries, oldestKey)
+		} else {
+			break
+		}
+	}
+	c.entries[key] = boardEntry{raw: raw, at: now, lastAccess: now}
+}
+
+func (c *boardMemCache) len() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.entries)
+}
+
+func (c *boardMemCache) do(key string, fn func() (json.RawMessage, map[string]interface{})) (json.RawMessage, map[string]interface{}) {
+	c.sfMu.Lock()
+	if call, ok := c.inflight[key]; ok {
+		c.sfMu.Unlock()
+		call.wg.Wait()
+		return call.raw, call.payload
+	}
+	call := &boardSFCall{}
+	call.wg.Add(1)
+	c.inflight[key] = call
+	c.sfMu.Unlock()
+
+	defer func() {
+		c.sfMu.Lock()
+		delete(c.inflight, key)
+		c.sfMu.Unlock()
+		call.wg.Done()
+	}()
+
+	call.raw, call.payload = fn()
+	return call.raw, call.payload
+}
+
+const (
+	boardCacheTTL        = 15 * time.Second
+	maxBoardCacheEntries = 32
 )
 
-const boardCacheTTL = 15 * time.Second
-
 var boardLiteFields = []string{"bars", "high", "low", "open", "prevClose", "source", "volume"}
+
+var allowedBoardMarkets = map[string]bool{
+	"":   true,
+	"US": true,
+	"HK": true,
+	"CN": true,
+}
+
+func isValidBoardCategory(cat string) bool {
+	if cat == "" {
+		return true
+	}
+	if len(cat) > 32 {
+		return false
+	}
+	for _, r := range cat {
+		if r < 0x20 || r == 0x7f || r == '|' {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeBoardQuery(rawCategory, rawMarket, rawLite string) (category, market, lite, cacheKey string, cacheable bool) {
+	category = strings.TrimSpace(rawCategory)
+	market = strings.ToUpper(strings.TrimSpace(rawMarket))
+	rawLite = strings.TrimSpace(rawLite)
+	cacheable = true
+	if !allowedBoardMarkets[market] {
+		cacheable = false
+	}
+	switch rawLite {
+	case "", "0":
+		lite = "0"
+	case "1":
+		lite = "1"
+	default:
+		lite = "0"
+		cacheable = false
+	}
+	if !isValidBoardCategory(category) {
+		cacheable = false
+	}
+	cacheKey = category + "|" + market + "|" + lite
+	return category, market, lite, cacheKey, cacheable
+}
 
 func liteBoard(payload map[string]interface{}) map[string]interface{} {
 	out := map[string]interface{}{}
@@ -153,27 +331,55 @@ func liteBoard(payload map[string]interface{}) map[string]interface{} {
 }
 
 func (s *Server) BoardQuotes(w http.ResponseWriter, r *http.Request) {
-	key := r.URL.Query().Get("category") + "|" + r.URL.Query().Get("market") + "|" + r.URL.Query().Get("lite")
-	boardMu.Lock()
-	defer boardMu.Unlock()
-	if e, ok := boardCache[key]; ok && time.Since(e.at) < boardCacheTTL {
-		response.Success(w, e.raw)
-		return
-	}
-	rec := &boardRecorder{}
-	s.boardQuotesUncached(rec, r)
-	if rec.payload != nil && rec.cacheable {
-		if r.URL.Query().Get("lite") == "1" {
-			rec.payload = liteBoard(rec.payload)
-		}
-		if raw, err := json.Marshal(rec.payload); err == nil {
-			boardCache[key] = boardEntry{raw: raw, at: time.Now()}
-			response.Success(w, json.RawMessage(raw))
+	q := r.URL.Query()
+	category, market, lite, key, paramCacheable := normalizeBoardQuery(q.Get("category"), q.Get("market"), q.Get("lite"))
+	mem := s.boardCache()
+
+	if paramCacheable {
+		if raw, ok := mem.get(key); ok {
+			response.Success(w, raw)
 			return
 		}
 	}
-	if rec.payload != nil {
-		response.Success(w, rec.payload)
+
+	load := func() (json.RawMessage, map[string]interface{}) {
+		if paramCacheable {
+			if raw, ok := mem.get(key); ok {
+				return raw, nil
+			}
+		}
+		rec := &boardRecorder{}
+		s.boardQuotesUncached(rec, r.Context(), category, market)
+		if rec.payload != nil && rec.cacheable {
+			payload := rec.payload
+			if lite == "1" {
+				payload = liteBoard(payload)
+			}
+			if raw, err := json.Marshal(payload); err == nil {
+				if paramCacheable {
+					mem.set(key, json.RawMessage(raw))
+				}
+				return json.RawMessage(raw), payload
+			}
+			return nil, payload
+		}
+		return nil, rec.payload
+	}
+
+	var raw json.RawMessage
+	var payload map[string]interface{}
+	if paramCacheable {
+		raw, payload = mem.do(key, load)
+	} else {
+		raw, payload = load()
+	}
+
+	if raw != nil {
+		response.Success(w, raw)
+		return
+	}
+	if payload != nil {
+		response.Success(w, payload)
 		return
 	}
 	response.Error(w, "看板读取失败")
@@ -184,13 +390,74 @@ type boardRecorder struct {
 	cacheable bool
 }
 
-func (s *Server) boardQuotesUncached(rec *boardRecorder, r *http.Request) {
-	category := r.URL.Query().Get("category")
-	market := r.URL.Query().Get("market")
-	ctx := r.Context()
+// loadBoardFromCache prefers per-market sharded Redis keys (sfp:cache:board:quotes:{mkt})
+// to avoid loading the legacy 8MB monolithic key, falling back transparently to the legacy key.
+func (s *Server) loadBoardFromCache(ctx context.Context, market string) (map[string]interface{}, bool) {
+	st := s.boardStore()
+	if st == nil {
+		return nil, false
+	}
+	mkt := strings.ToUpper(strings.TrimSpace(market))
+	tryMarketKey := func(m string) (map[string]interface{}, bool) {
+		for _, key := range []string{
+			cache.BoardQuotesKeyPrefix + m,
+			cache.BoardQuotesKeyPrefix + strings.ToLower(m),
+		} {
+			if cached, err := st.GetJSON(ctx, key); err == nil && hasQuotes(cached) {
+				return cached, true
+			}
+		}
+		return nil, false
+	}
 
-	cached, err := s.Cache.GetJSON(ctx, cache.BoardQuotesKey)
-	if err == nil && hasQuotes(cached) {
+	if mkt != "" && allowedBoardMarkets[mkt] {
+		if cached, ok := tryMarketKey(mkt); ok {
+			return cached, true
+		}
+	} else if mkt == "" {
+		merged := make([]interface{}, 0)
+		var asOf interface{}
+		var source interface{}
+		hitAny := false
+		for _, m := range []string{"US", "HK", "CN"} {
+			part, ok := tryMarketKey(m)
+			if !ok {
+				continue
+			}
+			hitAny = true
+			if asOf == nil && part["asOf"] != nil {
+				asOf = part["asOf"]
+			}
+			if source == nil && part["source"] != nil {
+				source = part["source"]
+			}
+			if list, ok := part["quotes"].([]interface{}); ok {
+				merged = append(merged, list...)
+			} else if rows, ok := part["rows"].([]interface{}); ok {
+				merged = append(merged, rows...)
+			}
+		}
+		if hitAny && len(merged) > 0 {
+			out := map[string]interface{}{
+				"quotes": merged,
+				"asOf":   asOf,
+			}
+			if source != nil {
+				out["source"] = source
+			}
+			return out, true
+		}
+	}
+
+	// Backward-compatible fallback to the legacy unified board key.
+	if cached, err := st.GetJSON(ctx, cache.BoardQuotesKey); err == nil && hasQuotes(cached) {
+		return cached, true
+	}
+	return nil, false
+}
+
+func (s *Server) boardQuotesUncached(rec *boardRecorder, ctx context.Context, category, market string) {
+	if cached, ok := s.loadBoardFromCache(ctx, market); ok {
 		payload := cache.FilterBoardPayload(cached, category, market)
 		if payload["source"] == nil {
 			payload["source"] = "cache"
@@ -199,14 +466,16 @@ func (s *Server) boardQuotesUncached(rec *boardRecorder, r *http.Request) {
 		rec.payload, rec.cacheable = payload, true
 		return
 	}
-	scheduled, err := s.Cache.GetJSON(ctx, cache.ScheduledBoard)
-	if err == nil && scheduled != nil && scheduled["items"] != nil {
-		adapted := cache.AdaptScheduledBoard(scheduled)
-		payload := cache.FilterBoardPayload(adapted, category, market)
-		payload["source"] = "scheduled"
-		payload["stale"] = true
-		rec.payload, rec.cacheable = payload, true
-		return
+	if st := s.boardStore(); st != nil {
+		scheduled, err := st.GetJSON(ctx, cache.ScheduledBoard)
+		if err == nil && scheduled != nil && scheduled["items"] != nil {
+			adapted := cache.AdaptScheduledBoard(scheduled)
+			payload := cache.FilterBoardPayload(adapted, category, market)
+			payload["source"] = "scheduled"
+			payload["stale"] = true
+			rec.payload, rec.cacheable = payload, true
+			return
+		}
 	}
 	rec.payload = (map[string]interface{}{
 		"quotes":  []interface{}{},
@@ -275,8 +544,9 @@ func (s *Server) HeatDaily(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if needBoard {
-		board, _ := s.Cache.GetJSON(ctx, cache.BoardQuotesKey)
-		cache.EnrichTop50Last(top50, board, market)
+		if board, ok := s.loadBoardFromCache(ctx, market); ok {
+			cache.EnrichTop50Last(top50, board, market)
+		}
 	}
 
 	user := auth.UserFrom(ctx)

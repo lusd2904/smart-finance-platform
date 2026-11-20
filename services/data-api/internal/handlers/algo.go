@@ -4,6 +4,7 @@ package handlers
 
 import (
 	"database/sql"
+	"log/slog"
 	"net/http"
 	"strings"
 )
@@ -50,6 +51,7 @@ func algoMarket(v string) string {
 func (s *Server) algoReply(w http.ResponseWriter, r *http.Request, query string, args ...interface{}) {
 	rows, err := algoRows(r, s.DB.SQL(), query, args...)
 	if err != nil {
+		slog.Error("algo query failed", "path", r.URL.Path, "err", err)
 		rows = []map[string]interface{}{}
 	}
 	Success(w, rows)
@@ -72,8 +74,14 @@ FROM algo_symbol_sentiment WHERE symbol=? ORDER BY as_of DESC LIMIT 1`, sym)
 		return
 	}
 	m := algoMarket(q.Get("market"))
+	limit := intQuery(q.Get("limit"), 30)
+	if limit < 1 {
+		limit = 1
+	} else if limit > 100 {
+		limit = 100
+	}
 	s.algoReply(w, r, `SELECT symbol, market, name, score, news_count AS newsCount, last_title AS lastTitle, DATE_FORMAT(as_of,'%Y-%m-%d') AS asOf
-FROM algo_symbol_sentiment WHERE as_of=(SELECT MAX(as_of) FROM algo_symbol_sentiment) AND (?='' OR market=?) ORDER BY news_count DESC LIMIT 30`, m, m)
+FROM algo_symbol_sentiment WHERE as_of=(SELECT MAX(as_of) FROM algo_symbol_sentiment) AND (?='' OR market=?) ORDER BY news_count DESC LIMIT ?`, m, m, limit)
 }
 
 // GET /market/algo/events

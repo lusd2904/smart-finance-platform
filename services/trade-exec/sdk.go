@@ -18,9 +18,17 @@ import (
 
 // SDKBroker talks to Longbridge via github.com/longbridge/openapi-go.
 // Trade calls use HTTP-only TradeContext (no WS). Quotes use the same signed HTTP client.
-type SDKBroker struct{}
+type SDKBroker struct {
+	// HaltCheck, when set, enforces global emergency halt (Fail-Closed) inside
+	// SubmitOrder so no order entry point can bypass halt checks.
+	HaltCheck func(ctx context.Context) (HaltState, error)
+}
 
 func NewSDKBroker() *SDKBroker { return &SDKBroker{} }
+
+func NewSDKBrokerWithHalt(check func(ctx context.Context) (HaltState, error)) *SDKBroker {
+	return &SDKBroker{HaltCheck: check}
+}
 
 func buildConfig(creds Creds) (*config.Config, error) {
 	plan, err := PlanClient(creds)
@@ -353,21 +361,46 @@ func (s *SDKBroker) RealtimeQuotes(ctx context.Context, creds Creds, symbols []s
 }
 
 func (s *SDKBroker) SubmitOrder(ctx context.Context, creds Creds, req SubmitReq) SubmitResult {
+	if s != nil && s.HaltCheck != nil {
+		h, err := s.HaltCheck(ctx)
+		if err != nil {
+			return SubmitResult{Configured: creds.Configured(), OK: false, Message: "停机状态校验异常(Fail-Closed)，已阻断下单: " + err.Error()}
+		}
+		if reason := HaltBlockReason(h); reason != "" {
+			return SubmitResult{Configured: creds.Configured(), OK: false, Message: reason}
+		}
+	}
 	if !creds.Configured() {
 		return SubmitResult{Configured: false, OK: false, Message: "长桥凭据未配置"}
 	}
-	hasPrice := req.Price > 0
-	if msg := ValidateOrderInput(req.Symbol, req.Side, req.Quantity, req.OrderType, req.Price, hasPrice); msg != "" {
+	ot := NormalizeOrderType(req.OrderType)
+	price := req.Price
+	lb := ToLongbridgeSymbol(req.Symbol, req.Market)
+	outside := ""
+	if IsUSListed(lb, req.Market) {
+		mode := USOutsideRTHMode(time.Time{})
+		outside = mode
+		// US extended/overnight hours prohibit pure market orders (MO).
+		// Convert to a collared limit order if reference price is provided, otherwise reject cleanly.
+		if ot == "MO" && !IsUSRegularSessionOpen(time.Now().In(usLocation)) {
+			if price > 0 {
+				ot = "LO"
+				price = CollarLimitPrice(price, req.Side, "US", 0.015)
+			} else {
+				return SubmitResult{Configured: true, OK: false, Message: "美股非正盘时段不支持无价市价单(MO)，请使用带保护价的限价单(LO)"}
+			}
+		}
+	}
+	hasPrice := price > 0
+	if msg := ValidateOrderInput(req.Symbol, req.Side, req.Quantity, ot, price, hasPrice); msg != "" {
 		return SubmitResult{Configured: true, OK: false, Message: msg}
 	}
-	lb := ToLongbridgeSymbol(req.Symbol, req.Market)
 	tctx, err := tradeCtx(creds)
 	if err != nil {
 		return SubmitResult{Configured: true, OK: false, Message: "下单失败: " + err.Error()}
 	}
 	defer tctx.Close()
 
-	ot := NormalizeOrderType(req.OrderType)
 	side := trade.OrderSideBuy
 	if NormalizeSide(req.Side) == "sell" {
 		side = trade.OrderSideSell
@@ -378,23 +411,23 @@ func (s *SDKBroker) SubmitOrder(ctx context.Context, creds Creds, req SubmitReq)
 		Side:              side,
 		SubmittedQuantity: uint64(math.Max(1, req.Quantity)),
 		TimeInForce:       trade.TimeTypeDay,
+		Remark:            strings.TrimSpace(req.ClientOrderID),
 	}
 	if ot != "MO" {
-		params.SubmittedPrice = decimal.NewFromFloat(req.Price)
+		params.SubmittedPrice = decimal.NewFromFloat(RoundLimitPrice(price, req.Market))
 	}
-	outside := ""
 	if IsUSListed(lb, req.Market) {
-		mode := USOutsideRTHMode(time.Time{})
-		if mode == "overnight" {
+		if outside == "overnight" {
 			params.OutsideRTH = trade.OutsideRTHOvernight
 		} else {
 			params.OutsideRTH = trade.OutsideRTHAny
 		}
-		outside = mode
 	}
 	orderID, err := tctx.SubmitOrder(ctx, params)
 	if err != nil {
-		return SubmitResult{Configured: true, OK: false, Message: "下单失败: " + err.Error()}
+		msg := err.Error()
+		unknown := isAmbiguousTransportErr(err)
+		return SubmitResult{Configured: true, OK: false, Unknown: unknown, Message: "下单失败: " + msg}
 	}
 	return SubmitResult{
 		Configured: true,
@@ -404,6 +437,15 @@ func (s *SDKBroker) SubmitOrder(ctx context.Context, creds Creds, req SubmitReq)
 		OutsideRTH: outside,
 		Message:    "下单已提交",
 	}
+}
+
+func isAmbiguousTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "timeout") || strings.Contains(low, "deadline exceeded") ||
+		strings.Contains(low, "eof") || strings.Contains(low, "connection reset")
 }
 
 func orderStatusLabel(status string) string {
@@ -434,13 +476,7 @@ func orderStatusLabel(status string) string {
 }
 
 func isOpenStatus(status string) bool {
-	s := strings.ToLower(status)
-	switch s {
-	case "submitted", "new", "wait_to_new", "partial_filled", "wait_to_cancel":
-		return true
-	default:
-		return false
-	}
+	return IsOpenOrderStatus(status)
 }
 
 // HaltState is the Redis sfp:trade:halt payload.
@@ -451,13 +487,15 @@ type HaltState struct {
 	At     string `json:"at"`
 }
 
+// ParseHalt parses sfp:trade:halt JSON with Fail-Closed semantics:
+// corrupt non-empty payloads are treated as halted instead of silently allowing orders.
 func ParseHalt(raw string) HaltState {
 	if strings.TrimSpace(raw) == "" {
 		return HaltState{}
 	}
 	var h HaltState
 	if err := json.Unmarshal([]byte(raw), &h); err != nil {
-		return HaltState{}
+		return HaltState{Halted: true, Reason: "停机配置解析异常(Fail-Closed)"}
 	}
 	return h
 }

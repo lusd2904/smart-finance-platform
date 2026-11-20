@@ -67,10 +67,10 @@
 import { putDetail } from '../../utils/detailCache'
 import { listAnalysis, runAnalysis } from '@/api/sentiment'
 import { formatBeijingTime } from '@/utils/beijingTime'
-import PullRefresh from '@/mobile/components/PullRefresh.vue'
-import EmptyState from '@/mobile/components/EmptyState.vue'
-import Skeleton from '@/mobile/components/Skeleton.vue'
-import { unwrapRows } from '@/mobile/utils/payload'
+import PullRefresh from '@/app/components/PullRefresh.vue'
+import EmptyState from '@/app/components/EmptyState.vue'
+import Skeleton from '@/app/components/Skeleton.vue'
+import { unwrapRows } from '@/app/utils/payload'
 import { directionLabel, directionTone } from './direction'
 
 const loading = ref(false)

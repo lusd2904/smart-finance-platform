@@ -30,7 +30,7 @@ func (s *Service) CollectMarketHeat(ctx context.Context, market, tradeDate strin
 			"reason": "public_eod_empty", "keptExistingTop50": existing,
 		}, nil
 	}
-	baseline := s.heatTurnoverBaseline(ctx, mkt)
+	baseline := s.heatTurnoverBaseline(ctx, mkt, session)
 	result := heat.BuildCollect(mkt, session, weights, candidates, extras, baseline)
 	if result.Skipped {
 		existing, _ := s.countTop50(ctx, mkt, session)
@@ -74,11 +74,11 @@ func (s *Service) heatWeights(ctx context.Context) map[string]float64 {
 	return heat.NormalizeWeights(weights)
 }
 
-func (s *Service) heatTurnoverBaseline(ctx context.Context, market string) *float64 {
+func (s *Service) heatTurnoverBaseline(ctx context.Context, market, tradeDate string) *float64 {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT total_turnover FROM market_heat_daily
-WHERE market=? AND total_turnover IS NOT NULL AND total_turnover > 0
-ORDER BY trade_date DESC LIMIT 5`, market)
+WHERE market=? AND trade_date < ? AND total_turnover IS NOT NULL AND total_turnover > 0
+ORDER BY trade_date DESC LIMIT 5`, market, tradeDate)
 	if err != nil {
 		return nil
 	}

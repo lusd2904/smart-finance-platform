@@ -35,13 +35,13 @@
 
 <script setup name="AppPicks">
 import { getStockPickLatest, getAlgoBacktest } from '@/api/market'
-import PullRefresh from '@/mobile/components/PullRefresh.vue'
-import QuoteRow from '@/mobile/components/QuoteRow.vue'
-import EmptyState from '@/mobile/components/EmptyState.vue'
-import Skeleton from '@/mobile/components/Skeleton.vue'
-import { unwrapData, unwrapList, num, str } from '@/mobile/utils/payload'
-import { inferMarket } from '@/mobile/utils/ticketQty'
-import { sentimentDirection } from '@/mobile/utils/riskEvents'
+import PullRefresh from '@/app/components/PullRefresh.vue'
+import QuoteRow from '@/app/components/QuoteRow.vue'
+import EmptyState from '@/app/components/EmptyState.vue'
+import Skeleton from '@/app/components/Skeleton.vue'
+import { unwrapData, unwrapList, num, str } from '@/app/utils/payload'
+import { inferMarket } from '@/app/utils/ticketQty'
+import { sentimentDirection } from '@/app/utils/riskEvents'
 
 const markets = [
   { key: '', label: '全部' },

@@ -13,11 +13,17 @@ import (
 // Readers use this table; Influx write is still the dual-write companion.
 const insertDailySQL = `INSERT INTO market_price_history_daily
 (symbol, market, trade_date, open_price, high_price, low_price, close_price, volume, turnover, source, update_time)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NOW())
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
 ON DUPLICATE KEY UPDATE
-market=VALUES(market), open_price=VALUES(open_price), high_price=VALUES(high_price),
-low_price=VALUES(low_price), close_price=VALUES(close_price), volume=VALUES(volume),
-source=VALUES(source), update_time=VALUES(update_time)`
+market=VALUES(market),
+open_price=IF(source LIKE '%|%', open_price, VALUES(open_price)),
+high_price=IF(source LIKE '%|%', high_price, VALUES(high_price)),
+low_price=IF(source LIKE '%|%', low_price, VALUES(low_price)),
+close_price=IF(source LIKE '%|%', close_price, VALUES(close_price)),
+volume=IF(source LIKE '%|%', volume, VALUES(volume)),
+turnover=IF(source LIKE '%|%', turnover, IF(VALUES(turnover) > 0, VALUES(turnover), turnover)),
+source=IF(source LIKE '%|%', source, VALUES(source)),
+update_time=VALUES(update_time)`
 
 type dailyInfluxWriter interface {
 	WriteDaily(ctx context.Context, market string, rows []influx.Bar) (int, error)
@@ -36,7 +42,11 @@ func upsertDailyBars(ctx context.Context, db dbExecer, rows []kline.Row) (int, e
 		if source == "" {
 			source = "sina"
 		}
-		batch = append(batch, []interface{}{r.Symbol, r.Market, r.TradeDate, r.Open, r.High, r.Low, r.Close, r.Volume, source})
+		turnover := r.Turnover
+		if turnover <= 0 && r.Close > 0 && r.Volume > 0 {
+			turnover = r.Close * r.Volume
+		}
+		batch = append(batch, []interface{}{r.Symbol, r.Market, r.TradeDate, r.Open, r.High, r.Low, r.Close, r.Volume, turnover, source})
 	}
 	return batchUpsert(ctx, db, insertDailySQL, batch)
 }

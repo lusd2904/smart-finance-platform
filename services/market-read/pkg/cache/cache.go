@@ -4,4 +4,7 @@ import icache "github.com/lusd2904/smart-finance-platform/services/market-read/i
 
 type Cache = icache.Cache
 
-var New = icache.New
+var (
+	New           = icache.New
+	NewWithClient = icache.NewWithClient
+)

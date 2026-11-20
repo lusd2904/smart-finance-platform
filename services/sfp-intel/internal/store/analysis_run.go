@@ -132,7 +132,13 @@ func (s *Store) persistAnalysis(ctx context.Context, newsIDs []int64, modelName 
 	for i, id := range newsIDs {
 		idParts[i] = fmt.Sprintf("%d", id)
 	}
-	res, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
 INSERT INTO sentiment_analysis
 (news_count, news_ids, summary, us_direction, us_score, us_reason, hk_direction, hk_score, hk_reason,
  a_direction, a_score, a_reason, risk_events, model_name, status, error_msg, create_time)
@@ -142,11 +148,22 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	if err != nil {
 		return 0, err
 	}
-	analysisID, _ := res.LastInsertId()
-	if resp.OK {
-		for _, id := range newsIDs {
-			_, _ = s.db.ExecContext(ctx, `UPDATE sentiment_news SET analyzed='1' WHERE news_id=?`, id)
+	analysisID, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if resp.OK && len(newsIDs) > 0 {
+		ph := strings.Repeat("?,", len(newsIDs)-1) + "?"
+		args := make([]interface{}, len(newsIDs))
+		for i, id := range newsIDs {
+			args[i] = id
 		}
+		if _, err := tx.ExecContext(ctx, "UPDATE sentiment_news SET analyzed='1' WHERE news_id IN ("+ph+")", args...); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	return analysisID, nil
 }

@@ -713,9 +713,46 @@ import {
 } from '@element-plus/icons-vue'
 import echarts from '@/utils/echarts'
 import { isDarkTheme } from '@/utils/echartsTheme'
-import { formatBeijingTime } from '@/utils/beijingTime'
 import useSettingsStore from '@/store/modules/settings'
 import { shouldShowMarketChip, getMarketSessionStatus } from './sessionHours'
+import {
+  PERIOD_OPTIONS,
+  applyBarsToQuote,
+  applyBrokerSnapshot,
+  applyQuoteMath,
+  blankStock,
+  calc52WeekPosition,
+  collectWatchGroupNames,
+  computeWatchStats,
+  dash,
+  extractAccountBalance,
+  fillIfEmpty,
+  filterWatchStocks,
+  fmtNum,
+  fmtPx,
+  fmtSigned,
+  formatTurnover,
+  formatVolume,
+  guessNewsSentiment,
+  isMinutePeriod,
+  klineRangeFor,
+  lastBarIsRecent,
+  mapBrokerOrders,
+  mapBrokerPositions,
+  mapWatchRow,
+  matchStockQuery,
+  mergeMarketIndices,
+  normalizeBook,
+  normalizeTrades,
+  pickNum,
+  quoteMatches,
+  renderSparklinePath,
+  sortWatchStocks,
+  splitBrokerSymbol,
+  stockIdentity,
+  toBeijingDisplay
+} from './quoteUtils'
+import { buildTerminalChartOption } from './chartOptions'
 import { bindMarketQuotesSocket, getQuotesHub } from '@/composables/useMarketQuotesWs'
 import { confirmOrders } from '@/utils/orderConfirm'
 import { getMarketIndexQuotes, getMarketWatchlistOverview, listMarketWatchlist, getKline, getSymbolOverview, getSymbolContent, listInstrumentUniverse } from '@/api/market'
@@ -770,14 +807,7 @@ const priceFlashMap = ref({})
 const heroFlashState = ref('')
 
 // 周期配置
-const periodOptions = [
-  { label: '分时', value: 'intraday' },
-  { label: '5日', value: '5d' },
-  { label: '日K', value: 'daily' },
-  { label: '周K', value: 'weekly' },
-  { label: '月K', value: 'monthly' },
-  { label: '5分', value: 'm5' }
-]
+const periodOptions = PERIOD_OPTIONS
 
 // 快捷交易表单
 const tradeForm = ref({
@@ -809,55 +839,9 @@ const activeStock = computed(() => {
 
 const activeSession = computed(() => getMarketSessionStatus(activeStock.value?.market || 'US'))
 
-function stockGroupsOf(s) {
-  if (Array.isArray(s?.groups) && s.groups.length) return s.groups
-  if (s?.group) return [s.group]
-  return []
-}
+const watchGroupNames = computed(() => collectWatchGroupNames(stockUniverse.value))
 
-const watchGroupNames = computed(() => {
-  const names = ['全部']
-  const seen = new Set(names)
-  stockUniverse.value.forEach((s) => {
-    stockGroupsOf(s).forEach((g) => {
-      if (g && !seen.has(g)) {
-        seen.add(g)
-        names.push(g)
-      }
-    })
-  })
-  return names
-})
-
-const watchStats = computed(() => {
-  const list = stockUniverse.value || []
-  let up = 0
-  let down = 0
-  let flat = 0
-  let sum = 0
-  let n = 0
-  list.forEach((s) => {
-    const r = Number(s.changeRate)
-    if (!Number.isFinite(r)) {
-      flat += 1
-      return
-    }
-    sum += r
-    n += 1
-    if (r > 0.0001) up += 1
-    else if (r < -0.0001) down += 1
-    else flat += 1
-  })
-  const total = Math.max(1, list.length)
-  return {
-    up,
-    down,
-    flat,
-    avg: n ? sum / n : 0,
-    upPct: Math.round((up / total) * 100),
-    downPct: Math.round((down / total) * 100)
-  }
-})
+const watchStats = computed(() => computeWatchStats(stockUniverse.value))
 
 const hasCapitalFlow = computed(() => {
   const f = activeStock.value?.capitalFlow
@@ -881,36 +865,9 @@ const heroPriceClass = computed(() => {
   return `${isUp ? 'up' : 'down'} ${heroFlashState.value}`
 })
 
-const filteredStocks = computed(() => {
-  let list = stockUniverse.value
-  if (currentGroup.value !== '全部') {
-    const grp = currentGroup.value
-    list = list.filter((s) => {
-      const gs = Array.isArray(s.groups) && s.groups.length ? s.groups : []
-      if (gs.includes(grp)) return true
-      return s.group === grp
-    })
-  }
-  if (watchFilterKw.value.trim()) {
-    const kw = watchFilterKw.value.trim().toUpperCase()
-    list = list.filter(s => s.symbol.includes(kw) || s.name.includes(kw))
-  }
-  return list
-})
+const filteredStocks = computed(() => filterWatchStocks(stockUniverse.value, currentGroup.value, watchFilterKw.value))
 
-const sortedWatchStocks = computed(() => {
-  const list = [...filteredStocks.value]
-  const field = sortField.value
-  const order = sortOrder.value
-  list.sort((a, b) => {
-    let vA = a[field]
-    let vB = b[field]
-    if (typeof vA === 'string') vA = parseFloat(vA) || 0
-    if (typeof vB === 'string') vB = parseFloat(vB) || 0
-    return order === 'desc' ? vB - vA : vA - vB
-  })
-  return list
-})
+const sortedWatchStocks = computed(() => sortWatchStocks(filteredStocks.value, sortField.value, sortOrder.value))
 
 // ====================== 自选与标的交互 ======================
 function handleGroupChange(grp) {
@@ -950,17 +907,6 @@ function selectStockBySymbol(sym) {
   const parsed = splitBrokerSymbol(sym)
   const target = stockUniverse.value.find(s => s.symbol === parsed.symbol || s.symbol === sym)
   if (target) selectStock(target)
-}
-
-function stockIdentity(s) {
-  return `${String(s?.symbol || '').toUpperCase()}.${String(s?.market || 'US').toUpperCase()}`
-}
-
-function matchStockQuery(s, q) {
-  if (!q) return true
-  const kw = q.toLowerCase()
-  return String(s.symbol || '').toLowerCase().includes(kw)
-    || String(s.name || '').toLowerCase().includes(kw)
 }
 
 function querySearchStocks(queryString, cb) {
@@ -1052,43 +998,11 @@ function calcNotional() {
 }
 
 function get52WeekPosition() {
-  const stock = activeStock.value
-  const range = stock.high52 - stock.low52
-  if (range <= 0) return 50
-  const pos = ((stock.price - stock.low52) / range) * 100
-  return Math.min(100, Math.max(0, Math.round(pos)))
-}
-
-function renderSparklinePath(arr) {
-  if (!arr || arr.length < 2) return ''
-  const min = Math.min(...arr)
-  const max = Math.max(...arr)
-  const range = max - min || 1
-  const width = 60
-  const height = 20
-  const step = width / (arr.length - 1)
-  
-  return arr.reduce((acc, val, idx) => {
-    const x = idx * step
-    const y = height - ((val - min) / range) * (height - 4) - 2
-    return `${acc} ${idx === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`
-  }, '')
+  return calc52WeekPosition(activeStock.value)
 }
 
 function getPriceFlashClass(sym) {
   return priceFlashMap.value[sym] || ''
-}
-
-function formatVolume(vol) {
-  if (vol >= 100000000) return `${(vol / 100000000).toFixed(2)} 亿`
-  if (vol >= 10000) return `${(vol / 10000).toFixed(2)} 万`
-  return String(vol)
-}
-
-function formatTurnover(turnover) {
-  if (turnover >= 100000000) return `${(turnover / 100000000).toFixed(2)} 亿`
-  if (turnover >= 10000) return `${(turnover / 10000).toFixed(2)} 万`
-  return String(turnover)
 }
 
 function setPeriod(p) {
@@ -1184,413 +1098,6 @@ async function cancelBrokerOrder(o) {
   }
 }
 
-function pickNum(...vals) {
-  for (const v of vals) {
-    if (v == null || v === '') continue
-    const n = Number(v)
-    if (Number.isFinite(n)) return n
-  }
-  return 0
-}
-
-function fmtNum(v, d = 2) {
-  const n = Number(v)
-  return Number.isFinite(n) ? n.toFixed(d) : '--'
-}
-
-function fmtPx(v, d = 2) {
-  const n = Number(v)
-  if (!Number.isFinite(n) || n === 0) return '--'
-  return n.toFixed(d)
-}
-
-function fmtSigned(v, d = 2) {
-  const n = Number(v)
-  if (!Number.isFinite(n)) return '--'
-  return `${n >= 0 ? '+' : ''}${n.toFixed(d)}`
-}
-
-function dash(v) {
-  if (v === 0) return '0'
-  if (v == null || v === '' || v === '--') return '--'
-  return v
-}
-
-/** 展示北京时间；带 Z/偏移才换算，朴素字符串当墙上时钟。 */
-function toBeijingDisplay(raw, pattern = '{y}-{m}-{d} {h}:{i}:{s}') {
-  if (raw == null || raw === '') return ''
-  const s = String(raw).trim()
-  if (!s) return ''
-  if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(s)) return s.replace(/\//g, '-')
-  return formatBeijingTime(s, pattern) || s.replace('T', ' ').replace(/[zZ]$/, '')
-}
-
-function axisTimeLabel(raw, fallback) {
-  const shown = toBeijingDisplay(raw, '{h}:{i}')
-  if (shown) {
-    const m = String(shown).match(/(\d{1,2}:\d{2})/)
-    if (m) return m[1].padStart(5, '0')
-    return shown
-  }
-  return fallback != null ? String(fallback) : ''
-}
-
-function axisDateLabel(raw) {
-  return toBeijingDisplay(raw) || String(raw || '')
-}
-
-function currencyOf(market) {
-  const m = String(market || 'US').toUpperCase()
-  if (m === 'HK') return 'HKD'
-  if (m === 'CN' || m === 'SH' || m === 'SZ') return 'CNY'
-  return 'USD'
-}
-
-function splitBrokerSymbol(raw) {
-  const text = String(raw || '').trim()
-  const m = text.match(/^(.*)\.(US|HK|SH|SZ|CN)$/i)
-  if (!m) return { symbol: text, market: 'US' }
-  const suffix = m[2].toUpperCase()
-  const market = suffix === 'SH' || suffix === 'SZ' ? 'CN' : suffix
-  return { symbol: m[1], market }
-}
-
-function blankStock(r = {}) {
-  const market = String(r.market || 'US').toUpperCase()
-  return {
-    symbol: r.symbol || '',
-    name: r.name || r.symbol || '',
-    market,
-    currency: r.currency || currencyOf(market),
-    category: r.category || '',
-    groups: Array.isArray(r.groups)
-      ? r.groups.map((g) => String(g).trim()).filter(Boolean)
-      : (r.group && r.group !== '全部' ? [r.group] : []),
-    group: (r.groups && r.groups[0]) || r.note || r.group || '全部',
-    price: 0,
-    prevClose: 0,
-    open: 0,
-    high: 0,
-    low: 0,
-    change: 0,
-    changeRate: 0,
-    volume: 0,
-    turnover: 0,
-    turnoverRate: '--',
-    amplitude: '--',
-    volumeRatio: '--',
-    pe: '--',
-    peTTM: '--',
-    peStatic: '--',
-    peDynamic: '--',
-    pb: '--',
-    marketCap: '--',
-    floatMarketCap: '--',
-    totalShares: '--',
-    floatShares: '--',
-    weibi: '--',
-    dividendTTM: '--',
-    dividendYield: '--',
-    dividendYieldTTM: '--',
-    lotSize: '--',
-    avgPrice: 0,
-    beta: '--',
-    historyHigh: 0,
-    historyLow: 0,
-    high52: 0,
-    low52: 0,
-    aiScore: null,
-    aiVerdict: '',
-    aiSummary: '',
-    factors: [],
-    news: [],
-    capitalFlow: { superIn: 0, superOut: 0, largeIn: 0, largeOut: 0, midIn: 0, midOut: 0, smallIn: 0, smallOut: 0, netInflow: 0, _live: false },
-    sparkline: [],
-    trades: [],
-    bids: [],
-    asks: [],
-    liveBars: [],
-    liveBarsKind: '',
-    quoteTime: toBeijingDisplay(r.tradeDate) || r.tradeDate || '',
-    analysis: r.analysis || null
-  }
-}
-
-function applyQuoteMath(s, src = {}) {
-  const last = pickNum(src.last, src.price, src.close, s.price)
-  let changeRate = pickNum(src.changeRate, src.changePct)
-  let prevClose = pickNum(src.prevClose)
-  let change = pickNum(src.change)
-  if (!prevClose && last && changeRate) prevClose = last / (1 + changeRate / 100)
-  if (!change && last && prevClose) change = last - prevClose
-  if (!changeRate && last && prevClose) changeRate = ((last / prevClose) - 1) * 100
-  s.price = last
-  s.prevClose = prevClose || last
-  s.change = change
-  s.changeRate = changeRate
-  s.open = pickNum(src.open, s.open, last)
-  s.high = pickNum(src.high, s.high, last)
-  s.low = pickNum(src.low, s.low, last)
-  s.volume = pickNum(src.volume, s.volume)
-  s.turnover = pickNum(src.turnover, s.turnover)
-  if (src.tradeDate || src.date) s.quoteTime = toBeijingDisplay(src.tradeDate || src.date)
-  return s
-}
-
-function mapWatchRow(r) {
-  const s = blankStock(r)
-  applyQuoteMath(s, r)
-  const a = r.analysis || {}
-  if (a.confidence != null) s.aiScore = pickNum(a.confidence)
-  s.aiVerdict = a.recommendation || a.stance || ''
-  s.aiSummary = a.summary || a.operationAdvice || r.summary || ''
-  return s
-}
-
-function fillIfEmpty(obj, key, val) {
-  if (val == null || val === '' || val === '--') return
-  const cur = obj[key]
-  const empty = cur == null || cur === '' || cur === '--' || cur === 0
-  if (empty) obj[key] = val
-}
-
-function fmtCap(v) {
-  const n = Number(v)
-  if (!Number.isFinite(n) || n <= 0) return null
-  if (n >= 1e12) return `${(n / 1e12).toFixed(2)}万亿`
-  if (n >= 1e8) return `${(n / 1e8).toFixed(2)}亿`
-  if (n >= 1e4) return `${(n / 1e4).toFixed(2)}万`
-  return String(Math.round(n))
-}
-
-function fmtRate(v) {
-  const n = Number(v)
-  if (!Number.isFinite(n)) return null
-  // 长桥换手/振幅/股息率多为百分数；仅极小值按小数换算
-  const p = Math.abs(n) < 0.05 ? n * 100 : n
-  return `${p.toFixed(2)}%`
-}
-
-function toWan(v) {
-  const n = Number(v)
-  if (!Number.isFinite(n)) return 0
-  return Math.round(n / 10000)
-}
-
-function fmtPe(v) {
-  const n = Number(v)
-  if (!Number.isFinite(n) || n === 0) return null
-  return n.toFixed(2)
-}
-
-function applyBrokerSnapshot(s, snap) {
-  if (!s || !snap || snap.available === false) return
-  fillIfEmpty(s, 'name', snap.name)
-  fillIfEmpty(s, 'currency', snap.currency)
-  // 现价/今开/高低/量额：长桥实时优先于日K昨收，避免盘后仍停在历史收盘
-  if (snap.last) {
-    applyQuoteMath(s, snap)
-  } else {
-    fillIfEmpty(s, 'open', snap.open)
-    fillIfEmpty(s, 'high', snap.high)
-    fillIfEmpty(s, 'low', snap.low)
-    fillIfEmpty(s, 'volume', snap.volume)
-    fillIfEmpty(s, 'turnover', snap.turnover)
-    fillIfEmpty(s, 'prevClose', snap.prevClose)
-    fillIfEmpty(s, 'change', snap.change)
-    fillIfEmpty(s, 'changeRate', snap.changeRate)
-    fillIfEmpty(s, 'price', snap.last)
-  }
-  const peTtm = fmtPe(snap.peTtm)
-  const peStatic = fmtPe(snap.peStatic)
-  fillIfEmpty(s, 'pe', peTtm)
-  fillIfEmpty(s, 'peTTM', peTtm)
-  fillIfEmpty(s, 'peStatic', peStatic || peTtm)
-  fillIfEmpty(s, 'pb', snap.pb != null && Number.isFinite(Number(snap.pb)) ? Number(snap.pb).toFixed(3) : null)
-  fillIfEmpty(s, 'marketCap', fmtCap(snap.marketCap))
-  fillIfEmpty(s, 'floatMarketCap', fmtCap(snap.floatMarketCap || (snap.static?.circulatingShares && snap.last ? snap.last * snap.static.circulatingShares : null)))
-  fillIfEmpty(s, 'turnoverRate', fmtRate(snap.turnoverRate))
-  fillIfEmpty(s, 'volumeRatio', snap.volumeRatio != null ? Number(snap.volumeRatio).toFixed(2) : null)
-  fillIfEmpty(s, 'amplitude', fmtRate(snap.amplitude))
-  fillIfEmpty(s, 'avgPrice', snap.avgPrice)
-  fillIfEmpty(s, 'dividendYield', fmtRate(snap.dividendYield))
-  fillIfEmpty(s, 'dividendYieldTTM', fmtRate(snap.dividendYield))
-  fillIfEmpty(s, 'dividendTTM', snap.dividendTtm != null && Number.isFinite(Number(snap.dividendTtm)) ? Number(snap.dividendTtm).toFixed(3) : null)
-  fillIfEmpty(s, 'lotSize', snap.lotSize != null ? `${snap.lotSize}股` : null)
-  fillIfEmpty(s, 'totalShares', fmtCap(snap.static?.totalShares))
-  fillIfEmpty(s, 'floatShares', fmtCap(snap.static?.circulatingShares))
-  fillIfEmpty(s, 'high52', snap.high52)
-  fillIfEmpty(s, 'low52', snap.low52)
-  fillIfEmpty(s, 'historyHigh', snap.historyHigh)
-  fillIfEmpty(s, 'historyLow', snap.historyLow)
-  fillIfEmpty(s, 'peDynamic', fmtPe(snap.peDynamic))
-  fillIfEmpty(s, 'beta', snap.beta != null && Number.isFinite(Number(snap.beta)) ? Number(snap.beta).toFixed(3) : null)
-  fillIfEmpty(s, 'category', snap.category)
-  if (snap.timestamp) fillIfEmpty(s, 'quoteTime', toBeijingDisplay(snap.timestamp))
-  const cap = snap.capital || {}
-  if (cap.in || cap.out || cap.net != null) {
-    const inn = cap.in || {}
-    const out = cap.out || {}
-    s.capitalFlow = {
-      superIn: 0,
-      superOut: 0,
-      largeIn: toWan(inn.large),
-      largeOut: toWan(out.large),
-      midIn: toWan(inn.medium),
-      midOut: toWan(out.medium),
-      smallIn: toWan(inn.small),
-      smallOut: toWan(out.small),
-      netInflow: toWan(cap.net),
-      _live: true
-    }
-  }
-  if (Array.isArray(snap.news) && snap.news.length && !(s.news && s.news.length)) {
-    s.news = snap.news.map((n) => ({
-      id: n.id || n.title,
-      title: n.title,
-      source: n.source || '长桥',
-      time: toBeijingDisplay(n.time, '{m}-{d} {h}:{i}') || toBeijingDisplay(n.time),
-      sentiment: guessNewsSentiment(n.title)
-    }))
-  }
-}
-
-function applyBarsToQuote(s, bars) {
-  const klines = liveKlinesFromBars(bars)
-  if (!klines || !klines.length) return
-  const last = klines[klines.length - 1]
-  const prev = klines.length > 1 ? klines[klines.length - 2] : null
-  const isMinute = s.liveBarsKind === 'minute'
-  if (isMinute) {
-    const highs = klines.map((k) => k.high).filter((n) => n > 0)
-    const lows = klines.map((k) => k.low).filter((n) => n > 0)
-    applyQuoteMath(s, {
-      last: last.close,
-      open: klines[0].open,
-      high: highs.length ? Math.max(...highs) : last.high,
-      low: lows.length ? Math.min(...lows) : last.low,
-      volume: klines.reduce((sum, k) => sum + (Number(k.volume) || 0), 0),
-      prevClose: s.prevClose,
-      tradeDate: last.date
-    })
-  } else {
-    fillIfEmpty(s, 'open', last.open)
-    fillIfEmpty(s, 'high', last.high)
-    fillIfEmpty(s, 'low', last.low)
-    fillIfEmpty(s, 'volume', last.volume)
-    if (!s.price) {
-      applyQuoteMath(s, {
-        last: last.close,
-        open: last.open,
-        high: last.high,
-        low: last.low,
-        volume: last.volume,
-        prevClose: prev ? prev.close : s.prevClose,
-        tradeDate: last.date
-      })
-    }
-  }
-  s.sparkline = klines.slice(-24).map((k) => k.close)
-}
-
-function barNum(b, keys) {
-  for (const k of keys) {
-    const n = Number(b?.[k])
-    if (Number.isFinite(n)) return n
-  }
-  return 0
-}
-
-function liveKlinesFromBars(bars) {
-  if (!Array.isArray(bars) || !bars.length) return null
-  const out = []
-  for (const b of bars) {
-    const open = barNum(b, ['open', 'o'])
-    const close = barNum(b, ['close', 'c', 'price', 'last'])
-    const high = barNum(b, ['high', 'h'])
-    const low = barNum(b, ['low', 'l'])
-    const volume = barNum(b, ['volume', 'vol', 'v'])
-    if (!open && !close) continue
-    out.push({
-      date: String(b.date || b.time || b.tradeDate || ''),
-      open,
-      close,
-      high: high || Math.max(open, close),
-      low: low || Math.min(open, close),
-      volume
-    })
-  }
-  return out.length ? out : null
-}
-
-function liveIntradayFromBars(bars, kind) {
-  const klines = liveKlinesFromBars(bars)
-  if (!klines || !klines.length) return null
-  const clocked = klines.filter((k) => /\d{1,2}:\d{2}/.test(String(k.date)))
-  // 分钟 OHLC 用收盘价画分时，不要求 8 根带时分的 bar；日 K 回退仍走蜡烛图
-  const rows = kind === 'minute' ? klines : clocked
-  if (!rows.length) return null
-  let sum = 0
-  return rows.map((k, i) => {
-    const price = k.close || k.open
-    sum += price
-    return {
-      time: axisTimeLabel(k.date, i),
-      price: Number(price.toFixed(3)),
-      avgPrice: Number((sum / (i + 1)).toFixed(3)),
-      volume: k.volume
-    }
-  })
-}
-
-function klineRangeFor(period) {
-  if (period === 'intraday' || period === '1min') return '-1d'
-  if (period === 'm5' || period === '5min') return '-5d'
-  if (period === '5d') return '-10d'
-  if (period === 'weekly') return '-2y'
-  if (period === 'monthly') return '-5y'
-  return '-80d'
-}
-
-function isMinutePeriod(period) {
-  return ['intraday', '1min', '5min', 'm5', '15min'].includes(period)
-}
-
-function normalizeBook(rows, side) {
-  const list = (Array.isArray(rows) ? rows : [])
-    .map((r, i) => ({
-      price: pickNum(r.price),
-      volume: pickNum(r.volume, r.size, r.qty),
-      position: pickNum(r.position) || i + 1
-    }))
-    .filter((x) => x.price > 0)
-  list.sort((a, b) => b.price - a.price)
-  const maxVol = Math.max(1, ...list.map((x) => x.volume))
-  if (side === 'ask') {
-    return list.map((x, i) => ({
-      level: `卖${list.length - i}`,
-      price: x.price,
-      volume: x.volume,
-      percent: (x.volume / maxVol) * 100
-    }))
-  }
-  return list.map((x, i) => ({
-    level: `买${i + 1}`,
-    price: x.price,
-    volume: x.volume,
-    percent: (x.volume / maxVol) * 100
-  }))
-}
-
-function normalizeTrades(rows) {
-  return (Array.isArray(rows) ? rows : []).map((t) => ({
-    time: toBeijingDisplay(t.time || t.tradeTime, '{h}:{i}:{s}') || toBeijingDisplay(t.time || t.tradeTime),
-    price: pickNum(t.price),
-    volume: pickNum(t.volume, t.size, t.qty),
-    side: String(t.side || '').toLowerCase().includes('sell') ? 'sell' : 'buy'
-  }))
-}
-
 async function loadLiveIndices() {
   try {
     const res = await getMarketIndexQuotes()
@@ -1627,19 +1134,6 @@ function applyWatchlistItems(items) {
     applyBarsToQuote(cur, prev.liveBars)
   }
   syncWatchQuotes()
-}
-
-function quoteMatches(q, sym, mkt) {
-  return String(q.symbol || '').toUpperCase() === String(sym || '').toUpperCase()
-    && String(q.market || 'US').toUpperCase() === String(mkt || 'US').toUpperCase()
-}
-
-function lastBarIsRecent(dateStr) {
-  const day = String(dateStr || '').slice(0, 10)
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return true
-  const t = Date.parse(`${day}T00:00:00`)
-  if (!Number.isFinite(t)) return false
-  return Date.now() - t < 48 * 3600 * 1000
 }
 
 function patchActiveLastBar(quote) {
@@ -1702,20 +1196,10 @@ async function loadLiveWatchlist() {
 }
 
 function applyAccountPayload(accData) {
-  configured.value = accData.configured === true
-  const bals = Array.isArray(accData.balances) ? accData.balances : []
-  const usd = bals.find((b) => String(b.currency || '').toUpperCase() === 'USD')
-  const pick = usd || bals[0] || accData
-  accountCash.value = pickNum(
-    pick.availableCash,
-    pick.buyPower,
-    pick.maxFinanceAmount,
-    pick.netAssets,
-    pick.totalCash,
-    accData.availableCash,
-    accData.cash
-  )
-  cashCurrency.value = pick.currency || accData.currency || 'USD'
+  const bal = extractAccountBalance(accData)
+  configured.value = bal.configured
+  accountCash.value = bal.cash
+  cashCurrency.value = bal.currency
 }
 
 async function loadLiveAccount() {
@@ -1777,41 +1261,11 @@ async function loadLiveBook() {
       getTradeOrders('today')
     ])
     const positions = pos.data?.positions || pos.data || []
-    if (Array.isArray(positions) && positions.length) {
-      mockPositions.value = positions.map((p) => {
-        const parsed = splitBrokerSymbol(p.symbol)
-        const q = stockUniverse.value.find((s) => s.symbol === parsed.symbol)
-        const last = pickNum(q?.price, p.last, p.currentPrice, p.costPrice)
-        const cost = pickNum(p.costPrice)
-        const qty = pickNum(p.quantity, p.qty)
-        const pnl = cost && last ? (last - cost) * qty : pickNum(p.unrealizedPnl, p.pnl)
-        const pnlRate = cost ? ((last / cost) - 1) * 100 : pickNum(p.unrealizedPnlPct)
-        return {
-          symbol: p.symbol,
-          code: parsed.symbol,
-          market: parsed.market,
-          quantity: qty,
-          costPrice: cost,
-          currentPrice: last,
-          pnl,
-          pnlRate: Number.isFinite(pnlRate) ? pnlRate.toFixed(2) : ''
-        }
-      })
-    }
+    const mappedPositions = mapBrokerPositions(positions, stockUniverse.value)
+    if (mappedPositions) mockPositions.value = mappedPositions
     const orders = ord.data?.orders || ord.data || []
-    if (Array.isArray(orders)) {
-      mockOrders.value = orders.map((o) => ({
-        id: o.orderId || o.id,
-        symbol: o.symbol,
-        side: String(o.side || '').toUpperCase().includes('SELL') ? 'SELL' : 'BUY',
-        quantity: pickNum(o.quantity, o.qty),
-        price: pickNum(o.price),
-        orderType: o.orderType || o.order_type || '',
-        status: o.statusLabel || o.status || '--',
-        open: o.open === true,
-        time: o.submittedAt || o.createTime || ''
-      }))
-    }
+    const mappedOrders = mapBrokerOrders(orders)
+    if (mappedOrders) mockOrders.value = mappedOrders
   } catch { /* 未配长桥时保留空资金 */ }
 }
 
@@ -1972,13 +1426,6 @@ async function loadRangeStats() {
   } catch { /* 52周可由长桥快照补 */ }
 }
 
-function guessNewsSentiment(title) {
-  const t = String(title || '')
-  if (/利好|大涨|超预期|买入|upgrade|beat/i.test(t)) return 'bull'
-  if (/利空|大跌|下调|卖出|downgrade|miss/i.test(t)) return 'bear'
-  return 'neutral'
-}
-
 async function loadSymbolNews() {
   const s = activeStock.value
   if (!s?.symbol) return
@@ -2037,295 +1484,19 @@ function renderECharts() {
     chartInstance = echarts.init(chartContainerRef.value)
   }
 
-  const isDark = isDarkTheme()
-  const themeColors = {
-    bg: 'transparent',
-    text: isDark ? '#9AA4B5' : '#606266',
-    gridBorder: isDark ? 'rgba(148, 163, 184, 0.14)' : '#ebeef5',
-    upColor: isDark ? '#f87171' : '#dc2626',
-    downColor: isDark ? '#34d399' : '#059669',
-    ma5: '#E5A00D',
-    ma10: '#3E9BFF',
-    ma20: '#A358DF',
-    vwap: '#F5A524',
-    tipBg: isDark ? 'rgba(15, 23, 42, 0.92)' : 'rgba(255, 255, 255, 0.95)',
-    tipBorder: isDark ? 'rgba(148, 163, 184, 0.25)' : '#e4e7ed',
-    tipText: isDark ? '#e2e8f0' : '#303133'
-  }
-
-  // 分时：只画真实分钟/分时 bar，没有就空图。
-  const liveIntra = currentPeriod.value === 'intraday'
-    ? liveIntradayFromBars(activeStock.value.liveBars, activeStock.value.liveBarsKind)
-    : null
-  if (currentPeriod.value === 'intraday' && liveIntra && liveIntra.length) {
-    const rawData = liveIntra
-    const times = rawData.map(d => d.time)
-    const prices = rawData.map(d => d.price)
-    const avgPrices = rawData.map(d => d.avgPrice)
-    const volumes = rawData.map(d => d.volume)
-    const prevClose = activeStock.value.prevClose
-
-    const option = {
-      backgroundColor: themeColors.bg,
-      animation: false,
-      tooltip: {
-        trigger: 'axis',
-        axisPointer: { type: 'cross', label: { backgroundColor: isDark ? '#232A3A' : '#e2e8f0' } },
-        backgroundColor: themeColors.tipBg,
-        borderColor: themeColors.tipBorder,
-        textStyle: { color: themeColors.tipText, fontSize: 12 },
-        formatter: params => {
-          if (!params || !params.length) return ''
-          const p = params[0]
-          const curP = prices[p.dataIndex]
-          const chg = curP - prevClose
-          const chgRate = (chg / prevClose) * 100
-          const avgP = avgPrices[p.dataIndex]
-          const vol = volumes[p.dataIndex]
-          return `
-            <div style="font-weight:700;margin-bottom:4px">${times[p.dataIndex]}</div>
-            <div>现价: <b style="color:${chg >= 0 ? themeColors.upColor : themeColors.downColor}">${curP.toFixed(2)} (${chg >= 0 ? '+' : ''}${chgRate.toFixed(2)}%)</b></div>
-            <div>均价: <b style="color:${themeColors.vwap}">${avgP.toFixed(2)}</b></div>
-            <div>分量: <b>${vol.toLocaleString()} 股</b></div>
-          `
-        }
-      },
-      axisPointer: { link: [{ xAxisIndex: 'all' }] },
-      grid: [
-        { left: 48, right: 24, top: 16, height: '62%' },
-        { left: 48, right: 24, top: '74%', height: '20%' }
-      ],
-      xAxis: [
-        {
-          type: 'category',
-          data: times,
-          boundaryGap: false,
-          axisLine: { lineStyle: { color: themeColors.gridBorder } },
-          axisLabel: { color: themeColors.text, fontSize: 11 },
-          splitLine: { show: true, lineStyle: { color: themeColors.gridBorder, type: 'dashed' } }
-        },
-        {
-          type: 'category',
-          gridIndex: 1,
-          data: times,
-          boundaryGap: false,
-          axisLine: { lineStyle: { color: themeColors.gridBorder } },
-          axisLabel: { show: false },
-          splitLine: { show: true, lineStyle: { color: themeColors.gridBorder, type: 'dashed' } }
-        }
-      ],
-      yAxis: [
-        {
-          type: 'value',
-          scale: true,
-          axisLine: { show: false },
-          axisLabel: { color: themeColors.text, fontSize: 11 },
-          splitLine: { lineStyle: { color: themeColors.gridBorder, type: 'dashed' } }
-        },
-        {
-          type: 'value',
-          gridIndex: 1,
-          scale: true,
-          axisLine: { show: false },
-          axisLabel: { show: false },
-          splitLine: { show: false }
-        }
-      ],
-      series: [
-        {
-          name: '分时价格',
-          type: 'line',
-          data: prices,
-          smooth: true,
-          showSymbol: false,
-          lineStyle: { width: 1.8, color: '#409EFF' },
-          areaStyle: {
-            color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-              { offset: 0, color: isDark ? 'rgba(64, 158, 255, 0.3)' : 'rgba(64, 158, 255, 0.18)' },
-              { offset: 1, color: 'rgba(64, 158, 255, 0.01)' }
-            ])
-          }
-        },
-        {
-          name: '均价线',
-          type: 'line',
-          data: avgPrices,
-          smooth: true,
-          showSymbol: false,
-          lineStyle: { width: 1.2, color: themeColors.vwap }
-        },
-        {
-          name: '分时量',
-          type: 'bar',
-          xAxisIndex: 1,
-          yAxisIndex: 1,
-          data: volumes.map((v, i) => ({
-            value: v,
-            itemStyle: {
-              color: i > 0 && prices[i] >= prices[i - 1] ? themeColors.upColor : themeColors.downColor,
-              opacity: 0.85
-            }
-          }))
-        }
-      ]
-    }
-    chartInstance.setOption(option, true)
-    return
-  }
-
-  // K线模式：没有真实 bar 就不画，禁止编造蜡烛
-  const liveK = liveKlinesFromBars(activeStock.value.liveBars)
-  const klines = liveK && liveK.length ? liveK : []
-  if (!klines.length) {
+  const option = buildTerminalChartOption({
+    stock: activeStock.value,
+    period: currentPeriod.value,
+    mainIndicators: mainIndicators.value,
+    isDark: isDarkTheme(),
+    createAreaGradient: (dark) => new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+      { offset: 0, color: dark ? 'rgba(64, 158, 255, 0.3)' : 'rgba(64, 158, 255, 0.18)' },
+      { offset: 1, color: 'rgba(64, 158, 255, 0.01)' }
+    ])
+  })
+  if (!option) {
     chartInstance && chartInstance.clear()
     return
-  }
-  const dates = klines.map(k => axisDateLabel(k.date))
-  const ohlc = klines.map(k => [k.open, k.close, k.low, k.high])
-  const volumes = klines.map(k => k.volume)
-
-  function calcMA(dayCount) {
-    const result = []
-    for (let i = 0; i < klines.length; i++) {
-      if (i < dayCount - 1) {
-        result.push('-')
-        continue
-      }
-      let sum = 0
-      for (let j = 0; j < dayCount; j++) {
-        sum += klines[i - j].close
-      }
-      result.push(Number((sum / dayCount).toFixed(2)))
-    }
-    return result
-  }
-
-  const maSeries = []
-  if (mainIndicators.value.includes('MA')) {
-    maSeries.push({
-      name: 'MA5',
-      type: 'line',
-      data: calcMA(5),
-      smooth: true,
-      showSymbol: false,
-      lineStyle: { width: 1.2, color: themeColors.ma5 }
-    })
-    maSeries.push({
-      name: 'MA10',
-      type: 'line',
-      data: calcMA(10),
-      smooth: true,
-      showSymbol: false,
-      lineStyle: { width: 1.2, color: themeColors.ma10 }
-    })
-    maSeries.push({
-      name: 'MA20',
-      type: 'line',
-      data: calcMA(20),
-      smooth: true,
-      showSymbol: false,
-      lineStyle: { width: 1.2, color: themeColors.ma20 }
-    })
-  }
-
-  const option = {
-    backgroundColor: themeColors.bg,
-    animation: false,
-    tooltip: {
-      trigger: 'axis',
-      axisPointer: { type: 'cross', label: { backgroundColor: isDark ? '#232A3A' : '#e2e8f0' } },
-      backgroundColor: themeColors.tipBg,
-      borderColor: themeColors.tipBorder,
-      textStyle: { color: themeColors.tipText, fontSize: 12 },
-      formatter: params => {
-        if (!params || !params.length) return ''
-        const p = params[0]
-        const d = klines[p.dataIndex]
-        const isUp = d.close >= d.open
-        return `
-          <div style="font-weight:700;margin-bottom:4px">${axisDateLabel(d.date)}</div>
-          <div>开: <b>${d.open}</b> 高: <b>${d.high}</b></div>
-          <div>低: <b>${d.low}</b> 收: <b style="color:${isUp ? themeColors.upColor : themeColors.downColor}">${d.close}</b></div>
-          <div>量: <b>${d.volume.toLocaleString()} 股</b></div>
-        `
-      }
-    },
-    axisPointer: { link: [{ xAxisIndex: 'all' }] },
-    grid: [
-      { left: 48, right: 24, top: 16, height: '62%' },
-      { left: 48, right: 24, top: '74%', height: '20%' }
-    ],
-    xAxis: [
-      {
-        type: 'category',
-        data: dates,
-        boundaryGap: true,
-        axisLine: { lineStyle: { color: themeColors.gridBorder } },
-        axisLabel: { color: themeColors.text, fontSize: 11 },
-        splitLine: { show: true, lineStyle: { color: themeColors.gridBorder, type: 'dashed' } }
-      },
-      {
-        type: 'category',
-        gridIndex: 1,
-        data: dates,
-        boundaryGap: true,
-        axisLine: { lineStyle: { color: themeColors.gridBorder } },
-        axisLabel: { show: false },
-        splitLine: { show: true, lineStyle: { color: themeColors.gridBorder, type: 'dashed' } }
-      }
-    ],
-    yAxis: [
-      {
-        type: 'value',
-        scale: true,
-        axisLine: { show: false },
-        axisLabel: { color: themeColors.text, fontSize: 11 },
-        splitLine: { lineStyle: { color: themeColors.gridBorder, type: 'dashed' } }
-      },
-      {
-        type: 'value',
-        gridIndex: 1,
-        scale: true,
-        axisLine: { show: false },
-        axisLabel: { show: false },
-        splitLine: { show: false }
-      }
-    ],
-    dataZoom: [
-      {
-        type: 'inside',
-        xAxisIndex: [0, 1],
-        start: 50,
-        end: 100
-      }
-    ],
-    series: [
-      {
-        name: 'K线',
-        type: 'candlestick',
-        data: ohlc,
-        itemStyle: {
-          color: themeColors.upColor,
-          color0: themeColors.downColor,
-          borderColor: themeColors.upColor,
-          borderColor0: themeColors.downColor
-        }
-      },
-      ...maSeries,
-      {
-        name: '成交量',
-        type: 'bar',
-        xAxisIndex: 1,
-        yAxisIndex: 1,
-        data: volumes.map((v, i) => ({
-          value: v,
-          itemStyle: {
-            color: klines[i].close >= klines[i].open ? themeColors.upColor : themeColors.downColor,
-            opacity: 0.85
-          }
-        }))
-      }
-    ]
   }
   chartInstance.setOption(option, true)
 }
@@ -2335,23 +1506,8 @@ function handleResize() {
 }
 
 function applyIndexSnapshot(data) {
-  const items = (data && data.items) || []
-  if (!items.length) return
-  const mapped = items.map((q) => ({
-    symbol: q.symbol,
-    name: q.name || q.symbol,
-    price: pickNum(q.last, q.price, q.close),
-    change: pickNum(q.change),
-    changeRate: pickNum(q.changePct, q.changeRate),
-    market: String(q.market || 'US').toUpperCase()
-  }))
-  const liveUs = mapped.filter((x) => x.market === 'US')
-  const liveAsia = mapped.filter((x) => x.market !== 'US')
-  const fallbackUs = marketIndices.value.filter((x) => String(x.market || 'US').toUpperCase() === 'US')
-  marketIndices.value = [
-    ...(liveUs.length ? liveUs : fallbackUs),
-    ...liveAsia
-  ]
+  const next = mergeMarketIndices(marketIndices.value, data)
+  if (next) marketIndices.value = next
 }
 
 function bookPollMs() {

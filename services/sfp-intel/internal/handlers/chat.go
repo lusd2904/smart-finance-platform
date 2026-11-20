@@ -2,14 +2,19 @@ package handlers
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/crypto"
@@ -18,7 +23,77 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
 )
 
-const openAudience = "open-api"
+const (
+	openAudience    = "open-api"
+	openIPFailKey   = "open_ip_fail"
+	openUserFailKey = "open_user_fail"
+	openUserLockKey = "open_user_lock"
+	openMaxFail     = 10
+	openLockTTL     = 15 * time.Minute
+	openLoginFail   = "用户名或密码错误"
+	openLockedMsg   = "登录失败次数过多，请15分钟后再试"
+)
+
+type openUserAuth interface {
+	AuthenticateUser(ctx context.Context, userName, password string) (*store.SysUserAuth, error)
+}
+
+type openKV interface {
+	Get(ctx context.Context, key string) (string, error)
+	GetInt64(ctx context.Context, key string) (int64, error)
+	IncrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error)
+	Set(ctx context.Context, key, val string, ttl time.Duration) error
+	Del(ctx context.Context, keys ...string) error
+}
+
+type redisOpenKV struct {
+	rdb *redis.Client
+}
+
+func (r redisOpenKV) Get(ctx context.Context, key string) (string, error) {
+	return r.rdb.Get(ctx, key).Result()
+}
+
+func (r redisOpenKV) GetInt64(ctx context.Context, key string) (int64, error) {
+	return r.rdb.Get(ctx, key).Int64()
+}
+
+func (r redisOpenKV) IncrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error) {
+	n, err := r.rdb.Incr(ctx, key).Result()
+	if err != nil {
+		return 0, err
+	}
+	_ = r.rdb.Expire(ctx, key, ttl).Err()
+	return n, nil
+}
+
+func (r redisOpenKV) Set(ctx context.Context, key, val string, ttl time.Duration) error {
+	return r.rdb.Set(ctx, key, val, ttl).Err()
+}
+
+func (r redisOpenKV) Del(ctx context.Context, keys ...string) error {
+	return r.rdb.Del(ctx, keys...).Err()
+}
+
+func (s *Server) openKVStore() openKV {
+	if s.openKV != nil {
+		return s.openKV
+	}
+	if s.Redis != nil {
+		return redisOpenKV{rdb: s.Redis}
+	}
+	return nil
+}
+
+func (s *Server) openAuthenticator() openUserAuth {
+	if s.openAuth != nil {
+		return s.openAuth
+	}
+	if s.Store != nil {
+		return s.Store
+	}
+	return nil
+}
 
 func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -61,8 +136,8 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 		sessionID = strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
 	title := req.Message
-	if len(title) > 20 {
-		title = title[:20] + "..."
+	if rTitle := []rune(title); len(rTitle) > 20 {
+		title = string(rTitle[:20]) + "..."
 	}
 	if err := s.Store.EnsureChatSession(ctx, sessionID, user.UserID, title); err != nil {
 		response.Error(w, err.Error())
@@ -352,12 +427,39 @@ func (s *Server) OpenToken(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "invalid json")
 		return
 	}
-	user, err := s.Store.AuthenticateUser(r.Context(), body.Username, body.Password)
-	if err != nil {
+	userName := strings.TrimSpace(body.Username)
+	if userName == "" || body.Password == "" {
+		response.Error(w, "用户名或密码不能为空")
+		return
+	}
+	kv := s.openKVStore()
+	clientIP := loginClientIP(r)
+	if err := checkOpenRateLimit(r.Context(), kv, userName, clientIP); err != nil {
 		response.Error(w, err.Error())
 		return
 	}
-	sessionID := strings.ReplaceAll(uuid.NewString(), "-", "")
+	authn := s.openAuthenticator()
+	if authn == nil {
+		response.Error(w, "服务未就绪")
+		return
+	}
+	user, err := authn.AuthenticateUser(r.Context(), userName, body.Password)
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidCredentials) {
+			response.Error(w, recordOpenAuthFailure(r.Context(), kv, userName, clientIP).Error())
+			return
+		}
+		response.Error(w, err.Error())
+		return
+	}
+	if kv != nil {
+		_ = kv.Del(r.Context(), fmt.Sprintf("%s:%s", openUserFailKey, userName))
+	}
+	sessionID, err := generateOpenSessionID()
+	if err != nil {
+		response.Error(w, "签发失败")
+		return
+	}
 	claims := jwt.MapClaims{
 		"user_id": fmt.Sprintf("%d", user.UserID), "user_name": user.UserName,
 		"session_id": sessionID, "scope": "open", "aud": openAudience,
@@ -369,8 +471,72 @@ func (s *Server) OpenToken(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "签发失败")
 		return
 	}
-	_ = s.Redis.Set(r.Context(), store.OpenTokenRedisKey(sessionID), signed, store.OpenTokenTTL()).Err()
+	if kv != nil {
+		_ = kv.Set(r.Context(), store.OpenTokenRedisKey(sessionID), signed, store.OpenTokenTTL())
+	}
 	response.Success(w, store.FormatOpenToken(signed, 60))
+}
+
+func checkOpenRateLimit(ctx context.Context, kv openKV, userName, clientIP string) error {
+	if kv == nil {
+		return nil
+	}
+	if clientIP != "" {
+		if n, err := kv.GetInt64(ctx, fmt.Sprintf("%s:%s", openIPFailKey, clientIP)); err == nil && n >= openMaxFail {
+			return fmt.Errorf(openLockedMsg)
+		}
+	}
+	if lock, err := kv.Get(ctx, fmt.Sprintf("%s:%s", openUserLockKey, userName)); err == nil && lock != "" {
+		return fmt.Errorf(openLockedMsg)
+	}
+	if n, err := kv.GetInt64(ctx, fmt.Sprintf("%s:%s", openUserFailKey, userName)); err == nil && n >= openMaxFail {
+		return fmt.Errorf(openLockedMsg)
+	}
+	return nil
+}
+
+func recordOpenAuthFailure(ctx context.Context, kv openKV, userName, clientIP string) error {
+	if kv != nil {
+		if clientIP != "" {
+			_, _ = kv.IncrWithTTL(ctx, fmt.Sprintf("%s:%s", openIPFailKey, clientIP), openLockTTL)
+		}
+		failKey := fmt.Sprintf("%s:%s", openUserFailKey, userName)
+		if n, err := kv.IncrWithTTL(ctx, failKey, openLockTTL); err == nil && n >= openMaxFail {
+			_ = kv.Set(ctx, fmt.Sprintf("%s:%s", openUserLockKey, userName), userName, openLockTTL)
+			_ = kv.Del(ctx, failKey)
+			return fmt.Errorf(openLockedMsg)
+		}
+	}
+	return fmt.Errorf(openLoginFail)
+}
+
+func generateOpenSessionID() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func loginClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peer := net.ParseIP(host)
+	if peer != nil && (peer.IsLoopback() || peer.IsPrivate()) {
+		for _, h := range []string{"CF-Connecting-IP", "X-Real-IP"} {
+			if v := strings.TrimSpace(r.Header.Get(h)); net.ParseIP(v) != nil {
+				return v
+			}
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			if v := strings.TrimSpace(strings.Split(xff, ",")[0]); net.ParseIP(v) != nil {
+				return v
+			}
+		}
+	}
+	return host
 }
 
 func (s *Server) OpenRequirements(w http.ResponseWriter, r *http.Request) {
@@ -399,6 +565,9 @@ func (s *Server) verifyOpenBearer(r *http.Request) error {
 	tokenStr := strings.TrimSpace(parts[1])
 	claims := jwt.MapClaims{}
 	parsed, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (interface{}, error) {
+		if t.Method != jwt.SigningMethodHS256 {
+			return nil, fmt.Errorf("unexpected jwt alg: %v", t.Header["alg"])
+		}
 		return []byte(s.Cfg.JWTSecret), nil
 	}, jwt.WithAudience(openAudience))
 	if err != nil || !parsed.Valid {
@@ -408,11 +577,17 @@ func (s *Server) verifyOpenBearer(r *http.Request) error {
 		return fmt.Errorf("令牌不合法")
 	}
 	sessionID, _ := claims["session_id"].(string)
-	if sessionID != "" {
-		stored, err := s.Redis.Get(r.Context(), store.OpenTokenRedisKey(sessionID)).Result()
-		if err != nil || stored != tokenStr {
-			return fmt.Errorf("令牌已失效，请重新登录")
-		}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return fmt.Errorf("令牌不合法")
+	}
+	kv := s.openKVStore()
+	if kv == nil {
+		return fmt.Errorf("令牌校验服务未就绪")
+	}
+	stored, err := kv.Get(r.Context(), store.OpenTokenRedisKey(sessionID))
+	if err != nil || stored != tokenStr {
+		return fmt.Errorf("令牌已失效，请重新登录")
 	}
 	return nil
 }

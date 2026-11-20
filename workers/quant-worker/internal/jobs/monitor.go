@@ -3,9 +3,10 @@ package jobs
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
-	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/tradeexec"
+	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -14,6 +15,10 @@ const StopLossPct = -8.0
 type KlineCloseFn func(ctx context.Context, market string, symbols []string) (map[string]float64, error)
 
 func RunPositionMonitor(ctx context.Context, repo *Repo, broker tradeexec.Broker, rdb *redis.Client, keys EncKeys, kline KlineCloseFn) (map[string]interface{}, error) {
+	return runPositionMonitorWithStore(ctx, repo, broker, wrapRedis(rdb), keys, kline, time.Now())
+}
+
+func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeexec.Broker, kv kvStore, keys EncKeys, kline KlineCloseFn, now time.Time) (map[string]interface{}, error) {
 	userIDs, err := repo.ListConfiguredUserIDs(ctx)
 	if err != nil {
 		return nil, err
@@ -26,8 +31,14 @@ func RunPositionMonitor(ctx context.Context, repo *Repo, broker tradeexec.Broker
 			"alerts":     []interface{}{},
 			"asOf":       asOf,
 		}
-		_ = putScheduled(ctx, rdb, "positions", payload)
+		_ = putScheduledKV(ctx, kv, "positions", payload)
 		return payload, nil
+	}
+
+	halt, haltErr := readHaltFailClosed(ctx, kv)
+	haltMsg := tradeexec.HaltBlockReason(halt)
+	if haltErr != nil && haltMsg == "" {
+		haltMsg = "停机状态校验异常(Fail-Closed)，已阻断止损卖出"
 	}
 
 	var alerts []map[string]interface{}
@@ -43,6 +54,12 @@ func RunPositionMonitor(ctx context.Context, repo *Repo, broker tradeexec.Broker
 		if err != nil {
 			continue
 		}
+		var todayOrders []tradeexec.Order
+		var ordErr error
+		if settings.AutoTradeEnabled && haltMsg == "" {
+			todayOrders, ordErr = broker.TodayOrders(ctx, creds)
+		}
+
 		positionCount += len(positions)
 		for _, pos := range positions {
 			raw := pos.Symbol
@@ -83,42 +100,81 @@ func RunPositionMonitor(ctx context.Context, repo *Repo, broker tradeexec.Broker
 				"content":   fmt.Sprintf("用户%d %s 现价 %v 相对成本 %v 浮亏 %.4f%%，触发 %.0f%% 止损线", uid, symbol, last, cost, pnlPct, StopLossPct),
 			}
 			var orderOK bool
-			if settings.AutoTradeEnabled && qty > 0 {
-				res := broker.SubmitOrder(ctx, creds, tradeexec.SubmitReq{
-					Symbol: symbol, Side: "SELL", Quantity: float64(int(qty)), OrderType: "MO", Market: market,
-				})
-				orderOK = res.OK
-				status := "rejected"
-				orderID := ""
-				errText := res.Message
-				if orderOK {
-					status = "submitted"
-					orderID = res.OrderID
-					errText = ""
-					sold++
-					alert["content"] = alert["content"].(string) + "；已按市价卖出"
-				} else {
-					if errText == "" {
-						errText = "止损下单失败"
-					}
-					alert["content"] = alert["content"].(string) + "；下单失败 " + res.Message
-				}
-				_ = repo.InsertDecision(ctx, DecisionRow{
-					CycleID:  fmt.Sprintf("stoploss_%s", time.Now().Format("20060102_150405")),
-					UserID:   uid,
-					Symbol:   symbol,
-					Market:   market,
-					Side:     "SELL",
-					Quantity: int(qty),
-					Price:    last,
-					Status:   status,
-					Reason:   alert["content"].(string),
-					Source:   "stop_loss",
-					OrderID:  orderID,
-					Error:    errText,
-				})
-			} else if !settings.AutoTradeEnabled {
+			if !settings.AutoTradeEnabled {
 				alert["content"] = alert["content"].(string) + "；本账户自动交易未开，仅记录"
+			} else if haltMsg != "" {
+				alert["content"] = alert["content"].(string) + "；" + haltMsg
+			} else if !tradeexec.IsMarketSessionOpen(market, now) {
+				alert["content"] = alert["content"].(string) + "；非交易时段，暂不自动卖出"
+			} else if ordErr != nil {
+				alert["content"] = alert["content"].(string) + "；当日委托查询失败，暂不自动卖出以防超卖"
+			} else {
+				openSell := tradeexec.OpenSellQuantity(todayOrders, symbol, market)
+				sellQty := int(math.Floor(qty - openSell))
+				if sellQty <= 0 {
+					alert["content"] = alert["content"].(string) + "；已有在途卖单，跳过重复止损"
+				} else if kv == nil {
+					alert["content"] = alert["content"].(string) + "；冷却锁服务不可用(Fail-Closed)，跳过自动卖出"
+				} else {
+					coolKey := stopLossCooldownKey(uid, symbol, market)
+					acquired, lerr := kv.SetNX(ctx, coolKey, "1", stopLossCooldownTTL).Result()
+					if lerr != nil || !acquired {
+						alert["content"] = alert["content"].(string) + "；止损冷却期内，跳过重复卖出"
+					} else {
+						limitPrice := tradeexec.CollarLimitPrice(last, "SELL", market, 0.015)
+						if limitPrice <= 0 {
+							limitPrice = tradeexec.RoundLimitPrice(last, market)
+						}
+						if limitPrice <= 0 {
+							_ = kv.Set(ctx, coolKey, "invalid_price", time.Minute).Err()
+							alert["content"] = alert["content"].(string) + "；限价计算无效，跳过卖出"
+						} else {
+							res := broker.SubmitOrder(ctx, creds, tradeexec.SubmitReq{
+								Symbol:        symbol,
+								Side:          "SELL",
+								Quantity:      float64(sellQty),
+								OrderType:     "LO",
+								Price:         limitPrice,
+								Market:        market,
+								ClientOrderID: fmt.Sprintf("sl_%d_%s", uid, now.Format("20060102150405")),
+							})
+							orderOK = res.OK
+							status := "rejected"
+							orderID := ""
+							errText := res.Message
+							if orderOK {
+								status = "submitted"
+								orderID = res.OrderID
+								errText = ""
+								sold++
+								alert["content"] = alert["content"].(string) + fmt.Sprintf("；已限价(LO %.4f)提交止损卖出 %d 股", limitPrice, sellQty)
+							} else {
+								if !res.Unknown {
+									// Explicit rejection: shorten cooldown to 1m so next poll can recover without spamming.
+									_ = kv.Set(ctx, coolKey, "rejected", time.Minute).Err()
+								}
+								if errText == "" {
+									errText = "止损下单失败"
+								}
+								alert["content"] = alert["content"].(string) + "；下单失败 " + res.Message
+							}
+							_ = repo.InsertDecision(ctx, DecisionRow{
+								CycleID:  fmt.Sprintf("stoploss_%s", now.Format("20060102_150405")),
+								UserID:   uid,
+								Symbol:   symbol,
+								Market:   market,
+								Side:     "SELL",
+								Quantity: sellQty,
+								Price:    limitPrice,
+								Status:   status,
+								Reason:   alert["content"].(string),
+								Source:   "stop_loss",
+								OrderID:  orderID,
+								Error:    errText,
+							})
+						}
+					}
+				}
 			}
 			alerts = append(alerts, alert)
 			dup, _ := repo.HasPendingRisk(ctx, uid, symbol)
@@ -126,7 +182,7 @@ func RunPositionMonitor(ctx context.Context, repo *Repo, broker tradeexec.Broker
 				review := "pending_review"
 				handled := "0"
 				if orderOK {
-					review = "handled"
+					review = "confirmed"
 					handled = "1"
 				}
 				_ = repo.InsertRiskEvent(ctx, uid, "danger", alert["title"].(string), alert["content"].(string), symbol, review, handled)
@@ -142,7 +198,7 @@ func RunPositionMonitor(ctx context.Context, repo *Repo, broker tradeexec.Broker
 		"asOf":       asOf,
 	}
 	_ = repo.InsertReadmodel(ctx, "positions", payload)
-	_ = putScheduled(ctx, rdb, "positions", payload)
+	_ = putScheduledKV(ctx, kv, "positions", payload)
 	return map[string]interface{}{
 		"configured": true,
 		"count":      positionCount,
@@ -152,12 +208,16 @@ func RunPositionMonitor(ctx context.Context, repo *Repo, broker tradeexec.Broker
 }
 
 func putScheduled(ctx context.Context, rdb *redis.Client, kind string, payload interface{}) error {
-	if rdb == nil {
+	return putScheduledKV(ctx, wrapRedis(rdb), kind, payload)
+}
+
+func putScheduledKV(ctx context.Context, kv kvStore, kind string, payload interface{}) error {
+	if kv == nil {
 		return nil
 	}
 	raw, err := jsonBytes(payload)
 	if err != nil {
 		return err
 	}
-	return rdb.Set(ctx, "readmodel:scheduled:"+kind, raw, 15*time.Minute).Err()
+	return kv.Set(ctx, "readmodel:scheduled:"+kind, raw, 15*time.Minute).Err()
 }

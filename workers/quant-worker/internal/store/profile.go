@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/factor"
+	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
 )
 
 func (s *Service) resolveProfile(ctx context.Context, userID int, override string) string {
@@ -27,7 +27,7 @@ SELECT profile_code FROM plat_user_strategy_bind WHERE user_id = ?`, userID).Sca
 }
 
 func (s *Service) loadProfileConfig(ctx context.Context, profile string, userID int) map[string]any {
-	profile = factor.NormalizeProfile(profile)
+	profile = quantfactor.NormalizeProfile(profile)
 	var raw sql.NullString
 	if userID > 0 {
 		_ = s.db.QueryRowContext(ctx, `

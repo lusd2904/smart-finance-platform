@@ -13,7 +13,8 @@
     "preview": "vite preview",
     "lint": "eslint src --ext .js,.vue --max-warnings 200",
     "lint:fix": "eslint src --ext .js,.vue --fix",
-    "test:mobile": "node --test src/mobile/utils/*.test.js src/mobile/guard.test.js",
+    "test": "node --test src/app/utils/*.test.js src/app/guard.test.js src/composables/*.test.js src/views/market/terminal/*.test.js",
+    "test:mobile": "node --test src/app/utils/*.test.js src/app/guard.test.js",
     "mock:mobile": "node scripts/mobile-h5-mock.mjs"
   },
   "repository": {
@@ -30,7 +31,6 @@
     "element-plus": "2.13.1",
     "file-saver": "2.0.5",
     "fuse.js": "7.1.0",
-    "js-beautify": "1.15.4",
     "js-cookie": "3.0.5",
     "katex": "0.16.27",
     "klinecharts": "^9.8.2",
@@ -39,14 +39,12 @@
     "nprogress": "0.2.0",
     "pinia": "3.0.4",
     "shiki": "3.21.0",
+    "sortablejs": "1.14.0",
     "splitpanes": "4.0.4",
-    "stream-markdown": "0.0.14",
-    "stream-monaco": "0.0.17",
     "uuid": "13.0.0",
     "vue": "3.5.26",
     "vue-cropper": "1.1.1",
-    "vue-router": "4.6.4",
-    "vuedraggable": "4.1.0"
+    "vue-router": "4.6.4"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.2",
@@ -62,7 +60,6 @@
     "unplugin-vue-setup-extend-plus": "1.0.1",
     "vite": "6.4.1",
     "vite-plugin-compression": "0.5.1",
-    "vite-plugin-monaco-editor-esm": "2.0.2",
     "vite-plugin-svg-icons": "2.0.1"
   },
   "overrides": {

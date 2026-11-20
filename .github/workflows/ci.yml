@@ -22,8 +22,7 @@ jobs:
       # package-lock.json 已入库；CI 与 Docker 前端镜像均依赖可复现安装
       - name: Install dependencies
         run: npm ci --no-audit --no-fund --ignore-scripts
-      # 棘轮式 lint：存量 137 个历史错误（no-unused-vars 等待逐步清理）记录在
-      # LINT_ERROR_BUDGET，本次改动不允许新增；低于预算同样失败提示清理。
+      # 棘轮式 lint：存量历史错误已从 137 收敛至 129，记录在 LINT_ERROR_BUDGET，本次及后续改动不允许新增。
       - name: Lint (error budget ratchet)
         run: |
           COUNT=$(npx eslint src --ext .js,.vue --format json | node -e "
@@ -32,14 +31,55 @@ jobs:
               for(const r of rows)for(const m of r.messages)if(m.severity===2)e++;
               console.log(e);
             });")
-          BUDGET=137
+          BUDGET=129
           echo "eslint errors=$COUNT budget=$BUDGET"
           if [ "$COUNT" -gt "$BUDGET" ]; then
             echo "::error::ESLint 错误数 $COUNT 超出预算 $BUDGET，请修复新增错误"
             exit 1
           fi
+      - name: Run unit tests
+        run: npm run test
       - name: Build production bundle
         run: npm run build:prod
+
+  sfpshared:
+    name: Go sfpshared tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/sfpshared
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Test
+        run: go test -race ./...
+
+  quantfactor:
+    name: Go quantfactor tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/quantfactor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Test
+        run: go test -race ./...
+
+  sfp-algo:
+    name: Python sfp-algo unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit tests
+        run: python3 -m unittest discover -s algo/sfp-algo -v
 
   klineread:
     name: Go klineread tests
@@ -51,7 +91,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: "1.24"
           cache-dependency-path: services/klineread/go.sum
       - name: Test
         run: go test ./...
@@ -66,7 +106,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: "1.24"
           cache-dependency-path: services/market-read/go.sum
       - name: Test and build
         run: |
@@ -83,7 +123,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: "1.24"
           cache-dependency-path: services/sfp-intel/go.sum
       - name: Test and build
         run: |
@@ -117,7 +157,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: "1.24"
           cache-dependency-path: workers/market-worker/go.sum
       - name: Test and build
         run: |
@@ -183,10 +223,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: "1.24"
       - name: Test and build
         run: |
-          go mod tidy
           go test ./...
           go build -o /tmp/notify-worker ./cmd/notify-worker
 
@@ -200,7 +239,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: "1.24"
           cache-dependency-path: services/sfp-scheduler/go.sum
       - name: Test and build
         run: |
@@ -217,7 +256,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: "1.24"
           cache-dependency-path: services/sfp-backend/go.sum
       - name: Test and build
         run: |
@@ -254,9 +293,15 @@ jobs:
 
           # Built with compose context: . (repo root), not the module directory.
           root_ctx = [
+              Path("services/sfp-backend"),
+              Path("services/sfp-intel"),
+              Path("services/market-read"),
               Path("services/trade-api"),
               Path("services/data-api"),
+              Path("services/sfp-scheduler"),
+              Path("workers/market-worker"),
               Path("workers/quant-worker"),
+              Path("workers/notify-worker"),
           ]
           replace_re = re.compile(r"^replace\s+\S+\s+=>\s+(\.\./\S+)\s*$", re.M)
           failed = []
@@ -279,7 +324,7 @@ jobs:
       - name: Build market-worker image
         uses: docker/build-push-action@v6
         with:
-          context: workers/market-worker
+          context: .
           file: workers/market-worker/Dockerfile
           load: true
           tags: sfp-market-worker:ci
@@ -297,7 +342,7 @@ jobs:
       - name: Build sfp-scheduler image
         uses: docker/build-push-action@v6
         with:
-          context: services/sfp-scheduler
+          context: .
           file: services/sfp-scheduler/Dockerfile
           load: true
           tags: sfp-scheduler:ci
@@ -328,24 +373,18 @@ jobs:
           {
             echo 'MYSQL_ROOT_PASSWORD=ci'
             echo 'REDIS_PASSWORD=ci'
-            echo 'INFLUXDB_PASSWORD=ci'
-            echo 'INFLUXDB_TOKEN=ci'
             echo 'INTERNAL_JOB_TOKEN=ci-internal'
             echo 'INITIAL_ADMIN_PASSWORD=ci-admin'
           } > .env
       - name: Validate slim compose config
         run: |
-          export MYSQL_ROOT_PASSWORD=ci REDIS_PASSWORD=ci INFLUXDB_PASSWORD=ci INFLUXDB_TOKEN=ci \
-            INTERNAL_JOB_TOKEN=ci
+          export MYSQL_ROOT_PASSWORD=ci REDIS_PASSWORD=ci INTERNAL_JOB_TOKEN=ci
           SLIM=(docker compose -f docker-compose.sentiment.yml -f docker-compose.sentiment.slim.yml)
           "${SLIM[@]}" config >/dev/null
-          "${SLIM[@]}" -f docker-compose.sentiment.slim.influx-phase.yml config >/dev/null
-          "${SLIM[@]}" -f docker-compose.sentiment.slim.influx-steady.yml config >/dev/null
           echo "slim compose config ok"
-      - name: Assert default slim is Go-only
+      - name: Assert default slim is Go-only and Influx-free
         run: |
-          export MYSQL_ROOT_PASSWORD=ci REDIS_PASSWORD=ci INFLUXDB_PASSWORD=ci INFLUXDB_TOKEN=ci \
-            INTERNAL_JOB_TOKEN=ci
+          export MYSQL_ROOT_PASSWORD=ci REDIS_PASSWORD=ci INTERNAL_JOB_TOKEN=ci
           if grep -E 'proxy_pass[[:space:]]+http://sentiment-(backend|data|trade|intel)[:/]' \
             ruoyi-fastapi-frontend/bin/nginx.dockersentiment.slim.conf \
             ruoyi-fastapi-frontend/bin/nginx.dockersentiment.conf; then
@@ -358,28 +397,21 @@ jobs:
             config --format json | python3 -c '
           import json, sys
           cfg = json.load(sys.stdin)
-          fats = {
+          banned = {
               "sentiment-backend", "sentiment-data", "sentiment-intel",
-              "sentiment-trade", "sentiment-jobs",
+              "sentiment-trade", "sentiment-jobs", "sentiment-influxdb",
           }
-          started = []
-          for name, svc in (cfg.get("services") or {}).items():
-              if not (svc.get("profiles") or []):
-                  started.append(name)
-          bad = sorted(fats & set(started))
-          print("default slim services:", ", ".join(sorted(started)))
+          svcs = set(cfg.get("services") or {})
+          bad = sorted(banned & svcs)
+          print("default slim services:", ", ".join(sorted(svcs)))
           if bad:
-              print("ERROR: Python fat containers would start:", ", ".join(bad), file=sys.stderr)
+              print("ERROR: banned legacy services still present:", ", ".join(bad), file=sys.stderr)
               sys.exit(1)
-          if fats & set(cfg.get("services") or {}):
-              print("ERROR: Python fat service definitions still present", file=sys.stderr)
-              sys.exit(1)
-          print("ok: no Python fat containers in compose")
+          print("ok: Go-only + Influx-free compose verified")
           '
       - name: Assert quant-worker has no Influx compose dependency
         run: |
-          export MYSQL_ROOT_PASSWORD=ci REDIS_PASSWORD=ci INFLUXDB_PASSWORD=ci INFLUXDB_TOKEN=ci \
-            INTERNAL_JOB_TOKEN=ci
+          export MYSQL_ROOT_PASSWORD=ci REDIS_PASSWORD=ci INTERNAL_JOB_TOKEN=ci
           docker compose \
             -f docker-compose.sentiment.yml \
             -f docker-compose.sentiment.slim.yml \

@@ -121,7 +121,11 @@ func (s *Store) InsertAiModel(ctx context.Context, m map[string]interface{}, ope
 	now := timeutil.NowBeijing()
 	apiKey := strField(m, "apiKey", "")
 	if apiKey != "" && apiKey != maskedAPIKey {
-		apiKey = crypto.EncryptCredential(apiKey, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret)
+		var err error
+		apiKey, err = crypto.EncryptCredential(apiKey, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret)
+		if err != nil {
+			return err
+		}
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO ai_models (model_code, model_name, provider, model_sort, scope, api_key, base_url,
@@ -151,7 +155,11 @@ func (s *Store) UpdateAiModel(ctx context.Context, m map[string]interface{}, ope
 	}
 	apiKey := existing.APIKeyEnc
 	if v := strField(m, "apiKey", ""); v != "" && v != maskedAPIKey {
-		apiKey = crypto.EncryptCredential(v, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret)
+		var err error
+		apiKey, err = crypto.EncryptCredential(v, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret)
+		if err != nil {
+			return err
+		}
 	}
 	now := timeutil.NowBeijing()
 	_, err = s.db.ExecContext(ctx, `

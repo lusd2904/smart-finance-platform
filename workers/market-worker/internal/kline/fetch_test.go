@@ -97,16 +97,39 @@ func TestVendorIndexAndTencentSymbol(t *testing.T) {
 }
 
 func TestTencentDailyURLIsRawParam(t *testing.T) {
-	got := tencentDailyURL(tencentFQURL, "sh000001")
-	if !strings.Contains(got, "param=sh000001%2Cday%2C%2C%2C320%2Cqfq") {
-		t.Fatalf("raw param missing: %s", got)
+	got := tencentDailyURL(tencentFQURL, "sh000001", 3)
+	if !strings.Contains(got, "param=sh000001%2Cday%2C%2C%2C780") {
+		t.Fatalf("raw param missing dynamic bar count: %s", got)
+	}
+	if strings.Contains(got, "qfq") {
+		t.Fatalf("must fetch unadjusted day bars without qfq: %s", got)
 	}
 	if strings.Contains(got, "%7B%22param%22") {
 		t.Fatalf("must not JSON-wrap param: %s", got)
 	}
-	hk := tencentDailyURL(tencentHKFQURL, "hkHSI")
-	if !strings.Contains(hk, "hkfqkline") || !strings.Contains(hk, "hkHSI") {
+	hk := tencentDailyURL(tencentHKFQURL, "hkHSI", 1)
+	if !strings.Contains(hk, "hkfqkline") || !strings.Contains(hk, "hkHSI") || !strings.Contains(hk, "%2Cday%2C%2C%2C260") {
 		t.Fatalf("HK daily URL=%s", hk)
+	}
+}
+
+func TestSinaSymbolSupportsBSE(t *testing.T) {
+	cases := []struct {
+		symbol string
+		want   string
+	}{
+		{"430047.BJ", "bj430047"},
+		{"830799", "bj830799"},
+		{"920001.BJ", "bj920001"},
+		{"920123", "bj920123"},
+		{"600519.SH", "sh600519"},
+		{"900901.SH", "sh900901"},
+		{"000001.SZ", "sz000001"},
+	}
+	for _, tc := range cases {
+		if got := sinaSymbol(tc.symbol, "CN"); got != tc.want {
+			t.Fatalf("sinaSymbol(%q)=%q want %q", tc.symbol, got, tc.want)
+		}
 	}
 }
 

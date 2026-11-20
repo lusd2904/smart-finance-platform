@@ -1,156 +1,52 @@
 package influx
 
 import (
-	"strings"
+	"context"
 	"testing"
+
+	"github.com/lusd2904/smart-finance-platform/services/klineread"
 )
 
-// Official /api/v2/query annotated CSV: annotation names occupy column 0 on
-// #datatype/#group/#default rows; the header and data rows start with an
-// empty annotation column so headers are ",result,table,...".
-const annotatedLeadingEmpty = `#datatype,string,long,dateTime:RFC3339,dateTime:RFC3339,dateTime:RFC3339,double,double,double,double,double,string,string
-#group,false,false,true,true,false,false,false,false,false,false,true,true
-#default,_result,,,,,,,,,,,
-,result,table,_start,_stop,_time,open,high,low,close,volume,_measurement,symbol
-,,0,2024-01-01T00:00:00Z,2024-09-01T00:00:00Z,2024-08-30T00:00:00Z,100,110,90,105,1000,daily_kline,AAPL
-,,0,2024-01-01T00:00:00Z,2024-09-01T00:00:00Z,2024-08-31T00:00:00Z,105,115,100,112,1100,daily_kline,AAPL
-`
+func TestQueryKlinesFromMySQLStore(t *testing.T) {
+	mem := klineread.NewMemStore()
+	mem.UpsertDaily(klineread.DailyRow{Symbol: "AAPL", Market: "US", TradeDate: "2026-10-10", Open: 200, High: 210, Low: 198, Close: 205, Volume: 1000})
+	mem.UpsertDaily(klineread.DailyRow{Symbol: "AAPL", Market: "US", TradeDate: "2026-10-11", Open: 205, High: 215, Low: 204, Close: 212, Volume: 1200})
+	mem.UpsertDaily(klineread.DailyRow{Symbol: "MSFT", Market: "US", TradeDate: "2026-10-11", Open: 400, High: 410, Low: 398, Close: 408, Volume: 800})
 
-// Some dialects put the annotation token in column 1 after a leading comma.
-const annotatedLeadingEmptyAnnotations = `,#datatype,string,long,dateTime:RFC3339,double,string
-,#group,false,false,false,false,true
-,#default,_result,,,,
-,result,table,_time,close,symbol
-,,0,2024-08-30T00:00:00Z,105,AAPL
-`
-
-const plainHeaderAtZero = `result,table,_time,open,high,low,close,volume,symbol
-_result,0,2024-08-30T00:00:00Z,100,110,90,105,1000,AAPL
-`
-
-func TestParseFluxCSVLeadingEmptyColumn(t *testing.T) {
-	recs, err := parseFluxCSV([]byte(annotatedLeadingEmpty))
+	r := NewReaderWithStore(mem)
+	grouped, err := r.QueryKlinesMany(context.Background(), "US", []string{"AAPL", "MSFT"}, "-400d", 320)
 	if err != nil {
-		t.Fatalf("parse: %v", err)
+		t.Fatalf("QueryKlinesMany: %v", err)
 	}
-	if len(recs) != 2 {
-		t.Fatalf("got %d records, want 2 (header detection must accept result at col 1)", len(recs))
+	if len(grouped["AAPL"]) != 2 || grouped["AAPL"][1].Close != 212 {
+		t.Fatalf("unexpected AAPL bars: %+v", grouped["AAPL"])
 	}
-	if recs[0]["symbol"] != "AAPL" {
-		t.Fatalf("symbol=%q", recs[0]["symbol"])
-	}
-	if recs[0]["_time"] != "2024-08-30T00:00:00Z" {
-		t.Fatalf("_time=%q", recs[0]["_time"])
-	}
-	if recs[0]["open"] != "100" || recs[0]["high"] != "110" || recs[0]["low"] != "90" || recs[0]["close"] != "105" || recs[0]["volume"] != "1000" {
-		t.Fatalf("ohlcv mapped by header name: %v", recs[0])
-	}
-	if recs[1]["close"] != "112" || recs[1]["volume"] != "1100" {
-		t.Fatalf("second row: %v", recs[1])
-	}
-	if _, ok := recs[0][""]; ok {
-		t.Fatalf("empty leading column should not become a record key: %v", recs[0])
+	if len(grouped["MSFT"]) != 1 || grouped["MSFT"][0].Close != 408 {
+		t.Fatalf("unexpected MSFT bars: %+v", grouped["MSFT"])
 	}
 }
 
-func TestParseFluxCSVLeadingEmptyAnnotationToken(t *testing.T) {
-	recs, err := parseFluxCSV([]byte(annotatedLeadingEmptyAnnotations))
+func TestQueryLatestKlinesRespectsLimit(t *testing.T) {
+	mem := klineread.NewMemStore()
+	mem.UpsertDaily(klineread.DailyRow{Symbol: "000001.SH", Market: "CN", TradeDate: "2026-10-08", Close: 3100})
+	mem.UpsertDaily(klineread.DailyRow{Symbol: "000001.SH", Market: "CN", TradeDate: "2026-10-09", Close: 3150})
+	mem.UpsertDaily(klineread.DailyRow{Symbol: "000001.SH", Market: "CN", TradeDate: "2026-10-10", Close: 3200})
+
+	r := NewReaderWithStore(mem)
+	grouped, err := r.QueryLatestKlines(context.Background(), "CN", []string{"000001.SH"}, 2, "-400d")
 	if err != nil {
-		t.Fatalf("parse: %v", err)
+		t.Fatalf("QueryLatestKlines: %v", err)
 	}
-	if len(recs) != 1 {
-		t.Fatalf("got %d records, want 1 after skipping # annotation rows", len(recs))
-	}
-	if recs[0]["symbol"] != "AAPL" || recs[0]["close"] != "105" {
-		t.Fatalf("mapped: %v", recs[0])
+	bars := grouped["000001.SH"]
+	if len(bars) != 2 || bars[0].Close != 3150 || bars[1].Close != 3200 {
+		t.Fatalf("expected last 2 bars, got %+v", bars)
 	}
 }
 
-func TestParseFluxCSVHeaderResultAtIndexZero(t *testing.T) {
-	recs, err := parseFluxCSV([]byte(plainHeaderAtZero))
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if len(recs) != 1 {
-		t.Fatalf("got %d records, want 1", len(recs))
-	}
-	if recs[0]["symbol"] != "AAPL" || recs[0]["close"] != "105" {
-		t.Fatalf("mapped: %v", recs[0])
-	}
-}
-
-func TestParseFluxCSVSkipsHashAnnotationRows(t *testing.T) {
-	raw := strings.Join([]string{
-		"#datatype,string,long,dateTime:RFC3339,string",
-		"#group,false,false,false,true",
-		"#default,_result,,,",
-		"#comment,ignored",
-		",result,table,_time,symbol",
-		",,0,2024-08-30T00:00:00Z,AAPL",
-		"#datatype,string,long,dateTime:RFC3339,string",
-		",,0,2024-08-31T00:00:00Z,MSFT",
-	}, "\n")
-	recs, err := parseFluxCSV([]byte(raw))
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if len(recs) != 2 {
-		t.Fatalf("got %d records, want 2 (mid-stream # rows skipped)", len(recs))
-	}
-	if recs[0]["symbol"] != "AAPL" || recs[1]["symbol"] != "MSFT" {
-		t.Fatalf("rows: %v", recs)
-	}
-}
-
-func TestParseFluxCSVSkipsLongFormatRows(t *testing.T) {
-	raw := `#datatype,string,long,dateTime:RFC3339,string,string
-#default,_result,,,,
-,result,table,_time,_field,_value
-,,0,2024-08-30T00:00:00Z,close,105
-`
-	recs, err := parseFluxCSV([]byte(raw))
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if len(recs) != 0 {
-		t.Fatalf("got %d records, want 0 (unpivoted _field/_value rows skipped)", len(recs))
-	}
-}
-
-func TestParseFluxCSVEmptyAndNoHeader(t *testing.T) {
-	recs, err := parseFluxCSV(nil)
-	if err != nil || recs != nil {
-		t.Fatalf("empty: recs=%v err=%v", recs, err)
-	}
-	recs, err = parseFluxCSV([]byte("#datatype,string\n#group,false\n"))
-	if err != nil || recs != nil {
-		t.Fatalf("annotations only: recs=%v err=%v", recs, err)
-	}
-}
-
-func TestFluxHeaderHasResultAnyColumn(t *testing.T) {
-	if fluxHeaderHasResult([]string{"result", "table"}) != true {
-		t.Fatal("result at col 0")
-	}
-	if fluxHeaderHasResult([]string{"", "result", "table"}) != true {
-		t.Fatal("result at col 1")
-	}
-	if fluxHeaderHasResult([]string{"#datatype", "string"}) {
-		t.Fatal("annotation is not a header")
-	}
-}
-
-func TestFluxAnnotationRow(t *testing.T) {
-	if !fluxAnnotationRow([]string{"#datatype", "string"}) {
-		t.Fatal("#datatype at col 0")
-	}
-	if !fluxAnnotationRow([]string{"", "#group", "false"}) {
-		t.Fatal("#group after leading empty")
-	}
-	if fluxAnnotationRow([]string{"", "result", "table"}) {
-		t.Fatal("header is not an annotation")
-	}
-	if fluxAnnotationRow([]string{"", "", "0"}) {
-		t.Fatal("data row with empty col 0 is not an annotation")
+func TestNoInfluxClientOnReadPath(t *testing.T) {
+	r := NewReaderWithStore(klineread.NewMemStore())
+	bars, err := r.QueryKlines(context.Background(), "HK", "HSI", "-60d", 2)
+	if err != nil || len(bars) != 0 {
+		t.Fatalf("expected empty bars with no error, got %+v err=%v", bars, err)
 	}
 }

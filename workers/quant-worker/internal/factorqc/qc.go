@@ -4,35 +4,56 @@ package factorqc
 import (
 	"math"
 	"sort"
+
+	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
+	qfind "github.com/lusd2904/smart-finance-platform/services/quantfactor/indicators"
 )
 
 const (
-	EngineVersion    = "alphalens-style-v1"
-	MinCrossSection  = 8
-	MinICDates       = 20
-	Quantiles        = 5
+	EngineVersion   = "alphalens-style-v2"
+	MinCrossSection = 8
+	MinICDates      = 20
+	Quantiles       = 5
 )
 
 var Periods = []int{1, 5, 10}
 
+// OHLCVBar is one full daily bar used for panel construction and composite Score.Total QC.
+type OHLCVBar struct {
+	Date     string
+	Open     float64
+	High     float64
+	Low      float64
+	Close    float64
+	Volume   float64
+	Turnover float64
+}
+
 type Panel struct {
-	Dates   []string
-	Symbols []string
-	Close   [][]float64 // [date][symbol], NaN if missing
-	Volume  [][]float64
+	Dates    []string
+	Symbols  []string
+	Open     [][]float64 // optional [date][symbol], NaN if missing
+	High     [][]float64
+	Low      [][]float64
+	Close    [][]float64 // [date][symbol], NaN if missing
+	Volume   [][]float64
+	Turnover [][]float64
 }
 
 type HorizonRow struct {
-	Horizon          int                `json:"horizon"`
-	ICMean           *float64           `json:"icMean"`
-	ICStd            *float64           `json:"icStd"`
-	IR               *float64           `json:"ir"`
-	ICPositiveRatio  *float64           `json:"icPositiveRatio"`
-	SampleDates      int                `json:"sampleDates"`
-	SymbolCount      int                `json:"symbolCount"`
-	Quantiles        map[string]float64 `json:"quantiles"`
-	Spread           *float64           `json:"spread"`
-	OK               bool               `json:"ok"`
+	Horizon         int                `json:"horizon"`
+	ICMean          *float64           `json:"icMean"`
+	ICStd           *float64           `json:"icStd"`
+	IR              *float64           `json:"ir"`
+	TStat           *float64           `json:"tStat,omitempty"`
+	PValue          *float64           `json:"pValue,omitempty"`
+	Turnover        *float64           `json:"turnover,omitempty"`
+	ICPositiveRatio *float64           `json:"icPositiveRatio"`
+	SampleDates     int                `json:"sampleDates"`
+	SymbolCount     int                `json:"symbolCount"`
+	Quantiles       map[string]float64 `json:"quantiles"`
+	Spread          *float64           `json:"spread"`
+	OK              bool               `json:"ok"`
 }
 
 type Item struct {
@@ -43,17 +64,17 @@ type Item struct {
 }
 
 type Report struct {
-	OK          bool     `json:"ok"`
-	Engine      string   `json:"engine"`
-	Market      string   `json:"market"`
-	AsOf        string   `json:"asOf"`
-	SymbolCount int      `json:"symbolCount"`
-	ItemCount   int      `json:"itemCount"`
-	OKCount     int      `json:"okCount"`
-	Periods     []int    `json:"periods"`
-	Message     string   `json:"message"`
-	Items       []Item   `json:"items"`
-	Saved       int      `json:"saved,omitempty"`
+	OK          bool   `json:"ok"`
+	Engine      string `json:"engine"`
+	Market      string `json:"market"`
+	AsOf        string `json:"asOf"`
+	SymbolCount int    `json:"symbolCount"`
+	ItemCount   int    `json:"itemCount"`
+	OKCount     int    `json:"okCount"`
+	Periods     []int  `json:"periods"`
+	Message     string `json:"message"`
+	Items       []Item `json:"items"`
+	Saved       int    `json:"saved,omitempty"`
 }
 
 type Spec struct {
@@ -80,6 +101,22 @@ func KlinesToPanel(symbolKlines map[string][]struct {
 	Close  float64
 	Volume float64
 }) Panel {
+	conv := make(map[string][]OHLCVBar, len(symbolKlines))
+	for sym, rows := range symbolKlines {
+		out := make([]OHLCVBar, len(rows))
+		for i, r := range rows {
+			out[i] = OHLCVBar{
+				Date: r.Date, Open: r.Close, High: r.Close, Low: r.Close,
+				Close: r.Close, Volume: r.Volume,
+			}
+		}
+		conv[sym] = out
+	}
+	return KlinesOHLCVToPanel(conv)
+}
+
+// KlinesOHLCVToPanel aligns full OHLCV bars onto a sorted (date x symbol) panel.
+func KlinesOHLCVToPanel(symbolKlines map[string][]OHLCVBar) Panel {
 	dateSet := map[string]struct{}{}
 	symbols := make([]string, 0, len(symbolKlines))
 	for sym, rows := range symbolKlines {
@@ -99,13 +136,23 @@ func KlinesToPanel(symbolKlines map[string][]struct {
 		dates = append(dates, d)
 	}
 	sort.Strings(dates)
-	closeM := make([][]float64, len(dates))
-	volM := make([][]float64, len(dates))
+
+	nD, nS := len(dates), len(symbols)
+	openM := make([][]float64, nD)
+	highM := make([][]float64, nD)
+	lowM := make([][]float64, nD)
+	closeM := make([][]float64, nD)
+	volM := make([][]float64, nD)
+	turnM := make([][]float64, nD)
 	idx := map[string]int{}
 	for i, d := range dates {
 		idx[d] = i
-		closeM[i] = nans(len(symbols))
-		volM[i] = nans(len(symbols))
+		openM[i] = nans(nS)
+		highM[i] = nans(nS)
+		lowM[i] = nans(nS)
+		closeM[i] = nans(nS)
+		volM[i] = nans(nS)
+		turnM[i] = nans(nS)
 	}
 	symIdx := map[string]int{}
 	for i, s := range symbols {
@@ -126,11 +173,28 @@ func KlinesToPanel(symbolKlines map[string][]struct {
 				continue
 			}
 			seen[r.Date] = struct{}{}
-			closeM[i][j] = r.Close
+			o, h, l, c := r.Open, r.High, r.Low, r.Close
+			if o <= 0 {
+				o = c
+			}
+			if h <= 0 {
+				h = math.Max(o, c)
+			}
+			if l <= 0 {
+				l = math.Min(o, c)
+			}
+			openM[i][j] = o
+			highM[i][j] = h
+			lowM[i][j] = l
+			closeM[i][j] = c
 			volM[i][j] = r.Volume
+			turnM[i][j] = r.Turnover
 		}
 	}
-	return Panel{Dates: dates, Symbols: symbols, Close: closeM, Volume: volM}
+	return Panel{
+		Dates: dates, Symbols: symbols,
+		Open: openM, High: highM, Low: lowM, Close: closeM, Volume: volM, Turnover: turnM,
+	}
 }
 
 func nans(n int) []float64 {
@@ -180,7 +244,7 @@ func ForwardReturns(close [][]float64, period int) [][]float64 {
 func spearman(left, right []float64) *float64 {
 	xs, ys := []float64{}, []float64{}
 	for i := 0; i < len(left) && i < len(right); i++ {
-		if math.IsNaN(left[i]) || math.IsNaN(right[i]) {
+		if math.IsNaN(left[i]) || math.IsNaN(right[i]) || math.IsInf(left[i], 0) || math.IsInf(right[i], 0) {
 			continue
 		}
 		xs = append(xs, left[i])
@@ -194,19 +258,37 @@ func spearman(left, right []float64) *float64 {
 	return finitePtr(pearson(rx, ry))
 }
 
+// ranks computes standard average ranks (1-based) with proper tie handling.
 func ranks(xs []float64) []float64 {
+	n := len(xs)
+	if n == 0 {
+		return nil
+	}
 	type pair struct {
 		i int
 		v float64
 	}
-	ps := make([]pair, len(xs))
+	ps := make([]pair, n)
 	for i, v := range xs {
 		ps[i] = pair{i, v}
 	}
-	sort.Slice(ps, func(i, j int) bool { return ps[i].v < ps[j].v })
-	out := make([]float64, len(xs))
-	for r, p := range ps {
-		out[p.i] = float64(r + 1)
+	sort.Slice(ps, func(i, j int) bool {
+		if ps[i].v != ps[j].v {
+			return ps[i].v < ps[j].v
+		}
+		return ps[i].i < ps[j].i
+	})
+	out := make([]float64, n)
+	for i := 0; i < n; {
+		j := i + 1
+		for j < n && ps[j].v == ps[i].v {
+			j++
+		}
+		avgRank := float64(i+1+j) / 2.0
+		for k := i; k < j; k++ {
+			out[ps[k].i] = avgRank
+		}
+		i = j
 	}
 	return out
 }
@@ -253,65 +335,202 @@ func DailyIC(factor, fwd [][]float64) []float64 {
 	return ics
 }
 
+// QuantileMeans performs day-by-day cross-sectional quantile bucketing (Q1..Qq)
+// and averages each quantile's daily return and Qq-Q1 long-short spread over time,
+// eliminating cross-period pooling look-ahead bias and market beta contamination.
 func QuantileMeans(factor, fwd [][]float64, q int) map[string]float64 {
-	type pair struct{ f, r float64 }
-	var rows []pair
-	for i := range factor {
-		if i >= len(fwd) {
-			break
+	if q < 2 {
+		return map[string]float64{}
+	}
+	minN := MinCrossSection
+	if q > minN {
+		minN = q
+	}
+	days := len(factor)
+	if len(fwd) < days {
+		days = len(fwd)
+	}
+	qSums := make([]float64, q)
+	qDays := make([]int, q)
+	spreadSum := 0.0
+	spreadDays := 0
+
+	for i := 0; i < days; i++ {
+		cols := len(factor[i])
+		if len(fwd[i]) < cols {
+			cols = len(fwd[i])
 		}
-		for j := range factor[i] {
-			if j >= len(fwd[i]) {
-				break
-			}
-			if math.IsNaN(factor[i][j]) || math.IsNaN(fwd[i][j]) {
+		fVals := make([]float64, 0, cols)
+		rVals := make([]float64, 0, cols)
+		uniq := map[float64]struct{}{}
+		for j := 0; j < cols; j++ {
+			fv, rv := factor[i][j], fwd[i][j]
+			if math.IsNaN(fv) || math.IsNaN(rv) || math.IsInf(fv, 0) || math.IsInf(rv, 0) {
 				continue
 			}
-			rows = append(rows, pair{factor[i][j], fwd[i][j]})
+			fVals = append(fVals, fv)
+			rVals = append(rVals, rv)
+			uniq[fv] = struct{}{}
 		}
-	}
-	if len(rows) == 0 {
-		return map[string]float64{}
-	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].f < rows[j].f })
-	uniq := map[float64]struct{}{}
-	for _, r := range rows {
-		uniq[r.f] = struct{}{}
-	}
-	if len(uniq) < q {
-		return map[string]float64{}
-	}
-	// equal-count bins (qcut duplicates='drop' approximation)
-	means := make([]float64, q)
-	counts := make([]int, q)
-	for i, r := range rows {
-		bin := i * q / len(rows)
-		if bin >= q {
-			bin = q - 1
-		}
-		means[bin] += r.r
-		counts[bin]++
-	}
-	out := map[string]float64{}
-	var first, last *float64
-	for i := 0; i < q; i++ {
-		if counts[i] == 0 {
+		n := len(fVals)
+		if n < minN || len(uniq) < q {
 			continue
 		}
-		m := means[i] / float64(counts[i])
-		key := "q" + itoa(i+1)
-		out[key] = round4(m * 100)
-		if first == nil {
-			x := m
-			first = &x
+		rks := ranks(fVals)
+		daySums := make([]float64, q)
+		dayCounts := make([]int, q)
+		for k := 0; k < n; k++ {
+			bin := int(math.Floor((rks[k] - 1.0) * float64(q) / float64(n)))
+			if bin < 0 {
+				bin = 0
+			} else if bin >= q {
+				bin = q - 1
+			}
+			daySums[bin] += rVals[k]
+			dayCounts[bin]++
 		}
-		x := m
-		last = &x
+		var firstMean, lastMean float64
+		hasFirst, hasLast := false, false
+		for b := 0; b < q; b++ {
+			if dayCounts[b] == 0 {
+				continue
+			}
+			m := daySums[b] / float64(dayCounts[b])
+			qSums[b] += m
+			qDays[b]++
+			if !hasFirst {
+				firstMean = m
+				hasFirst = true
+			}
+			lastMean = m
+			hasLast = true
+		}
+		if hasFirst && hasLast {
+			spreadSum += lastMean - firstMean
+			spreadDays++
+		}
 	}
-	if first != nil && last != nil {
-		out["spread"] = round4((*last - *first) * 100)
+
+	out := map[string]float64{}
+	for b := 0; b < q; b++ {
+		if qDays[b] == 0 {
+			continue
+		}
+		m := qSums[b] / float64(qDays[b])
+		out["q"+itoa(b+1)] = round4(m * 100)
+	}
+	if spreadDays > 0 {
+		out["spread"] = round4((spreadSum / float64(spreadDays)) * 100)
 	}
 	return out
+}
+
+// neweyWestTStat computes the Newey-West / HAC-adjusted t-statistic and two-sided
+// normal p-value approximation for an overlapping-horizon IC series.
+func neweyWestTStat(ics []float64, lag int) (tStat, pVal *float64) {
+	n := len(ics)
+	if n < 3 {
+		return nil, nil
+	}
+	if lag < 0 {
+		lag = 0
+	}
+	if lag >= n-1 {
+		lag = n - 2
+	}
+	m := mean(ics)
+	res := make([]float64, n)
+	for i, v := range ics {
+		res[i] = v - m
+	}
+	nf := float64(n)
+	gamma0 := 0.0
+	for _, e := range res {
+		gamma0 += e * e
+	}
+	gamma0 /= nf
+	lrv := gamma0
+	for l := 1; l <= lag; l++ {
+		w := 1.0 - float64(l)/float64(lag+1)
+		g := 0.0
+		for t := l; t < n; t++ {
+			g += res[t] * res[t-l]
+		}
+		g /= nf
+		lrv += 2.0 * w * g
+	}
+	if lrv <= 0 {
+		lrv = gamma0
+	}
+	if lrv <= 1e-18 {
+		return nil, nil
+	}
+	se := math.Sqrt(lrv / nf)
+	if se <= 1e-12 {
+		return nil, nil
+	}
+	t := m / se
+	p := math.Erfc(math.Abs(t) / math.Sqrt2)
+	return finitePtr(round4(t)), finitePtr(round4(p))
+}
+
+// factorTurnover computes the average daily replacement rate of the top quantile
+// (Q5) portfolio in [0, 1]. Lower turnover means more stable factor ranks.
+func factorTurnover(factor [][]float64, q int) *float64 {
+	if q < 2 || len(factor) < 2 {
+		return nil
+	}
+	minN := MinCrossSection
+	if q > minN {
+		minN = q
+	}
+	var prevTop map[int]struct{}
+	turnSum := 0.0
+	turnDays := 0
+	for i := range factor {
+		cols := len(factor[i])
+		vals := make([]float64, 0, cols)
+		idxs := make([]int, 0, cols)
+		for j, v := range factor[i] {
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				continue
+			}
+			vals = append(vals, v)
+			idxs = append(idxs, j)
+		}
+		n := len(vals)
+		if n < minN {
+			prevTop = nil
+			continue
+		}
+		rks := ranks(vals)
+		curTop := map[int]struct{}{}
+		for k := 0; k < n; k++ {
+			bin := int(math.Floor((rks[k] - 1.0) * float64(q) / float64(n)))
+			if bin >= q-1 {
+				curTop[idxs[k]] = struct{}{}
+			}
+		}
+		if len(curTop) == 0 {
+			prevTop = nil
+			continue
+		}
+		if prevTop != nil && len(prevTop) > 0 {
+			overlap := 0
+			for sym := range curTop {
+				if _, ok := prevTop[sym]; ok {
+					overlap++
+				}
+			}
+			turnSum += 1.0 - float64(overlap)/float64(len(curTop))
+			turnDays++
+		}
+		prevTop = curTop
+	}
+	if turnDays == 0 {
+		return nil
+	}
+	return finitePtr(round4(turnSum / float64(turnDays)))
 }
 
 func itoa(n int) string {
@@ -334,6 +553,7 @@ func EvaluateFactor(factor, close [][]float64, periods []int) []HorizonRow {
 	if len(close) > 0 {
 		symCount = len(close[0])
 	}
+	turnover := factorTurnover(factor, Quantiles)
 	rows := make([]HorizonRow, 0, len(periods))
 	for _, p := range periods {
 		fwd := ForwardReturns(close, p)
@@ -353,6 +573,11 @@ func EvaluateFactor(factor, close [][]float64, periods []int) []HorizonRow {
 				}
 			}
 		}
+		lag := p - 1
+		if lag < 0 {
+			lag = 0
+		}
+		tStat, pVal := neweyWestTStat(ics, lag)
 		var pos *float64
 		if len(ics) > 0 {
 			c := 0
@@ -373,6 +598,9 @@ func EvaluateFactor(factor, close [][]float64, periods []int) []HorizonRow {
 			ICMean:          icMean,
 			ICStd:           icStd,
 			IR:              ir,
+			TStat:           tStat,
+			PValue:          pVal,
+			Turnover:        turnover,
 			ICPositiveRatio: pos,
 			SampleDates:     len(ics),
 			SymbolCount:     symCount,
@@ -436,6 +664,8 @@ func rollingMeanCol(panel [][]float64, window int) [][]float64 {
 	return out
 }
 
+// rsiPanel computes standard Wilder-smoothed RSI (seeded by initial SMA, flat series -> 50)
+// using the shared quantfactor/indicators implementation so QC matches production scoring.
 func rsiPanel(close [][]float64, length int) [][]float64 {
 	rows := len(close)
 	cols := 0
@@ -443,38 +673,91 @@ func rsiPanel(close [][]float64, length int) [][]float64 {
 		cols = len(close[0])
 	}
 	out := make([][]float64, rows)
-	alpha := 1.0 / float64(length)
-	avgG := make([]float64, cols)
-	avgL := make([]float64, cols)
 	for i := range out {
 		out[i] = nans(cols)
-		if i == 0 {
-			continue
+	}
+	if rows == 0 || cols == 0 || length <= 0 {
+		return out
+	}
+	for j := 0; j < cols; j++ {
+		seq := make([]float64, 0, rows)
+		pos := make([]int, 0, rows)
+		for i := 0; i < rows; i++ {
+			if j < len(close[i]) && !math.IsNaN(close[i][j]) && !math.IsInf(close[i][j], 0) {
+				seq = append(seq, close[i][j])
+				pos = append(pos, i)
+			}
 		}
-		for j := 0; j < cols; j++ {
-			if math.IsNaN(close[i][j]) || math.IsNaN(close[i-1][j]) {
+		rsiSeries := qfind.RSI(seq, length)
+		for k, ptr := range rsiSeries {
+			if ptr != nil {
+				out[pos[k]][j] = *ptr
+			}
+		}
+	}
+	return out
+}
+
+// scoreTotalPanel evaluates quantfactor Score.Total over rolling point-in-time bars
+// (strictly causal: bar[0..i] only, no look-ahead) for each symbol in the panel.
+func scoreTotalPanel(p Panel, market string) [][]float64 {
+	rows := len(p.Close)
+	cols := len(p.Symbols)
+	out := make([][]float64, rows)
+	for i := range out {
+		out[i] = nans(cols)
+	}
+	if rows < 20 || cols == 0 {
+		return out
+	}
+	weights := quantfactor.MarketWeights(market)
+	if weights == nil {
+		weights = quantfactor.MergeWeights("balanced", nil)
+	}
+	const maxWin = 130
+	for j := 0; j < cols; j++ {
+		bars := make([]quantfactor.Bar, 0, rows)
+		rowIdx := make([]int, 0, rows)
+		for i := 0; i < rows; i++ {
+			c := p.Close[i][j]
+			if math.IsNaN(c) || c <= 0 {
 				continue
 			}
-			d := close[i][j] - close[i-1][j]
-			gain, loss := 0.0, 0.0
-			if d > 0 {
-				gain = d
-			} else {
-				loss = -d
+			o, h, l := c, c, c
+			if i < len(p.Open) && j < len(p.Open[i]) && !math.IsNaN(p.Open[i][j]) && p.Open[i][j] > 0 {
+				o = p.Open[i][j]
 			}
-			if i == 1 {
-				avgG[j], avgL[j] = gain, loss
-			} else {
-				avgG[j] = alpha*gain + (1-alpha)*avgG[j]
-				avgL[j] = alpha*loss + (1-alpha)*avgL[j]
+			if i < len(p.High) && j < len(p.High[i]) && !math.IsNaN(p.High[i][j]) && p.High[i][j] > 0 {
+				h = p.High[i][j]
 			}
-			if i >= length {
-				if avgL[j] == 0 {
-					out[i][j] = 100
-				} else {
-					rs := avgG[j] / avgL[j]
-					out[i][j] = 100 - 100/(1+rs)
-				}
+			if i < len(p.Low) && j < len(p.Low[i]) && !math.IsNaN(p.Low[i][j]) && p.Low[i][j] > 0 {
+				l = p.Low[i][j]
+			}
+			v := 0.0
+			if i < len(p.Volume) && j < len(p.Volume[i]) && !math.IsNaN(p.Volume[i][j]) && p.Volume[i][j] > 0 {
+				v = p.Volume[i][j]
+			}
+			turn := 0.0
+			if i < len(p.Turnover) && j < len(p.Turnover[i]) && !math.IsNaN(p.Turnover[i][j]) && p.Turnover[i][j] > 0 {
+				turn = p.Turnover[i][j]
+			}
+			d := ""
+			if i < len(p.Dates) {
+				d = p.Dates[i]
+			}
+			bars = append(bars, quantfactor.Bar{
+				Date: d, Open: o, High: h, Low: l, Close: c, Volume: v, Turnover: turn,
+			})
+			rowIdx = append(rowIdx, i)
+		}
+		for k := 19; k < len(bars); k++ {
+			start := k + 1 - maxWin
+			if start < 0 {
+				start = 0
+			}
+			res := quantfactor.ComputeCoreFromKlines(bars[start:k+1], "balanced", weights, market)
+			if res.OK {
+				out[rowIdx[k]][j] = res.Score.Total
 			}
 		}
 	}
@@ -507,7 +790,14 @@ func rankAxis1(panel [][]float64) [][]float64 {
 }
 
 func DefaultSpecs() []Spec {
+	return SpecsForMarket("US")
+}
+
+func SpecsForMarket(market string) []Spec {
 	return []Spec{
+		{"score_total", "综合因子评分 Score.Total", "composite", func(p Panel) [][]float64 {
+			return scoreTotalPanel(p, market)
+		}},
 		{"mom20", "20日动量", "momentum", func(p Panel) [][]float64 { return pctChange(p.Close, 20) }},
 		{"reversal5", "5日反转", "reversion", func(p Panel) [][]float64 {
 			m := pctChange(p.Close, 5)
@@ -581,7 +871,7 @@ func ComputeReport(p Panel, market string) Report {
 		asOf = p.Dates[len(p.Dates)-1]
 	}
 	items := []Item{}
-	for _, spec := range DefaultSpecs() {
+	for _, spec := range SpecsForMarket(market) {
 		fac := spec.Func(p)
 		for _, row := range EvaluateFactor(fac, p.Close, Periods) {
 			items = append(items, Item{

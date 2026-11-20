@@ -95,14 +95,19 @@ func (s *Server) SubmitOrder(w http.ResponseWriter, r *http.Request) {
 	if hasPrice {
 		price, _ = strconv.ParseFloat(str(priceRaw), 64)
 	}
-	data, err := s.Trade.SubmitOrder(r.Context(), userID(r), service.SubmitInput{
-		Symbol:    str(body["symbol"]),
-		Side:      str(body["side"]),
-		Quantity:  qty,
-		OrderType: strOr(body["orderType"], "LO"),
-		Price:     price,
-		HasPrice:  hasPrice,
-		Market:    strOr(body["market"], "US"),
+	clientOrderID := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if clientOrderID == "" {
+		clientOrderID = strings.TrimSpace(strOr(body["clientOrderId"], strOr(body["client_order_id"], str(body["idempotencyKey"]))))
+	}
+	data, err := s.Trade.SubmitManualOrder(r.Context(), userID(r), service.SubmitInput{
+		Symbol:        str(body["symbol"]),
+		Side:          str(body["side"]),
+		Quantity:      qty,
+		OrderType:     strOr(body["orderType"], "LO"),
+		Price:         price,
+		HasPrice:      hasPrice,
+		Market:        strOr(body["market"], "US"),
+		ClientOrderID: clientOrderID,
 	})
 	if err != nil {
 		response.Error(w, err.Error())
@@ -139,12 +144,20 @@ func (s *Server) QuoteRealtime(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) GetHalt(w http.ResponseWriter, r *http.Request) {
-	h := s.Trade.ReadHalt(r.Context())
+	uid := userID(r)
+	gh, gerr := s.Trade.ReadGlobalHalt(r.Context())
+	h := s.Trade.ReadHalt(r.Context(), uid)
+	scope := "user"
+	if gerr != nil || gh.Halted || !h.Halted {
+		scope = "global"
+	}
 	response.Success(w, map[string]interface{}{
-		"halted": h.Halted,
-		"reason": h.Reason,
-		"by":     h.By,
-		"at":     h.At,
+		"halted":       h.Halted,
+		"reason":       h.Reason,
+		"by":           h.By,
+		"at":           h.At,
+		"scope":        scope,
+		"globalHalted": gh.Halted,
 	})
 }
 
@@ -160,12 +173,34 @@ func (s *Server) PutHalt(w http.ResponseWriter, r *http.Request) {
 	} else if v, ok := body["halt"]; ok {
 		halted = truthy(v)
 	}
-	h := s.Trade.WriteHalt(r.Context(), halted, str(body["reason"]), userID(r))
+	u := auth.UserFrom(r.Context())
+	isGlobalPerm := u != nil && u.HasPerm("trade:halt:global")
+	scope := strings.ToLower(strings.TrimSpace(str(body["scope"])))
+	wantGlobal := isGlobalPerm
+	if scope == "global" || (body["global"] != nil && truthy(body["global"])) {
+		if !isGlobalPerm {
+			response.Forbidden(w, "仅管理员或具备全局停机权限的用户可操作全局停机")
+			return
+		}
+		wantGlobal = true
+	} else if scope == "user" || (body["global"] != nil && !truthy(body["global"])) {
+		wantGlobal = false
+	}
+	h, werr := s.Trade.WriteHalt(r.Context(), halted, str(body["reason"]), userID(r), wantGlobal)
+	if werr != nil {
+		response.Error(w, "写入停机状态失败: "+werr.Error())
+		return
+	}
+	actualScope := "user"
+	if wantGlobal {
+		actualScope = "global"
+	}
 	response.Success(w, map[string]interface{}{
 		"halted": h.Halted,
 		"reason": h.Reason,
 		"by":     h.By,
 		"at":     h.At,
+		"scope":  actualScope,
 	})
 }
 

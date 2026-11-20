@@ -34,15 +34,16 @@ Web 管理端基于 RuoYi-Vue3，后端与任务全部为 Go 服务（Python 运
                                  └► trade-api / trade-exec（长桥交易）
  sfp-scheduler（定时入队） ──► Redis 队列 ──► market-worker / quant-worker / notify-worker
  sfp-algo（Python 算法信号） ──► MySQL
- MySQL（主库）· Redis · InfluxDB（可选时序）
+ MySQL（主库）· Redis
 ```
 
 ## 目录
 
 | 目录 | 说明 |
 | --- | --- |
-| `ruoyi-fastapi-frontend/` | 生产 Web 前端（桌面 + 移动端 `/app`） |
-| `apps/frontend/web-portal/` | 新版门户重建件（未替换生产） |
+| `ruoyi-fastapi-frontend/` | 生产 Web 前端（桌面 + 新版移动端 `/app`） |
+| `services/sfpshared` | 共享基础库（任务目录 `jobspec`、严格 Fernet 加密、MySQL 集群主锁、Prometheus `/metrics` & `/readyz`） |
+| `services/quantfactor` | 统一量化因子与 $O(N)$ 技术指标库（归一化权重、8 大标准化家族、Alpha101/158） |
 | `services/sfp-backend` | 系统、权限、门户 API |
 | `services/sfp-intel` | 舆情采集与 AI 研判 |
 | `services/data-api` | 选股、算法结果、数据查询 |
@@ -70,13 +71,16 @@ Web 管理端基于 RuoYi-Vue3，后端与任务全部为 Go 服务（Python 运
 1. 复制环境变量模板并填写真实值（不要提交）：
    ```bash
    cp .env.example .env
-   cp docker-compose.sentiment.env.example docker-compose.sentiment.env
+   cp .env.dockersentiment.example .env.dockersentiment
+   cp ruoyi-fastapi-frontend/.env.docker.example ruoyi-fastapi-frontend/.env.docker
    ```
-2. 启动（slim overlay，适合 8–16 GiB 主机）：
+2. 启动（全栈或 slim overlay，适合 8–16 GiB 主机）：
    ```bash
-   docker compose -f docker-compose.sentiment.yml -f docker-compose.sentiment.slim.yml up -d
+   docker compose -f docker-compose.sentiment.yml up -d --build
+   # 或 slim 内存裁剪版：
+   docker compose -f docker-compose.sentiment.yml -f docker-compose.sentiment.slim.yml up -d --build
    ```
-3. 增量 SQL：`python3 scripts/sql_migrate.py apply`。不要 `compose down` 重建 MySQL / Redis / Influx。
+3. 增量 SQL：`python3 scripts/sql_migrate.py apply`。不要 `compose down` 重建 MySQL / Redis 数据卷（InfluxDB 已全面下线）。
 
 详见 [docs/DEPLOY.md](./docs/DEPLOY.md)、[docs/SFP-TWO-HOST-DEPLOY.md](./docs/SFP-TWO-HOST-DEPLOY.md)、[docs/SFP-SCHEDULER.md](./docs/SFP-SCHEDULER.md)。
 
@@ -91,6 +95,7 @@ Web 管理端基于 RuoYi-Vue3，后端与任务全部为 Go 服务（Python 运
 
 ## 近期更新（2026 年 10–11 月）
 
+- **2026-11-20** 全栈深度优化与架构收敛：删除独立门户 `apps/frontend/web-portal/`、移动端仅保留新版 `/app/*`、彻底移除 InfluxDB 依赖；抽取 Go 共享基座 `sfpshared` / `quantfactor` 并增强 `klineread` / `trade-exec`；重修 8 因子/Alpha101、自学习防前视偏差与显著性门控、T+1 无未来函数回测、Fail-Closed 交易护栏、MySQL 集群主锁、数据库幂等 DDL 补全与全栈容器上线验证。
 - **2026-11-02** 选股自学习第一期：权重入库与版本化、每周自动回测调权重、20 天实盘自动降级、智能选股页“自学习权重”卡片。
 - **2026-11-02** 港股 / A 股改用个股舆情分，热度与指数改为控制仓位；按市场调整因子权重（港股加强趋势回调、A 股加强低波动），美股保持原规则。
 - **2026-11-02** 美股日线前复权（修正 1689 次拆合股）并加每日自动检查。

@@ -15,28 +15,33 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/factor"
+	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
+	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
 
 const (
-	lrnWindow     = 120    // trading days evaluated
-	lrnMinDays    = 80     // min sample (days) for a decision
-	lrnMinRule    = 40     // min sentiment-covered days for a scoring-rule switch
-	lrnMargin     = 0.0002 // 0.02%/day net
-	lrnStepCap    = 0.08   // max per-factor change per week
-	lrnTopN       = 10
-	lrnDemoteGap  = 0.0005 // "clearly below": 0.05%/day
-	lrnMonitorWin = 20
+	lrnWindow             = 120    // trading days evaluated
+	lrnMinDays            = 80     // min sample (days) for a decision
+	lrnMinRule            = 40     // min sentiment-covered days for a scoring-rule switch
+	lrnMargin             = 0.0002 // 0.02%/day net
+	lrnMinTStat           = 1.5    // min Newey-West paired t-stat for promotion
+	lrnDemoteCooldownDays = 28     // anti-ping-pong cooldown days after demotion
+	lrnStepCap            = 0.08   // max per-factor change per week
+	lrnTopN               = 10
+	lrnPoolCap            = 80     // per-day trailing 20d dollar-volume pool cap (zero look-ahead)
+	lrnHoldDays           = 5      // T+1 Open -> T+5 Close holding period
+	lrnDemoteGap          = 0.0005 // "clearly below": 0.05%/day
+	lrnMonitorWin         = 20
 )
 
 var lrnCost = map[string]float64{"US": .0010, "HK": .0010, "CN": .0015}
 var lrnFactors = []string{"trend", "priceAction", "momentum", "breakout", "volumeFlow", "reversion", "volatility", "liquidity"}
 var lrnPresets = map[string]map[string]float64{
-	"balanced":  {"trend": .30, "priceAction": .14, "momentum": .18, "breakout": .16, "volumeFlow": .12, "reversion": .08, "volatility": .10, "liquidity": .06},
-	"pullbackA": {"trend": .30, "priceAction": .14, "momentum": .10, "breakout": .16, "volumeFlow": .12, "reversion": .16, "volatility": .10, "liquidity": .06},
-	"pullbackB": {"trend": .30, "priceAction": .14, "momentum": .08, "breakout": .12, "volumeFlow": .12, "reversion": .22, "volatility": .10, "liquidity": .06},
-	"lowvolC":   {"trend": .30, "priceAction": .14, "momentum": .10, "breakout": .16, "volumeFlow": .12, "reversion": .08, "volatility": .20, "liquidity": .04},
-	"lowvolD":   {"trend": .30, "priceAction": .14, "momentum": .08, "breakout": .12, "volumeFlow": .12, "reversion": .08, "volatility": .26, "liquidity": .04},
+	"balanced":  {"trend": 0.26, "priceAction": 0.12, "momentum": 0.16, "breakout": 0.14, "volumeFlow": 0.11, "reversion": 0.07, "volatility": 0.09, "liquidity": 0.05},
+	"pullbackA": {"trend": 0.26, "priceAction": 0.12, "momentum": 0.09, "breakout": 0.14, "volumeFlow": 0.11, "reversion": 0.14, "volatility": 0.09, "liquidity": 0.05},
+	"pullbackB": {"trend": 0.26, "priceAction": 0.12, "momentum": 0.07, "breakout": 0.11, "volumeFlow": 0.10, "reversion": 0.20, "volatility": 0.09, "liquidity": 0.05},
+	"lowvolC":   {"trend": 0.26, "priceAction": 0.12, "momentum": 0.09, "breakout": 0.14, "volumeFlow": 0.11, "reversion": 0.07, "volatility": 0.18, "liquidity": 0.03},
+	"lowvolD":   {"trend": 0.26, "priceAction": 0.12, "momentum": 0.07, "breakout": 0.11, "volumeFlow": 0.11, "reversion": 0.07, "volatility": 0.22, "liquidity": 0.04},
 }
 
 type lrnCand struct {
@@ -47,6 +52,7 @@ type lrnCand struct {
 	All     lrnStat            `json:"all"`
 	H1      lrnStat            `json:"h1"`
 	H2      lrnStat            `json:"h2"`
+	TStat   float64            `json:"tStat,omitempty"`
 	Pass    bool               `json:"pass"`
 	Why     string             `json:"why,omitempty"`
 	series  map[string]float64
@@ -103,11 +109,14 @@ func (s *Service) RunLearner(ctx context.Context, payload map[string]interface{}
 
 func (s *Service) lrnLoad(ctx context.Context, mkt string) (*lrnData, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT p.symbol, DATE_FORMAT(p.trade_date,'%Y-%m-%d'), p.open_price, p.high_price, p.low_price, p.close_price, p.volume
+SELECT p.symbol, DATE_FORMAT(p.trade_date,'%Y-%m-%d'), p.open_price, p.high_price, p.low_price, p.close_price, p.volume, COALESCE(p.turnover, 0)
 FROM market_price_history_daily p
-JOIN (SELECT symbol FROM (SELECT symbol, AVG(turnover) t FROM market_price_history_daily
-      WHERE market=? AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 120 DAY) GROUP BY symbol ORDER BY t DESC LIMIT 120) a) u
-  ON u.symbol=p.symbol
+JOIN (SELECT symbol FROM (
+      SELECT symbol, AVG(IF(turnover>0, turnover, close_price*volume)) t
+      FROM market_price_history_daily
+      WHERE market=? AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) AND symbol NOT LIKE '^%'
+      GROUP BY symbol ORDER BY t DESC LIMIT 240
+) a) u ON u.symbol=p.symbol
 WHERE p.market=? AND p.trade_date >= DATE_SUB(CURDATE(), INTERVAL 330 DAY)
 ORDER BY p.symbol, p.trade_date`, mkt, mkt)
 	if err != nil {
@@ -118,14 +127,16 @@ ORDER BY p.symbol, p.trade_date`, mkt, mkt)
 	ds := map[string]bool{}
 	for rows.Next() {
 		var sym, dt string
-		var o, h, l, c, v sql.NullFloat64
-		if err := rows.Scan(&sym, &dt, &o, &h, &l, &c, &v); err != nil {
+		var o, h, l, c, v, to sql.NullFloat64
+		if err := rows.Scan(&sym, &dt, &o, &h, &l, &c, &v, &to); err != nil {
 			return nil, err
 		}
 		if !c.Valid || c.Float64 <= 0 {
 			continue
 		}
-		d.bars[sym] = append(d.bars[sym], factor.Bar{Date: dt, Open: o.Float64, High: h.Float64, Low: l.Float64, Close: c.Float64, Volume: v.Float64})
+		d.bars[sym] = append(d.bars[sym], factor.Bar{
+			Date: dt, Open: o.Float64, High: h.Float64, Low: l.Float64, Close: c.Float64, Volume: v.Float64, Turnover: to.Float64,
+		})
 		ds[dt] = true
 	}
 	for dt := range ds {
@@ -179,57 +190,182 @@ func shiftDate(d string, n int) string {
 	return t.AddDate(0, 0, n).Format("2006-01-02")
 }
 
-// lrnEval walks forward over the last `win` decision dates (t uses bars <= t only; return t->t+1).
-func lrnEval(d *lrnData, mkt string, c *lrnCand, win int, from string) {
-	c.series = map[string]float64{}
-	n := len(d.dates)
-	start := n - 1 - win
+type lrnRowPrecomp struct {
+	Sym         string
+	Comp        factor.FamilyScore
+	Ret5        float64 // T+1 Open -> T+5 Close holding return
+	DollarVol20 float64 // trailing 20d avg dollar volume as of decision date
+}
+
+type lrnDayPrecomp struct {
+	Date string
+	Rows []lrnRowPrecomp
+}
+
+type lrnCache struct {
+	days []lrnDayPrecomp
+}
+
+func barDollarVol(b factor.Bar) float64 {
+	if b.Turnover > 0 {
+		return b.Turnover
+	}
+	if b.Close > 0 && b.Volume > 0 {
+		return b.Close * b.Volume
+	}
+	return 0
+}
+
+func trailingDollarVol(b []factor.Bar, idx, window int) float64 {
+	start := idx + 1 - window
 	if start < 0 {
 		start = 0
 	}
-	var ex, hits, tos []float64
-	prev := map[string]bool{}
-	for t := start; t < n-1; t++ {
-		dt, nx := d.dates[t], d.dates[t+1]
+	cnt := idx - start + 1
+	if cnt <= 0 {
+		return 0
+	}
+	sum := 0.0
+	for k := start; k <= idx; k++ {
+		sum += barDollarVol(b[k])
+	}
+	return sum / float64(cnt)
+}
+
+func holdingReturn5d(b []factor.Bar, i int) (float64, bool) {
+	if i+lrnHoldDays >= len(b) {
+		return 0, false
+	}
+	entry := b[i+1].Open
+	if entry <= 0 {
+		entry = b[i+1].Close
+	}
+	exit := b[i+lrnHoldDays].Close
+	if entry <= 0 || exit <= 0 {
+		return 0, false
+	}
+	r := exit/entry - 1
+	if math.IsNaN(r) || math.IsInf(r, 0) || r > 1.5 || r < -0.7 {
+		return 0, false
+	}
+	return r, true
+}
+
+// buildLrnCache precomputes per-day trailing-20d top-80 pool, T+1 Open -> T+5 Close returns,
+// and weight-independent factor family components once per (sym, dt).
+func buildLrnCache(d *lrnData, mkt string, win int, from string) *lrnCache {
+	cache := &lrnCache{}
+	n := len(d.dates)
+	end := n - lrnHoldDays
+	if end <= 0 {
+		return cache
+	}
+	start := end - win
+	if start < 0 {
+		start = 0
+	}
+	type poolEntry struct {
+		sym  string
+		bars []factor.Bar
+		idx  int
+		dv20 float64
+	}
+	for t := start; t < end; t++ {
+		dt := d.dates[t]
 		if from != "" && dt < from {
+			continue
+		}
+		var pool []poolEntry
+		for sym, b := range d.bars {
+			if market.IsIndexSymbol(sym, "") {
+				continue
+			}
+			i, ok := d.idx[sym][dt]
+			if !ok || i < 60 {
+				continue
+			}
+			dv20 := trailingDollarVol(b, i, 20)
+			pool = append(pool, poolEntry{sym: sym, bars: b, idx: i, dv20: dv20})
+		}
+		sort.Slice(pool, func(a, b int) bool {
+			if pool[a].dv20 != pool[b].dv20 {
+				return pool[a].dv20 > pool[b].dv20
+			}
+			return pool[a].sym < pool[b].sym
+		})
+		if len(pool) > lrnPoolCap {
+			pool = pool[:lrnPoolCap]
+		}
+		var rows []lrnRowPrecomp
+		for _, pe := range pool {
+			r5, ok := holdingReturn5d(pe.bars, pe.idx)
+			if !ok {
+				continue
+			}
+			m := factor.ComputeCoreMetrics(pe.bars[:pe.idx+1])
+			if !m.OK {
+				continue
+			}
+			comp := factor.ExtractFamilyComponents(m, "balanced", mkt)
+			rows = append(rows, lrnRowPrecomp{
+				Sym: pe.sym, Comp: comp, Ret5: r5, DollarVol20: pe.dv20,
+			})
+		}
+		if len(rows) < 30 {
+			continue
+		}
+		cache.days = append(cache.days, lrnDayPrecomp{Date: dt, Rows: rows})
+	}
+	return cache
+}
+
+// lrnEval walks forward over the last `win` decision dates using cached family components.
+func lrnEval(d *lrnData, mkt string, c *lrnCand, win int, from string) {
+	cache := buildLrnCache(d, mkt, win, from)
+	lrnEvalCached(d, cache, mkt, c, nil)
+}
+
+func lrnEvalCached(d *lrnData, cache *lrnCache, mkt string, c *lrnCand, allowed map[string]bool) {
+	c.series = map[string]float64{}
+	var ex, hits, tos []float64
+	var cohorts []map[string]bool
+	for _, day := range cache.days {
+		if allowed != nil && !allowed[day.Date] {
 			continue
 		}
 		type sc struct {
 			s    string
+			buy  bool
 			v, r float64
 		}
-		var all []sc
+		all := make([]sc, 0, len(day.Rows))
 		mean := 0.0
-		for sym, b := range d.bars {
-			i, ok := d.idx[sym][dt]
-			j, ok2 := d.idx[sym][nx]
-			if !ok || !ok2 || i < 60 || j != i+1 {
-				continue
-			}
-			r := b[j].Close/b[i].Close - 1
-			if math.Abs(r) > .4 {
-				continue
-			}
-			res := factor.ComputeFromKlines(b[:i+1], "balanced", copyWeights(c.Weights))
-			if !res.OK {
-				continue
-			}
-			v := res.Score.Total
+		sentDay := d.sent[day.Date]
+		for _, row := range day.Rows {
+			score := factor.CombineFamilies(row.Comp, c.Weights)
+			dec := factor.DecideSignal(score, "balanced", nil)
+			v := score.Total
 			if c.Rule == "item2" {
-				sv := 0.0
-				if m := d.sent[dt]; m != nil {
-					sv = m[sym]
-				}
-				v = 0.75*v + 0.25*(sv+100)/2
+				sent100 := resolveSymbolSentiment100(sentDay, row.Sym)
+				v = 0.75*v + 0.25*sent100
 			}
-			all = append(all, sc{sym, v, r})
-			mean += r
+			all = append(all, sc{s: row.Sym, buy: dec.Signal == "BUY", v: v, r: row.Ret5})
+			mean += row.Ret5
 		}
 		if len(all) < 30 {
 			continue
 		}
 		mean /= float64(len(all))
-		sort.Slice(all, func(a, b int) bool { return all[a].v > all[b].v })
+		// Match live stock_pick / SelectTopPicks ordering: BUY priority then pickScore desc
+		sort.Slice(all, func(a, b int) bool {
+			if all[a].buy != all[b].buy {
+				return all[a].buy
+			}
+			if all[a].v != all[b].v {
+				return all[a].v > all[b].v
+			}
+			return all[a].s < all[b].s
+		})
 		cur := map[string]bool{}
 		pr, h := 0.0, 0.0
 		for _, x := range all[:lrnTopN] {
@@ -240,7 +376,12 @@ func lrnEval(d *lrnData, mkt string, c *lrnCand, win int, from string) {
 			}
 		}
 		to := 1.0
-		if len(prev) > 0 {
+		if len(cohorts) > 0 {
+			refIdx := len(cohorts) - lrnHoldDays
+			if refIdx < 0 {
+				refIdx = len(cohorts) - 1
+			}
+			prev := cohorts[refIdx]
 			k := 0
 			for s2 := range cur {
 				if prev[s2] {
@@ -249,17 +390,71 @@ func lrnEval(d *lrnData, mkt string, c *lrnCand, win int, from string) {
 			}
 			to = 1 - float64(k)/lrnTopN
 		}
-		prev = cur
-		e := pr - mean - 2*lrnCost[mkt]*to
+		cohorts = append(cohorts, cur)
+		// Daily-equivalent excess return & turnover for 5-day overlapping cohorts
+		e := (pr - mean - 2*lrnCost[mkt]*to) / float64(lrnHoldDays)
 		ex = append(ex, e)
 		hits = append(hits, h/lrnTopN)
-		tos = append(tos, to)
-		c.series[dt] = e
+		tos = append(tos, to/float64(lrnHoldDays))
+		c.series[day.Date] = e
 	}
 	k := len(ex)
 	c.All = lrnStats(ex, hits, tos)
 	c.H1 = lrnStats(ex[:k/2], hits[:k/2], tos[:k/2])
 	c.H2 = lrnStats(ex[k/2:], hits[k/2:], tos[k/2:])
+}
+
+// pairedNeweyWestTStat computes the paired HAC t-statistic (Bartlett kernel up to `lag`)
+// of daily excess return differences (cand - ref) across shared decision dates.
+func pairedNeweyWestTStat(candSeries, refSeries map[string]float64, lag int) float64 {
+	var dates []string
+	for dt := range candSeries {
+		if _, ok := refSeries[dt]; ok {
+			dates = append(dates, dt)
+		}
+	}
+	n := len(dates)
+	if n < 2 {
+		return 0
+	}
+	sort.Strings(dates)
+	diffs := make([]float64, n)
+	mean := 0.0
+	for i, dt := range dates {
+		diffs[i] = candSeries[dt] - refSeries[dt]
+		mean += diffs[i]
+	}
+	mean /= float64(n)
+	gamma0 := 0.0
+	for _, x := range diffs {
+		u := x - mean
+		gamma0 += u * u
+	}
+	gamma0 /= float64(n)
+	omega := gamma0
+	for k := 1; k <= lag && k < n; k++ {
+		w := 1.0 - float64(k)/float64(lag+1)
+		gk := 0.0
+		for i := k; i < n; i++ {
+			gk += (diffs[i] - mean) * (diffs[i-k] - mean)
+		}
+		gk /= float64(n)
+		omega += 2.0 * w * gk
+	}
+	if omega <= 0 {
+		omega = gamma0
+	}
+	se := math.Sqrt(math.Max(omega, 0) / float64(n))
+	if se <= 1e-12 {
+		if mean > 1e-12 {
+			return 99.0
+		}
+		if mean < -1e-12 {
+			return -99.0
+		}
+		return 0
+	}
+	return r4(mean / se)
 }
 
 func lrnStats(ex, hits, tos []float64) lrnStat {
@@ -288,20 +483,32 @@ func lrnMeanSD(x []float64) (float64, float64) {
 }
 func r4(v float64) float64 { return math.Round(v*10000) / 10000 }
 
-// stepToward moves active weights toward target, each factor capped at ±lrnStepCap, renormalized to sum 1.
+// stepToward moves active weights toward target, each factor capped at ±lrnStepCap, normalized via factor.NormalizeWeights.
 func stepToward(active, target map[string]float64) map[string]float64 {
-	o := map[string]float64{}
-	sum := 0.0
+	act := factor.NormalizeWeights(active)
+	if act == nil {
+		act = factor.NormalizeWeights(lrnPresets["balanced"])
+	}
+	tgt := factor.NormalizeWeights(target)
+	if tgt == nil {
+		tgt = act
+	}
+	o := make(map[string]float64, len(lrnFactors))
 	for _, f := range lrnFactors {
-		a, t := active[f], target[f]
+		a, t := act[f], tgt[f]
 		d := math.Max(-lrnStepCap, math.Min(lrnStepCap, t-a))
 		o[f] = math.Max(0.02, a+d)
-		sum += o[f]
 	}
-	for _, f := range lrnFactors {
-		o[f] = math.Round(o[f]/sum*1000) / 1000
+	norm := factor.NormalizeWeights(o)
+	if md := maxDiff(norm, act); md > lrnStepCap {
+		alpha := lrnStepCap / md
+		scaled := make(map[string]float64, len(lrnFactors))
+		for _, f := range lrnFactors {
+			scaled[f] = math.Max(0.02, act[f]+alpha*(norm[f]-act[f]))
+		}
+		norm = factor.NormalizeWeights(scaled)
 	}
-	return o
+	return norm
 }
 
 func maxDiff(a, b map[string]float64) float64 {
@@ -312,16 +519,51 @@ func maxDiff(a, b map[string]float64) float64 {
 	return m
 }
 
+func marketLoc(mkt string) *time.Location {
+	tz := marketTZName[strings.ToUpper(strings.TrimSpace(mkt))]
+	if tz == "" {
+		tz = "Asia/Shanghai"
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return beijingLoc()
+	}
+	return loc
+}
+
+func activationTradeDate(activatedAt time.Time, mkt string) string {
+	return activatedAt.In(marketLoc(mkt)).Format("2006-01-02")
+}
+
+func inDemoteCooldown(demotedAt, now time.Time) bool {
+	if demotedAt.IsZero() {
+		return false
+	}
+	return now.Sub(demotedAt) < lrnDemoteCooldownDays*24*time.Hour
+}
+
+func (s *Service) latestDemotion(ctx context.Context, mkt string) (time.Time, time.Time, bool) {
+	var demoted, dbNow sql.NullTime
+	err := s.db.QueryRowContext(ctx, `
+SELECT MAX(demoted_at), NOW() FROM algo_model_versions
+WHERE learner='pick_weights' AND market=? AND demoted_at IS NOT NULL`, mkt).Scan(&demoted, &dbNow)
+	if err != nil || !demoted.Valid || !dbNow.Valid {
+		return time.Time{}, time.Time{}, false
+	}
+	return demoted.Time, dbNow.Time, true
+}
+
 func (s *Service) learnerTune(ctx context.Context, mkt string, dry bool) (map[string]interface{}, error) {
 	act := s.activePickModelFresh(ctx, mkt)
-	aw := act.Weights
+	aw := factor.NormalizeWeights(act.Weights)
 	if aw == nil {
-		aw = lrnPresets["balanced"]
+		aw = factor.NormalizeWeights(lrnPresets["balanced"])
 	}
 	d, err := s.lrnLoad(ctx, mkt)
 	if err != nil {
 		return nil, err
 	}
+	cache := buildLrnCache(d, mkt, lrnWindow, "")
 	cands := []*lrnCand{{Name: "active", Weights: copyWeights(aw), Rule: act.ScoringRule}}
 	seen := map[string]bool{}
 	add := func(name, target string, w map[string]float64, rule string) {
@@ -354,49 +596,28 @@ func (s *Service) learnerTune(ctx context.Context, mkt string, dry bool) (map[st
 		add("rule:"+alt, "", copyWeights(aw), alt)
 	}
 	for _, c := range cands {
-		lrnEval(d, mkt, c, lrnWindow, "")
+		lrnEvalCached(d, cache, mkt, c, nil)
 	}
 	base := cands[0]
 	base.Pass = true
-	var best *lrnCand
-	for _, c := range cands[1:] {
-		ref := base
-		if c.Rule != base.Rule { // compare only on sentiment-covered days
-			cov := 0
-			for dt := range c.series {
-				if len(d.sent[dt]) >= 20 {
-					cov++
-				}
-			}
-			if cov < lrnMinRule {
-				c.Why = fmt.Sprintf("情绪覆盖天数 %d < %d", cov, lrnMinRule)
-				continue
-			}
-		}
-		switch {
-		case c.All.Days < lrnMinDays:
-			c.Why = fmt.Sprintf("样本 %d 天 < %d", c.All.Days, lrnMinDays)
-		case c.All.Ex < ref.All.Ex+lrnMargin*100:
-			c.Why = "全窗口未超 +0.02%/日"
-		case c.H1.Ex < ref.H1.Ex+lrnMargin*100:
-			c.Why = "前半段未超 +0.02%/日"
-		case c.H2.Ex < ref.H2.Ex+lrnMargin*100:
-			c.Why = "后半段未超 +0.02%/日"
-		case c.All.IR < ref.All.IR:
-			c.Why = "IR 变差"
-		default:
-			c.Pass = true
-			if best == nil || c.All.Ex > best.All.Ex {
-				best = c
-			}
-		}
-	}
-	decision, reason := "keep", "无候选同时通过全窗口/前后半段 +0.02%/日 与 IR 不降"
+	best := evaluateCandidates(d, cache, mkt, base, cands[1:])
+	decision, reason := "keep", "无候选同时通过全窗口/前后半段 +0.02%/日、IR 不降与 tStat >= 1.50"
 	var chosen sql.NullInt64
 	if best != nil {
+		if demAt, dbNow, hasDem := s.latestDemotion(ctx, mkt); hasDem && inDemoteCooldown(demAt, dbNow) {
+			remDays := int(math.Ceil((lrnDemoteCooldownDays*24*time.Hour - dbNow.Sub(demAt)).Hours() / 24))
+			reason = fmt.Sprintf("降级冷却期（%d 天）内暂不晋级（剩余约 %d 天；最佳候选 %s）", lrnDemoteCooldownDays, remDays, best.Name)
+			best = nil
+		}
+	}
+	if best != nil {
 		decision = "switch"
-		reason = fmt.Sprintf("%s 全窗口 %.3f%% vs %.3f%%，前半 %.3f vs %.3f，后半 %.3f vs %.3f，IR %.2f vs %.2f",
-			best.Name, best.All.Ex, base.All.Ex, best.H1.Ex, base.H1.Ex, best.H2.Ex, base.H2.Ex, best.All.IR, base.All.IR)
+		reason = fmt.Sprintf("%s 全窗口 %.3f%% vs %.3f%%，前半 %.3f vs %.3f，后半 %.3f vs %.3f，IR %.2f vs %.2f，t=%.2f",
+			best.Name, best.All.Ex, base.All.Ex, best.H1.Ex, base.H1.Ex, best.H2.Ex, base.H2.Ex, best.All.IR, base.All.IR, best.TStat)
+		if cRule := best.Rule; cRule != base.Rule {
+			reason = fmt.Sprintf("%s（情绪覆盖子集 %d 天）全窗口 %.3f%%，IR %.2f，t=%.2f",
+				best.Name, best.All.Days, best.All.Ex, best.All.IR, best.TStat)
+		}
 		if dry {
 			decision = "would_switch"
 		} else {
@@ -418,6 +639,55 @@ VALUES('pick_weights',?,'tune',?,?,?,?,?,?,?)`, mkt, dry, nullID(act.ID), decisi
 	}
 	slog.Info("learner tune", "market", mkt, "dry", dry, "decision", decision, "candidates", len(cands), "activeEx", base.All.Ex, "reason", reason)
 	return map[string]interface{}{"decision": decision, "reason": reason, "candidates": len(cands), "active": base.All}, nil
+}
+
+// evaluateCandidates gates each candidate against base (recomputing both on sentiment-covered days
+// when c.Rule != base.Rule) and returns the highest-excess passing candidate.
+func evaluateCandidates(d *lrnData, cache *lrnCache, mkt string, base *lrnCand, others []*lrnCand) *lrnCand {
+	var best *lrnCand
+	for _, c := range others {
+		ref := base
+		minDays := lrnMinDays
+		if c.Rule != base.Rule {
+			covered := map[string]bool{}
+			for _, day := range cache.days {
+				if len(d.sent[day.Date]) >= 20 {
+					covered[day.Date] = true
+				}
+			}
+			if len(covered) < lrnMinRule {
+				c.Why = fmt.Sprintf("情绪覆盖天数 %d < %d", len(covered), lrnMinRule)
+				continue
+			}
+			// Recompute BOTH candidate and base strictly on the exact same sentiment-covered days subset
+			baseCov := &lrnCand{Name: base.Name, Weights: copyWeights(base.Weights), Rule: base.Rule}
+			lrnEvalCached(d, cache, mkt, baseCov, covered)
+			lrnEvalCached(d, cache, mkt, c, covered)
+			ref = baseCov
+			minDays = lrnMinRule
+		}
+		c.TStat = pairedNeweyWestTStat(c.series, ref.series, lrnHoldDays-1)
+		switch {
+		case c.All.Days < minDays:
+			c.Why = fmt.Sprintf("样本 %d 天 < %d", c.All.Days, minDays)
+		case c.All.Ex < ref.All.Ex+lrnMargin*100:
+			c.Why = "全窗口未超 +0.02%/日"
+		case c.H1.Ex < ref.H1.Ex+lrnMargin*100:
+			c.Why = "前半段未超 +0.02%/日"
+		case c.H2.Ex < ref.H2.Ex+lrnMargin*100:
+			c.Why = "后半段未超 +0.02%/日"
+		case c.All.IR < ref.All.IR:
+			c.Why = "IR 变差"
+		case c.TStat < lrnMinTStat:
+			c.Why = fmt.Sprintf("统计检验不显著 t=%.2f < %.2f", c.TStat, lrnMinTStat)
+		default:
+			c.Pass = true
+			if best == nil || c.All.Ex > best.All.Ex || (c.All.Ex == best.All.Ex && c.TStat > best.TStat) {
+				best = c
+			}
+		}
+	}
+	return best
 }
 
 func nullID(id int64) sql.NullInt64 { return sql.NullInt64{Int64: id, Valid: id > 0} }
@@ -489,11 +759,12 @@ VALUES('pick_weights',?,'monitor',?,?,?,?,?,?,?)`, mkt, dry, id, decision, prevI
 	if err != nil {
 		return nil, err
 	}
-	from := activated.Time.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")
+	from := activationTradeDate(activated.Time, mkt)
+	cache := buildLrnCache(d, mkt, lrnWindow, from)
 	ca := &lrnCand{Name: "active", Weights: a.Weights, Rule: a.ScoringRule}
 	cp := &lrnCand{Name: "previous", Weights: p.Weights, Rule: p.ScoringRule}
-	lrnEval(d, mkt, ca, lrnWindow, from)
-	lrnEval(d, mkt, cp, lrnWindow, from)
+	lrnEvalCached(d, cache, mkt, ca, nil)
+	lrnEvalCached(d, cache, mkt, cp, nil)
 	if ca.All.Days < lrnMonitorWin {
 		logRun("ok", fmt.Sprintf("上线后仅 %d 个交易日 < %d，继续观察", ca.All.Days, lrnMonitorWin), []*lrnCand{ca, cp}, ca.All.Days)
 		return map[string]interface{}{"decision": "ok", "days": ca.All.Days}, nil

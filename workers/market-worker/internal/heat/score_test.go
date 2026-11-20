@@ -42,8 +42,36 @@ func TestComputeHeatScoreWeighted(t *testing.T) {
 	if score < 0 || score > 100 {
 		t.Fatalf("score=%v", score)
 	}
-	if math.Abs(score-63.9) > 0.01 {
-		t.Fatalf("expected 63.9 got %v", score)
+	// Index(2.0)=66*0.4=26.4; Turnover(1e10/8e9=1.25)=57.5*0.3=17.25; Breadth=60*0.3=18.0 -> 61.65
+	if math.Abs(score-61.65) > 0.01 {
+		t.Fatalf("expected 61.65 got %v", score)
+	}
+}
+
+func TestTurnoverScoreMonotonicAndBaselineAligned(t *testing.T) {
+	base := f64(1e10)
+	sZero := TurnoverScore(f64(0), base)
+	sLow := TurnoverScore(f64(1e9), base)
+	sBase := TurnoverScore(f64(1e10), base)
+	sHigh := TurnoverScore(f64(2e10), base)
+	if sZero != 20 {
+		t.Fatalf("turnover<=0 want 20, got %v", sZero)
+	}
+	if sBase != 50 {
+		t.Fatalf("ratio=1.0 want 50, got %v", sBase)
+	}
+	if !(sZero < sLow && sLow < sBase && sBase < sHigh) {
+		t.Fatalf("non-monotonic turnover scores: %v %v %v %v", sZero, sLow, sBase, sHigh)
+	}
+}
+
+func TestMergeCandidatesDoesNotBlindlyPickMaxTurnover(t *testing.T) {
+	out := MergeCandidates(
+		[]Candidate{{Symbol: "AAPL", Turnover: f64(5e9)}},
+		[]Candidate{{Symbol: "AAPL", Turnover: f64(999e9)}},
+	)
+	if len(out) != 1 || out[0].Turnover == nil || *out[0].Turnover != 5e9 {
+		t.Fatalf("must preserve valid primary turnover, got %+v", out)
 	}
 }
 
@@ -128,5 +156,17 @@ func TestHeatSummary(t *testing.T) {
 	text := HeatSummary(80, "US", f64(1.5), 120, 40)
 	if text == "" || !strings.Contains(text, "美股偏强") || !strings.Contains(text, "普涨") || !strings.Contains(text, "活跃") {
 		t.Fatalf("summary=%s", text)
+	}
+}
+
+func TestRound4NegativeNumbers(t *testing.T) {
+	if got := round4(-1.23456); got != -1.2346 {
+		t.Fatalf("round4(-1.23456)=%v want -1.2346", got)
+	}
+	if got := round4(-0.00006); got != -0.0001 {
+		t.Fatalf("round4(-0.00006)=%v want -0.0001", got)
+	}
+	if got := round4(1.23456); got != 1.2346 {
+		t.Fatalf("round4(1.23456)=%v want 1.2346", got)
 	}
 }

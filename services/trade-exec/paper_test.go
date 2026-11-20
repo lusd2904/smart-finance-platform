@@ -65,8 +65,8 @@ func TestSizeDailyListOrder(t *testing.T) {
 		t.Fatalf("hk lot %d", qty)
 	}
 	empty := SizeDailyListOrder(Account{}, "US", 10, 0)
-	if empty != 1 {
-		t.Fatalf("fallback lot %d", empty)
+	if empty != 0 {
+		t.Fatalf("empty account must return 0 (no forced lot), got %d", empty)
 	}
 }
 
