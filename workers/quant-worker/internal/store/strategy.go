@@ -6,16 +6,16 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/factor"
+	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
 )
 
 func (s *Service) RunStrategy(ctx context.Context, payload map[string]any) (map[string]any, error) {
 	override := payloadString(payload, "profile")
 	userID := payloadInt(payload, "userId")
-	symbols := payloadSymbols(payload)
+	targets := payloadTargets(payload)
 
 	if userID > 0 {
-		return s.runStrategyForUser(ctx, userID, override, symbols)
+		return s.runStrategyForUser(ctx, userID, override, targets)
 	}
 	users, err := s.watchlistUsers(ctx)
 	if err != nil {
@@ -23,7 +23,7 @@ func (s *Service) RunStrategy(ctx context.Context, payload map[string]any) (map[
 	}
 	results := []map[string]any{}
 	for _, uid := range users {
-		one, err := s.runStrategyForUser(ctx, uid, override, symbols)
+		one, err := s.runStrategyForUser(ctx, uid, override, targets)
 		if err != nil {
 			results = append(results, map[string]any{"userId": uid, "error": err.Error()})
 			continue
@@ -33,7 +33,7 @@ func (s *Service) RunStrategy(ctx context.Context, payload map[string]any) (map[
 	return map[string]any{"userCount": len(users), "results": results}, nil
 }
 
-func (s *Service) runStrategyForUser(ctx context.Context, userID int, override string, symbols []string) (map[string]any, error) {
+func (s *Service) runStrategyForUser(ctx context.Context, userID int, override string, explicit []symbolMarket) (map[string]any, error) {
 	profile := s.resolveProfile(ctx, userID, override)
 	cfg := s.loadProfileConfig(ctx, profile, userID)
 
@@ -41,10 +41,14 @@ func (s *Service) runStrategyForUser(ctx context.Context, userID int, override s
 		symbol, market, name string
 	}
 	targets := []target{}
-	if len(symbols) > 0 {
-		for _, sym := range symbols {
-			if strings.TrimSpace(sym) != "" {
-				targets = append(targets, target{strings.ToUpper(strings.TrimSpace(sym)), "US", ""})
+	if len(explicit) > 0 {
+		for _, item := range explicit {
+			if strings.TrimSpace(item.symbol) != "" {
+				mkt := strings.ToUpper(strings.TrimSpace(item.market))
+				if mkt == "" {
+					mkt = "US"
+				}
+				targets = append(targets, target{strings.ToUpper(strings.TrimSpace(item.symbol)), mkt, ""})
 			}
 		}
 	} else {
@@ -69,9 +73,9 @@ func (s *Service) runStrategyForUser(ctx context.Context, userID int, override s
 	}
 	klines, _ := s.prefetchKlines(ctx, pairs, "-1y", 320)
 
-	signals := []factor.Signal{}
+	signals := []quantfactor.Signal{}
 	for _, t := range targets {
-		sig := factor.EvaluateSymbol(t.symbol, t.market, profile, toFactorBars(klines[t.symbol+"|"+t.market]), cfg)
+		sig := quantfactor.EvaluateSymbol(t.symbol, t.market, profile, toFactorBars(klines[t.symbol+"|"+t.market]), cfg)
 		signals = append(signals, sig)
 	}
 	sort.Slice(signals, func(i, j int) bool { return signals[i].Score > signals[j].Score })
@@ -115,9 +119,13 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
 
 	outSignals := []map[string]any{}
 	for _, sig := range signals {
+		price := sig.Metrics.Get("latestClose", 0)
+		if sig.Price != nil && *sig.Price > 0 {
+			price = *sig.Price
+		}
 		outSignals = append(outSignals, map[string]any{
-			"symbol": sig.Symbol, "market": sig.Market, "signal": sig.Signal,
-			"score": sig.Score, "confidence": sig.Confidence, "reason": sig.Reason,
+			"symbol": sig.Symbol, "market": sig.Market, "price": price,
+			"signal": sig.Signal, "score": sig.Score, "confidence": sig.Confidence, "reason": sig.Reason,
 		})
 	}
 	return map[string]any{

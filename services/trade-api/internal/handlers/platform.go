@@ -292,6 +292,9 @@ func (s *Server) UpdateRiskEventStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	operator := ""
+	if uid := userID(r); uid > 0 {
+		operator = "user:" + strconv.Itoa(uid)
+	}
 	data, err := s.Platform.UpdateRiskEventStatus(r.Context(), userID(r), id, body, operator)
 	if err != nil {
 		response.Error(w, err.Error())

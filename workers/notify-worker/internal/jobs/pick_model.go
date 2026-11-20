@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/factor"
+	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
 )
 
 // PickModel is the active pick_weights version for a market (self-learning loop, phase 1).
@@ -76,6 +76,8 @@ WHERE learner=? AND market=? AND active=1 ORDER BY id DESC LIMIT 1`, learner, mk
 	}
 	if len(m.Weights) == 0 {
 		m.Weights = nil
+	} else {
+		m.Weights = factor.NormalizeWeights(m.Weights)
 	}
 	m.Source = "table"
 	return m, nil

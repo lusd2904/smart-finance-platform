@@ -21,6 +21,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/store"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/tencent"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/ws"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 )
 
 func main() {
@@ -53,10 +54,23 @@ func main() {
 		Cache:  cacheClient,
 		Quotes: quoteSvc,
 	}
-	wsGateway := &ws.Gateway{Auth: authn, Quotes: quoteSvc}
+	wsGateway := &ws.Gateway{
+		Auth:           authn,
+		Quotes:         quoteSvc,
+		AllowedOrigins: cfg.WSAllowedOrigins,
+	}
+
+	reg := metrics.New("market-read")
+	reg.AttachDB(heatStore.DB())
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", srv.Health)
+	mux.Handle("/metrics", reg.Handler())
+	mux.Handle("/readyz", metrics.ReadyzHandler(
+		"market-read",
+		metrics.Check{Name: "mysql", Fn: func(ctx context.Context) error { return heatStore.DB().PingContext(ctx) }},
+		metrics.Check{Name: "redis", Fn: func(ctx context.Context) error { return cacheClient.Ping(ctx) }},
+	))
 
 	mux.Handle("/market/kline", mw.RequirePerms("market:kline:list")(http.HandlerFunc(srv.Kline)))
 	mux.Handle("/market/board/quotes", mw.RequirePerms("market:kline:list")(http.HandlerFunc(srv.BoardQuotes)))
@@ -82,7 +96,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           mux,
+		Handler:           reg.Middleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

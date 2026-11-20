@@ -39,7 +39,7 @@
 import PageBar from '../components/PageBar.vue'
 import { getDetail } from '../utils/detailCache'
 import { getAnalysis } from '@/api/sentiment'
-import { unwrapData } from '@/mobile/utils/payload'
+import { unwrapData } from '@/app/utils/payload'
 import { formatBeijingTime } from '@/utils/beijingTime'
 import { directionLabel, directionTone, parseRiskEvents } from '../components/sentiment/direction'
 const route = useRoute()

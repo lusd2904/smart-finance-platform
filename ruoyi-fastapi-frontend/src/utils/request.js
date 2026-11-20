@@ -7,7 +7,7 @@ import cache from '@/plugins/cache'
 import { saveAs } from 'file-saver'
 import useUserStore from '@/store/modules/user'
 import modal from '@/plugins/modal'
-import { isMobileLocation, mobileLoginPath, mobileHomePath } from '@/mobile/guard'
+import { isMobileLocation, mobileLoginPath, mobileHomePath } from '@/app/guard'
 import {
   decryptTransportErrorResponse,
   decryptTransportResponse,

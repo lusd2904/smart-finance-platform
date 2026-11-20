@@ -15,32 +15,45 @@ type InstrumentQuery struct {
 	Keyword  string
 }
 
+func prefixArg(s string) string {
+	return strings.TrimSpace(s) + "%"
+}
+
 func (d *DB) ListInstruments(ctx context.Context, q InstrumentQuery) ([]map[string]interface{}, error) {
-	where := []string{"1=1"}
-	args := []interface{}{}
+	baseWhere := []string{"1=1"}
+	baseArgs := []interface{}{}
 	if q.Market != "" {
-		where = append(where, "market = ?")
-		args = append(args, strings.ToUpper(q.Market))
+		baseWhere = append(baseWhere, "market = ?")
+		baseArgs = append(baseArgs, strings.ToUpper(q.Market))
 	}
 	if q.Enabled != "" {
-		where = append(where, "enabled = ?")
-		args = append(args, q.Enabled)
+		baseWhere = append(baseWhere, "enabled = ?")
+		baseArgs = append(baseArgs, q.Enabled)
 	}
 	if q.Category != "" {
-		where = append(where, "category = ?")
-		args = append(args, q.Category)
+		baseWhere = append(baseWhere, "category = ?")
+		baseArgs = append(baseArgs, q.Category)
 	} else if q.Keyword == "" {
-		where = append(where, "category != 'listed'")
+		baseWhere = append(baseWhere, "category != 'listed'")
 	}
-	if q.Keyword != "" {
-		where = append(where, "(symbol LIKE ? OR name LIKE ?)")
-		kw := likeArg(q.Keyword)
-		args = append(args, kw, kw)
+
+	kw := strings.TrimSpace(q.Keyword)
+	if kw != "" {
+		// Prioritize indexed symbol prefix match to avoid full table scans.
+		prefixWhere := append(append([]string{}, baseWhere...), "symbol LIKE ?")
+		prefixArgs := append(append([]interface{}{}, baseArgs...), prefixArg(strings.ToUpper(kw)))
+		out, err := d.queryInstruments(ctx, prefixWhere, prefixArgs, " LIMIT 200")
+		if err != nil || len(out) > 0 {
+			return out, err
+		}
+		fallbackWhere := append(append([]string{}, baseWhere...), "name LIKE ?")
+		fallbackArgs := append(append([]interface{}{}, baseArgs...), likeArg(kw))
+		return d.queryInstruments(ctx, fallbackWhere, fallbackArgs, " LIMIT 200")
 	}
-	limit := ""
-	if q.Keyword != "" {
-		limit = " LIMIT 200"
-	}
+	return d.queryInstruments(ctx, baseWhere, baseArgs, "")
+}
+
+func (d *DB) queryInstruments(ctx context.Context, where []string, args []interface{}, limit string) ([]map[string]interface{}, error) {
 	query := fmt.Sprintf(`
 SELECT instrument_id, symbol, name, market, category, enabled, create_time
 FROM market_instrument WHERE %s ORDER BY category, symbol%s`, strings.Join(where, " AND "), limit)
@@ -72,25 +85,37 @@ FROM market_instrument WHERE %s ORDER BY category, symbol%s`, strings.Join(where
 }
 
 func (d *DB) InstrumentUniverse(ctx context.Context, market, enabled, keyword string, pageNum, pageSize int) (Page, map[string]int, error) {
-	where := []string{"1=1"}
-	args := []interface{}{}
+	baseWhere := []string{"1=1"}
+	baseArgs := []interface{}{}
 	if market != "" {
-		where = append(where, "market = ?")
-		args = append(args, strings.ToUpper(market))
+		baseWhere = append(baseWhere, "market = ?")
+		baseArgs = append(baseArgs, strings.ToUpper(market))
 	}
 	if enabled != "" {
-		where = append(where, "enabled = ?")
-		args = append(args, enabled)
+		baseWhere = append(baseWhere, "enabled = ?")
+		baseArgs = append(baseArgs, enabled)
 	}
-	if keyword != "" {
-		where = append(where, "(symbol LIKE ? OR name LIKE ?)")
-		kw := likeArg(keyword)
-		args = append(args, kw, kw)
+	where := append([]string{}, baseWhere...)
+	args := append([]interface{}{}, baseArgs...)
+	kw := strings.TrimSpace(keyword)
+	if kw != "" {
+		// Prioritize indexed symbol prefix search before falling back to name substring search.
+		where = append(where, "symbol LIKE ?")
+		args = append(args, prefixArg(strings.ToUpper(kw)))
 	}
 	w := strings.Join(where, " AND ")
 	total, err := countQuery(ctx, d.sql, "SELECT COUNT(*) FROM market_instrument WHERE "+w, args...)
 	if err != nil {
 		return Page{}, nil, err
+	}
+	if kw != "" && total == 0 {
+		where = append(append([]string{}, baseWhere...), "name LIKE ?")
+		args = append(append([]interface{}{}, baseArgs...), likeArg(kw))
+		w = strings.Join(where, " AND ")
+		total, err = countQuery(ctx, d.sql, "SELECT COUNT(*) FROM market_instrument WHERE "+w, args...)
+		if err != nil {
+			return Page{}, nil, err
+		}
 	}
 	page := paginate(pageNum, pageSize, total)
 	offset := (page.PageNum - 1) * page.PageSize
@@ -291,7 +316,7 @@ func (d *DB) WatchlistPage(ctx context.Context, userID int64, symbol, market, en
 	args := []interface{}{userID}
 	if symbol != "" {
 		where = append(where, "symbol LIKE ?")
-		args = append(args, likeArg(symbol))
+		args = append(args, prefixArg(strings.ToUpper(symbol)))
 	}
 	if market != "" {
 		where = append(where, "market = ?")

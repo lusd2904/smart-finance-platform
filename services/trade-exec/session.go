@@ -1,6 +1,7 @@
 package tradeexec
 
 import (
+	"strings"
 	"time"
 )
 
@@ -16,6 +17,8 @@ func mustLoad(name string) *time.Location {
 	return loc
 }
 
+// cnHolidays lists A-share exchange closed weekdays.
+// Note: Chinese State Council weekend makeup workdays are ALWAYS closed on SSE/SZSE.
 var cnHolidays = map[string]struct{}{
 	"2025-01-01": {}, "2025-01-28": {}, "2025-01-29": {}, "2025-01-30": {},
 	"2025-01-31": {}, "2025-02-01": {}, "2025-02-02": {}, "2025-02-03": {}, "2025-02-04": {},
@@ -35,9 +38,32 @@ var cnHolidays = map[string]struct{}{
 	"2027-01-01": {},
 }
 
-var cnMakeup = map[string]struct{}{
-	"2025-01-26": {}, "2025-02-08": {}, "2025-04-27": {}, "2025-09-28": {}, "2025-10-11": {},
-	"2026-02-14": {}, "2026-02-28": {}, "2026-09-27": {}, "2026-10-10": {},
+// usHolidays lists NYSE/NASDAQ full-day market holidays (2025-2027).
+var usHolidays = map[string]struct{}{
+	"2025-01-01": {}, "2025-01-09": {}, "2025-01-20": {}, "2025-02-17": {},
+	"2025-04-18": {}, "2025-05-26": {}, "2025-06-19": {}, "2025-07-04": {},
+	"2025-09-01": {}, "2025-11-27": {}, "2025-12-25": {},
+	"2026-01-01": {}, "2026-01-19": {}, "2026-02-16": {}, "2026-04-03": {},
+	"2026-05-25": {}, "2026-06-19": {}, "2026-07-03": {}, "2026-09-07": {},
+	"2026-11-26": {}, "2026-12-25": {},
+	"2027-01-01": {}, "2027-01-18": {}, "2027-02-15": {}, "2027-03-26": {},
+	"2027-05-31": {}, "2027-06-18": {}, "2027-07-05": {}, "2027-09-06": {},
+	"2027-11-25": {}, "2027-12-24": {},
+}
+
+// hkHolidays lists HKEX full-day market holidays (2025-2027).
+var hkHolidays = map[string]struct{}{
+	"2025-01-01": {}, "2025-01-29": {}, "2025-01-30": {}, "2025-01-31": {},
+	"2025-04-04": {}, "2025-04-18": {}, "2025-04-21": {}, "2025-05-01": {},
+	"2025-05-05": {}, "2025-07-01": {}, "2025-10-01": {}, "2025-10-07": {},
+	"2025-10-29": {}, "2025-12-25": {}, "2025-12-26": {},
+	"2026-01-01": {}, "2026-02-17": {}, "2026-02-18": {}, "2026-02-19": {},
+	"2026-04-03": {}, "2026-04-06": {}, "2026-04-07": {}, "2026-05-01": {},
+	"2026-05-25": {}, "2026-06-19": {}, "2026-07-01": {}, "2026-09-26": {},
+	"2026-10-01": {}, "2026-10-19": {}, "2026-12-25": {},
+	"2027-01-01": {}, "2027-02-08": {}, "2027-02-09": {}, "2027-03-26": {},
+	"2027-03-29": {}, "2027-04-05": {}, "2027-05-01": {}, "2027-07-01": {},
+	"2027-10-01": {}, "2027-12-27": {},
 }
 
 func dateKey(d time.Time) string { return d.Format("2006-01-02") }
@@ -55,20 +81,49 @@ func IsWeekday(d time.Time) bool {
 }
 
 func IsCNTradingDay(d time.Time) bool {
-	key := dateKey(d)
-	if _, ok := cnHolidays[key]; ok {
+	if !IsWeekday(d) {
 		return false
 	}
-	if _, ok := cnMakeup[key]; ok {
-		return true
+	_, closed := cnHolidays[dateKey(d)]
+	return !closed
+}
+
+func IsHKTradingDay(d time.Time) bool {
+	if !IsWeekday(d) {
+		return false
 	}
-	return IsWeekday(d)
+	_, closed := hkHolidays[dateKey(d)]
+	return !closed
+}
+
+func IsUSTradingDay(d time.Time) bool {
+	if !IsWeekday(d) {
+		return false
+	}
+	_, closed := usHolidays[dateKey(d)]
+	return !closed
+}
+
+// IsTradingDay checks exchange open status per market without mixing CN holidays into US/HK.
+func IsTradingDay(market string, d time.Time) bool {
+	switch strings.ToUpper(strings.TrimSpace(market)) {
+	case "HK":
+		return IsHKTradingDay(d.In(hkLocation))
+	case "US":
+		return IsUSTradingDay(d.In(usLocation))
+	default:
+		return IsCNTradingDay(d.In(cnLocation))
+	}
 }
 
 func NextCNTradingDay(d time.Time) time.Time {
+	return NextTradingDay("CN", d)
+}
+
+func NextTradingDay(market string, d time.Time) time.Time {
 	cursor := d.AddDate(0, 0, 1)
 	for i := 0; i < 20; i++ {
-		if IsCNTradingDay(cursor) {
+		if IsTradingDay(market, cursor) {
 			return cursor
 		}
 		cursor = cursor.AddDate(0, 0, 1)
@@ -76,26 +131,39 @@ func NextCNTradingDay(d time.Time) time.Time {
 	return cursor
 }
 
+// isUSOvernightOrderSession matches Mon-Fri 00:00..03:50 ET and Sun-Thu 20:00..23:59 ET.
+// Explicitly requires weekday >= Monday for the early-morning window so Sunday 00:00..03:50 ET
+// (Go time.Sunday == 0) is never misclassified as open.
 func isUSOvernightOrderSession(et time.Time) bool {
 	weekday := et.Weekday()
 	h, m, _ := et.Clock()
 	mins := h*60 + m
 	end := 3*60 + 50
 	overnight := 20 * 60
-	if weekday <= time.Friday && mins < end {
-		return true
+	if weekday >= time.Monday && weekday <= time.Friday && mins < end {
+		return IsUSTradingDay(et)
 	}
-	if mins >= overnight && (weekday == time.Sunday || weekday <= time.Thursday) {
-		return true
+	if mins >= overnight && (weekday == time.Sunday || (weekday >= time.Monday && weekday <= time.Thursday)) {
+		nextDay := et.AddDate(0, 0, 1)
+		return IsUSTradingDay(nextDay)
 	}
 	return false
+}
+
+func IsUSRegularSessionOpen(et time.Time) bool {
+	if !IsUSTradingDay(et) {
+		return false
+	}
+	h, m, _ := et.Clock()
+	mins := h*60 + m
+	return mins >= 9*60+30 && mins < 16*60
 }
 
 func IsUSTradeSessionOpen(et time.Time) bool {
 	if isUSOvernightOrderSession(et) {
 		return true
 	}
-	if et.Weekday() == time.Saturday || et.Weekday() == time.Sunday {
+	if !IsUSTradingDay(et) {
 		return false
 	}
 	h, m, _ := et.Clock()
@@ -114,12 +182,12 @@ func USOutsideRTHMode(now time.Time) string {
 	return "anytime"
 }
 
-// IsMarketSessionOpen matches Python is_market_session_open.
+// IsMarketSessionOpen checks market-specific trading calendars and midday breaks.
 func IsMarketSessionOpen(market string, now time.Time) bool {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	mkt := market
+	mkt := strings.ToUpper(strings.TrimSpace(market))
 	if mkt == "" {
 		mkt = "US"
 	}
@@ -128,12 +196,13 @@ func IsMarketSessionOpen(market string, now time.Time) bool {
 		return IsUSTradeSessionOpen(now.In(usLocation))
 	case "HK":
 		local := now.In(hkLocation)
-		if !IsWeekday(local) {
+		if !IsHKTradingDay(local) {
 			return false
 		}
 		h, m, _ := local.Clock()
 		mins := h*60 + m
-		return mins >= 9*60+30 && mins <= 16*60
+		// HKEX morning 09:30-12:00, afternoon 13:00-16:00 (excludes midday lunch break)
+		return (mins >= 9*60+30 && mins <= 12*60) || (mins >= 13*60 && mins <= 16*60)
 	case "CN":
 		local := now.In(cnLocation)
 		if !IsCNTradingDay(local) {
@@ -141,7 +210,8 @@ func IsMarketSessionOpen(market string, now time.Time) bool {
 		}
 		h, m, _ := local.Clock()
 		mins := h*60 + m
-		return mins >= 9*60+30 && mins <= 15*60
+		// SSE/SZSE morning 09:30-11:30, afternoon 13:00-15:00
+		return (mins >= 9*60+30 && mins <= 11*60+30) || (mins >= 13*60 && mins <= 15*60)
 	default:
 		return IsUSTradeSessionOpen(now.In(usLocation))
 	}

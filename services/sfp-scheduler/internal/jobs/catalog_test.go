@@ -3,6 +3,8 @@ package jobs
 import (
 	"fmt"
 	"testing"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 )
 
 func TestResolveEnabledProductionJobs(t *testing.T) {
@@ -138,6 +140,57 @@ func TestResolveEnabledProductionJobsGoKeys(t *testing.T) {
 		}
 		if spec.JobType == "" {
 			t.Fatalf("job %d empty job type", id)
+		}
+	}
+}
+
+func TestResolveAllJobspecTypesAndNewJobs(t *testing.T) {
+	if got := len(AllTypes()); got != len(jobspec.JobGroups) {
+		t.Fatalf("AllTypes count=%d want=%d", got, len(jobspec.JobGroups))
+	}
+	for jobType, wantQ := range jobspec.JobGroups {
+		if !KnownType(jobType) {
+			t.Fatalf("job type %q missing from KnownType", jobType)
+		}
+		if gotQ := GroupFor(jobType); gotQ != wantQ {
+			t.Fatalf("GroupFor(%q)=%q want=%q", jobType, gotQ, wantQ)
+		}
+		if jobType == "eod_kline_sync" {
+			spec, err := Resolve(jobType, "", `{"market":"US"}`)
+			if err != nil || spec.Queue != wantQ {
+				t.Fatalf("Resolve(%q) err=%v spec=%+v", jobType, err, spec)
+			}
+			continue
+		}
+		spec, err := Resolve(jobType, "", "")
+		if err != nil {
+			t.Fatalf("Resolve(%q) failed: %v", jobType, err)
+		}
+		if spec.Queue != wantQ || !spec.Known {
+			t.Fatalf("Resolve(%q) got queue=%q known=%v want=%q", jobType, spec.Queue, spec.Known, wantQ)
+		}
+	}
+
+	// Explicitly verify all 7 newly added job types and kwargs passthrough.
+	newJobs := map[string]QueueName{
+		"learner_run":            QueueLLM,
+		"split_adjust":           QueueMarket,
+		"earnings_calendar_sync": QueueMarket,
+		"market_heat_snapshot":   QueueMarket,
+		"symbol_detail_snapshot": QueueMarket,
+		"research_reanalyze":     QueueLLM,
+		"symbol_ai_digest":       QueueLLM,
+	}
+	for jt, wantQ := range newJobs {
+		spec, err := Resolve(jt, "", `{"market":"US","final":true}`)
+		if err != nil {
+			t.Fatalf("new job %q failed: %v", jt, err)
+		}
+		if spec.JobType != jt || spec.Queue != wantQ || !spec.Known {
+			t.Fatalf("new job %q spec=%+v want queue=%q", jt, spec, wantQ)
+		}
+		if spec.Payload["market"] != "US" || spec.Payload["final"] != true {
+			t.Fatalf("new job %q kwargs not passed through: %+v", jt, spec.Payload)
 		}
 	}
 }

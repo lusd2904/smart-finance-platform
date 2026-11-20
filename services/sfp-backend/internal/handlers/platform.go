@@ -29,7 +29,7 @@ func (s *PlatformServer) OpenSyncToken(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "请求体不合法")
 		return
 	}
-	data, err := s.Sync.IssueToken(r.Context(), body.Username, body.Password)
+	data, err := s.Sync.IssueTokenFromIP(r.Context(), body.Username, body.Password, loginClientIP(r))
 	if err != nil {
 		writeOpenSyncError(w, err)
 		return

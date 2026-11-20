@@ -5,6 +5,9 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"net/url"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,18 +19,64 @@ import (
 
 const (
 	authFrameTimeout = 5 * time.Second
+	wsReadLimitBytes = 64 << 10
+	wsWriteTimeout   = 10 * time.Second
 	closeAuthCode    = 4401
 )
 
-var upgrader = websocket.Upgrader{
-	ReadBufferSize:  1024,
-	WriteBufferSize: 1024,
-	CheckOrigin:     func(r *http.Request) bool { return true },
+type Gateway struct {
+	Auth           *auth.Authenticator
+	Quotes         *quotes.Service
+	AllowedOrigins []string
 }
 
-type Gateway struct {
-	Auth   *auth.Authenticator
-	Quotes *quotes.Service
+func (g *Gateway) allowedOrigins() []string {
+	if g != nil && len(g.AllowedOrigins) > 0 {
+		return g.AllowedOrigins
+	}
+	raw := strings.TrimSpace(os.Getenv("WS_ALLOWED_ORIGINS"))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// CheckOrigin enforces same-origin or explicit WS_ALLOWED_ORIGINS allowlist to prevent CSWSH.
+func (g *Gateway) CheckOrigin(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		// Non-browser clients (CLI/mobile/service-to-service) omit Origin.
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if r.Host != "" && strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	originNorm := strings.TrimRight(strings.ToLower(origin), "/")
+	originHost := strings.ToLower(u.Host)
+	for _, allowed := range g.allowedOrigins() {
+		a := strings.TrimRight(strings.ToLower(strings.TrimSpace(allowed)), "/")
+		if a == "" {
+			continue
+		}
+		if a == "*" || a == originNorm || a == originHost {
+			return true
+		}
+	}
+	return false
 }
 
 type connWriter struct {
@@ -38,12 +87,14 @@ type connWriter struct {
 func (w *connWriter) writeJSON(v interface{}) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	_ = w.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	return w.conn.WriteJSON(v)
 }
 
 func (w *connWriter) writeText(s string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	_ = w.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	return w.conn.WriteMessage(websocket.TextMessage, []byte(s))
 }
 
@@ -58,12 +109,18 @@ func (w *connWriter) closeAuth() {
 }
 
 func (g *Gateway) ServeMarketQuotes(w http.ResponseWriter, r *http.Request) {
+	upgrader := websocket.Upgrader{
+		ReadBufferSize:  1024,
+		WriteBufferSize: 1024,
+		CheckOrigin:     g.CheckOrigin,
+	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("ws upgrade: %v", err)
 		return
 	}
 	defer conn.Close()
+	conn.SetReadLimit(wsReadLimitBytes)
 
 	writer := &connWriter{conn: conn}
 	if !g.authorize(r.Context(), writer, r) {

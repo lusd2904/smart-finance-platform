@@ -20,6 +20,7 @@ type storedDaily struct {
 	Low       float64
 	Close     float64
 	Volume    float64
+	Turnover  float64
 	Source    string
 }
 
@@ -45,8 +46,8 @@ func (m *memDailyDB) ExecContext(_ context.Context, query string, args ...interf
 	if !strings.Contains(query, "ON DUPLICATE KEY UPDATE") {
 		return nil, errors.New("expected upsert SQL")
 	}
-	if len(args) < 9 {
-		return nil, errors.New("expected 9 bind args")
+	if len(args) < 10 {
+		return nil, errors.New("expected 10 bind args")
 	}
 	row := storedDaily{
 		Symbol:    args[0].(string),
@@ -57,7 +58,8 @@ func (m *memDailyDB) ExecContext(_ context.Context, query string, args ...interf
 		Low:       args[5].(float64),
 		Close:     args[6].(float64),
 		Volume:    args[7].(float64),
-		Source:    args[8].(string),
+		Turnover:  args[8].(float64),
+		Source:    args[9].(string),
 	}
 	m.rows[dailyKey(row.Symbol, row.TradeDate)] = row
 	return stubResult{}, nil
@@ -87,7 +89,7 @@ func TestUpsertDailyBarsReplacesSameSymbolDate(t *testing.T) {
 		t.Fatalf("want 1 row after upsert, got %d", len(db.rows))
 	}
 	got := db.rows[dailyKey("^GSPC", "2026-09-11")]
-	if got.Close != 6510 || got.Volume != 2e9 || got.Market != "US" {
+	if got.Close != 6510 || got.Volume != 2e9 || got.Market != "US" || got.Turnover != 6510*2e9 {
 		t.Fatalf("upsert did not replace bar: %+v", got)
 	}
 }
@@ -98,14 +100,15 @@ func TestUpsertDailySQLTargetsUniqueKey(t *testing.T) {
 		"insert into market_price_history_daily",
 		"on duplicate key update",
 		"symbol", "market", "trade_date",
-		"open_price", "high_price", "low_price", "close_price", "volume",
+		"open_price", "high_price", "low_price", "close_price", "volume", "turnover",
+		"if(source like '%|%',",
 	} {
 		if !strings.Contains(sql, frag) {
 			t.Fatalf("insertDailySQL missing %q", frag)
 		}
 	}
-	if strings.Count(insertDailySQL, "?") != 9 {
-		t.Fatalf("expected 9 placeholders, got %d", strings.Count(insertDailySQL, "?"))
+	if strings.Count(insertDailySQL, "?") != 10 {
+		t.Fatalf("expected 10 placeholders, got %d", strings.Count(insertDailySQL, "?"))
 	}
 }
 

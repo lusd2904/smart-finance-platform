@@ -75,6 +75,7 @@ type Row struct {
 	Low       float64
 	Close     float64
 	Volume    float64
+	Turnover  float64
 	Source    string
 }
 
@@ -208,9 +209,13 @@ func parseSinaBars(arr []interface{}, symbol, market, start string) []Row {
 	return rows
 }
 
-func tencentDailyURL(endpoint, code string) string {
+func tencentDailyURL(endpoint, code string, years int) string {
+	if years <= 0 {
+		years = 2
+	}
+	bars := years * 260
 	q := url.Values{}
-	q.Set("param", code+",day,,,320,qfq")
+	q.Set("param", fmt.Sprintf("%s,day,,,%d", code, bars))
 	return endpoint + "?" + q.Encode()
 }
 
@@ -220,7 +225,7 @@ func (c *Client) fetchTencent(symbol, market string, years int) ([]Row, error) {
 	if market == "HK" {
 		endpoint = tencentHKFQURL
 	}
-	body, err := c.get(tencentDailyURL(endpoint, code), defaultHeaders())
+	body, err := c.get(tencentDailyURL(endpoint, code, years), defaultHeaders())
 	if err != nil {
 		return nil, err
 	}
@@ -265,10 +270,6 @@ func parseTencentDaily(payload map[string]interface{}, symbol, market, start str
 		}
 		if day, ok := block["day"].([]interface{}); ok {
 			series = day
-			break
-		}
-		if qfq, ok := block["qfqday"].([]interface{}); ok {
-			series = qfq
 			break
 		}
 	}
@@ -419,7 +420,13 @@ func sinaSymbol(symbol, market string) string {
 		return sina
 	}
 	if strings.ToUpper(market) == "CN" {
-		code := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(symbol, ".SH", ""), ".SZ", ""))
+		code := strings.ToLower(strings.TrimSpace(symbol))
+		for _, suf := range []string{".sh", ".sz", ".bj"} {
+			code = strings.TrimSuffix(code, suf)
+		}
+		if strings.HasPrefix(code, "4") || strings.HasPrefix(code, "8") || strings.HasPrefix(code, "92") {
+			return "bj" + code
+		}
 		if strings.HasPrefix(code, "6") || strings.HasPrefix(code, "9") {
 			return "sh" + code
 		}

@@ -202,11 +202,8 @@ func (s *HeatStore) FillMissingLastFromDaily(ctx context.Context, market, tradeD
 		if !ok || last <= 0 {
 			continue
 		}
+		// In-memory backfill only: GET read path must never execute synchronous DB writes.
 		item["last"] = last
-		_, _ = s.db.ExecContext(ctx, `
-UPDATE market_top50_snapshot SET last=?
-WHERE market=? AND trade_date=? AND UPPER(symbol)=? AND (last IS NULL OR last=0)`,
-			last, strings.ToUpper(market), tradeDate, sym)
 	}
 }
 

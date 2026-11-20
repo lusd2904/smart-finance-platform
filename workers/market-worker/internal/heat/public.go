@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -64,13 +65,18 @@ func FetchPublicUniverse(market string) ([]Candidate, Extras) {
 }
 
 func fetchCN() ([]Candidate, Extras) {
-	tencent := safeQuote(func() (map[string]any, error) { return ParseTencentQuote(mustGet("https://qt.gtimg.cn/q=sh000001")) })
-	emIndex := safeQuote(func() (map[string]any, error) { return FetchEastmoneyIndex("1.000001") })
-	sinaRows := safeList(func() ([]Candidate, error) { return FetchSinaCNRank(3) })
-	emRows := safeList(func() ([]Candidate, error) {
+	var sources []string
+	tencent := safeQuote("tencent-index", func() (map[string]any, error) {
+		return fetchTencentQuote("https://qt.gtimg.cn/q=sh000001")
+	}, &sources)
+	emIndex := safeQuote("eastmoney-index", func() (map[string]any, error) {
+		return FetchEastmoneyIndex("1.000001")
+	}, &sources)
+	sinaRows := safeList("sina-rank", func() ([]Candidate, error) { return FetchSinaCNRank(3) }, &sources)
+	emRows := safeList("eastmoney-rank", func() ([]Candidate, error) {
 		return FetchEastmoneyRank("m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23", 1, 80)
-	})
-	extras := Extras{Source: []string{"tencent-index", "sina-rank", "eastmoney-rank"}}
+	}, &sources)
+	extras := Extras{Source: sources}
 	extras.IndexChange = firstFloat(emIndex["change_pct"], tencent["change_pct"])
 	extras.Advance = asIntPtr(emIndex["advance"])
 	extras.Decline = asIntPtr(emIndex["decline"])
@@ -80,13 +86,18 @@ func fetchCN() ([]Candidate, Extras) {
 }
 
 func fetchHK() ([]Candidate, Extras) {
-	tencent := safeQuote(func() (map[string]any, error) { return ParseTencentQuote(mustGet("https://qt.gtimg.cn/q=r_hkHSI")) })
-	emIndex := safeQuote(func() (map[string]any, error) { return FetchEastmoneyIndex("116.HSI") })
-	sinaRows := safeList(func() ([]Candidate, error) { return FetchSinaHKRank(3) })
-	emRows := safeList(func() ([]Candidate, error) {
+	var sources []string
+	tencent := safeQuote("tencent-index", func() (map[string]any, error) {
+		return fetchTencentQuote("https://qt.gtimg.cn/q=r_hkHSI")
+	}, &sources)
+	emIndex := safeQuote("eastmoney-index", func() (map[string]any, error) {
+		return FetchEastmoneyIndex("116.HSI")
+	}, &sources)
+	sinaRows := safeList("sina-rank", func() ([]Candidate, error) { return FetchSinaHKRank(3) }, &sources)
+	emRows := safeList("eastmoney-rank", func() ([]Candidate, error) {
 		return FetchEastmoneyRank("m:128+t:3,m:128+t:4,m:128+t:1,m:128+t:2", 1, 80)
-	})
-	extras := Extras{Source: []string{"tencent-index", "sina-rank", "eastmoney-rank"}}
+	}, &sources)
+	extras := Extras{Source: sources}
 	extras.IndexChange = firstFloat(tencent["change_pct"], emIndex["change_pct"])
 	extras.Advance = asIntPtr(emIndex["advance"])
 	extras.Decline = asIntPtr(emIndex["decline"])
@@ -96,16 +107,19 @@ func fetchHK() ([]Candidate, Extras) {
 }
 
 func fetchUS() ([]Candidate, Extras) {
-	sinaVol := safeList(func() ([]Candidate, error) { return FetchSinaUSRank(6, "volume") })
-	sinaAmt := safeList(func() ([]Candidate, error) { return FetchSinaUSRank(3, "amount") })
-	emRows := safeList(func() ([]Candidate, error) {
+	var sources []string
+	sinaVol := safeList("sina-us", func() ([]Candidate, error) { return FetchSinaUSRank(6, "volume") }, &sources)
+	sinaAmt := safeList("sina-us", func() ([]Candidate, error) { return FetchSinaUSRank(3, "amount") }, &sources)
+	emRows := safeList("eastmoney-rank", func() ([]Candidate, error) {
 		return FetchEastmoneyRank("m:105,m:106,m:107", 1, 80)
-	})
-	tencent := safeQuote(func() (map[string]any, error) {
-		return ParseTencentQuote(mustGet("https://qt.gtimg.cn/q=" + usHeatIndexTencent()))
-	})
-	emIndex := safeQuote(func() (map[string]any, error) { return FetchEastmoneyIndex("100.SPX") })
-	extras := Extras{Source: []string{"tencent-index", "sina-us", "eastmoney-rank", "eastmoney-index"}}
+	}, &sources)
+	tencent := safeQuote("tencent-index", func() (map[string]any, error) {
+		return fetchTencentQuote("https://qt.gtimg.cn/q=" + usHeatIndexTencent())
+	}, &sources)
+	emIndex := safeQuote("eastmoney-index", func() (map[string]any, error) {
+		return FetchEastmoneyIndex("100.SPX")
+	}, &sources)
+	extras := Extras{Source: sources}
 	extras.IndexChange = firstFloat(tencent["change_pct"], emIndex["change_pct"])
 	extras.Advance = asIntPtr(emIndex["advance"])
 	extras.Decline = asIntPtr(emIndex["decline"])
@@ -145,11 +159,17 @@ func DailyBarChangePct(last, prev float64) *float64 {
 	return &v
 }
 
+func isCNAshareTencentPrefix(prefix string) bool {
+	p := strings.ToLower(strings.TrimSpace(prefix))
+	return strings.HasPrefix(p, "v_sh") || strings.HasPrefix(p, "v_sz") || strings.HasPrefix(p, "v_bj")
+}
+
 func ParseTencentQuote(text string) (map[string]any, error) {
 	start := strings.Index(text, `="`)
 	if start < 0 {
 		return map[string]any{}, nil
 	}
+	prefix := text[:start]
 	rest := text[start+2:]
 	end := strings.Index(rest, `"`)
 	if end < 0 {
@@ -173,8 +193,10 @@ func ParseTencentQuote(text string) (map[string]any, error) {
 	var turnover *float64
 	if len(parts) > 37 {
 		turnover = parseFloat(parts[37])
-		if turnover != nil && *turnover < amountSmallThreshold && last != nil {
-			turnover = parseFloat(indexAt(parts, 36))
+		if turnover != nil && isCNAshareTencentPrefix(prefix) {
+			// Tencent qt.gtimg.cn reports A-share turnover (parts[37]) in 万元; never fall back to parts[36] (volume).
+			v := *turnover * 1e4
+			turnover = &v
 		}
 	}
 	out := map[string]any{"name": indexAt(parts, 1), "last": last, "prev": prev, "change_pct": change, "turnover": turnover}
@@ -420,27 +442,49 @@ func getJSON(rawURL string) (map[string]any, error) {
 	return payload, nil
 }
 
-func mustGet(rawURL string) string {
+func fetchTencentQuote(rawURL string) (map[string]any, error) {
 	text, err := getText(rawURL)
 	if err != nil {
-		return ""
+		return nil, err
 	}
-	return text
+	return ParseTencentQuote(text)
 }
 
-func safeQuote(fn func() (map[string]any, error)) map[string]any {
+func appendUniqueSource(sources *[]string, name string) {
+	if sources == nil || name == "" {
+		return
+	}
+	for _, s := range *sources {
+		if s == name {
+			return
+		}
+	}
+	*sources = append(*sources, name)
+}
+
+func safeQuote(source string, fn func() (map[string]any, error), sources *[]string) map[string]any {
 	out, err := fn()
-	if err != nil || out == nil {
+	if err != nil {
+		slog.Warn("public heat quote source failed", "source", source, "err", err)
 		return map[string]any{}
 	}
+	if len(out) == 0 {
+		return map[string]any{}
+	}
+	appendUniqueSource(sources, source)
 	return out
 }
 
-func safeList(fn func() ([]Candidate, error)) []Candidate {
+func safeList(source string, fn func() ([]Candidate, error), sources *[]string) []Candidate {
 	out, err := fn()
-	if err != nil || out == nil {
+	if err != nil {
+		slog.Warn("public heat list source failed", "source", source, "err", err)
 		return []Candidate{}
 	}
+	if len(out) == 0 {
+		return []Candidate{}
+	}
+	appendUniqueSource(sources, source)
 	return out
 }
 

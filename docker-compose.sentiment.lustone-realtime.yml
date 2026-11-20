@@ -59,8 +59,6 @@ services:
     environment:
       DB_HOST: sentiment-mysql
       REDIS_HOST: ruoyi-redis
-      # Influx not on lustone; market-read degrades for influx paths
-      INFLUX_URL: ""
     depends_on: !override
       ruoyi-redis:
         condition: service_healthy
@@ -74,7 +72,6 @@ services:
     environment:
       DB_HOST: sentiment-mysql
       REDIS_HOST: ruoyi-redis
-      INFLUX_URL: ""
     depends_on: !override
       ruoyi-redis:
         condition: service_healthy
@@ -88,7 +85,6 @@ services:
     environment:
       DB_HOST: sentiment-mysql
       REDIS_HOST: ruoyi-redis
-      INFLUX_URL: ""
     depends_on: !override
       ruoyi-redis:
         condition: service_healthy
@@ -117,11 +113,9 @@ services:
     networks:
       - sentiment-network
 
-  # Keep local mysql/influx defined but never start them on lustone (--no-deps + profiles)
+  # Keep local mysql/workers disabled on lustone (--no-deps + profiles)
   sentiment-mysql:
     profiles: [do-not-start-local-mysql]
-  sentiment-influxdb:
-    profiles: [do-not-start-local-influx]
   sfp-scheduler:
     profiles: [phase-b-workers]
   sfp-market-worker:

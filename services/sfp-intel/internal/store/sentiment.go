@@ -35,6 +35,20 @@ func New(cfg *config.Config) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+func (s *Store) DB() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	return s.db
+}
+
+func (s *Store) Ping(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("mysql store not initialized")
+	}
+	return s.db.PingContext(ctx)
+}
+
 type NewsRow struct {
 	NewsID     int64      `json:"newsId"`
 	Source     string     `json:"source"`

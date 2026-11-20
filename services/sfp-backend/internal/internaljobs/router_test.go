@@ -2,41 +2,39 @@ package internaljobs
 
 import "testing"
 
-func TestRouterTargets(t *testing.T) {
-	r := New("secret", "http://intel:9099", "http://quant:9099", nil)
-	if r.targetURL("sentiment_collect") != "" {
-		t.Fatalf("llm jobs should enqueue via redis, not intel bridge")
+func TestRouterKnownJobs(t *testing.T) {
+	r := New("secret", "", "", nil)
+	for _, jt := range []string{
+		"factor_scan", "sentiment_collect", "req_send", "market_heat_collect",
+		"learner_run", "split_adjust", "earnings_calendar_sync",
+		"market_heat_snapshot", "symbol_detail_snapshot",
+		"research_reanalyze", "symbol_ai_digest",
+	} {
+		if !r.IsKnown(jt) {
+			t.Fatalf("%s should be known", jt)
+		}
 	}
-	if r.targetURL("strategy_evaluate") != "http://quant:9099/internal/jobs/run" {
-		t.Fatalf("quant route mismatch")
+	if r.IsKnown("strategy_evaluate") {
+		t.Fatalf("legacy strategy_evaluate bridge should be removed")
 	}
-	empty := New("secret", "http://intel:9099", "", nil)
-	if empty.targetURL("strategy_evaluate") != "" {
-		t.Fatalf("empty strategy eval url should not delegate")
-	}
-	if r.targetURL("factor_scan") != "" {
-		t.Fatalf("native quant job should not delegate")
-	}
-	if r.targetURL("market_heat_collect") != "" {
-		t.Fatalf("native market job should not delegate")
-	}
-	if !r.IsKnown("factor_scan") {
-		t.Fatalf("factor_scan should be known")
-	}
-	if !r.IsKnown("sentiment_collect") {
-		t.Fatalf("sentiment_collect should be known")
-	}
-	if !r.IsKnown("req_send") {
-		t.Fatalf("req_send should be known")
+	if r.IsKnown("unknown_job") {
+		t.Fatalf("unknown_job should not be known")
 	}
 }
 
-func TestAuthorize(t *testing.T) {
-	r := New("secret", "http://intel:9099", "http://quant:9099", nil)
-	if !r.Authorize("secret") {
+func TestAuthorizeConstantTime(t *testing.T) {
+	r := New("secret-token-123", "", "", nil)
+	if !r.Authorize("secret-token-123") {
 		t.Fatalf("expected authorized")
 	}
-	if r.Authorize("bad") {
+	if !r.Authorize("  secret-token-123  ") {
+		t.Fatalf("expected trimmed token authorized")
+	}
+	if r.Authorize("bad") || r.Authorize("") || r.Authorize("secret-token-124") {
 		t.Fatalf("expected unauthorized")
+	}
+	empty := New("", "", "", nil)
+	if empty.Authorize("") {
+		t.Fatalf("empty configured token must never authorize")
 	}
 }

@@ -2,6 +2,7 @@ package market
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 )
@@ -241,15 +242,20 @@ func SelectTopPicks(rows []map[string]interface{}, perMarket int) []map[string]i
 	return picked
 }
 
+var (
+	validAIStances = map[string]bool{"偏多": true, "偏空": true, "中性": true}
+	validAIRecos   = map[string]bool{"买入": true, "关注": true, "观望": true, "回避": true}
+)
+
 func ApplyAIResult(row map[string]interface{}, parsed map[string]interface{}) {
 	if parsed == nil {
 		return
 	}
 	row["source"] = "ai"
-	if v := parsed["stance"]; v != nil && v != "" {
+	if v := stringFrom(parsed["stance"]); validAIStances[v] {
 		row["stance"] = v
 	}
-	if v := parsed["recommendation"]; v != nil && v != "" {
+	if v := stringFrom(parsed["recommendation"]); validAIRecos[v] {
 		row["recommendation"] = v
 	}
 	if v := parsed["confidence"]; v != nil {
@@ -319,5 +325,5 @@ func clampInt(v interface{}, lo, hi int) int {
 }
 
 func round2(v float64) float64 {
-	return float64(int(v*100+0.5)) / 100
+	return math.Round(v*100) / 100
 }

@@ -46,16 +46,16 @@
 <script setup>
 import { getKline, getSymbolOverview, delMarketWatchlist, getMarketWatchlistOverview, listMarketWatchlist, getAlgoSymbolSentiment } from '@/api/market'
 import { getTradeQuoteSnapshot } from '@/api/trade'
-import PullRefresh from '@/mobile/components/PullRefresh.vue'
-import EmptyState from '@/mobile/components/EmptyState.vue'
-import Skeleton from '@/mobile/components/Skeleton.vue'
-import KlineChart from '@/mobile/components/KlineChart.vue'
-import MetricsGrid from '@/mobile/components/MetricsGrid.vue'
-import { changeTone, fmtPct, fmtPrice, marketLabel } from '@/mobile/utils/format'
-import { unwrapData, unwrapList, num, str } from '@/mobile/utils/payload'
-import { KLINE_PERIODS, pickKlineBars } from '@/mobile/utils/kline'
-import { coreMetrics, extraMetrics, lastBar, needsTurnoverFallback } from '@/mobile/utils/metrics'
-import { overviewGroups } from '@/mobile/utils/watchlist'
+import PullRefresh from '@/app/components/PullRefresh.vue'
+import EmptyState from '@/app/components/EmptyState.vue'
+import Skeleton from '@/app/components/Skeleton.vue'
+import KlineChart from '@/app/components/KlineChart.vue'
+import MetricsGrid from '@/app/components/MetricsGrid.vue'
+import { changeTone, fmtPct, fmtPrice, marketLabel } from '@/app/utils/format'
+import { unwrapData, unwrapList, num, str } from '@/app/utils/payload'
+import { KLINE_PERIODS, pickKlineBars } from '@/app/utils/kline'
+import { coreMetrics, extraMetrics, lastBar, needsTurnoverFallback } from '@/app/utils/metrics'
+import { overviewGroups } from '@/app/utils/watchlist'
 
 const route = useRoute()
 const router = useRouter()

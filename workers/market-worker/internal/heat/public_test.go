@@ -1,6 +1,7 @@
 package heat
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -8,7 +9,7 @@ import (
 )
 
 func TestParseTencentQuote(t *testing.T) {
-	text := `v_sh000001="1~上证指数~000001~3200.12~3180.00~10~100~200~300~400~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~15:00:00~0~0.63~0~0~0~123~4500000000~0";`
+	text := `v_sh000001="1~上证指数~000001~3200.12~3180.00~10~100~200~300~400~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~15:00:00~0~0.63~0~0~0~123~45000000~0";`
 	q, err := ParseTencentQuote(text)
 	if err != nil {
 		t.Fatal(err)
@@ -22,8 +23,54 @@ func TestParseTencentQuote(t *testing.T) {
 		t.Fatalf("change=%v", q["change_pct"])
 	}
 	turn, _ := q["turnover"].(*float64)
-	if turn == nil || *turn != 4500000000 {
-		t.Fatalf("turnover=%v", q["turnover"])
+	// A-share parts[37] is in 万元 -> multiplied by 1e4 -> 4.5e11
+	if turn == nil || *turn != 450000000000 {
+		t.Fatalf("turnover=%v want 450000000000", q["turnover"])
+	}
+
+	// Small A-share stock must NOT fall back to parts[36] (volume)
+	smallText := `v_sh600519="1~贵州茅台~600519~1500~1490~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~15:00:00~0~0.67~0~0~0~999~5000~0";`
+	sq, err := ParseTencentQuote(smallText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := sq["turnover"].(*float64); st == nil || *st != 50000000 {
+		t.Fatalf("small CN turnover=%v want 50000000 (not parts[36] 999)", st)
+	}
+
+	// Non-CN quote retains raw parts[37]
+	usText := `v_usAAPL="200~Apple~AAPL~200~198~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~16:00:00~0~1.01~0~0~0~100~1234567~0";`
+	uq, err := ParseTencentQuote(usText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ut := uq["turnover"].(*float64); ut == nil || *ut != 1234567 {
+		t.Fatalf("US turnover=%v want 1234567", ut)
+	}
+}
+
+func TestFetchPublicUniverseReportsOnlySucceededSources(t *testing.T) {
+	orig := getText
+	defer func() { getText = orig }()
+	getText = func(rawURL string) (string, error) {
+		switch {
+		case strings.Contains(rawURL, "qt.gtimg.cn"):
+			return "", errors.New("tencent timeout")
+		case strings.Contains(rawURL, "ulist.np"):
+			return `{"data":{"diff":[{"f3":0.5,"f6":100,"f14":"上证","f104":10,"f105":5,"f106":1}]}}`, nil
+		case strings.Contains(rawURL, "clist/get"):
+			return `{"data":{"diff":[{"f12":"600519","f14":"茅台","f2":1500,"f3":1.1,"f6":8e9,"f20":15e9}]}}`, nil
+		default:
+			return "", errors.New("sina timeout")
+		}
+	}
+	_, extras := FetchPublicUniverse("CN")
+	joined := strings.Join(extras.Source, ",")
+	if strings.Contains(joined, "tencent") || strings.Contains(joined, "sina") {
+		t.Fatalf("failed sources must not be reported as succeeded: %v", extras.Source)
+	}
+	if !strings.Contains(joined, "eastmoney-index") || !strings.Contains(joined, "eastmoney-rank") {
+		t.Fatalf("expected succeeded eastmoney sources, got %v", extras.Source)
 	}
 }
 

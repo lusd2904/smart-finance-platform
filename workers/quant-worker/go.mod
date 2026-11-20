@@ -8,11 +8,19 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/longbridge/openapi-go v0.27.0
 	github.com/lusd2904/smart-finance-platform/services/klineread v0.0.0
+	github.com/lusd2904/smart-finance-platform/services/quantfactor v0.0.0
+	github.com/lusd2904/smart-finance-platform/services/sfpshared v0.0.0
+	github.com/lusd2904/smart-finance-platform/services/trade-exec v0.0.0
 	github.com/redis/go-redis/v9 v9.7.0
 	github.com/shopspring/decimal v1.4.0
 )
 
-replace github.com/lusd2904/smart-finance-platform/services/klineread => ../../services/klineread
+replace (
+	github.com/lusd2904/smart-finance-platform/services/klineread => ../../services/klineread
+	github.com/lusd2904/smart-finance-platform/services/quantfactor => ../../services/quantfactor
+	github.com/lusd2904/smart-finance-platform/services/sfpshared => ../../services/sfpshared
+	github.com/lusd2904/smart-finance-platform/services/trade-exec => ../../services/trade-exec
+)
 
 require (
 	filippo.io/edwards25519 v1.1.0 // indirect

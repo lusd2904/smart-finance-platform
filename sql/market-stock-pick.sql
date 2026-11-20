@@ -44,9 +44,8 @@ CREATE TABLE IF NOT EXISTS market_stock_pick_item (
   factor_json TEXT NULL,
   create_time DATETIME NULL,
   PRIMARY KEY (item_id),
-  UNIQUE KEY uk_market_stock_pick_item (pick_id, symbol, market),
-  KEY ix_pick_item_pick (pick_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='全市场智能选股条目';
+  UNIQUE KEY uk_market_stock_pick_item (pick_id, symbol, market)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='全市场智能选股条目';
 
 -- 侧栏：智能选股
 UPDATE sys_menu

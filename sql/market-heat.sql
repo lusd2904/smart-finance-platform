@@ -24,9 +24,8 @@ CREATE TABLE IF NOT EXISTS market_heat_daily (
   create_time DATETIME NULL COMMENT '创建时间',
   update_time DATETIME NULL COMMENT '更新时间',
   PRIMARY KEY (id),
-  UNIQUE KEY uk_market_heat_daily (market, trade_date),
-  KEY ix_market_heat_market_date (market, trade_date)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='分市场每日热度快照';
+  UNIQUE KEY uk_market_heat_daily (market, trade_date)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='分市场每日热度快照';
 
 CREATE TABLE IF NOT EXISTS market_top50_snapshot (
   id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键',
@@ -42,9 +41,8 @@ CREATE TABLE IF NOT EXISTS market_top50_snapshot (
   as_of_time DATETIME NULL COMMENT '快照时间',
   create_time DATETIME NULL COMMENT '创建时间',
   PRIMARY KEY (id),
-  UNIQUE KEY uk_market_top50_symbol (market, trade_date, symbol),
-  KEY ix_market_top50_market_date (market, trade_date)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='分市场 Top50 成交额快照';
+  UNIQUE KEY uk_market_top50_symbol (market, trade_date, symbol)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='分市场 Top50 成交额快照';
 
 DELETE FROM sys_role_menu WHERE menu_id BETWEEN 2600 AND 2602;
 DELETE FROM sys_menu WHERE menu_id BETWEEN 2600 AND 2602;

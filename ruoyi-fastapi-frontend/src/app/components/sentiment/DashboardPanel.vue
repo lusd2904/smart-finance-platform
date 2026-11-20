@@ -110,10 +110,10 @@
 <script setup>
 import { getStats, getTrend, listAnalysis, collectNews, runAnalysis } from '@/api/sentiment'
 import { formatBeijingTime, formatBeijingTimeShort } from '@/utils/beijingTime'
-import PullRefresh from '@/mobile/components/PullRefresh.vue'
-import EmptyState from '@/mobile/components/EmptyState.vue'
-import Skeleton from '@/mobile/components/Skeleton.vue'
-import { unwrapData, unwrapRows } from '@/mobile/utils/payload'
+import PullRefresh from '@/app/components/PullRefresh.vue'
+import EmptyState from '@/app/components/EmptyState.vue'
+import Skeleton from '@/app/components/Skeleton.vue'
+import { unwrapData, unwrapRows } from '@/app/utils/payload'
 import { directionLabel, directionTone, parseRiskEvents } from './direction'
 
 const loading = ref(false)

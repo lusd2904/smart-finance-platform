@@ -107,3 +107,39 @@ func TestComputeReportRejectsSmallCrossSection(t *testing.T) {
 		t.Fatal("expected insufficient universe")
 	}
 }
+
+func TestEvaluateFactorIncludesNeweyWestTurnoverAndScoreTotal(t *testing.T) {
+	p := trendingPanel(80, 12)
+	rep := ComputeReport(p, "US")
+	if !rep.OK {
+		t.Fatalf("expected OK report, msg=%s", rep.Message)
+	}
+	var foundScoreTotal, foundMom bool
+	for _, it := range rep.Items {
+		if it.FactorKey == "score_total" {
+			foundScoreTotal = true
+			if it.Horizon == 5 && (it.TStat == nil || it.PValue == nil || it.Turnover == nil) {
+				t.Fatalf("score_total missing NeweyWest/Turnover stats: %+v", it)
+			}
+		}
+		if it.FactorKey == "mom20" && it.Horizon == 5 {
+			foundMom = true
+			if it.TStat == nil || it.PValue == nil {
+				t.Fatalf("mom20 missing NeweyWest stats: %+v", it)
+			}
+			if it.Turnover == nil || *it.Turnover < 0 || *it.Turnover > 1 {
+				t.Fatalf("unexpected turnover %v", it.Turnover)
+			}
+		}
+	}
+	if !foundScoreTotal || !foundMom {
+		t.Fatalf("missing expected factors: scoreTotal=%v mom20=%v", foundScoreTotal, foundMom)
+	}
+}
+
+func TestRanksAverageTieHandling(t *testing.T) {
+	r := ranks([]float64{10, 20, 20, 30})
+	if r[0] != 1 || r[1] != 2.5 || r[2] != 2.5 || r[3] != 4 {
+		t.Fatalf("expected average tie ranks [1 2.5 2.5 4], got %v", r)
+	}
+}

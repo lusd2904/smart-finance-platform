@@ -10,8 +10,7 @@
 - 模型在「AI 管理 → 模型管理」配。舆情优先适用范围 `sentiment`，否则 Grok 4.6 → 全局 → 助手。本目录「AI配置」页只读，改模型去 AI 管理。
 - 定时采集在「任务中心 → 自动分析任务」的「舆情采集与AI分析」（默认每 10 分钟）。页面点立即分析同样入后台队列。
 - Widget 只读。空 token 即关闭；不要再配环境变量固定 Token。
-- **16 GiB 生产（cursor-1）**：slim 栈下采集与大盘 API 在 `sentiment-intel` 进程；功能与路径不变。
-- **后续（计划）**：采集与舆情分析队列可迁至独立 worker；本页「立即采集 / 立即分析」仍入队后刷新即可。
+- **生产栈（纯 Go）**：资讯采集与大盘 API 由 Go `sentiment-intel` 提供，`llm` 队列由 Go `sfp-notify-worker` 消费。
 
 ## 操作步骤
 
@@ -26,10 +25,10 @@
 
 - 紧急停机（Halt）只拦新单，不拦撤单（与舆情采集无关）。
 - 自动交易默认纸面；A 股不参与自动交易扫描。策略档按登录账户绑定。
-- 运维更新不要 `compose down`，不要重建 MySQL / Redis / Influx。16 GiB 主机用 slim 栈：`sentiment-intel` 进程承载本模块 + AI 开放接口；部署见 `docs/SFP-TWO-HOST-DEPLOY.md`。
+- 运维更新不要 `compose down`，不要重建 MySQL / Redis 卷。`sentiment-intel` 进程承载舆情与 AI 开放接口。
 - 涨跌颜色：涨红跌绿。
 - 手机底栏是 **自选 / 行情 / 选股 / 持仓 / 我的**（舆情在「我的」）。
-- 舆情 `pub_time` 无时区时按北京墙钟存和展示，**不要再 +8**。长桥 / Influx 的 UTC 才会转北京时间。
+- 舆情 `pub_time` 无时区时按北京墙钟存和展示，**不要再 +8**。长桥 / 交易所的 UTC 时间才会按市场本地或北京时间转换。
 
 ## 常见问题
 

@@ -4,9 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"strings"
 
-	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/crypto"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
 	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/longbridge"
 )
 
@@ -85,7 +86,7 @@ WHERE app_key IS NOT NULL AND app_key <> '' AND access_token IS NOT NULL AND acc
 			cost := pos.CostPrice
 			last := pos.LastPrice
 			if last == 0 {
-				bars, qerr := s.reader.QueryLatestKlines(ctx, market, []string{symbol}, 1, "-30d")
+				bars, qerr := s.reader.QueryLatestDailyValues(ctx, market, []string{symbol}, 1, "-30d")
 				if qerr == nil {
 					if bb := bars[symbol]; len(bb) > 0 {
 						last = bb[len(bb)-1].Close
@@ -150,5 +151,5 @@ LIMIT 80`, userID, symbol).Scan(&n)
 }
 
 func storeRound4(v float64) float64 {
-	return float64(int(v*10000+0.5)) / 10000
+	return math.Round(v*10000) / 10000
 }

@@ -22,7 +22,7 @@ type Server struct {
 	DB      *store.DB
 	Queue   *jobqueue.Queue
 	Flow    *flow.Service
-	Broker  *tradeexec.SDKBroker
+	Broker  tradeexec.Broker
 }
 
 func Health(w http.ResponseWriter, _ *http.Request) {

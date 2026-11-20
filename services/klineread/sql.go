@@ -138,17 +138,87 @@ func (s *SQLStore) QueryDailyMany(ctx context.Context, market string, symbols []
 
 func (s *SQLStore) queryDailyChunk(ctx context.Context, market string, symbols []string, start string, limit int) (map[string][]Bar, error) {
 	out := map[string][]Bar{}
+	if s == nil || s.DB == nil || len(symbols) == 0 {
+		return out, nil
+	}
+	from, to, ok := resolveRange(start, "now()", nowBeijing())
+	if !ok {
+		return out, nil
+	}
+	mkt := normalizeMarket(market)
+	startDate := formatDailyDate(from)
+	endDate := formatDailyDate(to)
+	lim := clampLimit(&limit)
+
+	// Expand alias lookup candidates for all symbols into a single batch IN query
+	// to eliminate the N+1 query storm while preserving exact lookup priority.
+	candSet := map[string]struct{}{}
+	cands := make([]string, 0, len(symbols)*2)
+	lookupBySym := make(map[string][]string, len(symbols))
 	for _, sym := range symbols {
-		lim := limit
-		bars, err := s.QueryDaily(ctx, market, sym, start, "now()", &lim)
-		if err != nil {
+		order := symbolLookupOrder(sym)
+		lookupBySym[sym] = order
+		for _, cand := range order {
+			if _, exists := candSet[cand]; !exists {
+				candSet[cand] = struct{}{}
+				cands = append(cands, cand)
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return out, nil
+	}
+
+	query, args := dailyBatchSQL(mkt, cands, startDate, endDate)
+	rows, err := s.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	byCand := map[string][]Bar{}
+	for rows.Next() {
+		var sym string
+		var raw interface{}
+		var open, high, low, close, volume sql.NullFloat64
+		if err := rows.Scan(&sym, &raw, &open, &high, &low, &close, &volume); err != nil {
 			return nil, err
 		}
-		if len(bars) > 0 {
+		byCand[sym] = append(byCand[sym], nullBar(coerceDate(raw), open, high, low, close, volume))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, sym := range symbols {
+		for _, cand := range lookupBySym[sym] {
+			bars := byCand[cand]
+			if len(bars) == 0 {
+				continue
+			}
+			if lim > 0 && len(bars) > lim {
+				bars = bars[len(bars)-lim:]
+			}
 			out[sym] = bars
+			break
 		}
 	}
 	return out, nil
+}
+
+func dailyBatchSQL(market string, candidates []string, startDate, endDate string) (string, []interface{}) {
+	ph := make([]string, len(candidates))
+	args := make([]interface{}, 0, len(candidates)+3)
+	args = append(args, market)
+	for i, c := range candidates {
+		ph[i] = "?"
+		args = append(args, c)
+	}
+	args = append(args, startDate, endDate)
+	query := fmt.Sprintf(`SELECT symbol, %s FROM market_price_history_daily
+WHERE market=? AND symbol IN (%s) AND trade_date>=? AND trade_date<=?
+ORDER BY symbol, trade_date`, dailySelectCols, strings.Join(ph, ","))
+	return query, args
 }
 
 func (s *SQLStore) LatestDailyDate(ctx context.Context, market, symbol string) (string, error) {
@@ -284,5 +354,25 @@ FROM market_price_history_daily WHERE market=?`)
 	}
 	b.WriteString(` ORDER BY trade_date, symbol LIMIT ? OFFSET ?`)
 	args = append(args, pageSize, offset)
+	return b.String(), args
+}
+
+// dailyPageKeysetSQL uses (trade_date, symbol) keyset pagination to avoid
+// O(N^2) deep OFFSET scans on market_price_history_daily.
+func dailyPageKeysetSQL(market, since, afterDate, afterSymbol string, pageSize int) (string, []interface{}) {
+	var b strings.Builder
+	b.WriteString(`SELECT symbol, market, trade_date, open_price, high_price, low_price, close_price, volume
+FROM market_price_history_daily WHERE market=?`)
+	args := []interface{}{normalizeMarket(market)}
+	if since != "" {
+		b.WriteString(` AND trade_date>=?`)
+		args = append(args, since)
+	}
+	if afterDate != "" {
+		b.WriteString(` AND (trade_date > ? OR (trade_date = ? AND symbol > ?))`)
+		args = append(args, afterDate, afterDate, afterSymbol)
+	}
+	b.WriteString(` ORDER BY trade_date, symbol LIMIT ?`)
+	args = append(args, pageSize)
 	return b.String(), args
 }

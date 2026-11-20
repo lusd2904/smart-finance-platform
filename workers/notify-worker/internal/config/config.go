@@ -13,12 +13,6 @@ type Config struct {
 	RedisPassword string
 	RedisDB       int
 
-	InfluxURL      string
-	InfluxToken    string
-	InfluxOrg      string
-	InfluxBucketUS string
-	InfluxBucketCN string
-
 	MySQLHost     string
 	MySQLPort     int
 	MySQLUser     string
@@ -32,8 +26,8 @@ type Config struct {
 	VisibilityTimeout    time.Duration
 	MaxRetries           int
 	WorkerPort           int
-	CredentialKey string
-	JWTSecret     string
+	CredentialKey        string
+	JWTSecret            string
 	InternalJobToken     string
 	ConsumerPollInterval time.Duration
 	ReclaimInterval      time.Duration
@@ -78,12 +72,6 @@ func Load() Config {
 		RedisPassword: env("REDIS_PASSWORD", ""),
 		RedisDB:       envInt("REDIS_DATABASE", 2),
 
-		InfluxURL:      env("INFLUX_URL", "http://sentiment-influxdb:8086"),
-		InfluxToken:    env("INFLUX_TOKEN", ""),
-		InfluxOrg:      env("INFLUX_ORG", "longbridge"),
-		InfluxBucketUS: env("INFLUX_BUCKET_US", "market_us"),
-		InfluxBucketCN: env("INFLUX_BUCKET_CN", "market_data"),
-
 		MySQLHost:     env("DB_HOST", "sentiment-mysql"),
 		MySQLPort:     envInt("DB_PORT", 3306),
 		MySQLUser:     env("DB_USERNAME", "root"),
@@ -96,20 +84,13 @@ func Load() Config {
 		SkipFreshDays:     envInt("KLINE_SKIP_FRESH_DAYS", 10),
 		VisibilityTimeout: time.Duration(envInt("JOB_VISIBILITY_TIMEOUT_S", 900)) * time.Second,
 		MaxRetries:        envInt("JOB_MAX_RETRIES", 3),
-		WorkerPort:        envInt("WORKER_PORT", 9098),
+		WorkerPort:        envInt("WORKER_PORT", 9096),
 
-		CredentialKey: env("CREDENTIAL_ENCRYPTION_KEY", ""),
-		JWTSecret:     env("JWT_SECRET_KEY", ""),
-		InternalJobToken:  env("INTERNAL_JOB_TOKEN", ""),
+		CredentialKey:    env("CREDENTIAL_ENCRYPTION_KEY", ""),
+		JWTSecret:        env("JWT_SECRET_KEY", ""),
+		InternalJobToken: env("INTERNAL_JOB_TOKEN", ""),
 
 		ConsumerPollInterval: 200 * time.Millisecond,
 		ReclaimInterval:      30 * time.Second,
 	}
-}
-
-func (c Config) BucketForMarket(market string) string {
-	if strings.EqualFold(market, "US") {
-		return c.InfluxBucketUS
-	}
-	return c.InfluxBucketCN
 }

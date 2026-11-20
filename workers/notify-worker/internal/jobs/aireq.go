@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/crypto"
+	crypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
 )
 
 const (

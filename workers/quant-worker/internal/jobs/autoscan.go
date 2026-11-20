@@ -3,17 +3,23 @@ package jobs
 import (
 	"context"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/tradeexec"
+	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/redis/go-redis/v9"
 )
 
 const minConfidenceDefault = 65
 
 func RunAutoTradeScan(ctx context.Context, repo *Repo, broker tradeexec.Broker, strategy StrategyClient, rdb *redis.Client, keys EncKeys, payload map[string]interface{}) (map[string]interface{}, error) {
+	return runAutoTradeScanWithStore(ctx, repo, broker, strategy, wrapRedis(rdb), keys, payload)
+}
+
+func runAutoTradeScanWithStore(ctx context.Context, repo *Repo, broker tradeexec.Broker, strategy StrategyClient, kv kvStore, keys EncKeys, payload map[string]interface{}) (map[string]interface{}, error) {
 	profile := payloadString(payload, "profile")
 	userID := payloadInt(payload, "userId")
 	var users []int
@@ -30,7 +36,7 @@ func RunAutoTradeScan(ctx context.Context, repo *Repo, broker tradeexec.Broker, 
 	var last map[string]interface{}
 	for _, uid := range users {
 		code := repo.BoundProfile(ctx, uid, profile)
-		one, err := runWatchlistCycle(ctx, repo, broker, strategy, rdb, keys, uid, code)
+		one, err := runWatchlistCycleWithStore(ctx, repo, broker, strategy, kv, keys, uid, code)
 		if err != nil {
 			return nil, err
 		}
@@ -45,9 +51,32 @@ func RunAutoTradeScan(ctx context.Context, repo *Repo, broker tradeexec.Broker, 
 }
 
 func runWatchlistCycle(ctx context.Context, repo *Repo, broker tradeexec.Broker, strategy StrategyClient, rdb *redis.Client, keys EncKeys, userID int, profile string) (map[string]interface{}, error) {
+	return runWatchlistCycleWithStore(ctx, repo, broker, strategy, wrapRedis(rdb), keys, userID, profile)
+}
+
+func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexec.Broker, strategy StrategyClient, kv kvStore, keys EncKeys, userID int, profile string) (map[string]interface{}, error) {
 	started := time.Now()
-	settings := repo.LoadSettings(ctx, userID)
 	cycleID := fmt.Sprintf("cycle_%s_%s", started.Format("20060102_150405"), uuid.NewString()[:6])
+
+	if kv != nil {
+		lockKey := userTradeLockKey(userID)
+		acquired, lerr := kv.SetNX(ctx, lockKey, cycleID, userTradeLockTTL).Result()
+		if lerr != nil {
+			return nil, fmt.Errorf("acquire user trade lock: %w", lerr)
+		}
+		if !acquired {
+			return map[string]interface{}{
+				"ok": true, "skipped": true, "userId": userID, "strategyProfile": profile,
+				"message": "该用户存在并发自动交易任务执行中，本次跳过",
+			}, nil
+		}
+		defer func() {
+			const delIfMatch = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end`
+			_ = kv.Eval(context.Background(), delIfMatch, []string{lockKey}, cycleID).Err()
+		}()
+	}
+
+	settings := repo.LoadSettings(ctx, userID)
 	cfg := tradeexec.MergeRuntimeConfig(nil)
 	cfg["strategy_profile"] = profile
 	creds, _ := repo.LoadCreds(ctx, userID, keys.CredentialKey, keys.JWTSecret, keys.AppEnv)
@@ -63,9 +92,10 @@ func runWatchlistCycle(ctx context.Context, repo *Repo, broker tradeexec.Broker,
 	var candidates []map[string]interface{}
 	var opportunities []map[string]interface{}
 	for _, item := range signals {
-		decision := strings.ToUpper(item.Signal)
+		decision := strings.ToUpper(strings.TrimSpace(item.Signal))
 		conf := item.Confidence
-		isOpp := (decision == "BUY" || decision == "SELL") && conf >= minConf
+		// SELL exits must never be suppressed by BUY confidence gates.
+		isOpp := decision == "SELL" || (decision == "BUY" && conf >= minConf)
 		if isOpp && !tradeexec.IsAutoTradeMarket(item.Market, item.Symbol) {
 			isOpp = false
 		}
@@ -84,9 +114,13 @@ func runWatchlistCycle(ctx context.Context, repo *Repo, broker tradeexec.Broker,
 	shouldExecute := settings.AutoTradeEnabled
 	configured := creds.Configured()
 	canSubmit, submitBlock := tradeexec.ResolveSubmitPermission(shouldExecute, configured, settings.AutoTradeEnabled)
-	haltMsg := tradeexec.HaltBlockReason(readHalt(ctx, rdb))
+	halt, haltErr := readHaltFailClosed(ctx, kv)
 	var skipped []map[string]string
-	if haltMsg != "" {
+	if haltErr != nil || tradeexec.HaltBlockReason(halt) != "" {
+		haltMsg := tradeexec.HaltBlockReason(halt)
+		if haltMsg == "" {
+			haltMsg = "停机状态校验异常(Fail-Closed)，已阻断下单"
+		}
 		canSubmit = false
 		submitBlock = haltMsg
 		skipped = append(skipped, map[string]string{"symbol": "*", "reason": haltMsg})
@@ -95,11 +129,10 @@ func runWatchlistCycle(ctx context.Context, repo *Repo, broker tradeexec.Broker,
 	fx := tradeexec.NewFxRates()
 	var account tradeexec.Account
 	var positions []tradeexec.Position
+	var todayOrdersList []tradeexec.Order
+	var posErr, ordErr error
 	if configured {
-		if quotes, qerr := broker.RealtimeQuotes(ctx, creds, []string{"USDHKD", "USDCNH"}, "US"); qerr == nil {
-			fx.USDHKD, fx.Sources["USDHKD"] = tradeexec.PickRateFromQuotes(quotes, "USDHKD", tradeexec.FallbackUSDHKD)
-			fx.USDCNY, fx.Sources["USDCNH"] = tradeexec.PickRateFromQuotes(quotes, "USDCNH", tradeexec.FallbackUSDCNY)
-		}
+		// Do not query invalid "USDHKD.US"/"USDCNH.US" equities; use FxRates fallback directly.
 		if acct, aerr := broker.AccountBalance(ctx, creds); aerr == nil {
 			account = acct
 		}
@@ -108,60 +141,102 @@ func runWatchlistCycle(ctx context.Context, repo *Repo, broker tradeexec.Broker,
 	availableCash := tradeexec.PickAvailableCash(account, fx)
 	maxDaily := tradeexec.DailyBuyCap(netAssets, settings.DailyBuyRatio)
 	maxPerSymbol := tradeexec.SymbolPositionCap(netAssets, settings.MaxSymbolPositionPct)
-	todayOrders, todayNotional, _ := repo.TodayStats(ctx, userID)
+	todayOrders, todayNotional, _ := repo.TodayStats(ctx, userID, fx)
+	todayBought, _ := repo.TodayBought(ctx, userID)
+
 	if canSubmit && len(opportunities) > 0 {
-		if pos, perr := broker.Positions(ctx, creds); perr == nil {
-			positions = pos
-		}
-		if netAssets <= 0 {
-			canSubmit = false
-			skipped = append(skipped, map[string]string{"symbol": "*", "reason": fmt.Sprintf("账户净资产为 0，无法按仓位 %d%% 计算日内买入额度", int(settings.DailyBuyRatio*100))})
-		}
+		positions, posErr = broker.Positions(ctx, creds)
+		todayOrdersList, ordErr = broker.TodayOrders(ctx, creds)
 	}
 	totalMV := tradeexec.TotalPositionMarketValue(positions, &fx, nil)
 	grossRoom := tradeexec.RemainingGrossRoom(netAssets, totalMV, tradeexec.MaxGrossExposurePct)
-	if canSubmit && len(opportunities) > 0 && grossRoom < tradeexec.MinTargetAmountUSD {
-		canSubmit = false
-		skipped = append(skipped, map[string]string{"symbol": "*", "reason": fmt.Sprintf("总持仓 $%.0f 已达或超过净资产 $%.0f，停止买入", totalMV, netAssets)})
-	}
-	if canSubmit && len(opportunities) > 0 && availableCash < tradeexec.MinTargetAmountUSD {
-		canSubmit = false
-		skipped = append(skipped, map[string]string{"symbol": "*", "reason": fmt.Sprintf("可用现金不足 ($%.2f)，停止买入", availableCash)})
-	}
 
 	submitted := 0
 	var decisions []map[string]interface{}
-	todayBought, _ := repo.TodayBought(ctx, userID)
 	maxSymbols := asCfgInt(cfg["max_symbols"], 3)
 	if canSubmit && len(opportunities) > 0 {
-		cands := opportunities
-		if len(cands) > maxSymbols {
-			cands = cands[:maxSymbols]
-		}
-		priceMap := map[string]float64{}
-		var need []string
-		for _, opp := range cands {
-			sym := fmt.Sprint(opp["symbol"])
-			mkt := fmt.Sprint(opp["market"])
-			need = append(need, tradeexec.ToLongbridgeSymbol(sym, mkt))
-		}
-		if quotes, qerr := broker.RealtimeQuotes(ctx, creds, need, "US"); qerr == nil {
-			for _, opp := range cands {
-				sym := fmt.Sprint(opp["symbol"])
-				mkt := fmt.Sprint(opp["market"])
-				priceMap[sym] = tradeexec.QuoteLastForSymbol(quotes, sym, mkt, len(cands))
-			}
-		}
-		for _, opp := range cands {
+		validCands := make([]map[string]interface{}, 0, len(opportunities))
+		for _, opp := range opportunities {
 			symbol := fmt.Sprint(opp["symbol"])
-			market := fmt.Sprint(opp["market"])
+			market := strings.ToUpper(strings.TrimSpace(fmt.Sprint(opp["market"])))
+			if market == "" {
+				market = "US"
+			}
 			side := strings.ToUpper(fmt.Sprint(opp["signal"]))
-			signalPrice, _ := opp["price"].(float64)
+
+			if inStopLossCooldown(ctx, kv, userID, symbol, market) {
+				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "处于止损卖出冷却期，跳过自动交易"})
+				continue
+			}
+			if side == "SELL" {
+				if posErr != nil {
+					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "持仓查询失败，跳过卖出"})
+					continue
+				}
+				if ordErr != nil {
+					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "当日委托查询失败，跳过卖出防超卖"})
+					continue
+				}
+				pos := tradeexec.MatchPosition(positions, symbol, market)
+				qtyAvail := tradeexec.PositionQuantity(pos) - tradeexec.OpenSellQuantity(todayOrdersList, symbol, market)
+				if int(math.Floor(qtyAvail)) <= 0 {
+					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "无可用持仓，跳过卖出"})
+					continue
+				}
+				validCands = append(validCands, opp)
+				continue
+			}
+
+			// BUY-only pre-filters (never block SELL exits).
+			if !tradeexec.IsAutoTradeMarket(market, symbol) {
+				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "A股不参与自动交易"})
+				continue
+			}
+			if netAssets <= 0 {
+				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": fmt.Sprintf("账户净资产为 0，无法按仓位 %d%% 计算日内买入额度", int(settings.DailyBuyRatio*100))})
+				continue
+			}
 			if reason := tradeexec.CheckDailyLimits(todayOrders, 10, todayNotional, maxDaily); reason != "" {
 				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": reason})
 				continue
 			}
-			rt := priceMap[symbol]
+			if grossRoom < tradeexec.MinTargetAmountUSD {
+				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": fmt.Sprintf("总持仓 $%.0f 已达或超过净资产 $%.0f，停止买入", totalMV, netAssets)})
+				continue
+			}
+			if availableCash < tradeexec.MinTargetAmountUSD {
+				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": fmt.Sprintf("可用现金不足 ($%.2f)，停止买入", availableCash)})
+				continue
+			}
+			if tradeexec.ShouldSkipDuplicateBuy(symbol, todayBought) {
+				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "今日已买入该标的，跳过重复加仓"})
+				continue
+			}
+			pos := tradeexec.MatchPosition(positions, symbol, market)
+			if tradeexec.ShouldSkipHeldBuy(pos) {
+				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "已持有该标的，跳过重复买入"})
+				continue
+			}
+			validCands = append(validCands, opp)
+		}
+
+		if len(validCands) > maxSymbols {
+			validCands = validCands[:maxSymbols]
+		}
+
+		// Group quote lookups by market so HK and US symbols never mix under "US".
+		priceMap := fetchMarketQuotesMap(ctx, broker, creds, validCands)
+
+		for _, opp := range validCands {
+			symbol := fmt.Sprint(opp["symbol"])
+			market := strings.ToUpper(strings.TrimSpace(fmt.Sprint(opp["market"])))
+			if market == "" {
+				market = "US"
+			}
+			side := strings.ToUpper(fmt.Sprint(opp["signal"]))
+			signalPrice, _ := opp["price"].(float64)
+
+			rt := priceMap[symbol+"|"+market]
 			if rt <= 0 {
 				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "未能获取券商有效盘中实时报价，为防滑点拒绝下单"})
 				continue
@@ -170,17 +245,19 @@ func runWatchlistCycle(ctx context.Context, repo *Repo, broker tradeexec.Broker,
 				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "实时价偏离信号价过大"})
 				continue
 			}
+
 			quantity := 0
 			if side == "SELL" {
 				pos := tradeexec.MatchPosition(positions, symbol, market)
-				quantity = int(tradeexec.PositionQuantity(pos))
+				avail := tradeexec.PositionQuantity(pos) - tradeexec.OpenSellQuantity(todayOrdersList, symbol, market)
+				quantity = int(math.Floor(avail))
 				if quantity <= 0 {
 					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "无可用持仓，跳过卖出"})
 					continue
 				}
 			} else {
-				if !tradeexec.IsAutoTradeMarket(market, symbol) {
-					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "A股不参与自动交易"})
+				if reason := tradeexec.CheckDailyLimits(todayOrders, 10, todayNotional, maxDaily); reason != "" {
+					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": reason})
 					continue
 				}
 				if tradeexec.ShouldSkipDuplicateBuy(symbol, todayBought) {
@@ -188,20 +265,13 @@ func runWatchlistCycle(ctx context.Context, repo *Repo, broker tradeexec.Broker,
 					continue
 				}
 				pos := tradeexec.MatchPosition(positions, symbol, market)
-				if tradeexec.ShouldSkipHeldBuy(pos) {
-					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "已持有该标的，跳过重复买入"})
-					continue
-				}
 				existing := tradeexec.ExistingPositionMarketValue(pos, rt, &fx)
 				room := tradeexec.SymbolBuyRoom(netAssets, settings.MaxSymbolPositionPct, existing)
 				if room < tradeexec.MinTargetAmountUSD {
 					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": fmt.Sprintf("已达单标的仓位上限 (%d%% NAV)", int(settings.MaxSymbolPositionPct*100))})
 					continue
 				}
-				remainingDaily := maxDaily - todayNotional
-				if remainingDaily < 0 {
-					remainingDaily = 0
-				}
+				remainingDaily := math.Max(0, maxDaily-todayNotional)
 				grossRoom = tradeexec.RemainingGrossRoom(netAssets, totalMV, tradeexec.MaxGrossExposurePct)
 				target := remainingDaily
 				if room < target {
@@ -218,14 +288,23 @@ func runWatchlistCycle(ctx context.Context, repo *Repo, broker tradeexec.Broker,
 					continue
 				}
 				quantity = tradeexec.BuyQuantityFromUSD(target, rt, market, fx)
+				if quantity <= 0 {
+					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "可用额度不足以买入 1 手，跳过下单"})
+					continue
+				}
 			}
-			orderPrice := tradeexec.RoundLimitPrice(rt, market)
+
+			orderPrice := tradeexec.CollarLimitPrice(rt, side, market, 0.015)
+			if orderPrice <= 0 {
+				orderPrice = tradeexec.RoundLimitPrice(rt, market)
+			}
 			if orderPrice <= 0 {
 				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "委托价无效，跳过下单"})
 				continue
 			}
 			res := broker.SubmitOrder(ctx, creds, tradeexec.SubmitReq{
 				Symbol: symbol, Side: side, Quantity: float64(quantity), OrderType: "LO", Price: orderPrice, Market: market,
+				ClientOrderID: fmt.Sprintf("as_%d_%s", userID, uuid.NewString()[:8]),
 			})
 			status := "rejected"
 			orderID := ""
@@ -235,16 +314,21 @@ func runWatchlistCycle(ctx context.Context, repo *Repo, broker tradeexec.Broker,
 				orderID = res.OrderID
 				errText = ""
 				submitted++
-				todayOrders++
-				todayNotional += tradeexec.OrderNotional(float64(quantity), orderPrice)
-				code, _ := tradeexec.ParseSymbolMarket(symbol, market)
-				if todayBought == nil {
-					todayBought = map[string]struct{}{}
+				notionalUSD := fx.OrderNotionalUSD(float64(quantity), orderPrice, market)
+				if side == "BUY" {
+					todayOrders++
+					todayNotional += notionalUSD
+					code, _ := tradeexec.ParseSymbolMarket(symbol, market)
+					if todayBought == nil {
+						todayBought = map[string]struct{}{}
+					}
+					todayBought[code] = struct{}{}
+					totalMV += notionalUSD
+					availableCash -= notionalUSD
+				} else if side == "SELL" {
+					totalMV = math.Max(0, totalMV-notionalUSD)
+					availableCash += notionalUSD
 				}
-				todayBought[code] = struct{}{}
-				orderCur := fx.OrderCurrency(market)
-				totalMV += fx.ToUSD(float64(quantity)*orderPrice, orderCur)
-				availableCash -= fx.ToUSD(float64(quantity)*orderPrice, orderCur)
 			}
 			conf, _ := opp["confidence"].(int)
 			_ = repo.InsertDecision(ctx, DecisionRow{
@@ -281,8 +365,66 @@ func runWatchlistCycle(ctx context.Context, repo *Repo, broker tradeexec.Broker,
 		"targetCount": len(targets), "evaluatedCount": len(candidates),
 		"opportunityCount": len(opportunities), "submittedOrdersCount": submitted,
 		"submitAllowed": canSubmit, "message": msg,
+		"decisions":       decisions,
+		"skippedReasons":  skipped,
 		"durationSeconds": finished.Sub(started).Seconds(),
 	}, nil
+}
+
+func inStopLossCooldown(ctx context.Context, kv kvStore, userID int, symbol, market string) bool {
+	if kv == nil {
+		return false
+	}
+	n, err := kv.Exists(ctx, stopLossCooldownKey(userID, symbol, market)).Result()
+	return err == nil && n > 0
+}
+
+func fetchMarketQuotesMap(ctx context.Context, broker tradeexec.Broker, creds tradeexec.Creds, cands []map[string]interface{}) map[string]float64 {
+	byMkt := map[string][]map[string]interface{}{}
+	needByMkt := map[string][]string{}
+	seenByMkt := map[string]map[string]struct{}{}
+	for _, opp := range cands {
+		sym := fmt.Sprint(opp["symbol"])
+		mkt := strings.ToUpper(strings.TrimSpace(fmt.Sprint(opp["market"])))
+		if mkt == "" {
+			mkt = "US"
+		}
+		byMkt[mkt] = append(byMkt[mkt], opp)
+		lb := tradeexec.ToLongbridgeSymbol(sym, mkt)
+		if lb == "" {
+			continue
+		}
+		if seenByMkt[mkt] == nil {
+			seenByMkt[mkt] = map[string]struct{}{}
+		}
+		if _, ok := seenByMkt[mkt][lb]; !ok {
+			seenByMkt[mkt][lb] = struct{}{}
+			needByMkt[mkt] = append(needByMkt[mkt], lb)
+		}
+	}
+	mkts := make([]string, 0, len(needByMkt))
+	for mkt := range needByMkt {
+		mkts = append(mkts, mkt)
+	}
+	sort.Strings(mkts)
+
+	priceMap := map[string]float64{}
+	for _, mkt := range mkts {
+		need := needByMkt[mkt]
+		if len(need) == 0 {
+			continue
+		}
+		quotes, qerr := broker.RealtimeQuotes(ctx, creds, need, mkt)
+		if qerr != nil {
+			continue
+		}
+		group := byMkt[mkt]
+		for _, opp := range group {
+			sym := fmt.Sprint(opp["symbol"])
+			priceMap[sym+"|"+mkt] = tradeexec.QuoteLastForSymbol(quotes, sym, mkt, len(group))
+		}
+	}
+	return priceMap
 }
 
 func mergeTargets(parts ...[]Target) []Target {

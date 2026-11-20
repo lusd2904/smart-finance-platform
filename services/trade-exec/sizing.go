@@ -22,43 +22,47 @@ func LotForMarket(market string) int {
 	return 1
 }
 
-// SizeDailyListOrder mirrors DailyListService._size_order (no FX; max of raw slices).
-func SizeDailyListOrder(account Account, market string, rowPrice, quoteLast float64) int {
-	net := 0.0
-	for _, bal := range account.Balances {
-		v := bal.NetAssets
-		if v <= 0 {
-			v = bal.AvailableCash
-		}
-		if v > net {
-			net = v
-		}
+// SizeDailyListOrder computes board-lot-aligned order quantity using USD-normalized
+// net assets. Returns 0 (skip order) whenever net assets, price, or budget cannot
+// afford at least 1 board lot—never forcing an unbacked minimum lot.
+func SizeDailyListOrder(account Account, market string, rowPrice, quoteLast float64, fxOpt ...FxRates) int {
+	fx := NewFxRates()
+	if len(fxOpt) > 0 && fxOpt[0].USDHKD > 0 && fxOpt[0].USDCNY > 0 {
+		fx = fxOpt[0]
 	}
-	lot := LotForMarket(market)
-	if net <= 0 {
-		return lot
-	}
-	notional := math.Min(net*DailyListMaxPositionRatio, DailyListMaxNameNotional)
-	price := rowPrice
-	if price <= 0 {
-		price = quoteLast
-	}
-	if price <= 0 {
-		return lot
-	}
-	qty := int(notional / price)
-	qty = max(lot, qty-(qty%lot))
-	return qty
-}
-
-func BuyQuantityFromUSD(targetUSD, realtimePrice float64, market string, fx FxRates) int {
-	if realtimePrice <= 0 {
+	netUSD := PickNetAssets(account, fx)
+	if netUSD <= 0 {
 		return 0
 	}
+	price := quoteLast
+	if price <= 0 {
+		price = rowPrice
+	}
+	if price <= 0 {
+		return 0
+	}
+	notionalUSD := math.Min(netUSD*DailyListMaxPositionRatio, DailyListMaxNameNotional)
+	return BuyQuantityFromUSD(notionalUSD, price, market, fx)
+}
+
+// BuyQuantityFromUSD converts a USD budget into local currency and floors to the
+// market board lot. Returns 0 when the budget cannot afford one board lot.
+func BuyQuantityFromUSD(targetUSD, realtimePrice float64, market string, fx FxRates) int {
+	if targetUSD <= 0 || realtimePrice <= 0 {
+		return 0
+	}
+	if fx.USDHKD <= 0 || fx.USDCNY <= 0 {
+		fx = NewFxRates()
+	}
+	lot := LotForMarket(market)
+	if lot <= 0 {
+		lot = 1
+	}
 	orderAmount := fx.FromUSD(targetUSD, fx.OrderCurrency(market))
-	qty := int(orderAmount / realtimePrice)
-	if qty < 1 {
-		return 1
+	raw := int(math.Floor(orderAmount / realtimePrice))
+	qty := raw - (raw % lot)
+	if qty < lot {
+		return 0
 	}
 	return qty
 }
@@ -132,7 +136,8 @@ func clampInt(n, lo, hi int) int {
 	return n
 }
 
-// RoundLimitPrice mirrors Python round_limit_price (HALF_UP to market tick).
+// RoundLimitPrice rounds to the official market tick size (including the full
+// HKEX price spread table) so broker limit submissions are never rejected for invalid tick.
 func RoundLimitPrice(price float64, market string) float64 {
 	if price <= 0 {
 		return price
@@ -140,8 +145,29 @@ func RoundLimitPrice(price float64, market string) float64 {
 	mkt := strings.ToUpper(strings.TrimSpace(market))
 	tick := "0.01"
 	if mkt == "HK" {
-		if price < 1 {
+		switch {
+		case price < 0.25:
 			tick = "0.001"
+		case price < 0.50:
+			tick = "0.005"
+		case price < 10.0:
+			tick = "0.01"
+		case price < 20.0:
+			tick = "0.02"
+		case price < 100.0:
+			tick = "0.05"
+		case price < 200.0:
+			tick = "0.10"
+		case price < 500.0:
+			tick = "0.20"
+		case price < 1000.0:
+			tick = "0.50"
+		case price < 2000.0:
+			tick = "1.00"
+		case price < 5000.0:
+			tick = "2.00"
+		default:
+			tick = "5.00"
 		}
 	} else if price < 1 {
 		tick = "0.0001"
@@ -151,4 +177,21 @@ func RoundLimitPrice(price float64, market string) float64 {
 	steps := priceD.Div(tickD).Round(0)
 	out, _ := steps.Mul(tickD).Float64()
 	return out
+}
+
+// CollarLimitPrice builds a marketable limit price with a slippage collar
+// (buy: last*(1+slip), sell: last*(1-slip)), avoiding unexecutable MO orders
+// during US extended/overnight hours and protecting against flash crashes.
+func CollarLimitPrice(lastPrice float64, side, market string, maxSlippage float64) float64 {
+	if lastPrice <= 0 {
+		return 0
+	}
+	if maxSlippage <= 0 || maxSlippage > 0.10 {
+		maxSlippage = 0.015
+	}
+	raw := lastPrice * (1 + maxSlippage)
+	if NormalizeSide(side) == "sell" {
+		raw = lastPrice * (1 - maxSlippage)
+	}
+	return RoundLimitPrice(raw, market)
 }

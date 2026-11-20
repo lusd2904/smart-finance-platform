@@ -28,6 +28,10 @@ type Config struct {
 	RedisPassword string
 	RedisDB       int
 
+	WSAllowedOrigins []string
+
+	// Legacy optional Influx settings retained for config struct backward compatibility;
+	// all read paths query MySQL via klineread and no longer require InfluxDB.
 	InfluxURL          string
 	InfluxToken        string
 	InfluxOrg          string
@@ -56,6 +60,8 @@ func Load() (*Config, error) {
 		RedisPassword: os.Getenv("REDIS_PASSWORD"),
 		RedisDB:       envInt("REDIS_DATABASE", 2),
 
+		WSAllowedOrigins: envList("WS_ALLOWED_ORIGINS"),
+
 		InfluxURL:          env("INFLUX_URL", "http://sentiment-influxdb:8086"),
 		InfluxToken:        os.Getenv("INFLUX_TOKEN"),
 		InfluxOrg:          env("INFLUX_ORG", "longbridge"),
@@ -74,9 +80,6 @@ func Load() (*Config, error) {
 	}
 	if cfg.MySQLPassword == "" {
 		return nil, fmt.Errorf("DB_PASSWORD is required")
-	}
-	if cfg.InfluxToken == "" {
-		return nil, fmt.Errorf("INFLUX_TOKEN is required")
 	}
 	return cfg, nil
 }
@@ -118,4 +121,19 @@ func envBool(key string, fallback bool) bool {
 	default:
 		return fallback
 	}
+}
+
+func envList(key string) []string {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }

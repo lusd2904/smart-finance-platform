@@ -8,21 +8,15 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/redis/go-redis/v9"
 )
 
 const (
-	queueLLM         = "sfp:job:queue:llm"
 	ticketKeyFmt     = "sfp:job:ticket:%s"
 	ticketTTLSeconds = 3600
 	timeLayout       = "2006-01-02 15:04:05"
 )
-
-var jobGroups = map[string]string{
-	"sentiment_collect": "llm",
-	"sentiment_analyze": "llm",
-	"ai_batch":          "llm",
-}
 
 type Enqueuer struct {
 	redis *redis.Client
@@ -51,17 +45,19 @@ type Ticket struct {
 }
 
 func (e *Enqueuer) Submit(ctx context.Context, jobType string, payload map[string]any) (*Ticket, error) {
-	if _, ok := jobGroups[jobType]; !ok {
+	if !jobspec.KnownType(jobType) {
 		return nil, fmt.Errorf("unknown job type: %s", jobType)
 	}
 	if payload == nil {
 		payload = map[string]any{}
 	}
+	qName := jobspec.GroupFor(jobType)
+	queueKey := jobspec.QueueKey(qName)
 	jobID := strings.ReplaceAll(uuid.NewString(), "-", "")
 	now := time.Now().In(e.loc).Format(timeLayout)
 	job := Job{
 		Type: jobType, Payload: payload, JobID: jobID,
-		Queue: jobGroups[jobType], EnqueuedAt: now,
+		Queue: string(qName), EnqueuedAt: now,
 	}
 	raw, err := json.Marshal(job)
 	if err != nil {
@@ -69,14 +65,14 @@ func (e *Enqueuer) Submit(ctx context.Context, jobType string, payload map[strin
 	}
 	ticket := &Ticket{
 		Accepted: true, JobID: jobID, Type: jobType,
-		Queue: jobGroups[jobType], Status: "queued", EnqueuedAt: now,
+		Queue: string(qName), Status: "queued", EnqueuedAt: now,
 	}
 	ticketRaw, err := json.Marshal(ticket)
 	if err != nil {
 		return nil, err
 	}
 	pipe := e.redis.TxPipeline()
-	pipe.LPush(ctx, queueLLM, string(raw))
+	pipe.LPush(ctx, queueKey, string(raw))
 	pipe.Set(ctx, fmt.Sprintf(ticketKeyFmt, jobID), ticketRaw, ticketTTLSeconds*time.Second)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return nil, err

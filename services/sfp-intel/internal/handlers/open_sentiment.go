@@ -40,7 +40,10 @@ type bucket struct {
 	reset time.Time
 }
 
-const openCacheTTL = 60 * time.Second
+const (
+	openCacheTTL      = 60 * time.Second
+	openCacheMaxItems = 500
+)
 
 func NewOpenSentiment(st *store.Store) *OpenSentiment {
 	o := &OpenSentiment{Store: st, rate: 60, cache: map[string]cacheEntry{}, buckets: map[string]*bucket{}}
@@ -77,7 +80,16 @@ func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
+	key := r.URL.Path + "?" + canonicalQuery(r)
 	o.mu.Lock()
+	if ce, hit := o.cache[key]; hit && now.Before(ce.exp) {
+		o.mu.Unlock()
+		w.Header().Set("X-Cache", "HIT")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(ce.body)
+		return
+	}
 	ip := "token" // 出口 IP 可能轮换（如 WARP），按令牌整体限流
 	b := o.buckets[ip]
 	if b == nil || now.After(b.reset) {
@@ -89,19 +101,15 @@ func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	b.n++
 	over := b.n > o.rate
-	key := r.URL.Path + "?" + canonicalQuery(r)
-	ce, hit := o.cache[key]
+	resetAt := b.reset
 	o.mu.Unlock()
 	if over {
-		w.Header().Set("Retry-After", strconv.Itoa(int(time.Until(b.reset).Seconds())+1))
+		retryAfter := int(time.Until(resetAt).Seconds()) + 1
+		if retryAfter < 1 {
+			retryAfter = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		openJSON(w, http.StatusTooManyRequests, map[string]interface{}{"code": 429, "msg": "rate limited"})
-		return
-	}
-	if hit && now.Before(ce.exp) {
-		w.Header().Set("X-Cache", "HIT")
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(ce.body)
 		return
 	}
 	var data interface{}
@@ -123,8 +131,8 @@ func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	body, _ := json.Marshal(map[string]interface{}{"code": 200, "generatedAt": now.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02T15:04:05+08:00"), "cacheTtlSec": int(openCacheTTL.Seconds()), "data": data})
 	o.mu.Lock()
-	if len(o.cache) > 500 {
-		o.cache = map[string]cacheEntry{}
+	if len(o.cache) >= openCacheMaxItems {
+		o.evictCacheLocked(now)
 	}
 	o.cache[key] = cacheEntry{body: body, exp: now.Add(openCacheTTL)}
 	o.mu.Unlock()
@@ -132,6 +140,35 @@ func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(body)
+}
+
+func (o *OpenSentiment) evictCacheLocked(now time.Time) {
+	for k, ce := range o.cache {
+		if !now.Before(ce.exp) {
+			delete(o.cache, k)
+		}
+	}
+	if len(o.cache) < openCacheMaxItems {
+		return
+	}
+	type item struct {
+		key string
+		exp time.Time
+	}
+	items := make([]item, 0, len(o.cache))
+	for k, ce := range o.cache {
+		items = append(items, item{key: k, exp: ce.exp})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].exp.Before(items[j].exp)
+	})
+	toEvict := len(items) / 4
+	if toEvict < 1 {
+		toEvict = 1
+	}
+	for i := 0; i < toEvict; i++ {
+		delete(o.cache, items[i].key)
+	}
 }
 
 func canonicalQuery(r *http.Request) string {

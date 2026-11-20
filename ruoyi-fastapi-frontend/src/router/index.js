@@ -1,7 +1,6 @@
 import { createWebHistory, createRouter } from 'vue-router'
 /* Layout */
 import Layout from '@/layout'
-import { mobileRoutes } from '@/mobile/routes'
 import { appRoutes } from '@/app/routes'
 
 /**
@@ -28,9 +27,24 @@ import { appRoutes } from '@/app/routes'
 
 // 公共路由
 export const constantRoutes = [
-  // Independent mobile H5 tree. Registered first so /m/* never hits the PC catch-all.
-  ...mobileRoutes,
+  // Independent phone App tree. Registered first so /app/* never hits the PC catch-all.
   ...appRoutes,
+  // Legacy /m/* bookmarks smoothly redirect to /app/* instead of 404.
+  {
+    path: '/m/login',
+    redirect: to => (to.query && Object.keys(to.query).length ? { path: '/app/login', query: to.query } : '/app/login'),
+    hidden: true
+  },
+  {
+    path: '/m',
+    redirect: to => (to.query && Object.keys(to.query).length ? { path: '/app', query: to.query } : '/app'),
+    hidden: true
+  },
+  {
+    path: '/m/:pathMatch(.*)*',
+    redirect: to => (to.query && Object.keys(to.query).length ? { path: '/app', query: to.query } : '/app'),
+    hidden: true
+  },
   {
     path: '/redirect',
     component: Layout,

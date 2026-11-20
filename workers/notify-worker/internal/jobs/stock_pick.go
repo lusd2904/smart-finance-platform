@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/factor"
+	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
 
@@ -252,6 +252,7 @@ func (s *Service) loadPickSnapshot(ctx context.Context, mkt, tradeDate string, s
 		}
 		return rows.Err()
 	}
+	// market_heat_snapshot 仅含 last/prev_close/volume/change_pct 等列（无 open/high/low 列）。
 	rows, err := s.db.QueryContext(ctx, `
 SELECT symbol, name, last, prev_close, volume, change_pct FROM market_heat_snapshot
 WHERE market = ? AND trade_date = ? AND last >= ? AND turnover > 0
@@ -374,8 +375,12 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 	var sentRaw *float64
 	if v, ok := sentiment[market.SentimentField[mkt]].(float64); ok {
 		sentRaw = &v
+	} else if v, ok := sentiment[market.SentimentField[mkt]].(int); ok {
+		f := float64(v)
+		sentRaw = &f
 	}
 	mktSent100 := market.NormalizeSentiment(sentRaw)
+	progressPct := floatFrom(progress)
 	indexOpen := idxChg != nil
 	exposure := market.ExposureScale(heatScore, idxChg, indexOpen)
 	buyTh := market.BuyThresholdForExposure(exposure)
@@ -401,22 +406,18 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 		bars := trimBars(klineMap[cand.Symbol], spec.TradeDate)
 		snap, hasSnap := snaps[cand.Symbol]
 		if hasSnap && snap.Last > 0 {
-			bars = withSnapshotBar(bars, spec.TradeDate, snap)
+			bars = withSnapshotBar(bars, spec.TradeDate, snap, progressPct)
 		} else if spec.Session == "intraday" {
 			continue // 盘中无当日报价（停牌等）不入选
 		}
 		scanned++
-		res := factor.ComputeFromKlines(bars, "balanced", copyWeights(pm.Weights))
+		res := factor.ComputeCoreFromKlines(bars, "balanced", copyWeights(pm.Weights), mkt)
 		if !res.OK {
 			continue
 		}
 		decision := factor.DecideSignal(res.Score, "balanced", nil)
 		factorTotal := res.Score.Total
-		sent100 := mktSent100
-		if v, ok := symSent[cand.Symbol]; ok {
-			vv := v
-			sent100 = market.NormalizeSymbolSentiment(&vv)
-		}
+		sent100 := resolveSymbolSentiment100(symSent, cand.Symbol)
 		pickScore := market.CombinePickScore(&factorTotal, &sent100, indexOpen)
 		reco, stance := market.RecoFromSignalThreshold(decision.Signal, pickScore, buyTh)
 		if pm.ScoringRule == "legacy" { // per active model (US seeded legacy)
@@ -471,7 +472,11 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 			}
 		}
 	}
-	applyPickTiering(picked)
+	effectiveBuyTh := buyTh
+	if pm.ScoringRule == "legacy" {
+		effectiveBuyTh = market.BuyScoreThreshold
+	}
+	applyPickTiering(picked, effectiveBuyTh)
 	if err := s.replaceStockPickItems(ctx, pickID, picked); err != nil {
 		return nil, err
 	}
@@ -535,7 +540,8 @@ func trimBars(bars []factor.Bar, tradeDate string) []factor.Bar {
 }
 
 // withSnapshotBar 用当日快照补/覆盖当日 K 线（盘中日 K 尚未落库）。
-func withSnapshotBar(bars []factor.Bar, tradeDate string, snap snapRow) []factor.Bar {
+// 当当日日 K 尚未落库且 progressPct ∈ (0, 100) 时，对成交量做非线性 U 型外推以对齐全天均量口径。
+func withSnapshotBar(bars []factor.Bar, tradeDate string, snap snapRow, progressPct float64) []factor.Bar {
 	if n := len(bars); n > 0 && len(bars[n-1].Date) >= 10 && bars[n-1].Date[:10] == tradeDate {
 		return bars // 日 K 已落库，以日 K 为准
 	}
@@ -543,7 +549,12 @@ func withSnapshotBar(bars []factor.Bar, tradeDate string, snap snapRow) []factor
 	if open <= 0 {
 		open = snap.Last
 	}
-	b := factor.Bar{Date: tradeDate, Open: open, High: math.Max(open, snap.Last), Low: math.Min(open, snap.Last), Close: snap.Last, Volume: snap.Volume}
+	vol := snap.Volume
+	if vol > 0 && progressPct > 0 && progressPct < 100 {
+		effProgress := math.Max(0.18, math.Pow(progressPct/100.0, 0.72))
+		vol = vol / effProgress
+	}
+	b := factor.Bar{Date: tradeDate, Open: open, High: math.Max(open, snap.Last), Low: math.Min(open, snap.Last), Close: snap.Last, Volume: vol}
 	return append(bars, b)
 }
 

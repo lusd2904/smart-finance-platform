@@ -4,6 +4,8 @@ WORKDIR /src/services/data-api
 COPY services/data-api/go.mod services/data-api/go.sum ./
 COPY services/klineread /src/services/klineread
 COPY services/market-read /src/services/market-read
+COPY services/quantfactor /src/services/quantfactor
+COPY services/sfpshared /src/services/sfpshared
 COPY services/trade-exec /src/services/trade-exec
 RUN go mod download
 COPY services/data-api .

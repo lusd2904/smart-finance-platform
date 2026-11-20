@@ -94,13 +94,13 @@ func IndexScore(changePct *float64) float64 {
 
 func TurnoverScore(totalTurnover, baseline *float64) float64 {
 	if totalTurnover == nil || *totalTurnover <= 0 {
-		return 40
+		return 20
 	}
 	if baseline == nil || *baseline <= 0 {
-		return clampScore(math.Min(100, 40+*totalTurnover/1e10), 0, 100)
+		return clampScore(20+math.Min(*totalTurnover/1e10*30, 80), 20, 100)
 	}
 	ratio := *totalTurnover / *baseline
-	return clampScore(30+math.Min(ratio, 2.5)*28, 0, 100)
+	return clampScore(20+math.Min(ratio, 8.0/3.0)*30, 20, 100)
 }
 
 func AdvanceDeclineScore(advance, decline int) float64 {
@@ -254,7 +254,7 @@ func MergeCandidates(groups ...[]Candidate) []Candidate {
 			if current.MarketCap == nil && item.MarketCap != nil {
 				current.MarketCap = item.MarketCap
 			}
-			if (current.Turnover == nil || *current.Turnover == 0) && item.Turnover != nil {
+			if (current.Turnover == nil || *current.Turnover <= 0) && item.Turnover != nil && *item.Turnover > 0 {
 				current.Turnover = item.Turnover
 			}
 			if current.ChangePct == nil && item.ChangePct != nil {
@@ -280,9 +280,6 @@ func MergeCandidates(groups ...[]Candidate) []Candidate {
 			}
 			if current.MainNetInflow == nil && item.MainNetInflow != nil {
 				current.MainNetInflow = item.MainNetInflow
-			}
-			if item.Turnover != nil && deref(current.Turnover) < *item.Turnover {
-				current.Turnover = item.Turnover
 			}
 			bySymbol[key] = current
 		}

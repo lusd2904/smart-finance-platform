@@ -277,13 +277,15 @@ var analysisGoInvokeTargets = map[string]string{
 	"market_sync": "market", "finance_briefings": "market", "symbol_content": "market",
 	"market_heat_collect": "market", "eod_kline_sync": "market", "listings_sync": "market",
 	"klines_slow": "market", "board_warmup": "market", "mysql_to_influx": "market",
+	"split_adjust": "market", "earnings_calendar_sync": "market", "market_heat_snapshot": "market", "symbol_detail_snapshot": "market",
 	"watchlist_analyze": "market", "stock_pick_run": "market", "market_review": "market",
 	"factor_scan": "quant", "factor_qc": "quant", "indicator_refresh": "quant",
-	"strategy_run": "quant", "position_monitor": "quant", "daily_list_scan": "quant",
+	"strategy_run": "quant", "position_monitor": "quant", "daily_list_scan": "quant", "learner_run": "quant",
 	"daily_list_open": "trade", "auto_trade_scan": "trade",
 	"feishu_push": "trade",
 	"daily_review": "sentiment", "req_send": "sentiment", "req_summarize": "sentiment",
 	"ai_analyze": "sentiment", "ai_batch": "sentiment", "user_notice": "sentiment",
+	"research_reanalyze": "sentiment", "symbol_ai_digest": "sentiment",
 }
 
 func goInvokeTargetSQLIn() string {

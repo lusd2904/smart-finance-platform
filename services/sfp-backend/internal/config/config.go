@@ -32,12 +32,6 @@ type Config struct {
 	IntelJobsURL     string
 	StrategyEvalURL  string
 
-	InfluxURL      string
-	InfluxToken    string
-	InfluxOrg      string
-	InfluxBucketUS string
-	InfluxBucketCN string
-
 	TransportCryptoEnabled      bool
 	TransportCryptoMode         string
 	TransportCryptoAlgorithm    string
@@ -52,10 +46,11 @@ type Config struct {
 	TransportCryptoFrontendConfigTTL int
 	TransportCryptoMaxGetURLLength   int
 
-	AppRole     string
-	UploadPath  string
-	UploadPrefix string
-	DownloadPath string
+	AppRole          string
+	UploadPath       string
+	UploadPrefix     string
+	DownloadPath     string
+	WSAllowedOrigins []string
 }
 
 func Load() (*Config, error) {
@@ -80,12 +75,6 @@ func Load() (*Config, error) {
 		IntelJobsURL:     env("INTEL_JOBS_URL", ""),
 		StrategyEvalURL:  strategyEvalURL(),
 
-		InfluxURL:      env("INFLUX_URL", "http://sentiment-influxdb:8086"),
-		InfluxToken:    os.Getenv("INFLUX_TOKEN"),
-		InfluxOrg:      env("INFLUX_ORG", "sfp"),
-		InfluxBucketUS: env("INFLUX_BUCKET_US", "market_us"),
-		InfluxBucketCN: env("INFLUX_BUCKET_CN", "market_cn"),
-
 		TransportCryptoEnabled:       envBool("TRANSPORT_CRYPTO_ENABLED", false),
 		TransportCryptoMode:          env("TRANSPORT_CRYPTO_MODE", "optional"),
 		TransportCryptoAlgorithm:     env("TRANSPORT_CRYPTO_ALGORITHM", "RSA_OAEP_AES_256_GCM"),
@@ -100,10 +89,11 @@ func Load() (*Config, error) {
 		TransportCryptoFrontendConfigTTL: envInt("TRANSPORT_CRYPTO_FRONTEND_CONFIG_TTL_SECONDS", 300),
 		TransportCryptoMaxGetURLLength:   envInt("TRANSPORT_CRYPTO_MAX_GET_URL_LENGTH", 4096),
 
-		AppRole:      env("APP_ROLE", "api"),
-		UploadPath:   env("UPLOAD_PATH", "vf_admin/upload_path"),
-		UploadPrefix: env("UPLOAD_PREFIX", "/profile"),
-		DownloadPath: env("DOWNLOAD_PATH", "vf_admin/download_path"),
+		AppRole:          env("APP_ROLE", "api"),
+		UploadPath:       env("UPLOAD_PATH", "vf_admin/upload_path"),
+		UploadPrefix:     env("UPLOAD_PREFIX", "/profile"),
+		DownloadPath:     env("DOWNLOAD_PATH", "vf_admin/download_path"),
+		WSAllowedOrigins: envList("WS_ALLOWED_ORIGINS"),
 	}
 
 	jwtMinutes := envInt("JWT_EXPIRE_MINUTES", 480)
@@ -164,4 +154,19 @@ func envBool(key string, fallback bool) bool {
 	default:
 		return fallback
 	}
+}
+
+func envList(key string) []string {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }

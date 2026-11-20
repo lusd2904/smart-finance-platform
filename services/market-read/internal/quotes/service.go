@@ -5,7 +5,10 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"log"
+	"math"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/cache"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/tencent"
@@ -13,10 +16,12 @@ import (
 )
 
 const (
-	IndexTTLSeconds = 30
-	LiveTTLSeconds  = 5
-	LiveCachePrefix = "market:live:quotes:"
-	fetchChunk      = 40
+	IndexTTLSeconds      = 30
+	IndexEmptyTTLSeconds = 3
+	LiveTTLSeconds       = 5
+	LiveEmptyTTLSeconds  = 3
+	LiveCachePrefix      = "market:live:quotes:"
+	fetchChunk           = 40
 )
 
 // Fetcher is the Tencent (or test double) batch quote source.
@@ -24,9 +29,71 @@ type Fetcher interface {
 	FetchBatch(ctx context.Context, codes []string) (map[string]tencent.Quote, error)
 }
 
+// JSONCache abstracts Redis JSON cache operations for testability.
+type JSONCache interface {
+	GetJSON(ctx context.Context, key string) (map[string]interface{}, error)
+	SetJSON(ctx context.Context, key string, value interface{}, ttlSeconds int) error
+}
+
+type sfCall struct {
+	wg  sync.WaitGroup
+	val map[string]interface{}
+}
+
 type Service struct {
-	Cache   *cache.Cache
-	Fetcher Fetcher
+	Cache      *cache.Cache
+	CacheStore JSONCache
+	Fetcher    Fetcher
+
+	sfMu     sync.Mutex
+	inflight map[string]*sfCall
+}
+
+func (s *Service) store() JSONCache {
+	if s.CacheStore != nil {
+		return s.CacheStore
+	}
+	if s.Cache != nil {
+		return s.Cache
+	}
+	return nil
+}
+
+func (s *Service) singleflight(key string, fn func() map[string]interface{}) (map[string]interface{}, bool) {
+	s.sfMu.Lock()
+	if s.inflight == nil {
+		s.inflight = map[string]*sfCall{}
+	}
+	if c, ok := s.inflight[key]; ok {
+		s.sfMu.Unlock()
+		c.wg.Wait()
+		return cloneMap(c.val), true
+	}
+	c := &sfCall{}
+	c.wg.Add(1)
+	s.inflight[key] = c
+	s.sfMu.Unlock()
+
+	defer func() {
+		s.sfMu.Lock()
+		delete(s.inflight, key)
+		s.sfMu.Unlock()
+		c.wg.Done()
+	}()
+
+	c.val = fn()
+	return cloneMap(c.val), false
+}
+
+func cloneMap(src map[string]interface{}) map[string]interface{} {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]interface{}, len(src)+1)
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }
 
 var indexSpecs = []struct {
@@ -47,26 +114,41 @@ var indexSpecs = []struct {
 
 // IndexQuotes returns the FE index-bar payload (same shape as Python MarketIndexService).
 func (s *Service) IndexQuotes(ctx context.Context) map[string]interface{} {
-	if s.Cache != nil {
-		if cached, err := s.Cache.GetJSON(ctx, cache.IndexQuotesKey); err == nil && cached != nil {
-			cached["cached"] = true
-			return cached
+	st := s.store()
+	if st != nil {
+		if cached, err := st.GetJSON(ctx, cache.IndexQuotesKey); err == nil && cached != nil {
+			out := cloneMap(cached)
+			out["cached"] = true
+			return out
 		}
 	}
-	items := s.fetchIndexItems(ctx)
-	payload := map[string]interface{}{
-		"items": items,
-		"asOf":  timeutil.NowBeijingRFC(),
+	payload, shared := s.singleflight("index:"+cache.IndexQuotesKey, func() map[string]interface{} {
+		if st != nil {
+			if cached, err := st.GetJSON(ctx, cache.IndexQuotesKey); err == nil && cached != nil {
+				out := cloneMap(cached)
+				out["cached"] = true
+				return out
+			}
+		}
+		items := s.fetchIndexItems(ctx)
+		res := map[string]interface{}{
+			"items": items,
+			"asOf":  timeutil.NowBeijingRFC(),
+		}
+		if st != nil {
+			ttl := IndexTTLSeconds
+			if len(items) == 0 {
+				ttl = IndexEmptyTTLSeconds
+			}
+			_ = st.SetJSON(ctx, cache.IndexQuotesKey, res, ttl)
+		}
+		res["cached"] = false
+		return res
+	})
+	if shared {
+		payload["cached"] = true
 	}
-	if s.Cache != nil && len(items) > 0 {
-		_ = s.Cache.SetJSON(ctx, cache.IndexQuotesKey, payload, IndexTTLSeconds)
-	}
-	out := map[string]interface{}{
-		"items":  items,
-		"asOf":   payload["asOf"],
-		"cached": false,
-	}
-	return out
+	return payload
 }
 
 func (s *Service) fetchIndexItems(ctx context.Context) []map[string]interface{} {
@@ -132,24 +214,46 @@ func (s *Service) LiveQuotes(ctx context.Context, pairs []Pair) map[string]inter
 		}
 	}
 	cacheKey := LiveCachePrefix + liveCacheHash(normalized)
-	if s.Cache != nil {
-		if cached, err := s.Cache.GetJSON(ctx, cacheKey); err == nil && cached != nil {
+	st := s.store()
+	if st != nil {
+		if cached, err := st.GetJSON(ctx, cacheKey); err == nil && cached != nil {
 			if _, ok := cached["items"]; ok {
-				cached["cached"] = true
-				return cached
+				out := cloneMap(cached)
+				out["cached"] = true
+				return out
 			}
 		}
 	}
-	items := s.fetchLiveItems(ctx, normalized)
-	payload := map[string]interface{}{
-		"items":  items,
-		"asOf":   timeutil.NowBeijingRFC(),
-		"source": payloadSource(items),
+	payload, shared := s.singleflight("live:"+cacheKey, func() map[string]interface{} {
+		if st != nil {
+			if cached, err := st.GetJSON(ctx, cacheKey); err == nil && cached != nil {
+				if _, ok := cached["items"]; ok {
+					out := cloneMap(cached)
+					out["cached"] = true
+					return out
+				}
+			}
+		}
+		items := s.fetchLiveItems(ctx, normalized)
+		res := map[string]interface{}{
+			"items":  items,
+			"asOf":   timeutil.NowBeijingRFC(),
+			"source": payloadSource(items),
+		}
+		if st != nil {
+			ttl := LiveTTLSeconds
+			if len(items) == 0 {
+				// Short negative cache prevents thundering herd on Tencent API when symbols return empty.
+				ttl = LiveEmptyTTLSeconds
+			}
+			_ = st.SetJSON(ctx, cacheKey, res, ttl)
+		}
+		res["cached"] = false
+		return res
+	})
+	if shared {
+		payload["cached"] = true
 	}
-	if s.Cache != nil && len(items) > 0 {
-		_ = s.Cache.SetJSON(ctx, cacheKey, payload, LiveTTLSeconds)
-	}
-	payload["cached"] = false
 	return payload
 }
 
@@ -218,6 +322,7 @@ func liveCacheHash(pairs []Pair) string {
 	for _, p := range pairs {
 		parts = append(parts, p.Market+":"+p.Symbol)
 	}
+	sort.Strings(parts)
 	sum := sha1.Sum([]byte(strings.Join(parts, ",")))
 	return hex.EncodeToString(sum[:])[:16]
 }
@@ -230,7 +335,7 @@ func payloadSource(items []map[string]interface{}) string {
 }
 
 func round2(v float64) float64 {
-	return float64(int(v*100+0.5)) / 100
+	return math.Round(v*100) / 100
 }
 
 func nullFloat(v *float64) interface{} {

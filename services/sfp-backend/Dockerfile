@@ -1,9 +1,12 @@
-# Build stage
+# Build stage (repo-root build context)
 FROM golang:1.22-alpine AS builder
 WORKDIR /src
-COPY go.mod go.sum ./
+COPY services/sfpshared /src/services/sfpshared
+COPY services/klineread /src/services/klineread
+COPY services/sfp-backend/go.mod services/sfp-backend/go.sum /src/services/sfp-backend/
+WORKDIR /src/services/sfp-backend
 RUN go mod download
-COPY . .
+COPY services/sfp-backend /src/services/sfp-backend
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /sfp-backend ./cmd/sfp-backend
 
 # Runtime

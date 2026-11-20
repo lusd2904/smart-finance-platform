@@ -1,15 +1,24 @@
 package handler
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/queue"
+)
 
 func TestHeatAndContentAreNative(t *testing.T) {
 	for _, jobType := range []string{"market_heat_collect", "symbol_content"} {
 		if !nativeJobs[jobType] {
 			t.Fatalf("%s should be native", jobType)
 		}
-		if delegateJobs[jobType] {
-			t.Fatalf("%s should not delegate to Python", jobType)
-		}
+	}
+}
+
+func TestUnknownJobRejected(t *testing.T) {
+	h := New(nil)
+	if _, err := h.Handle(context.Background(), queue.Job{Type: "unknown_python_job"}); err == nil {
+		t.Fatal("expected unsupported job type error")
 	}
 }
 

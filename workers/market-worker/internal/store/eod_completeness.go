@@ -15,8 +15,46 @@ import (
 // the recent window) triggers a retry pass, then a warning/alert.
 const eodCoverageThreshold = 0.90
 
+// cnHolidays: SSE/SZSE/BSE market closures (2025-2027).
+var cnHolidays = map[string]bool{
+	"2025-01-01": true, "2025-01-28": true, "2025-01-29": true, "2025-01-30": true,
+	"2025-01-31": true, "2025-02-01": true, "2025-02-02": true, "2025-02-03": true, "2025-02-04": true,
+	"2025-04-04": true, "2025-04-05": true, "2025-04-06": true,
+	"2025-05-01": true, "2025-05-02": true, "2025-05-03": true, "2025-05-04": true, "2025-05-05": true,
+	"2025-05-31": true, "2025-06-01": true, "2025-06-02": true,
+	"2025-10-01": true, "2025-10-02": true, "2025-10-03": true, "2025-10-04": true,
+	"2025-10-05": true, "2025-10-06": true, "2025-10-07": true, "2025-10-08": true,
+	"2026-01-01": true, "2026-01-02": true,
+	"2026-02-15": true, "2026-02-16": true, "2026-02-17": true, "2026-02-18": true,
+	"2026-02-19": true, "2026-02-20": true, "2026-02-21": true, "2026-02-22": true, "2026-02-23": true,
+	"2026-04-04": true, "2026-04-05": true, "2026-04-06": true,
+	"2026-05-01": true, "2026-05-02": true, "2026-05-03": true, "2026-05-04": true, "2026-05-05": true,
+	"2026-06-19": true, "2026-06-20": true, "2026-06-21": true,
+	"2026-10-01": true, "2026-10-02": true, "2026-10-03": true, "2026-10-04": true,
+	"2026-10-05": true, "2026-10-06": true, "2026-10-07": true, "2026-10-08": true,
+	"2027-01-01": true,
+}
+
+// hkHolidays: HKEX full-day closures (2025-2027).
+var hkHolidays = map[string]bool{
+	"2025-01-01": true, "2025-01-29": true, "2025-01-30": true, "2025-01-31": true,
+	"2025-04-04": true, "2025-04-18": true, "2025-04-21": true, "2025-05-01": true,
+	"2025-05-05": true, "2025-07-01": true, "2025-10-01": true, "2025-10-07": true,
+	"2025-10-29": true, "2025-12-25": true, "2025-12-26": true,
+	"2026-01-01": true, "2026-02-17": true, "2026-02-18": true, "2026-02-19": true,
+	"2026-04-03": true, "2026-04-06": true, "2026-04-07": true, "2026-05-01": true,
+	"2026-05-25": true, "2026-06-19": true, "2026-07-01": true, "2026-09-26": true,
+	"2026-10-01": true, "2026-10-19": true, "2026-12-25": true,
+	"2027-01-01": true, "2027-02-08": true, "2027-02-09": true, "2027-03-26": true,
+	"2027-03-29": true, "2027-04-05": true, "2027-05-01": true, "2027-07-01": true,
+	"2027-10-01": true, "2027-12-27": true,
+}
+
 // usHolidays: NYSE full-day closures (no daily bar is expected).
 var usHolidays = map[string]bool{
+	"2025-01-01": true, "2025-01-09": true, "2025-01-20": true, "2025-02-17": true,
+	"2025-04-18": true, "2025-05-26": true, "2025-06-19": true, "2025-07-04": true,
+	"2025-09-01": true, "2025-11-27": true, "2025-12-25": true,
 	"2026-01-01": true, "2026-01-19": true, "2026-02-16": true, "2026-04-03": true,
 	"2026-05-25": true, "2026-06-19": true, "2026-07-03": true, "2026-09-07": true,
 	"2026-11-26": true, "2026-12-25": true,
@@ -26,10 +64,17 @@ var usHolidays = map[string]bool{
 }
 
 func isMarketHoliday(market string, day time.Time) bool {
-	if strings.ToUpper(market) != "US" {
+	key := day.Format("2006-01-02")
+	switch strings.ToUpper(strings.TrimSpace(market)) {
+	case "CN":
+		return cnHolidays[key]
+	case "HK":
+		return hkHolidays[key]
+	case "US":
+		return usHolidays[key]
+	default:
 		return false
 	}
-	return usHolidays[day.Format("2006-01-02")]
 }
 
 type EODCoverage struct {
@@ -67,6 +112,10 @@ func (s *Service) reportEODCompleteness(ctx context.Context, mkt string, session
 	raw, _ := json.Marshal(map[string]interface{}{"coverage": cov, "missing": missing, "threshold": eodCoverageThreshold})
 	if s.rdb != nil {
 		_ = s.rdb.Set(ctx, "sfp:market:eod_completeness:"+mkt, raw, 7*24*time.Hour).Err()
+	}
+	if session.Weekday() == time.Saturday || session.Weekday() == time.Sunday || isMarketHoliday(mkt, session) {
+		slog.Info("eod completeness skipped on holiday or weekend", "market", mkt, "session", cov.Session)
+		return
 	}
 	if cov.Active == 0 || cov.Ratio >= eodCoverageThreshold {
 		slog.Info("eod completeness ok", "market", mkt, "session", cov.Session, "got", cov.Got, "active", cov.Active, "ratio", cov.Ratio)

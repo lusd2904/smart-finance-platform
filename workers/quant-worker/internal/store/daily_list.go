@@ -6,8 +6,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
+	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/calendar"
-	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/factor"
 )
 
 func (s *Service) RunDailyListScan(ctx context.Context, payload map[string]any) (map[string]any, error) {
@@ -18,8 +19,8 @@ func (s *Service) RunDailyListScan(ctx context.Context, payload map[string]any) 
 		return s.scanDailyListUser(ctx, userID, profile)
 	}
 	now := time.Now()
-	if !calendar.IsCNTradingDay(calendar.TodayCN(now)) {
-		return map[string]any{"skipped": true, "reason": "non_trading_day", "message": "非交易日跳过"}, nil
+	if !tradeexec.IsTradingDay("CN", now) && !tradeexec.IsTradingDay("HK", now) && !tradeexec.IsTradingDay("US", now) {
+		return map[string]any{"skipped": true, "reason": "non_trading_day", "message": "全市场非交易日跳过"}, nil
 	}
 	users, err := s.watchlistUsers(ctx)
 	if err != nil {
@@ -39,11 +40,9 @@ func (s *Service) RunDailyListScan(ctx context.Context, payload map[string]any) 
 }
 
 func (s *Service) scanDailyListUser(ctx context.Context, userID int, profile string) (map[string]any, error) {
-	scanDate := calendar.TodayCN(time.Now())
-	tradeDate := calendar.NextCNTradingDay(scanDate)
-	if !calendar.IsCNTradingDay(scanDate) {
-		return s.upsertDailyList(ctx, userID, scanDate, tradeDate, profile, "skipped", "非交易日，不生成可交易清单", nil, nil)
-	}
+	now := time.Now()
+	scanDate := calendar.TodayCN(now)
+	defaultTradeDate := calendar.NextCNTradingDay(scanDate)
 
 	watch, err := s.enabledWatchlist(ctx, userID)
 	if err != nil {
@@ -53,34 +52,48 @@ func (s *Service) scanDailyListUser(ctx context.Context, userID int, profile str
 		watch = watch[:maxScanSyms]
 	}
 	if len(watch) == 0 {
-		return s.upsertDailyList(ctx, userID, scanDate, tradeDate, profile, "empty", "自选为空，未生成清单", nil, nil)
+		return s.upsertDailyList(ctx, userID, scanDate, defaultTradeDate, profile, "empty", "自选为空，未生成清单", nil, nil, nil)
+	}
+
+	activeWatch := make([]watchItem, 0, len(watch))
+	for _, w := range watch {
+		if tradeexec.IsTradingDay(w.Market, now) {
+			activeWatch = append(activeWatch, w)
+		}
+	}
+	if len(activeWatch) == 0 {
+		return s.upsertDailyList(ctx, userID, scanDate, defaultTradeDate, profile, "skipped", "自选标的所属市场今日均非交易日，不生成可交易清单", nil, nil, nil)
 	}
 
 	cfg := s.loadProfileConfig(ctx, profile, userID)
-	pairs := make([]symbolMarket, 0, len(watch))
+	pairs := make([]symbolMarket, 0, len(activeWatch))
 	nameMap := map[string]string{}
-	for _, w := range watch {
+	itemTradeDates := map[string]string{}
+	for _, w := range activeWatch {
 		pairs = append(pairs, symbolMarket{w.Symbol, w.Market})
 		nameMap[w.Symbol+"|"+w.Market] = w.Name
+		itemTradeDates[w.Symbol+"|"+w.Market] = tradeexec.NextTradingDay(w.Market, now).Format("2006-01-02")
 	}
+	listTradeDate := tradeexec.NextTradingDay(activeWatch[0].Market, now)
+
 	klines, _ := s.prefetchKlines(ctx, pairs, "-1y", 320)
-	buys := []factor.Signal{}
-	for _, w := range watch {
-		sig := factor.EvaluateSymbol(w.Symbol, w.Market, profile, toFactorBars(klines[w.Symbol+"|"+w.Market]), cfg)
+	buys := []quantfactor.Signal{}
+	for _, w := range activeWatch {
+		sig := quantfactor.EvaluateSymbol(w.Symbol, w.Market, profile, toFactorBars(klines[w.Symbol+"|"+w.Market]), cfg)
 		if strings.EqualFold(sig.Signal, "BUY") {
 			buys = append(buys, sig)
 		}
 	}
 	if len(buys) == 0 {
-		return s.upsertDailyList(ctx, userID, scanDate, tradeDate, profile, "empty", "策略无买入标的，静默不生成可交易清单", nil, nameMap)
+		return s.upsertDailyList(ctx, userID, scanDate, listTradeDate, profile, "empty", "策略无买入标的，静默不生成可交易清单", nil, nameMap, itemTradeDates)
 	}
-	return s.upsertDailyList(ctx, userID, scanDate, tradeDate, profile, "open",
-		"已生成 "+itoa(len(buys))+" 只次日标的", buys, nameMap)
+	return s.upsertDailyList(ctx, userID, scanDate, listTradeDate, profile, "open",
+		"已生成 "+itoa(len(buys))+" 只次日标的", buys, nameMap, itemTradeDates)
 }
 
-func (s *Service) upsertDailyList(ctx context.Context, userID int, scanDate, tradeDate time.Time, profile, status, message string, buys []factor.Signal, nameMap map[string]string) (map[string]any, error) {
+func (s *Service) upsertDailyList(ctx context.Context, userID int, scanDate, tradeDate time.Time, profile, status, message string, buys []quantfactor.Signal, nameMap map[string]string, itemTradeDates map[string]string) (map[string]any, error) {
 	scanS := calendar.FormatDate(scanDate)
-	tradeS := calendar.FormatDate(tradeDate)
+	tradeS := tradeDate.Format("2006-01-02")
 	var listID int64
 	err := s.db.QueryRowContext(ctx, `
 SELECT list_id FROM quant_daily_list WHERE user_id = ? AND trade_date = ?`, userID, tradeS).Scan(&listID)
@@ -113,20 +126,30 @@ WHERE list_id=?`, scanS, profile, status, len(buys), message, listID); err != ni
 		if nameMap != nil {
 			name = nameMap[sig.Symbol+"|"+sig.Market]
 		}
+		itemTradeS := tradeS
+		if itemTradeDates != nil {
+			if td := itemTradeDates[sig.Symbol+"|"+sig.Market]; td != "" {
+				itemTradeS = td
+			}
+		}
+		var price any
+		if sig.Price != nil && *sig.Price > 0 {
+			price = *sig.Price
+		}
 		res, err := s.db.ExecContext(ctx, `
 INSERT INTO quant_daily_list_item
 (list_id, user_id, trade_date, symbol, market, name, signal, score, confidence, reason,
- selected, auto_trade, status, side, create_time, update_time)
-VALUES (?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, '0', '0', 'listed', 'BUY', NOW(), NOW())`,
-			listID, userID, tradeS, sig.Symbol, sig.Market, name, sig.Score, sig.Confidence, truncate(sig.Reason, 500))
+ selected, auto_trade, status, side, price, create_time, update_time)
+VALUES (?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, '0', '0', 'listed', 'BUY', ?, NOW(), NOW())`,
+			listID, userID, itemTradeS, sig.Symbol, sig.Market, name, sig.Score, sig.Confidence, truncate(sig.Reason, 500), price)
 		if err != nil {
 			return nil, err
 		}
 		itemID, _ := res.LastInsertId()
 		items = append(items, map[string]any{
-			"itemId": itemID, "listId": listID, "symbol": sig.Symbol, "market": sig.Market,
+			"itemId": itemID, "listId": listID, "tradeDate": itemTradeS, "symbol": sig.Symbol, "market": sig.Market,
 			"name": name, "signal": "BUY", "score": sig.Score, "confidence": sig.Confidence,
-			"reason": sig.Reason, "selected": false, "autoTrade": false, "status": "listed", "side": "BUY",
+			"price": price, "reason": sig.Reason, "selected": false, "autoTrade": false, "status": "listed", "side": "BUY",
 		})
 	}
 	return map[string]any{

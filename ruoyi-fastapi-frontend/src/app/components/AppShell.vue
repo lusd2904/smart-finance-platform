@@ -22,7 +22,7 @@ import Research from '../views/Research.vue'
 import Sentiment from '../views/Sentiment.vue'
 import Me from '../views/Me.vue'
 import '../styles/app.scss'
-import '@/mobile/styles/mobile.scss'
+import '@/app/styles/mobile.scss'
 
 const route = useRoute()
 const tab = computed(() => route.meta.tab || '')

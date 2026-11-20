@@ -3,6 +3,7 @@ package transportcrypto
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -15,6 +16,7 @@ const (
 	headerEncryptResponse = "x-body-encrypted"
 	headerEncryptAlg      = "x-encrypt-alg"
 	headerEncryptKID      = "x-key-id"
+	maxEncryptedBodyBytes = 4 << 20
 )
 
 type Middleware struct {
@@ -50,8 +52,16 @@ func (m *Middleware) Wrap(path string, next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxEncryptedBodyBytes)
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = w.Write(ErrorEnvelope("请求体过大"))
+				return
+			}
 			response.Error(w, "加密请求解析失败，请刷新页面后重试")
 			return
 		}
@@ -60,7 +70,7 @@ func (m *Middleware) Wrap(path string, next http.HandlerFunc) http.HandlerFunc {
 			response.Error(w, "加密请求解析失败，请刷新页面后重试")
 			return
 		}
-		decrypted, err := m.Provider.DecryptEnvelope(envelope, r.Method, path)
+		decrypted, err := m.Provider.DecryptEnvelopeContext(r.Context(), envelope, r.Method, path)
 		if err != nil {
 			response.Error(w, "加密请求解析失败，请刷新页面后重试")
 			return

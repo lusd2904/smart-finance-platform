@@ -2,19 +2,38 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"io"
+	"math"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/tradeexec"
+	"github.com/lusd2904/smart-finance-platform/services/klineread"
+	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
+	"github.com/redis/go-redis/v9"
 )
 
+type quoteCall struct {
+	market  string
+	symbols []string
+}
+
 type fakeBroker struct {
-	account   tradeexec.Account
-	positions []tradeexec.Position
-	quotes    []tradeexec.Quote
-	submits   []tradeexec.SubmitReq
-	submitOK  bool
-	orderID   string
+	account        tradeexec.Account
+	positions      []tradeexec.Position
+	todayOrders    []tradeexec.Order
+	todayOrdersErr error
+	quotes         []tradeexec.Quote
+	quotesByMkt    map[string][]tradeexec.Quote
+	quoteCalls     []quoteCall
+	submits        []tradeexec.SubmitReq
+	submitOK       bool
+	submitUnknown  bool
+	orderID        string
 }
 
 func (f *fakeBroker) AccountBalance(context.Context, tradeexec.Creds) (tradeexec.Account, error) {
@@ -24,23 +43,192 @@ func (f *fakeBroker) Positions(context.Context, tradeexec.Creds) ([]tradeexec.Po
 	return f.positions, nil
 }
 func (f *fakeBroker) TodayOrders(context.Context, tradeexec.Creds) ([]tradeexec.Order, error) {
+	return f.todayOrders, f.todayOrdersErr
+}
+func (f *fakeBroker) HistoryOrders(context.Context, tradeexec.Creds, int) ([]tradeexec.Order, error) {
 	return nil, nil
 }
-func (f *fakeBroker) RealtimeQuotes(context.Context, tradeexec.Creds, []string, string) ([]tradeexec.Quote, error) {
+func (f *fakeBroker) FindOrder(context.Context, tradeexec.Creds, string) (tradeexec.Order, string, bool, error) {
+	return tradeexec.Order{}, "", false, nil
+}
+func (f *fakeBroker) CancelOrder(context.Context, tradeexec.Creds, string) (bool, string) {
+	return true, "ok"
+}
+func (f *fakeBroker) RealtimeQuotes(_ context.Context, _ tradeexec.Creds, symbols []string, market string) ([]tradeexec.Quote, error) {
+	cp := append([]string(nil), symbols...)
+	f.quoteCalls = append(f.quoteCalls, quoteCall{market: market, symbols: cp})
+	if f.quotesByMkt != nil {
+		if q, ok := f.quotesByMkt[market]; ok {
+			return q, nil
+		}
+	}
 	return f.quotes, nil
 }
 func (f *fakeBroker) SubmitOrder(_ context.Context, _ tradeexec.Creds, req tradeexec.SubmitReq) tradeexec.SubmitResult {
 	f.submits = append(f.submits, req)
 	if !f.submitOK {
-		return tradeexec.SubmitResult{Configured: true, OK: false, Message: "simulated reject"}
+		return tradeexec.SubmitResult{Configured: true, OK: false, Unknown: f.submitUnknown, Message: "simulated reject"}
 	}
-	return tradeexec.SubmitResult{Configured: true, OK: true, OrderID: f.orderID, Message: "下单已提交"}
+	oid := f.orderID
+	if oid == "" {
+		oid = fmt.Sprintf("OID-%d", len(f.submits))
+	}
+	return tradeexec.SubmitResult{Configured: true, OK: true, OrderID: oid, Message: "下单已提交"}
 }
 
 type fakeStrategy struct{ signals []StrategySignal }
 
 func (f fakeStrategy) Evaluate(context.Context, string, int, []Target) ([]StrategySignal, error) {
 	return f.signals, nil
+}
+
+// memKV implements kvStore in memory without requiring a TCP connection.
+type memKV struct {
+	vals  map[string]string
+	ttls  map[string]time.Duration
+	errOn map[string]error
+}
+
+func newMemKV() *memKV {
+	return &memKV{vals: map[string]string{}, ttls: map[string]time.Duration{}, errOn: map[string]error{}}
+}
+
+func (m *memKV) Get(_ context.Context, key string) *redis.StringCmd {
+	if err := m.errOn[key]; err != nil {
+		return redis.NewStringResult("", err)
+	}
+	v, ok := m.vals[key]
+	if !ok {
+		return redis.NewStringResult("", redis.Nil)
+	}
+	return redis.NewStringResult(v, nil)
+}
+
+func (m *memKV) SetNX(_ context.Context, key string, value interface{}, expiration time.Duration) *redis.BoolCmd {
+	if err := m.errOn[key]; err != nil {
+		return redis.NewBoolResult(false, err)
+	}
+	if _, exists := m.vals[key]; exists {
+		return redis.NewBoolResult(false, nil)
+	}
+	m.vals[key] = fmt.Sprint(value)
+	m.ttls[key] = expiration
+	return redis.NewBoolResult(true, nil)
+}
+
+func (m *memKV) Set(_ context.Context, key string, value interface{}, expiration time.Duration) *redis.StatusCmd {
+	if err := m.errOn[key]; err != nil {
+		return redis.NewStatusResult("", err)
+	}
+	m.vals[key] = fmt.Sprint(value)
+	m.ttls[key] = expiration
+	return redis.NewStatusResult("OK", nil)
+}
+
+func (m *memKV) Exists(_ context.Context, keys ...string) *redis.IntCmd {
+	var n int64
+	for _, k := range keys {
+		if _, ok := m.vals[k]; ok {
+			n++
+		}
+	}
+	return redis.NewIntResult(n, nil)
+}
+
+func (m *memKV) Eval(_ context.Context, _ string, keys []string, args ...interface{}) *redis.Cmd {
+	if len(keys) > 0 && len(args) > 0 {
+		if m.vals[keys[0]] == fmt.Sprint(args[0]) {
+			delete(m.vals, keys[0])
+			delete(m.ttls, keys[0])
+			return redis.NewCmdResult(int64(1), nil)
+		}
+	}
+	return redis.NewCmdResult(int64(0), nil)
+}
+
+type recordedRisk struct {
+	userID                                  int
+	level, title, content, symbol, review, handled string
+}
+
+type memRepo struct {
+	users          []int
+	creds          tradeexec.Creds
+	settings       tradeexec.UserSettings
+	profile        string
+	watch          []Target
+	heat           []Target
+	todayOrders    int
+	todayNotional  float64
+	todayBought    map[string]struct{}
+	queuedItems    []DailyItem
+	claimOK        map[int64]bool
+	updatedItems   []DailyItem
+	decisions      []DecisionRow
+	risks          []recordedRisk
+	pendingRisk    map[string]bool
+	runLogs        []RunLog
+	readmodels     []string
+}
+
+func (m *memRepo) ListConfiguredUserIDs(context.Context) ([]int, error) { return m.users, nil }
+func (m *memRepo) DistinctWatchlistUsers(context.Context) ([]int, error) { return m.users, nil }
+func (m *memRepo) LoadCreds(context.Context, int, string, string, string) (tradeexec.Creds, error) {
+	return m.creds, nil
+}
+func (m *memRepo) LoadSettings(context.Context, int) tradeexec.UserSettings { return m.settings }
+func (m *memRepo) BoundProfile(context.Context, int, string) string {
+	if m.profile != "" {
+		return m.profile
+	}
+	return "balanced"
+}
+func (m *memRepo) EnabledWatchlist(context.Context, int) ([]Target, error) { return m.watch, nil }
+func (m *memRepo) HeatUniverse(context.Context) ([]Target, error)          { return m.heat, nil }
+func (m *memRepo) TodayStats(context.Context, int, ...tradeexec.FxRates) (int, float64, error) {
+	return m.todayOrders, m.todayNotional, nil
+}
+func (m *memRepo) TodayBought(context.Context, int) (map[string]struct{}, error) {
+	if m.todayBought == nil {
+		return map[string]struct{}{}, nil
+	}
+	return m.todayBought, nil
+}
+func (m *memRepo) InsertDecision(_ context.Context, d DecisionRow) error {
+	m.decisions = append(m.decisions, d)
+	return nil
+}
+func (m *memRepo) InsertRiskEvent(_ context.Context, userID int, level, title, content, symbol, review, handled string) error {
+	m.risks = append(m.risks, recordedRisk{userID, level, title, content, symbol, review, handled})
+	return nil
+}
+func (m *memRepo) HasPendingRisk(_ context.Context, _ int, sym string) (bool, error) {
+	return m.pendingRisk[sym], nil
+}
+func (m *memRepo) InsertRunLog(_ context.Context, row RunLog) error {
+	m.runLogs = append(m.runLogs, row)
+	return nil
+}
+func (m *memRepo) InsertReadmodel(_ context.Context, kind string, _ interface{}) error {
+	m.readmodels = append(m.readmodels, kind)
+	return nil
+}
+func (m *memRepo) ListQueuedItems(context.Context) ([]DailyItem, error) { return m.queuedItems, nil }
+func (m *memRepo) ClaimDailyItem(_ context.Context, itemID int64) (bool, error) {
+	if m.claimOK != nil {
+		ok := m.claimOK[itemID]
+		m.claimOK[itemID] = false // second claim must fail
+		return ok, nil
+	}
+	return true, nil
+}
+func (m *memRepo) UpdateDailyItem(_ context.Context, it DailyItem) error {
+	m.updatedItems = append(m.updatedItems, it)
+	return nil
+}
+
+func testCreds() tradeexec.Creds {
+	return tradeexec.Creds{UserID: 1, AppKey: "k", AppSecret: "s", AccessToken: "t"}
 }
 
 func TestPlaceOrQueueIdempotentAndHalt(t *testing.T) {
@@ -51,7 +239,7 @@ func TestPlaceOrQueueIdempotentAndHalt(t *testing.T) {
 	}}
 	repo := &Repo{}
 	row := DailyItem{ItemID: 9, Status: "submitted", OrderID: "OLD"}
-	out := placeOrQueue(ctx, repo, broker, tradeexec.Creds{AppKey: "k", AppSecret: "s", AccessToken: "t"}, row, true, "")
+	out := placeOrQueue(ctx, repo, broker, testCreds(), row, true, "")
 	if out["idempotent"] != true {
 		t.Fatalf("%v", out)
 	}
@@ -60,7 +248,7 @@ func TestPlaceOrQueueIdempotentAndHalt(t *testing.T) {
 	}
 
 	row = DailyItem{ItemID: 10, Status: "listed", Symbol: "AAPL", Market: "US", Price: 100}
-	out = placeOrQueue(ctx, repo, broker, tradeexec.Creds{AppKey: "k", AppSecret: "s", AccessToken: "t"}, row, true, "紧急停机中，禁止新委托")
+	out = placeOrQueue(ctx, repo, broker, testCreds(), row, true, "紧急停机中，禁止新委托")
 	if out["ok"] != false || !strings.Contains(fmtString(out["message"]), "停机") {
 		t.Fatalf("%v", out)
 	}
@@ -69,22 +257,420 @@ func TestPlaceOrQueueIdempotentAndHalt(t *testing.T) {
 	}
 }
 
-func TestPlaceOrQueueSubmitsMO(t *testing.T) {
+func TestPlaceOrQueueSubmitsCollarLOAndAtomicClaim(t *testing.T) {
 	ctx := context.Background()
+	mr := &memRepo{
+		settings: tradeexec.UserSettings{UserID: 1, AutoTradeEnabled: true, DailyBuyRatio: 0.20, MaxSymbolPositionPct: 0.15},
+		claimOK:  map[int64]bool{11: true, 12: false},
+	}
+	repo := &Repo{mock: mr}
 	broker := &fakeBroker{
 		submitOK: true, orderID: "OID-2",
 		account: tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 20000, AvailableCash: 20000}}},
+		quotes:  []tradeexec.Quote{{Symbol: "AAPL.US", LastDone: 80}},
 	}
-	row := DailyItem{ItemID: 11, Status: "queued", Symbol: "AAPL", Market: "US", Price: 80}
-	out := placeOrQueue(ctx, repoStub(), broker, tradeexec.Creds{AppKey: "k", AppSecret: "s", AccessToken: "t"}, row, true, "")
+	// Monday regular US market session: 2026-06-08 10:00 ET
+	et, _ := time.LoadLocation("America/New_York")
+	openTime := time.Date(2026, 6, 8, 10, 0, 0, 0, et)
+
+	row := DailyItem{ItemID: 11, UserID: 1, Status: "queued", Symbol: "AAPL", Market: "US", Price: 80}
+	out := placeOrQueueWithRisk(ctx, repo, broker, testCreds(), row, true, "", openTime, nil)
 	if out["ok"] != true {
-		t.Fatalf("%v", out)
+		t.Fatalf("%+v", out)
 	}
-	if len(broker.submits) != 1 || broker.submits[0].OrderType != "MO" {
-		t.Fatalf("%v", broker.submits)
+	if len(broker.submits) != 1 || broker.submits[0].OrderType != "LO" {
+		t.Fatalf("expected collared LO order, got %+v", broker.submits)
+	}
+	wantCollar := tradeexec.CollarLimitPrice(80, "buy", "US", 0.015)
+	if broker.submits[0].Price != wantCollar {
+		t.Fatalf("price=%v want=%v", broker.submits[0].Price, wantCollar)
 	}
 	if broker.submits[0].Side != "buy" {
 		t.Fatal(broker.submits[0].Side)
+	}
+
+	// Second attempt on item 11 or unclaimable item 12 must not double-submit.
+	outDup := placeOrQueueWithRisk(ctx, repo, broker, testCreds(), row, true, "", openTime, nil)
+	if outDup["idempotent"] != true || len(broker.submits) != 1 {
+		t.Fatalf("expected idempotent skip on second claim, got %+v submits=%d", outDup, len(broker.submits))
+	}
+	row12 := DailyItem{ItemID: 12, UserID: 1, Status: "queued", Symbol: "MSFT", Market: "US", Price: 100}
+	out12 := placeOrQueueWithRisk(ctx, repo, broker, testCreds(), row12, true, "", openTime, nil)
+	if out12["idempotent"] != true || len(broker.submits) != 1 {
+		t.Fatalf("expected claim failure skip for item 12, got %+v", out12)
+	}
+}
+
+func TestPlaceOrQueueSkipsWhenZeroQtyOrBlockedByRisk(t *testing.T) {
+	ctx := context.Background()
+	et, _ := time.LoadLocation("America/New_York")
+	openTime := time.Date(2026, 6, 8, 10, 0, 0, 0, et)
+
+	// Small account cannot afford 1 lot (100 shares) of HK stock at 500 HKD => SizeDailyListOrder returns 0.
+	mr := &memRepo{
+		settings: tradeexec.UserSettings{UserID: 1, AutoTradeEnabled: true, DailyBuyRatio: 0.20, MaxSymbolPositionPct: 0.15},
+		claimOK:  map[int64]bool{20: true, 21: true},
+	}
+	broker := &fakeBroker{
+		submitOK: true,
+		account:  tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 1000, AvailableCash: 1000}}},
+		quotes:   []tradeexec.Quote{{Symbol: "0700.HK", LastDone: 500}},
+	}
+	row := DailyItem{ItemID: 20, UserID: 1, Status: "queued", Symbol: "0700.HK", Market: "HK", Price: 500}
+	out := placeOrQueueWithRisk(ctx, &Repo{mock: mr}, broker, testCreds(), row, true, "", openTime, nil)
+	if out["ok"] != false || len(broker.submits) != 0 {
+		t.Fatalf("expected skip when qty==0, got %+v submits=%d", out, len(broker.submits))
+	}
+	if len(mr.updatedItems) == 0 || mr.updatedItems[0].Status != "skipped" {
+		t.Fatalf("expected DB status skipped, got %+v", mr.updatedItems)
+	}
+
+	// Held symbol blocked by ShouldSkipHeldBuy
+	broker.positions = []tradeexec.Position{{Symbol: "AAPL.US", Quantity: 5, AvailableQuantity: 5}}
+	broker.account.Balances[0] = tradeexec.Balance{Currency: "USD", NetAssets: 50000, AvailableCash: 50000}
+	broker.quotes = []tradeexec.Quote{{Symbol: "AAPL.US", LastDone: 100}}
+	row2 := DailyItem{ItemID: 21, UserID: 1, Status: "queued", Symbol: "AAPL", Market: "US", Price: 100}
+	out2 := placeOrQueueWithRisk(ctx, &Repo{mock: mr}, broker, testCreds(), row2, true, "", openTime, nil)
+	if out2["ok"] != false || len(broker.submits) != 0 || !strings.Contains(fmtString(out2["message"]), "已持有") {
+		t.Fatalf("expected held symbol skip, got %+v", out2)
+	}
+}
+
+func TestAutoScanSellNotBlockedByLowConfOrZeroCashAndDistinguishesSides(t *testing.T) {
+	ctx := context.Background()
+	kv := newMemKV()
+	mr := &memRepo{
+		users:    []int{1},
+		creds:    testCreds(),
+		settings: tradeexec.UserSettings{UserID: 1, AutoTradeEnabled: true, DailyBuyRatio: 0.20, MaxSymbolPositionPct: 0.10},
+		watch: []Target{
+			{Symbol: "AAPL", Market: "US"},
+			{Symbol: "MSFT", Market: "US"},
+			{Symbol: "0700.HK", Market: "HK"},
+		},
+	}
+	// Cash is 0 and gross exposure is 100% (existing NVDA position = 100000 == netAssets),
+	// yet SELL on AAPL with conf=55 (< 65) MUST still execute!
+	broker := &fakeBroker{
+		submitOK: true,
+		account:  tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 100000, AvailableCash: 0}}},
+		positions: []tradeexec.Position{
+			{Symbol: "AAPL.US", Quantity: 10, AvailableQuantity: 10, MarketValue: 1000},
+			{Symbol: "NVDA.US", Quantity: 100, AvailableQuantity: 100, MarketValue: 99000},
+		},
+		quotesByMkt: map[string][]tradeexec.Quote{
+			"US": {{Symbol: "AAPL.US", LastDone: 100}},
+		},
+	}
+	strat := fakeStrategy{signals: []StrategySignal{
+		// SELL with conf=55 (< minConf 65): must NOT be filtered out!
+		{Symbol: "AAPL", Market: "US", Signal: "SELL", Confidence: 55, Score: 30, Price: 100, Reason: "趋势转弱"},
+		// BUY when cash=0: skipped for BUY without blocking SELL above!
+		{Symbol: "MSFT", Market: "US", Signal: "BUY", Confidence: 80, Score: 80, Price: 200, Reason: "突破"},
+	}}
+
+	res, err := runWatchlistCycleWithStore(ctx, &Repo{mock: mr}, broker, strat, kv, EncKeys{}, 1, "balanced")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify USDHKD.US was never queried
+	for _, qc := range broker.quoteCalls {
+		for _, s := range qc.symbols {
+			if strings.Contains(s, "USDHKD") || strings.Contains(s, "USDCNH") {
+				t.Fatalf("must skip invalid FX ticker, saw %v", qc)
+			}
+		}
+	}
+	if len(broker.submits) != 1 || broker.submits[0].Symbol != "AAPL" || broker.submits[0].Side != "SELL" {
+		t.Fatalf("expected SELL AAPL to execute despite conf=55 and cash=0, submits=%+v", broker.submits)
+	}
+	if broker.submits[0].OrderType != "LO" || broker.submits[0].Price != tradeexec.CollarLimitPrice(100, "SELL", "US", 0.015) {
+		t.Fatalf("unexpected sell order: %+v", broker.submits[0])
+	}
+	if res["submittedOrdersCount"] != 1 {
+		t.Fatalf("submittedOrdersCount=%v", res["submittedOrdersCount"])
+	}
+	// Distributed lock must be released on exit
+	if _, stillLocked := kv.vals[userTradeLockKey(1)]; stillLocked {
+		t.Fatal("user trade lock was not released")
+	}
+}
+
+func TestAutoScanPrefilterMaxSymbolsGroupedQuotesAndBuyAccounting(t *testing.T) {
+	ctx := context.Background()
+	kv := newMemKV()
+	mr := &memRepo{
+		users:       []int{1},
+		creds:       testCreds(),
+		settings:    tradeexec.UserSettings{UserID: 1, AutoTradeEnabled: true, DailyBuyRatio: 0.80, MaxSymbolPositionPct: 0.20},
+		todayBought: map[string]struct{}{"ALREADY": {}},
+		watch: []Target{
+			{Symbol: "HELD", Market: "US"},
+			{Symbol: "ALREADY", Market: "US"},
+			{Symbol: "NOHOLD", Market: "US"},
+			{Symbol: "NVDA", Market: "US"},
+			{Symbol: "0700.HK", Market: "HK"},
+			{Symbol: "9988.HK", Market: "HK"},
+		},
+	}
+	broker := &fakeBroker{
+		submitOK: true,
+		account:  tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 100000, AvailableCash: 100000}}},
+		positions: []tradeexec.Position{
+			{Symbol: "HELD.US", Quantity: 10, AvailableQuantity: 10, CostPrice: 100},
+		},
+		quotesByMkt: map[string][]tradeexec.Quote{
+			"US": {{Symbol: "NVDA.US", LastDone: 100}},
+			"HK": {
+				{Symbol: "0700.HK", LastDone: 300},
+				{Symbol: "9988.HK", LastDone: 100},
+			},
+		},
+	}
+	// First 3 opportunities are invalid (held BUY, duplicate today BUY, unheld SELL);
+	// maxSymbols=3 must keep the next 3 valid opportunities (NVDA, 0700.HK, 9988.HK)!
+	strat := fakeStrategy{signals: []StrategySignal{
+		{Symbol: "HELD", Market: "US", Signal: "BUY", Confidence: 95, Score: 95, Price: 100},
+		{Symbol: "ALREADY", Market: "US", Signal: "BUY", Confidence: 92, Score: 92, Price: 100},
+		{Symbol: "NOHOLD", Market: "US", Signal: "SELL", Confidence: 90, Score: 90, Price: 100},
+		{Symbol: "NVDA", Market: "US", Signal: "BUY", Confidence: 88, Score: 88, Price: 100},
+		{Symbol: "0700.HK", Market: "HK", Signal: "BUY", Confidence: 85, Score: 85, Price: 300},
+		{Symbol: "9988.HK", Market: "HK", Signal: "BUY", Confidence: 82, Score: 82, Price: 100},
+	}}
+
+	res, err := runWatchlistCycleWithStore(ctx, &Repo{mock: mr}, broker, strat, kv, EncKeys{}, 1, "balanced")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res["submittedOrdersCount"] != 3 {
+		t.Fatalf("expected all 3 valid candidates submitted after filtering invalid ones, got %v skipped=%v", res["submittedOrdersCount"], res["skippedReasons"])
+	}
+	// Check market grouping in quoteCalls: US and HK queried separately
+	sawUS, sawHK := false, false
+	for _, qc := range broker.quoteCalls {
+		if qc.market == "US" && len(qc.symbols) == 1 && qc.symbols[0] == "NVDA.US" {
+			sawUS = true
+		}
+		if qc.market == "HK" && len(qc.symbols) == 2 {
+			sawHK = true
+		}
+	}
+	if !sawUS || !sawHK {
+		t.Fatalf("expected separate RealtimeQuotes per market, got %+v", broker.quoteCalls)
+	}
+}
+
+func TestAutoScanLockAndStopLossCooldown(t *testing.T) {
+	ctx := context.Background()
+	kv := newMemKV()
+	// Pre-acquire distributed user lock
+	kv.vals[userTradeLockKey(1)] = "other-worker"
+	mr := &memRepo{users: []int{1}, creds: testCreds()}
+	res, err := runWatchlistCycleWithStore(ctx, &Repo{mock: mr}, &fakeBroker{}, fakeStrategy{}, kv, EncKeys{}, 1, "balanced")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res["skipped"] != true {
+		t.Fatalf("expected skip when user lock held, got %+v", res)
+	}
+
+	// Release lock, set stop-loss cooldown on AAPL.US
+	delete(kv.vals, userTradeLockKey(1))
+	kv.vals[stopLossCooldownKey(1, "AAPL", "US")] = "1"
+	mr.settings = tradeexec.UserSettings{UserID: 1, AutoTradeEnabled: true, DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.1}
+	mr.watch = []Target{{Symbol: "AAPL", Market: "US"}}
+	broker := &fakeBroker{
+		submitOK: true,
+		account:  tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 20000, AvailableCash: 20000}}},
+		quotes:   []tradeexec.Quote{{Symbol: "AAPL.US", LastDone: 100}},
+	}
+	strat := fakeStrategy{signals: []StrategySignal{{Symbol: "AAPL", Market: "US", Signal: "BUY", Confidence: 90, Score: 90, Price: 100}}}
+	res2, err := runWatchlistCycleWithStore(ctx, &Repo{mock: mr}, broker, strat, kv, EncKeys{}, 1, "balanced")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2["submittedOrdersCount"] != 0 || len(broker.submits) != 0 {
+		t.Fatalf("expected cooldown to block order, got %+v submits=%+v", res2, broker.submits)
+	}
+}
+
+func TestPositionMonitorGuardsOpenSellSessionHaltAndConfirmed(t *testing.T) {
+	ctx := context.Background()
+	et, _ := time.LoadLocation("America/New_York")
+	openET := time.Date(2026, 6, 8, 10, 30, 0, 0, et)    // Monday regular open
+	weekendET := time.Date(2026, 6, 6, 10, 30, 0, 0, et) // Saturday closed
+
+	mr := &memRepo{
+		users:    []int{1},
+		creds:    testCreds(),
+		settings: tradeexec.UserSettings{UserID: 1, AutoTradeEnabled: true},
+	}
+	broker := &fakeBroker{
+		submitOK: true,
+		positions: []tradeexec.Position{
+			{Symbol: "AAPL.US", Quantity: 10, AvailableQuantity: 10, CostPrice: 100, LastPrice: 80}, // -20% <= -8%
+		},
+		todayOrders: []tradeexec.Order{
+			{Symbol: "AAPL.US", Side: "SELL", Status: "Submitted", Quantity: 4, ExecutedQuantity: 0},
+		},
+	}
+
+	// 1. Fail-Closed halt when Redis errors
+	kvErr := newMemKV()
+	kvErr.errOn[tradeexec.HaltRedisKey] = errors.New("redis down")
+	outHalt, err := runPositionMonitorWithStore(ctx, &Repo{mock: mr}, broker, kvErr, EncKeys{}, nil, openET)
+	if err != nil || outHalt["soldCount"] != 0 || len(broker.submits) != 0 {
+		t.Fatalf("fail-closed halt must block sell: out=%+v submits=%+v err=%v", outHalt, broker.submits, err)
+	}
+
+	// 2. Closed market session blocks sell
+	kv := newMemKV()
+	outClosed, err := runPositionMonitorWithStore(ctx, &Repo{mock: mr}, broker, kv, EncKeys{}, nil, weekendET)
+	if err != nil || outClosed["soldCount"] != 0 || len(broker.submits) != 0 {
+		t.Fatalf("closed session must block sell: out=%+v submits=%+v err=%v", outClosed, broker.submits, err)
+	}
+
+	// 3. Valid session: deducts OpenSellQuantity (10 - 4 = 6), sends collared LO, writes confirmed risk event
+	mr.risks = nil
+	outOK, err := runPositionMonitorWithStore(ctx, &Repo{mock: mr}, broker, kv, EncKeys{}, nil, openET)
+	if err != nil || outOK["soldCount"] != 1 || len(broker.submits) != 1 {
+		t.Fatalf("expected 1 sell submitted, got out=%+v submits=%+v err=%v", outOK, broker.submits, err)
+	}
+	sub := broker.submits[0]
+	if sub.Quantity != 6 || sub.OrderType != "LO" || sub.Price != tradeexec.CollarLimitPrice(80, "SELL", "US", 0.015) {
+		t.Fatalf("unexpected stop-loss order: %+v", sub)
+	}
+	if len(mr.risks) != 1 || mr.risks[0].review != "confirmed" || mr.risks[0].handled != "1" {
+		t.Fatalf("expected risk review_status=confirmed, got %+v", mr.risks)
+	}
+
+	// 4. Cooldown lock prevents duplicate stop-loss sell on next poll
+	outDup, err := runPositionMonitorWithStore(ctx, &Repo{mock: mr}, broker, kv, EncKeys{}, nil, openET)
+	if err != nil || outDup["soldCount"] != 0 || len(broker.submits) != 1 {
+		t.Fatalf("expected cooldown lock to block second stop-loss sell: out=%+v submits=%d", outDup, len(broker.submits))
+	}
+}
+
+func TestLocalFactorStrategyEvaluate(t *testing.T) {
+	ctx := context.Background()
+	mem := klineread.NewMemStore()
+	base := time.Now().AddDate(0, 0, -90)
+	for i := 0; i < 80; i++ {
+		p := 100.0 + float64(i)*0.8
+		mem.UpsertDaily(klineread.DailyRow{
+			Symbol:    "AAPL",
+			Market:    "US",
+			TradeDate: base.AddDate(0, 0, i).Format("2006-01-02"),
+			Open:      p * 0.99,
+			High:      p * 1.01,
+			Low:       p * 0.98,
+			Close:     p,
+			Volume:    1000000.0 + float64(i)*10000,
+		})
+	}
+
+	strat := &LocalFactorStrategy{Reader: klineread.New(mem)}
+	got, err := strat.Evaluate(ctx, "balanced", 1, []Target{{Symbol: "AAPL", Market: "US"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Symbol != "AAPL" || got[0].Market != "US" || got[0].Price <= 0 {
+		t.Fatalf("unexpected local strategy signal: %+v", got)
+	}
+	if got[0].Signal != "BUY" && got[0].Signal != "HOLD" && got[0].Signal != "SELL" {
+		t.Fatalf("invalid signal %q", got[0].Signal)
+	}
+}
+
+type memDriverConn struct {
+	query     string
+	execQuery string
+	rows      [][]driver.Value
+	affected  int64
+}
+
+func (c *memDriverConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *memDriverConn) Driver() driver.Driver                        { return nil }
+func (c *memDriverConn) Prepare(string) (driver.Stmt, error)          { return nil, nil }
+func (c *memDriverConn) Close() error                                 { return nil }
+func (c *memDriverConn) Begin() (driver.Tx, error)                    { return nil, nil }
+func (c *memDriverConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.query = q
+	return &memDriverRows{rows: c.rows}, nil
+}
+func (c *memDriverConn) ExecContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Result, error) {
+	c.execQuery = q
+	return driver.RowsAffected(c.affected), nil
+}
+
+type memDriverRows struct {
+	rows [][]driver.Value
+	idx  int
+}
+
+func (r *memDriverRows) Columns() []string { return []string{"market", "symbol", "quantity", "price"} }
+func (r *memDriverRows) Close() error      { return nil }
+func (r *memDriverRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestTodayStatsBuyOnlyAndUSDConversion(t *testing.T) {
+	conn := &memDriverConn{
+		rows: [][]driver.Value{
+			{"US", "AAPL", float64(10), float64(100)},     // 1000 USD
+			{"HK", "0700.HK", float64(100), float64(78)}, // 7800 HKD = 1000 USD
+		},
+	}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+	repo := &Repo{DB: db}
+	fx := tradeexec.FxRates{USDHKD: 7.8, USDCNY: 7.2}
+	cnt, usd, err := repo.TodayStats(context.Background(), 1, fx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(conn.query, "UPPER(side) = 'BUY'") {
+		t.Fatalf("TodayStats must filter side='BUY', got SQL: %s", conn.query)
+	}
+	if cnt != 2 || math.Abs(usd-2000) > 1e-6 {
+		t.Fatalf("cnt=%d usd=%v want cnt=2 usd=2000", cnt, usd)
+	}
+}
+
+func TestClaimDailyItemSQLAndRowsAffected(t *testing.T) {
+	conn := &memDriverConn{affected: 1}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+	repo := &Repo{DB: db}
+
+	ok, err := repo.ClaimDailyItem(context.Background(), 42)
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if !strings.Contains(conn.execQuery, "SET status='submitting'") || !strings.Contains(conn.execQuery, "status IN ('listed','queued')") {
+		t.Fatalf("unexpected claim SQL: %s", conn.execQuery)
+	}
+
+	conn.affected = 0
+	ok2, err := repo.ClaimDailyItem(context.Background(), 42)
+	if err != nil || ok2 {
+		t.Fatalf("expected false when RowsAffected==0, ok=%v err=%v", ok2, err)
+	}
+}
+
+func TestDailyListScanUsesMarketTradingDay(t *testing.T) {
+	// 2026-05-04 is CN Labor Day holiday (closed in CN) while US/HK are open.
+	cnDay := time.Date(2026, 5, 4, 10, 0, 0, 0, time.UTC)
+	if tradeexec.IsTradingDay("CN", cnDay) {
+		t.Fatal("2026-05-04 must be closed in CN")
+	}
+	if !tradeexec.IsTradingDay("US", cnDay) || !tradeexec.IsTradingDay("HK", cnDay) {
+		t.Fatal("2026-05-04 must be open in US and HK")
 	}
 }
 
@@ -95,25 +681,9 @@ func TestMergeTargetsDropsCN(t *testing.T) {
 	}
 }
 
-func TestParseStrategySignalsFromDelegate(t *testing.T) {
-	raw := map[string]interface{}{
-		"result": map[string]interface{}{
-			"signals": []interface{}{
-				map[string]interface{}{"symbol": "AAPL", "market": "US", "signal": "BUY", "score": 80.0, "confidence": 80.0, "price": 190.0},
-			},
-		},
-	}
-	list, _ := raw["result"].(map[string]interface{})
-	if list == nil {
-		t.Fatal()
-	}
-}
-
 func fmtString(v interface{}) string {
 	if v == nil {
 		return ""
 	}
 	return v.(string)
 }
-
-func repoStub() *Repo { return &Repo{} }

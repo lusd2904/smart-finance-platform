@@ -114,10 +114,18 @@ func (f FxRates) FromUSD(amountUSD float64, currency string) float64 {
 }
 
 func (f FxRates) OrderCurrency(market string) string {
-	if strings.ToUpper(strings.TrimSpace(market)) == "HK" {
+	switch strings.ToUpper(strings.TrimSpace(market)) {
+	case "HK":
 		return "HKD"
+	case "CN":
+		return "CNY"
+	default:
+		return "USD"
 	}
-	return "USD"
+}
+
+func (f FxRates) OrderNotionalUSD(quantity, price float64, market string) float64 {
+	return math.Round(f.ToUSD(OrderNotional(quantity, price), f.OrderCurrency(market))*100) / 100
 }
 
 func (f FxRates) Snapshot() map[string]interface{} {

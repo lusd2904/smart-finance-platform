@@ -5,17 +5,50 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
-	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/tradeexec"
+	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
 type Repo struct {
-	DB *sql.DB
+	DB   *sql.DB
+	mock repoStore
+}
+
+type repoStore interface {
+	ListConfiguredUserIDs(ctx context.Context) ([]int, error)
+	DistinctWatchlistUsers(ctx context.Context) ([]int, error)
+	LoadCreds(ctx context.Context, userID int, credentialKey, jwtSecret, appEnv string) (tradeexec.Creds, error)
+	LoadSettings(ctx context.Context, userID int) tradeexec.UserSettings
+	BoundProfile(ctx context.Context, userID int, override string) string
+	EnabledWatchlist(ctx context.Context, userID int) ([]Target, error)
+	HeatUniverse(ctx context.Context) ([]Target, error)
+	TodayStats(ctx context.Context, userID int, fxOpt ...tradeexec.FxRates) (int, float64, error)
+	TodayBought(ctx context.Context, userID int) (map[string]struct{}, error)
+	InsertDecision(ctx context.Context, d DecisionRow) error
+	InsertRiskEvent(ctx context.Context, userID int, level, title, content, symbol, review, handled string) error
+	HasPendingRisk(ctx context.Context, userID int, symbol string) (bool, error)
+	InsertRunLog(ctx context.Context, row RunLog) error
+	InsertReadmodel(ctx context.Context, kind string, payload interface{}) error
+	ListQueuedItems(ctx context.Context) ([]DailyItem, error)
+	ClaimDailyItem(ctx context.Context, itemID int64) (bool, error)
+	UpdateDailyItem(ctx context.Context, it DailyItem) error
+}
+
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error)
+}
+
+type sqlQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...interface{}) (*sql.Rows, error)
 }
 
 func (r *Repo) ListConfiguredUserIDs(ctx context.Context) ([]int, error) {
+	if r != nil && r.mock != nil {
+		return r.mock.ListConfiguredUserIDs(ctx)
+	}
 	rows, err := r.DB.QueryContext(ctx, `
 SELECT user_id FROM quant_longbridge_config
 WHERE app_key IS NOT NULL AND app_key <> ''
@@ -36,6 +69,9 @@ WHERE app_key IS NOT NULL AND app_key <> ''
 }
 
 func (r *Repo) DistinctWatchlistUsers(ctx context.Context) ([]int, error) {
+	if r != nil && r.mock != nil {
+		return r.mock.DistinctWatchlistUsers(ctx)
+	}
 	rows, err := r.DB.QueryContext(ctx, `SELECT DISTINCT user_id FROM market_watchlist WHERE enabled = '1'`)
 	if err != nil {
 		return nil, err
@@ -55,6 +91,9 @@ func (r *Repo) DistinctWatchlistUsers(ctx context.Context) ([]int, error) {
 }
 
 func (r *Repo) LoadCreds(ctx context.Context, userID int, credentialKey, jwtSecret, appEnv string) (tradeexec.Creds, error) {
+	if r != nil && r.mock != nil {
+		return r.mock.LoadCreds(ctx, userID, credentialKey, jwtSecret, appEnv)
+	}
 	var appKey, secret, token, region sql.NullString
 	err := r.DB.QueryRowContext(ctx, `
 SELECT app_key, app_secret, access_token, region
@@ -76,16 +115,22 @@ FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(&appKey, &secret, 
 }
 
 func (r *Repo) LoadSettings(ctx context.Context, userID int) tradeexec.UserSettings {
-	var appKey, token, enabled sql.NullString
-	var ratio, pct sql.NullFloat64
-	err := r.DB.QueryRowContext(ctx, `
-SELECT app_key, access_token, auto_trade_enabled, daily_buy_ratio, max_symbol_position_pct
-FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(&appKey, &token, &enabled, &ratio, &pct)
+	if r != nil && r.mock != nil {
+		return r.mock.LoadSettings(ctx, userID)
+	}
 	s := tradeexec.UserSettings{
 		UserID:               userID,
 		DailyBuyRatio:        tradeexec.ClampDailyBuyRatio(tradeexec.DailyBuyPositionRatio),
 		MaxSymbolPositionPct: tradeexec.DefaultMaxSymbolPositionPct,
 	}
+	if r == nil || r.DB == nil {
+		return s
+	}
+	var appKey, token, enabled sql.NullString
+	var ratio, pct sql.NullFloat64
+	err := r.DB.QueryRowContext(ctx, `
+SELECT app_key, access_token, auto_trade_enabled, daily_buy_ratio, max_symbol_position_pct
+FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(&appKey, &token, &enabled, &ratio, &pct)
 	if err != nil {
 		return s
 	}
@@ -101,9 +146,15 @@ FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(&appKey, &token, &
 }
 
 func (r *Repo) BoundProfile(ctx context.Context, userID int, override string) string {
+	if r != nil && r.mock != nil {
+		return r.mock.BoundProfile(ctx, userID, override)
+	}
 	raw := strings.ToLower(strings.TrimSpace(override))
 	if raw == "conservative" || raw == "balanced" || raw == "aggressive" {
 		return raw
+	}
+	if r == nil || r.DB == nil {
+		return "balanced"
 	}
 	var code sql.NullString
 	_ = r.DB.QueryRowContext(ctx, `SELECT profile_code FROM plat_user_strategy_bind WHERE user_id = ?`, userID).Scan(&code)
@@ -115,6 +166,12 @@ func (r *Repo) BoundProfile(ctx context.Context, userID int, override string) st
 }
 
 func (r *Repo) EnabledWatchlist(ctx context.Context, userID int) ([]Target, error) {
+	if r != nil && r.mock != nil {
+		return r.mock.EnabledWatchlist(ctx, userID)
+	}
+	if r == nil || r.DB == nil {
+		return nil, nil
+	}
 	rows, err := r.DB.QueryContext(ctx, `
 SELECT symbol, IFNULL(market,'US'), IFNULL(name,'')
 FROM market_watchlist WHERE enabled = '1' AND user_id = ?
@@ -136,6 +193,12 @@ ORDER BY sort_order, create_time DESC`, userID)
 }
 
 func (r *Repo) HeatUniverse(ctx context.Context) ([]Target, error) {
+	if r != nil && r.mock != nil {
+		return r.mock.HeatUniverse(ctx)
+	}
+	if r == nil || r.DB == nil {
+		return nil, nil
+	}
 	var out []Target
 	seen := map[string]struct{}{}
 	for _, market := range []string{"US", "HK"} {
@@ -172,25 +235,59 @@ SELECT symbol FROM market_top50_snapshot WHERE market = ? AND trade_date = ? ORD
 	return out, nil
 }
 
-func (r *Repo) TodayStats(ctx context.Context, userID int) (int, float64, error) {
-	today := time.Now().Format("2006-01-02")
-	var count sql.NullInt64
-	var notional sql.NullFloat64
-	err := r.DB.QueryRowContext(ctx, `
-SELECT COUNT(*), COALESCE(SUM(quantity * price), 0)
+// TodayStats counts today's executed/submitted BUY orders and normalizes notionals into USD.
+func (r *Repo) TodayStats(ctx context.Context, userID int, fxOpt ...tradeexec.FxRates) (int, float64, error) {
+	if r != nil && r.mock != nil {
+		return r.mock.TodayStats(ctx, userID, fxOpt...)
+	}
+	if r == nil || r.DB == nil {
+		return 0, 0, nil
+	}
+	return todayStatsWithQuerier(ctx, r.DB, userID, fxOpt...)
+}
+
+func todayStatsWithQuerier(ctx context.Context, q sqlQuerier, userID int, fxOpt ...tradeexec.FxRates) (int, float64, error) {
+	fx := tradeexec.NewFxRates()
+	if len(fxOpt) > 0 && fxOpt[0].USDHKD > 0 && fxOpt[0].USDCNY > 0 {
+		fx = fxOpt[0]
+	}
+	today := tradeexec.BeijingDate()
+	rows, err := q.QueryContext(ctx, `
+SELECT IFNULL(market,'US'), IFNULL(symbol,''), IFNULL(quantity,0), IFNULL(price,0)
 FROM plat_auto_trade_decision
-WHERE user_id = ? AND create_time >= ? AND status IN ('submitted','filled')`, userID, today).Scan(&count, &notional)
+WHERE user_id = ? AND create_time >= ? AND UPPER(side) = 'BUY' AND status IN ('submitted','filled')`, userID, today)
 	if err != nil {
 		return 0, 0, err
 	}
-	return int(count.Int64), notional.Float64, nil
+	defer rows.Close()
+	count := 0
+	notionalUSD := 0.0
+	for rows.Next() {
+		var mkt, sym string
+		var qty, price float64
+		if err := rows.Scan(&mkt, &sym, &qty, &price); err != nil {
+			return 0, 0, err
+		}
+		count++
+		if strings.TrimSpace(mkt) == "" {
+			_, mkt = tradeexec.ParseSymbolMarket(sym, "US")
+		}
+		notionalUSD += fx.OrderNotionalUSD(qty, price, mkt)
+	}
+	return count, math.Round(notionalUSD*100) / 100, rows.Err()
 }
 
 func (r *Repo) TodayBought(ctx context.Context, userID int) (map[string]struct{}, error) {
-	today := time.Now().Format("2006-01-02")
+	if r != nil && r.mock != nil {
+		return r.mock.TodayBought(ctx, userID)
+	}
+	if r == nil || r.DB == nil {
+		return map[string]struct{}{}, nil
+	}
+	today := tradeexec.BeijingDate()
 	rows, err := r.DB.QueryContext(ctx, `
 SELECT symbol FROM plat_auto_trade_decision
-WHERE user_id = ? AND create_time >= ? AND side = 'BUY' AND status IN ('submitted','filled','pending')`, userID, today)
+WHERE user_id = ? AND create_time >= ? AND UPPER(side) = 'BUY' AND status IN ('submitted','filled','pending')`, userID, today)
 	if err != nil {
 		return nil, err
 	}
@@ -210,6 +307,12 @@ WHERE user_id = ? AND create_time >= ? AND side = 'BUY' AND status IN ('submitte
 }
 
 func (r *Repo) InsertDecision(ctx context.Context, d DecisionRow) error {
+	if r != nil && r.mock != nil {
+		return r.mock.InsertDecision(ctx, d)
+	}
+	if r == nil || r.DB == nil {
+		return nil
+	}
 	_, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_auto_trade_decision
 (cycle_id, user_id, symbol, market, side, quantity, price, confidence, status, reason, source, order_id, error, create_time)
@@ -220,6 +323,12 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())`,
 }
 
 func (r *Repo) InsertRiskEvent(ctx context.Context, userID int, level, title, content, symbol, review, handled string) error {
+	if r != nil && r.mock != nil {
+		return r.mock.InsertRiskEvent(ctx, userID, level, title, content, symbol, review, handled)
+	}
+	if r == nil || r.DB == nil {
+		return nil
+	}
 	_, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_risk_event
 (user_id, event_level, title, content, symbol, handled, review_status, create_time)
@@ -228,6 +337,12 @@ VALUES (?,?,?,?,?,?,?,NOW())`, userID, level, title, content, symbol, handled, r
 }
 
 func (r *Repo) HasPendingRisk(ctx context.Context, userID int, symbol string) (bool, error) {
+	if r != nil && r.mock != nil {
+		return r.mock.HasPendingRisk(ctx, userID, symbol)
+	}
+	if r == nil || r.DB == nil {
+		return false, nil
+	}
 	rows, err := r.DB.QueryContext(ctx, `
 SELECT symbol, review_status FROM plat_risk_event
 WHERE user_id = ? ORDER BY create_time DESC LIMIT 80`, userID)
@@ -248,6 +363,12 @@ WHERE user_id = ? ORDER BY create_time DESC LIMIT 80`, userID)
 }
 
 func (r *Repo) InsertRunLog(ctx context.Context, row RunLog) error {
+	if r != nil && r.mock != nil {
+		return r.mock.InsertRunLog(ctx, row)
+	}
+	if r == nil || r.DB == nil {
+		return nil
+	}
 	_, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_ai_trade_run_log
 (cycle_id, user_id, source, strategy_profile, target_count, evaluated_count, opportunity_count,
@@ -261,6 +382,12 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())`,
 }
 
 func (r *Repo) InsertReadmodel(ctx context.Context, kind string, payload interface{}) error {
+	if r != nil && r.mock != nil {
+		return r.mock.InsertReadmodel(ctx, kind, payload)
+	}
+	if r == nil || r.DB == nil {
+		return nil
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -272,6 +399,9 @@ VALUES (?, ?, NOW())`, kind, string(raw))
 }
 
 func (r *Repo) ListQueuedItems(ctx context.Context) ([]DailyItem, error) {
+	if r != nil && r.mock != nil {
+		return r.mock.ListQueuedItems(ctx)
+	}
 	rows, err := r.DB.QueryContext(ctx, `
 SELECT item_id, list_id, user_id, trade_date, symbol, IFNULL(market,'US'), IFNULL(status,''),
        IFNULL(side,'BUY'), IFNULL(quantity,0), IFNULL(price,0), IFNULL(order_id,''), IFNULL(error,'')
@@ -295,7 +425,37 @@ FROM quant_daily_list_item WHERE status = 'queued'`)
 	return out, rows.Err()
 }
 
+// ClaimDailyItem atomically transitions a daily list item from listed/queued to
+// submitting so concurrent workers or retries cannot place duplicate orders.
+func (r *Repo) ClaimDailyItem(ctx context.Context, itemID int64) (bool, error) {
+	if r != nil && r.mock != nil {
+		return r.mock.ClaimDailyItem(ctx, itemID)
+	}
+	if r == nil || r.DB == nil {
+		return true, nil
+	}
+	return claimDailyItemExec(ctx, r.DB, itemID)
+}
+
+func claimDailyItemExec(ctx context.Context, exec sqlExecer, itemID int64) (bool, error) {
+	res, err := exec.ExecContext(ctx, `
+UPDATE quant_daily_list_item
+SET status='submitting', update_time=NOW()
+WHERE item_id=? AND status IN ('listed','queued')`, itemID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
 func (r *Repo) UpdateDailyItem(ctx context.Context, it DailyItem) error {
+	if r != nil && r.mock != nil {
+		return r.mock.UpdateDailyItem(ctx, it)
+	}
 	if r == nil || r.DB == nil {
 		return nil
 	}
@@ -377,22 +537,22 @@ type DecisionRow struct {
 }
 
 type RunLog struct {
-	CycleID            string
-	UserID             int
-	Source             string
-	Profile            string
-	TargetCount        int
-	EvaluatedCount     int
-	OpportunityCount   int
-	Submitted          int
-	Status             string
-	GuardrailJSON      string
-	CandidatesJSON     string
-	OpportunitiesJSON  string
-	SkippedJSON        string
-	Message            string
-	Started            time.Time
-	Finished           time.Time
+	CycleID           string
+	UserID            int
+	Source            string
+	Profile           string
+	TargetCount       int
+	EvaluatedCount    int
+	OpportunityCount  int
+	Submitted         int
+	Status            string
+	GuardrailJSON     string
+	CandidatesJSON    string
+	OpportunitiesJSON string
+	SkippedJSON       string
+	Message           string
+	Started           time.Time
+	Finished          time.Time
 }
 
 type DailyItem struct {

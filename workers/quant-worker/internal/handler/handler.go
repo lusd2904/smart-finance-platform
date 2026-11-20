@@ -5,19 +5,19 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/lusd2904/smart-finance-platform/services/klineread"
+	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/config"
-	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/influx"
 	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/jobs"
 	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/queue"
 	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/store"
-	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/tradeexec"
 	"github.com/redis/go-redis/v9"
 )
 
 // Combined native set after #77 + #78:
 //
 //	#77 — factor_scan, factor_qc, strategy_run, daily_list_scan
-//	#78 — daily_list_open, auto_trade_scan, position_monitor (MO sell when auto_trade on)
+//	#78 — daily_list_open, auto_trade_scan, position_monitor (LO sell with collar when auto_trade on)
 var nativeJobs = map[string]bool{
 	"indicator_refresh": true,
 	"factor_scan":       true,
@@ -35,11 +35,11 @@ type Handler struct {
 	broker   tradeexec.Broker
 	strategy jobs.StrategyClient
 	rdb      *redis.Client
-	reader   *influx.Reader
+	reader   *klineread.Reader
 	keys     jobs.EncKeys
 }
 
-func New(storeSvc *store.Service, repo *jobs.Repo, broker tradeexec.Broker, strategy jobs.StrategyClient, rdb *redis.Client, reader *influx.Reader, cfg config.Config) *Handler {
+func New(storeSvc *store.Service, repo *jobs.Repo, broker tradeexec.Broker, strategy jobs.StrategyClient, rdb *redis.Client, reader *klineread.Reader, cfg config.Config) *Handler {
 	return &Handler{
 		store: storeSvc, jobs: repo, broker: broker, strategy: strategy, rdb: rdb, reader: reader,
 		keys: jobs.EncKeys{CredentialKey: cfg.CredentialKey, JWTSecret: cfg.JWTSecret, AppEnv: cfg.AppEnv},
@@ -107,7 +107,7 @@ func (h *Handler) klineClose(ctx context.Context, market string, symbols []strin
 	if h.reader == nil {
 		return out, nil
 	}
-	grouped, err := h.reader.QueryLatestKlines(ctx, market, symbols, 1, "-30d")
+	grouped, err := h.reader.QueryLatestDailyValues(ctx, market, symbols, 1, "-30d")
 	if err != nil {
 		return out, err
 	}

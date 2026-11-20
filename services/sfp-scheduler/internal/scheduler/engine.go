@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/config"
@@ -16,6 +20,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/jobs"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/queue"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/leader"
 )
 
 const (
@@ -26,10 +31,128 @@ const (
 	LockKey        = "app:scheduler:lock"
 	TimeLayout     = "2006-01-02 15:04:05"
 
+	runningKeyFmt = "sfp:job:running:%d"
+	runningKeyTTL = time.Hour
+
 	// Python sets misfire_grace_time=1e12 seconds when misfire_policy=="3"
 	// (effectively always fire). int64 cannot hold that many seconds.
 	policy3Grace = 100 * 365 * 24 * time.Hour
 )
+
+type leaderLocker interface {
+	EnsureTable(ctx context.Context) error
+	TryAcquire(ctx context.Context) (leader.Lease, error)
+	Renew(ctx context.Context) (bool, error)
+	Release(ctx context.Context) error
+}
+
+type jobStore interface {
+	ListJobs(ctx context.Context) ([]store.JobRow, error)
+	GetJob(ctx context.Context, jobID int64) (*store.JobRow, error)
+	InsertJobLog(ctx context.Context, row store.JobRow, trigger, message, status, exception string) error
+}
+
+type jobEnqueuer interface {
+	Enqueue(ctx context.Context, spec jobs.Spec) (queue.Job, error)
+	Depth(ctx context.Context) int64
+}
+
+type pubsubMsg struct {
+	Channel string
+	Payload string
+}
+
+type redisOps interface {
+	SetNX(ctx context.Context, key, val string, ttl time.Duration) (bool, error)
+	Get(ctx context.Context, key string) (string, bool, error)
+	Set(ctx context.Context, key, val string, ttl time.Duration) error
+	Del(ctx context.Context, keys ...string) error
+	RenewLock(ctx context.Context, key, owner string, ttl time.Duration) error
+	ReleaseLock(ctx context.Context, key, owner string) error
+	HExists(ctx context.Context, key, field string) (bool, error)
+	LRange(ctx context.Context, key string, start, stop int64) ([]string, error)
+	Subscribe(ctx context.Context, channels ...string) (<-chan pubsubMsg, func() error)
+}
+
+type goRedisOps struct {
+	rdb *redis.Client
+}
+
+func (g goRedisOps) SetNX(ctx context.Context, key, val string, ttl time.Duration) (bool, error) {
+	return g.rdb.SetNX(ctx, key, val, ttl).Result()
+}
+
+func (g goRedisOps) Get(ctx context.Context, key string) (string, bool, error) {
+	v, err := g.rdb.Get(ctx, key).Result()
+	if err == redis.Nil {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return v, true, nil
+}
+
+func (g goRedisOps) Set(ctx context.Context, key, val string, ttl time.Duration) error {
+	return g.rdb.Set(ctx, key, val, ttl).Err()
+}
+
+func (g goRedisOps) Del(ctx context.Context, keys ...string) error {
+	return g.rdb.Del(ctx, keys...).Err()
+}
+
+func (g goRedisOps) RenewLock(ctx context.Context, key, owner string, ttl time.Duration) error {
+	script := redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("PEXPIRE", KEYS[1], ARGV[2])
+end
+return 0`)
+	ok, err := script.Run(ctx, g.rdb, []string{key}, owner, ttl.Milliseconds()).Int()
+	if err != nil {
+		return err
+	}
+	if ok == 0 {
+		return fmt.Errorf("lock not owned")
+	}
+	return nil
+}
+
+func (g goRedisOps) ReleaseLock(ctx context.Context, key, owner string) error {
+	script := redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0`)
+	return script.Run(ctx, g.rdb, []string{key}, owner).Err()
+}
+
+func (g goRedisOps) HExists(ctx context.Context, key, field string) (bool, error) {
+	return g.rdb.HExists(ctx, key, field).Result()
+}
+
+func (g goRedisOps) LRange(ctx context.Context, key string, start, stop int64) ([]string, error) {
+	return g.rdb.LRange(ctx, key, start, stop).Result()
+}
+
+func (g goRedisOps) Subscribe(ctx context.Context, channels ...string) (<-chan pubsubMsg, func() error) {
+	ps := g.rdb.Subscribe(ctx, channels...)
+	rawCh := ps.Channel()
+	out := make(chan pubsubMsg, 16)
+	go func() {
+		defer close(out)
+		for m := range rawCh {
+			if m == nil {
+				continue
+			}
+			select {
+			case out <- pubsubMsg{Channel: m.Channel, Payload: m.Payload}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out, ps.Close
+}
 
 type scheduledJob struct {
 	row      store.JobRow
@@ -46,42 +169,83 @@ type HeartbeatJob struct {
 
 type Engine struct {
 	cfg      config.Config
-	store    *store.Store
-	enqueuer *queue.Enqueuer
+	store    jobStore
+	enqueuer jobEnqueuer
 	redis    *redis.Client
+	ops      redisOps
+	locker   leaderLocker
 	loc      *time.Location
 	logger   *slog.Logger
 	workerID string
 
+	acquireInterval time.Duration
+	fireInterval    time.Duration
+
 	mu      sync.Mutex
 	jobs    map[int64]*scheduledJob
-	leader  bool
-	running bool
+	leader  atomic.Bool
+	running atomic.Bool
 }
 
 func New(cfg config.Config, st *store.Store, rdb *redis.Client, loc *time.Location, logger *slog.Logger, workerID string) *Engine {
-	return &Engine{
-		cfg:      cfg,
-		store:    st,
-		enqueuer: queue.NewEnqueuer(rdb, loc),
-		redis:    rdb,
-		loc:      loc,
-		logger:   logger,
-		workerID: workerID,
-		jobs:     map[int64]*scheduledJob{},
+	if loc == nil {
+		loc = time.Local
 	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if strings.TrimSpace(workerID) == "" {
+		workerID = BuildWorkerID(hostname(), os.Getpid())
+	}
+	e := &Engine{
+		cfg:             cfg,
+		enqueuer:        queue.NewEnqueuer(rdb, loc),
+		redis:           rdb,
+		loc:             loc,
+		logger:          logger,
+		workerID:        workerID,
+		acquireInterval: 5 * time.Second,
+		fireInterval:    time.Second,
+		jobs:            map[int64]*scheduledJob{},
+	}
+	if st != nil {
+		e.store = st
+		if db := st.DB(); db != nil {
+			e.locker = leader.New(db, LockKey, workerID, cfg.LockTTL)
+		}
+	}
+	if rdb != nil {
+		e.ops = goRedisOps{rdb: rdb}
+	}
+	return e
+}
+
+// BuildWorkerID constructs a collision-free worker identity with a startup UUID
+// so containers sharing PID=1 and similar hostnames never race on the same lock owner ID.
+func BuildWorkerID(host string, pid int) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		host = "sfp-scheduler"
+	}
+	if len(host) > 48 {
+		host = host[:48]
+	}
+	return fmt.Sprintf("sfp-scheduler-%s-%d-%s", host, pid, uuid.NewString())
+}
+
+func (e *Engine) EnsureLeaderTable(ctx context.Context) error {
+	if e.locker == nil {
+		return nil
+	}
+	return e.locker.EnsureTable(ctx)
 }
 
 func (e *Engine) IsLeader() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.leader
+	return e.leader.Load()
 }
 
 func (e *Engine) Running() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.running
+	return e.running.Load()
 }
 
 func (e *Engine) JobCount() int {
@@ -91,6 +255,9 @@ func (e *Engine) JobCount() int {
 }
 
 func (e *Engine) QueueDepth(ctx context.Context) int64 {
+	if e.enqueuer == nil {
+		return 0
+	}
 	return e.enqueuer.Depth(ctx)
 }
 
@@ -109,15 +276,27 @@ func (e *Engine) SnapshotJobs() []HeartbeatJob {
 	return out
 }
 
+// Run executes a flat, non-recursive standby <-> leader state machine so
+// leadership transitions never grow the stack or leak tickers/goroutines.
 func (e *Engine) Run(ctx context.Context) error {
-	if err := e.acquireLoop(ctx); err != nil && ctx.Err() == nil {
-		return err
+	if err := e.EnsureLeaderTable(ctx); err != nil {
+		e.logger.Warn("ensure sfp_cluster_leader table failed", "err", err)
+	}
+	for ctx.Err() == nil {
+		if err := e.waitForLeadership(ctx); err != nil {
+			return err
+		}
+		e.runLeaderSession(ctx)
 	}
 	return ctx.Err()
 }
 
-func (e *Engine) acquireLoop(ctx context.Context) error {
-	ticker := time.NewTicker(5 * time.Second)
+func (e *Engine) waitForLeadership(ctx context.Context) error {
+	poll := e.acquireInterval
+	if poll <= 0 {
+		poll = 5 * time.Second
+	}
+	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	for {
 		if ctx.Err() != nil {
@@ -127,10 +306,10 @@ func (e *Engine) acquireLoop(ctx context.Context) error {
 		if err != nil {
 			e.logger.Warn("scheduler lock acquire failed", "err", err)
 		} else if ok {
-			return e.lead(ctx)
+			return nil
 		} else {
 			e.setLeader(false)
-			e.logger.Info("waiting for scheduler lock (Python or another Go instance may hold it)")
+			e.logger.Info("waiting for scheduler lock (another instance holds it)")
 		}
 		select {
 		case <-ctx.Done():
@@ -141,113 +320,198 @@ func (e *Engine) acquireLoop(ctx context.Context) error {
 }
 
 func (e *Engine) tryAcquire(ctx context.Context) (bool, error) {
-	ok, err := e.redis.SetNX(ctx, LockKey, e.workerID, e.cfg.LockTTL).Result()
+	if e.locker != nil {
+		lease, err := e.locker.TryAcquire(ctx)
+		if err != nil {
+			return false, err
+		}
+		if !lease.Held {
+			return false, nil
+		}
+		if e.ops != nil {
+			if err := e.ops.Set(ctx, LockKey, e.workerID, e.lockTTL()); err != nil {
+				_ = e.locker.Release(context.Background())
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	if e.ops == nil {
+		return false, fmt.Errorf("neither mysql leader locker nor redis is configured")
+	}
+	ok, err := e.ops.SetNX(ctx, LockKey, e.workerID, e.lockTTL())
 	if err != nil {
 		return false, err
 	}
 	if ok {
 		return true, nil
 	}
-	cur, err := e.redis.Get(ctx, LockKey).Result()
-	if err == redis.Nil {
-		return false, nil
-	}
+	cur, exists, err := e.ops.Get(ctx, LockKey)
 	if err != nil {
 		return false, err
+	}
+	if !exists {
+		return false, nil
 	}
 	return cur == e.workerID, nil
 }
 
-func (e *Engine) lead(ctx context.Context) error {
+func (e *Engine) runLeaderSession(ctx context.Context) {
+	leadCtx, leadCancel := context.WithCancel(ctx)
+	defer leadCancel()
+
 	e.setLeader(true)
 	e.logger.Info("acquired scheduler lock", "worker", e.workerID, "tz", e.loc.String())
-	if err := e.Sync(ctx); err != nil {
+	if err := e.Sync(leadCtx); err != nil && leadCtx.Err() == nil {
 		e.logger.Error("initial job sync failed", "err", err)
 	}
-	e.mu.Lock()
-	e.running = true
-	e.mu.Unlock()
+	e.setRunning(true)
 
-	renew := time.NewTicker(e.cfg.LockRenewInterval)
-	syncTick := time.NewTicker(e.cfg.SyncInterval)
-	beat := time.NewTicker(e.cfg.HeartbeatInterval)
-	fire := time.NewTicker(time.Second)
-	defer renew.Stop()
+	// High-priority dedicated lock renewal goroutine: immediately cancels leadCtx on
+	// lease loss so fireDue / enqueue / Sync abort immediately without waiting on slow I/O.
+	renewDone := make(chan struct{})
+	go func() {
+		defer close(renewDone)
+		renewInterval := e.cfg.LockRenewInterval
+		if renewInterval <= 0 {
+			renewInterval = 20 * time.Second
+		}
+		renewTick := time.NewTicker(renewInterval)
+		defer renewTick.Stop()
+		for {
+			select {
+			case <-leadCtx.Done():
+				return
+			case <-renewTick.C:
+				rCtx, rCancel := context.WithTimeout(leadCtx, e.renewTimeout())
+				err := e.renewLock(rCtx)
+				rCancel()
+				if err != nil {
+					leadCancel()
+					e.setLeader(false)
+					e.setRunning(false)
+					e.logger.Warn("lost scheduler lock", "err", err)
+					return
+				}
+			}
+		}
+	}()
+
+	cmdDone := make(chan struct{})
+	go func() {
+		defer close(cmdDone)
+		e.listenCommands(leadCtx)
+	}()
+
+	_ = e.WriteHeartbeat(leadCtx)
+
+	syncInterval := e.cfg.SyncInterval
+	if syncInterval <= 0 {
+		syncInterval = 30 * time.Second
+	}
+	beatInterval := e.cfg.HeartbeatInterval
+	if beatInterval <= 0 {
+		beatInterval = 8 * time.Second
+	}
+	fireInterval := e.fireInterval
+	if fireInterval <= 0 {
+		fireInterval = time.Second
+	}
+
+	syncTick := time.NewTicker(syncInterval)
+	beatTick := time.NewTicker(beatInterval)
+	fireTick := time.NewTicker(fireInterval)
 	defer syncTick.Stop()
-	defer beat.Stop()
-	defer fire.Stop()
+	defer beatTick.Stop()
+	defer fireTick.Stop()
 
-	cmdCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go e.listenCommands(cmdCtx)
-
-	_ = e.WriteHeartbeat(ctx)
-
+loop:
 	for {
 		select {
-		case <-ctx.Done():
-			e.release(context.Background())
-			return ctx.Err()
-		case <-renew.C:
-			if err := e.renewLock(ctx); err != nil {
-				e.logger.Warn("lost scheduler lock", "err", err)
-				e.setLeader(false)
-				e.mu.Lock()
-				e.running = false
-				e.mu.Unlock()
-				cancel()
-				return e.acquireLoop(ctx)
-			}
+		case <-leadCtx.Done():
+			break loop
 		case <-syncTick.C:
-			if err := e.Sync(ctx); err != nil {
+			if err := e.Sync(leadCtx); err != nil && leadCtx.Err() == nil {
 				e.logger.Warn("job sync failed", "err", err)
 			}
-		case <-beat.C:
-			if err := e.WriteHeartbeat(ctx); err != nil {
+		case <-beatTick.C:
+			if err := e.WriteHeartbeat(leadCtx); err != nil && leadCtx.Err() == nil {
 				e.logger.Warn("heartbeat failed", "err", err)
 			}
-		case <-fire.C:
-			e.fireDue(ctx, time.Now().In(e.loc))
+		case <-fireTick.C:
+			e.fireDue(leadCtx, time.Now().In(e.loc))
 		}
 	}
+
+	leadCancel()
+	<-renewDone
+	<-cmdDone
+	e.release(context.Background())
+}
+
+func (e *Engine) renewTimeout() time.Duration {
+	t := 5 * time.Second
+	if e.cfg.LockTTL > 0 && e.cfg.LockTTL/2 < t {
+		t = e.cfg.LockTTL / 2
+	}
+	if t < 100*time.Millisecond {
+		t = 100 * time.Millisecond
+	}
+	return t
+}
+
+func (e *Engine) lockTTL() time.Duration {
+	if e.cfg.LockTTL <= 0 {
+		return 60 * time.Second
+	}
+	return e.cfg.LockTTL
 }
 
 func (e *Engine) renewLock(ctx context.Context) error {
-	script := redis.NewScript(`
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  return redis.call("PEXPIRE", KEYS[1], ARGV[2])
-end
-return 0`)
-	ok, err := script.Run(ctx, e.redis, []string{LockKey}, e.workerID, e.cfg.LockTTL.Milliseconds()).Int()
-	if err != nil {
-		return err
+	if e.locker != nil {
+		ok, err := e.locker.Renew(ctx)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("mysql leader lease not owned")
+		}
+		if e.ops != nil {
+			if err := e.ops.Set(ctx, LockKey, e.workerID, e.lockTTL()); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	if ok == 0 {
-		return fmt.Errorf("lock not owned")
+	if e.ops == nil {
+		return fmt.Errorf("no lock backend configured")
 	}
-	return nil
+	return e.ops.RenewLock(ctx, LockKey, e.workerID, e.lockTTL())
 }
 
 func (e *Engine) release(ctx context.Context) {
-	script := redis.NewScript(`
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  return redis.call("DEL", KEYS[1])
-end
-return 0`)
-	_ = script.Run(ctx, e.redis, []string{LockKey}, e.workerID).Err()
+	if e.ops != nil {
+		_ = e.ops.ReleaseLock(ctx, LockKey, e.workerID)
+	}
+	if e.locker != nil {
+		_ = e.locker.Release(ctx)
+	}
 	e.setLeader(false)
-	e.mu.Lock()
-	e.running = false
-	e.mu.Unlock()
+	e.setRunning(false)
 }
 
 func (e *Engine) setLeader(v bool) {
-	e.mu.Lock()
-	e.leader = v
-	e.mu.Unlock()
+	e.leader.Store(v)
+}
+
+func (e *Engine) setRunning(v bool) {
+	e.running.Store(v)
 }
 
 func (e *Engine) Sync(ctx context.Context) error {
+	if e.store == nil {
+		return nil
+	}
 	rows, err := e.store.ListJobs(ctx)
 	if err != nil {
 		return err
@@ -324,9 +588,12 @@ func misfireGrace(policy string) time.Duration {
 }
 
 func (e *Engine) fireDue(ctx context.Context, now time.Time) {
+	var due []scheduledJob
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	for _, job := range e.jobs {
+		if ctx.Err() != nil || !e.IsLeader() {
+			break
+		}
 		if job.next.IsZero() || job.next.After(now) {
 			continue
 		}
@@ -335,20 +602,43 @@ func (e *Engine) fireDue(ctx context.Context, now time.Time) {
 		if late > grace {
 			e.logger.Info("misfire skipped", "jobId", job.row.JobID, "late", late.String(), "policy", job.row.MisfirePolicy)
 		} else {
-			e.enqueueLocked(ctx, job, "cron")
+			due = append(due, *job)
 		}
 		job.next = job.schedule.Next(now)
 	}
+	e.mu.Unlock()
+
+	sort.Slice(due, func(i, j int) bool { return due[i].row.JobID < due[j].row.JobID })
+	for i := range due {
+		if ctx.Err() != nil || !e.IsLeader() {
+			return
+		}
+		e.enqueueJob(ctx, &due[i], "cron")
+	}
 }
 
-func (e *Engine) enqueueLocked(ctx context.Context, job *scheduledJob, reason string) {
+func (e *Engine) enqueueJob(ctx context.Context, job *scheduledJob, reason string) {
+	if ctx.Err() != nil {
+		return
+	}
+	if job.row.Concurrent == "1" && e.isJobRunning(ctx, job) {
+		e.logger.Info("skip duplicate concurrent=1 job", "sysJobId", job.row.JobID, "type", job.spec.JobType, "reason", reason)
+		return
+	}
 	queued, err := e.enqueuer.Enqueue(ctx, job.spec)
 	if err != nil {
 		e.logger.Error("enqueue failed", "jobId", job.row.JobID, "type", job.spec.JobType, "err", err)
-		_ = e.store.InsertJobLog(ctx, job.row, job.row.CronExpression,
-			fmt.Sprintf("事件类型: Enqueue, 任务ID: %d, 任务名称: %s, 执行于%s", job.row.JobID, job.row.JobName, time.Now().In(e.loc).Format(TimeLayout)),
-			"1", err.Error())
+		if e.store != nil {
+			_ = e.store.InsertJobLog(ctx, job.row, job.row.CronExpression,
+				fmt.Sprintf("事件类型: Enqueue, 任务ID: %d, 任务名称: %s, 执行于%s", job.row.JobID, job.row.JobName, time.Now().In(e.loc).Format(TimeLayout)),
+				"1", err.Error())
+		}
 		return
+	}
+	if job.row.Concurrent == "1" && e.ops != nil && job.row.JobID > 0 {
+		if rerr := e.ops.Set(ctx, fmt.Sprintf(runningKeyFmt, job.row.JobID), queued.JobID, runningKeyTTL); rerr != nil {
+			e.logger.Warn("set running marker failed", "sysJobId", job.row.JobID, "err", rerr)
+		}
 	}
 	e.logger.Info("enqueued",
 		"sysJobId", job.row.JobID,
@@ -357,10 +647,83 @@ func (e *Engine) enqueueLocked(ctx context.Context, job *scheduledJob, reason st
 		"jobId", queued.JobID,
 		"reason", reason,
 	)
-	_ = e.store.InsertJobLog(ctx, job.row, job.row.CronExpression,
-		fmt.Sprintf("事件类型: Enqueue, 任务ID: %d, 任务名称: %s, 执行于%s, queue=%s, type=%s, jobId=%s",
-			job.row.JobID, job.row.JobName, time.Now().In(e.loc).Format(TimeLayout), queued.Queue, queued.Type, queued.JobID),
-		"0", "")
+	if e.store != nil {
+		_ = e.store.InsertJobLog(ctx, job.row, job.row.CronExpression,
+			fmt.Sprintf("事件类型: Enqueue, 任务ID: %d, 任务名称: %s, 执行于%s, queue=%s, type=%s, jobId=%s",
+				job.row.JobID, job.row.JobName, time.Now().In(e.loc).Format(TimeLayout), queued.Queue, queued.Type, queued.JobID),
+			"0", "")
+	}
+}
+
+func (e *Engine) isJobRunning(ctx context.Context, job *scheduledJob) bool {
+	if e.ops == nil || job.row.JobID <= 0 {
+		return false
+	}
+	runKey := fmt.Sprintf(runningKeyFmt, job.row.JobID)
+	prevJobID, ok, err := e.ops.Get(ctx, runKey)
+	if err != nil {
+		e.logger.Warn("check running key failed", "sysJobId", job.row.JobID, "err", err)
+		return false
+	}
+	if !ok || strings.TrimSpace(prevJobID) == "" {
+		return false
+	}
+	prevJobID = strings.TrimSpace(prevJobID)
+
+	ticketRaw, ticketOK, ticketErr := e.ops.Get(ctx, fmt.Sprintf(queue.TicketKeyFmt, prevJobID))
+	if ticketErr == nil && ticketOK {
+		var ticket struct {
+			Status string `json:"status"`
+		}
+		if json.Unmarshal([]byte(ticketRaw), &ticket) == nil {
+			switch ticket.Status {
+			case "done", "failed":
+				_ = e.ops.Del(ctx, runKey)
+				return false
+			case "running", "retrying":
+				return true
+			}
+		}
+		qName := jobs.GroupFor(job.spec.JobType)
+		qKey := jobs.QueueKey(qName)
+		procKey := fmt.Sprintf("sfp:job:processing:%s", qName)
+		active, qErr := e.isJobIDActiveInQueues(ctx, prevJobID, qKey, procKey)
+		if qErr == nil {
+			if active {
+				return true
+			}
+			_ = e.ops.Del(ctx, runKey)
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) isJobIDActiveInQueues(ctx context.Context, jobID, qKey, procKey string) (bool, error) {
+	for _, claimsKey := range []string{"sfp:job:claims", "sfp:job:claims:llm"} {
+		claimed, err := e.ops.HExists(ctx, claimsKey, jobID)
+		if err != nil {
+			return false, err
+		}
+		if claimed {
+			return true, nil
+		}
+	}
+	for _, listKey := range []string{qKey, procKey} {
+		if listKey == "" {
+			continue
+		}
+		items, err := e.ops.LRange(ctx, listKey, 0, -1)
+		if err != nil {
+			return false, err
+		}
+		for _, item := range items {
+			if strings.Contains(item, jobID) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func (e *Engine) RunOnce(ctx context.Context, jobID int64) error {
@@ -372,26 +735,28 @@ func (e *Engine) RunOnce(ctx context.Context, jobID int64) error {
 	if err != nil {
 		return err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	tmp := &scheduledJob{row: *row, spec: spec}
+	e.mu.Lock()
 	if cur, ok := e.jobs[jobID]; ok {
 		tmp.schedule = cur.schedule
 	}
-	e.enqueueLocked(ctx, tmp, "run")
+	e.mu.Unlock()
+	e.enqueueJob(ctx, tmp, "run")
 	return nil
 }
 
 func (e *Engine) listenCommands(ctx context.Context) {
+	if e.ops == nil {
+		return
+	}
 	for ctx.Err() == nil {
-		pubsub := e.redis.Subscribe(ctx, CommandChannel, SyncChannel)
-		ch := pubsub.Channel()
+		ch, closeFn := e.ops.Subscribe(ctx, CommandChannel, SyncChannel)
 		e.logger.Info("listening for scheduler commands", "channels", []string{CommandChannel, SyncChannel})
 	loop:
 		for {
 			select {
 			case <-ctx.Done():
-				_ = pubsub.Close()
+				_ = closeFn()
 				return
 			case msg, ok := <-ch:
 				if !ok {
@@ -400,14 +765,18 @@ func (e *Engine) listenCommands(ctx context.Context) {
 				e.handleCommand(ctx, msg.Channel, msg.Payload)
 			}
 		}
-		_ = pubsub.Close()
-		time.Sleep(5 * time.Second)
+		_ = closeFn()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
 	}
 }
 
 func (e *Engine) handleCommand(ctx context.Context, channel, raw string) {
 	if channel == SyncChannel {
-		if err := e.Sync(ctx); err != nil {
+		if err := e.Sync(ctx); err != nil && ctx.Err() == nil {
 			e.logger.Warn("sync command failed", "err", err)
 		}
 		return
@@ -420,7 +789,7 @@ func (e *Engine) handleCommand(ctx context.Context, channel, raw string) {
 	action, _ := payload["action"].(string)
 	switch action {
 	case "sync":
-		if err := e.Sync(ctx); err != nil {
+		if err := e.Sync(ctx); err != nil && ctx.Err() == nil {
 			e.logger.Warn("sync command failed", "err", err)
 		}
 	case "run":
@@ -437,6 +806,9 @@ func (e *Engine) handleCommand(ctx context.Context, channel, raw string) {
 }
 
 func (e *Engine) WriteHeartbeat(ctx context.Context) error {
+	if e.ops == nil {
+		return nil
+	}
 	now := time.Now().In(e.loc).Format(TimeLayout)
 	body := map[string]any{
 		"alive":      true,
@@ -445,7 +817,7 @@ func (e *Engine) WriteHeartbeat(ctx context.Context) error {
 		"workerId":   e.workerID,
 		"pid":        os.Getpid(),
 		"hostname":   hostname(),
-		"queueDepth": e.enqueuer.Depth(ctx),
+		"queueDepth": e.QueueDepth(ctx),
 		"running":    []any{},
 		"jobs":       e.SnapshotJobs(),
 		"ts":         now,
@@ -454,7 +826,7 @@ func (e *Engine) WriteHeartbeat(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return e.redis.Set(ctx, HeartbeatKey, raw, HeartbeatTTL).Err()
+	return e.ops.Set(ctx, HeartbeatKey, string(raw), HeartbeatTTL)
 }
 
 func hostname() string {

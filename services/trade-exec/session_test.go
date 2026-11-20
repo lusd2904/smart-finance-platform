@@ -11,8 +11,8 @@ func TestCNTradingDay(t *testing.T) {
 		t.Fatal("2026-01-01 is a holiday")
 	}
 	makeup := time.Date(2026, 2, 14, 12, 0, 0, 0, cnLocation)
-	if !IsCNTradingDay(makeup) {
-		t.Fatal("2026-02-14 is a makeup Saturday")
+	if IsCNTradingDay(makeup) {
+		t.Fatal("2026-02-14 is a Saturday makeup workday: SSE/SZSE are closed on weekends")
 	}
 	sat := time.Date(2026, 9, 5, 12, 0, 0, 0, cnLocation) // Saturday
 	if IsCNTradingDay(sat) {
@@ -50,5 +50,20 @@ func TestIsMarketSessionOpenUS(t *testing.T) {
 	sat := time.Date(2026, 9, 5, 12, 0, 0, 0, usLocation)
 	if IsMarketSessionOpen("US", sat) {
 		t.Fatal("saturday closed")
+	}
+	// Sunday 01:00 ET must NOT be treated as US overnight open (Sunday == 0 bug)
+	sunEarly := time.Date(2026, 9, 6, 1, 0, 0, 0, usLocation)
+	if IsMarketSessionOpen("US", sunEarly) {
+		t.Fatal("sunday 01:00 ET must be closed")
+	}
+	// HK midday lunch break (12:30 HKT) must be closed
+	hkLunch := time.Date(2026, 9, 8, 12, 30, 0, 0, hkLocation)
+	if IsMarketSessionOpen("HK", hkLunch) {
+		t.Fatal("HK midday break 12:30 HKT must be closed")
+	}
+	// US Labor Day (2026-09-07) must be closed
+	usHol := time.Date(2026, 9, 7, 11, 0, 0, 0, usLocation)
+	if IsMarketSessionOpen("US", usHol) {
+		t.Fatal("US Labor Day must be closed")
 	}
 }

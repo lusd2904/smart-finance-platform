@@ -57,6 +57,10 @@ func (s *Service) Close() error {
 	return s.db.Close()
 }
 
+func (s *Service) DB() *sql.DB {
+	return s.db
+}
+
 // SyncSymbol fetches daily bars and upserts MySQL first. Influx WriteDaily is
 // best-effort so eod_kline_sync / market_sync can fill ^GSPC and featured
 // dailies when sentiment-influxdb is down.
@@ -325,6 +329,9 @@ func (s *Service) MySQLToInflux(ctx context.Context, symbol string, market strin
 	total := 0
 	markets := []string{}
 	for mkt, bars := range byMarket {
+		if s.influx == nil {
+			continue
+		}
 		n, err := s.influx.WriteDaily(ctx, mkt, bars)
 		if err != nil {
 			return nil, err

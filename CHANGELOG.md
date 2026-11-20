@@ -3,6 +3,38 @@
 所有项目的重要更改都将记录在此文件中。
 
 
+## 2026-11-20 全栈架构收敛、指标算法与安全稳定性深度优化
+
+> 围绕「美/港/A 股行情、舆情、智能选股（自学习权重）、量化、交易与 AI 研判」核心能力完成全仓级重构与实机容器验证。
+
+### 🧹 架构收敛与遗留移除
+- **删除独立前端目录**：彻底删除 `apps/frontend/web-portal/`（及空 `apps/`），统一由 `ruoyi-fastapi-frontend` 承接桌面端与手机 H5。
+- **移动端统一仅保留 `/app/*`**：公共移动端组件、工具函数、样式与路由守卫迁入 `ruoyi-fastapi-frontend/src/app/`，删除旧版 `src/mobile/`（15 个文件）；`/m`、`/m/login` 自动重定向至 `/app`，`?m=1` 指向 `/app`。
+- **彻底移除 InfluxDB 与 Python 代理残余**：清理 `docker-compose.sentiment*.yml`、Nginx、部署/备份/初始化脚本、`.env.dockersentiment.example`、CI 与帮助文档中的 `sentiment-influxdb`；删除 `sfp-intel/internal/proxy/python.go`、`trade-api/internal/delegate/python.go`、`market-worker/internal/delegate/python.go` 死代码；`market-worker/internal/influx/writer.go` 取消 `INFLUX_TOKEN` 强依赖并默认关闭。
+
+### 🧱 Go 共享基座重构（`services/sfpshared` / `quantfactor` / `klineread` / `trade-exec`）
+- **新增 `services/sfpshared`**：统一 `jobspec` 36 类任务路由（补齐 `learner_run`、`split_adjust`、`earnings_calendar_sync`、`market_heat_snapshot`、`symbol_detail_snapshot`、`research_reanalyze`、`symbol_ai_digest` 7 个新任务）、`crypto` 严格 Fernet（无密钥拒绝回退 + 常量时间比较）、`leader` MySQL `sfp_cluster_leader` 租约主锁及零依赖 Prometheus `/metrics` + `/readyz` 探针。
+- **新建 `services/quantfactor`**：合并原先分散在 3 个服务/worker 中的重复因子代码；8 大因子族归一化权重严格和为 `1.0`；分项分连续映射到 `[-50, +50]` 消除阶跃与重复计分；修复 `maSlope20`、`obvSlope`、前 N 日 `distanceHigh20`、`downsideVol`、平坦序列 `RSI=50`/`MFI=50`、Alpha101 公式（`alpha001/010/013/016/018` 与 `60d` 窗口）及 `SELL` 置信度反转；`AttachCrossSection` 改按市场独立排名；新增 `indicators` $O(N)$ 指标子包。
+- **升级 `services/klineread`**：用批量 `IN` 查询消除 `queryDailyChunk` N+1，新增 `QueryDailyPageKeyset` 游标分页与 `market_adj_factor` 动态前复权（缺失安全降级）。
+- **升级 `services/trade-exec`**：`SDKBroker` 下沉 **Fail-Closed `HaltCheck`** 与非美股常规盘 MO 转 Collar LO；统一 USD 折算（修复 `CN->CNY`）、HKEX 全档最小价差与 `CollarLimitPrice`；修复 `SizeDailyListOrder` 净资产不足返 `0`、PascalCase 订单状态归一化、在途卖单扣除及 `session.go` 周日夜盘/节假日/调休误判。
+
+### 📊 智能选股、自学习、热度复权、回测与 `sfp-algo` 优化
+- **选股与自学习（`notify-worker` & `algo/sfp-algo`）**：
+  - `pick_tiering.go` 尊重 `buyTh` 阈值与 AI「观望/回避」结论；`stock_pick.go` 引入盘中 U 型成交量曲线外推与基准指数 Alias 对齐。
+  - `learner.go` 使用各决策日过去 20 日流动性滚动池消除前视偏差，预计算因子提速并改用 `T+1 Open -> T+5 Close`、同日集对齐规则对比、Newey-West 配对 `tStat >= 1.5` 检验及 28 天降级冷却防乒乓。
+  - `sfp-algo` 消除回测与复权 N+1、接入 `market_adj_factor`、停牌收益对齐、事务原子替换汇总；`symsent` 扩展美股代码/2 字中文简称与局部窗口+否定词+来源权重+贝叶斯收缩（210 天裁剪）；`corr` 引入 `ZoneInfo` 收盘时刻防前视 + Spearman/t 检验；`anomaly` 改用 20 日对数换手率 Z-Score；`GET_LOCK` 防并发。
+- **行情采集、复权与热度（`market-worker`）**：腾讯日 K 统一请求不复权 `day` + 补齐北交所 `bj`；`ON DUPLICATE KEY UPDATE` 保护 `source LIKE '%|%'` 已复权记录；除权修复按近 45 日流动性排序、写入 `cliff_no_yahoo` 15 天冷却并同步 `market_adj_factor`；移除盲猜复权；修正 `TurnoverScore` 单调性、A 股腾讯万元换算、5 日换手基线防自包含及非线性盘中进度与完整 MACD/RSI 指标门槛。
+- **回测与组合风控（`trade-api`）**：`SimulateLongOnly` 改为 **T 日收盘信号、T+1 开盘撮合**，结合停牌成交量过滤与扣费后净胜率/Sharpe/Sortino/Calmar；组合风控按 `trade_date` 对齐跨市场收益与 USD 折算，状态流转增加 CAS 乐观锁。
+
+### 🛡️ 安全加固、高可用调度与工程性能
+- **安全与权限**：`data-api` 修复 `ScanRunDetail` IDOR 横向越权与子路由 OR 权限绕过；`trade-api` 隔离全局停机权限（`trade:halt:global` vs 用户级）并接入下单 Redis 锁、`Idempotency-Key` 幂等与意图表；`daily_list_open` 接入 SQL 原子抢占（`ClaimDailyListItem`）；`sfp-backend` 传输加密预解析私钥+时间窗/Redis Nonce 防重放+`4 MiB` 体限制、`JobsGateway` CSWSH Origin 白名单；`sfp-intel` OpenToken 限流+HS256+随机会话校验、LLM 随机 Nonce 防注入/Rune 截断/`<think>` 剥离/`[-10,10]` 钳制、单事务持久化。
+- **高可用与队列可靠性**：`sfp-scheduler` 重构为 MySQL 主锁 + 无递归高可用状态机、失锁即时取消入队与 `concurrent=1` 并发防重；三大 Go worker 实现单 DB 连接池、Redis Lua 原子迁移/检查 `LRem` 防裂变、指数退避、死信上限 1000 条与优雅停机；全仓 9 个 Go 服务接入 `/metrics` 与 `/readyz`。
+- **前端工程与性能**：移除 `monacoEditorEsmPlugin` 与 4 个死依赖并补回显式 `sortablejs`（离线剪枝 51 个死传递包）；`Editor` 懒加载；修复 `useMarketQuotesWs` 首屏双请求与后台轮询门控；拆分 `terminal/index.vue`（减 844 行）并补充 60 项单测；ESLint 存量错误从 137 降至 129 并同步收紧 CI 棘轮。
+
+### 🗄️ 数据库与运维可观测性治理
+- 修复 `scripts/sql_migrate.py` 指向仓库 `sql/`；新增 [sql/00-core-runtime-tables.sql](sql/00-core-runtime-tables.sql)、[sql/algo-tables-init.sql](sql/algo-tables-init.sql)、[sql/platform-optimization-202611.sql](sql/platform-optimization-202611.sql) 并加固 `unify-trade-and-watchlist.sql`，解决全新 MySQL 8.0 初始化缺失基础运行时表与算法表问题（60/60 SQL 幂等通过）。
+- 修复 `docker-compose.sentiment.yml` 中 `ruoyi-redis` 未传 `REDIS_PASSWORD` 导致健康检查失败的缺陷、修复 Redis `mem_limit` 倒挂、扩充 MySQL 资源与连接数、`sfp-backup` 去除 `docker.sock`、加固 Nginx 阻断 `/internal/` 与限流、更新 Prometheus/Grafana 面板与 CI `Dockerfile`/`Compose` 校验。
+
 ## 2026-11-02 平台同步
 
 - 选股自学习第一期：权重入库版本化、每周六自动回测调权重（三段跑赢才切换）、20 天实盘自动降级、“自学习权重”卡片。

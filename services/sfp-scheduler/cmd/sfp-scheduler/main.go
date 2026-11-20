@@ -16,6 +16,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/config"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/scheduler"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 )
 
 func main() {
@@ -46,15 +47,24 @@ func main() {
 	}
 
 	host, _ := os.Hostname()
-	workerID := fmt.Sprintf("sfp-scheduler-%s-%d", host, os.Getpid())
+	workerID := scheduler.BuildWorkerID(host, os.Getpid())
 	engine := scheduler.New(cfg, st, rdb, loc, logger, workerID)
+	if err := engine.EnsureLeaderTable(context.Background()); err != nil {
+		logger.Error("ensure sfp_cluster_leader failed", "err", err)
+		os.Exit(1)
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
+	reg := metrics.New("sfp-scheduler")
+	reg.AttachDB(st.DB())
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-		depth := engine.QueueDepth(ctx)
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		probeCtx, probeCancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer probeCancel()
+		depth := engine.QueueDepth(probeCtx)
 		resp := map[string]any{
 			"status":           "up",
 			"role":             "scheduler",
@@ -69,27 +79,27 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 	})
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
-		depth := engine.QueueDepth(ctx)
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		fmt.Fprintf(w, "# HELP sfp_scheduler_queue_depth Redis job queue depth (market+quant+llm)\n")
-		fmt.Fprintf(w, "# TYPE sfp_scheduler_queue_depth gauge\n")
-		fmt.Fprintf(w, "sfp_scheduler_queue_depth %d\n", depth)
-		fmt.Fprintf(w, "# HELP sfp_scheduler_jobs_loaded Enabled jobs currently scheduled\n")
-		fmt.Fprintf(w, "# TYPE sfp_scheduler_jobs_loaded gauge\n")
-		fmt.Fprintf(w, "sfp_scheduler_jobs_loaded %d\n", engine.JobCount())
-		leader := 0
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		probeCtx, probeCancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer probeCancel()
+		reg.SetGauge("sfp_scheduler_queue_depth", float64(engine.QueueDepth(probeCtx)))
+		reg.SetGauge("sfp_scheduler_jobs_loaded", float64(engine.JobCount()))
+		leaderVal := 0.0
 		if engine.IsLeader() {
-			leader = 1
+			leaderVal = 1.0
 		}
-		fmt.Fprintf(w, "# HELP sfp_scheduler_leader 1 if this instance holds app:scheduler:lock\n")
-		fmt.Fprintf(w, "# TYPE sfp_scheduler_leader gauge\n")
-		fmt.Fprintf(w, "sfp_scheduler_leader %d\n", leader)
+		reg.SetGauge("sfp_scheduler_leader", leaderVal)
+		reg.Handler().ServeHTTP(w, r)
 	})
+	mux.Handle("/readyz", metrics.ReadyzHandler(
+		"sfp-scheduler",
+		metrics.Check{Name: "mysql", Fn: func(c context.Context) error { return st.Ping(c) }},
+		metrics.Check{Name: "redis", Fn: func(c context.Context) error { return rdb.Ping(c).Err() }},
+	))
 
 	server := &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.ListenPort),
-		Handler:           mux,
+		Handler:           reg.Middleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {

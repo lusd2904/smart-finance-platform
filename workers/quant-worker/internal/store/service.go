@@ -5,14 +5,15 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/lusd2904/smart-finance-platform/services/klineread"
 	mwcfg "github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/config"
-	mwinflux "github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/influx"
 )
 
 type targetInstrument struct {
@@ -31,7 +32,7 @@ var targetInstruments = []targetInstrument{
 
 type Service struct {
 	db     *sql.DB
-	reader *mwinflux.Reader
+	reader *klineread.Reader
 	rdb    *redis.Client
 	cfg    mwcfg.Config
 }
@@ -48,10 +49,10 @@ func NewService(cfg mwcfg.Config, rdb *redis.Client) (*Service, error) {
 	if err := db.Ping(); err != nil {
 		return nil, err
 	}
-	return &Service{db: db, reader: mwinflux.NewReader(db), rdb: rdb, cfg: cfg}, nil
+	return &Service{db: db, reader: klineread.NewSQL(db), rdb: rdb, cfg: cfg}, nil
 }
 
-func (s *Service) Reader() *mwinflux.Reader { return s.reader }
+func (s *Service) Reader() *klineread.Reader { return s.reader }
 
 func (s *Service) Close() error {
 	return s.db.Close()
@@ -74,7 +75,7 @@ func (s *Service) RunIndicatorRefresh(ctx context.Context) (map[string]interface
 
 	board := []map[string]interface{}{}
 	for market, symbols := range byMarket {
-		grouped, err := s.reader.QueryLatestKlines(ctx, market, symbols, 2, "-90d")
+		grouped, err := s.reader.QueryLatestDailyValues(ctx, market, symbols, 2, "-90d")
 		if err != nil {
 			return nil, err
 		}
@@ -119,7 +120,7 @@ VALUES ('board', ?, NOW())`, string(raw)); err != nil {
 }
 
 func round4(v float64) float64 {
-	return float64(int(v*10000+0.5)) / 10000
+	return math.Round(v*10000) / 10000
 }
 
 func beijingNow() string {

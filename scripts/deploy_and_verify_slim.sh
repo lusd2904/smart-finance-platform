@@ -15,16 +15,16 @@ COMPOSE="docker compose"
 echo "==> [0/5] compose config（slim + SFP_DATA_ROOT=${SFP_DATA_ROOT})"
 $COMPOSE config >/dev/null
 
-echo "==> [1/5] 构建并滚动更新 slim API / scheduler / Go workers / market-read / sfp-intel / sfp-backend / data-api"
+echo "==> [1/5] 构建并滚动更新 slim API / scheduler / Go workers / sfp-algo"
 $COMPOSE up -d --no-deps --build \
   sfp-backend sentiment-trade-api \
   sfp-scheduler sentiment-market-read sfp-intel sentiment-data-api \
-  sfp-market-worker sfp-quant-worker sfp-notify-worker
+  sfp-market-worker sfp-quant-worker sfp-notify-worker sfp-algo
 
 echo "==> [2/5] 等待平台 API 健康（最长 90s），再起前端"
 ok=""
 for i in $(seq 1 30); do
-  if curl -sf http://127.0.0.1:19099/health >/dev/null 2>&1; then ok=1; echo "sfp-backend healthy"; break; fi
+  if curl -sf http://127.0.0.1:19099/readyz >/dev/null 2>&1; then ok=1; echo "sfp-backend ready"; break; fi
   sleep 3
 done
 [ -n "$ok" ] || { echo "sfp-backend 未就绪，查看日志: docker logs --tail 50 sfp-backend"; exit 1; }
@@ -32,44 +32,44 @@ done
 for port in 19098 19097 19096 19095; do
   wok=""
   for i in $(seq 1 20); do
-    if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then wok=1; echo "worker :${port} healthy"; break; fi
+    if curl -sf "http://127.0.0.1:${port}/readyz" >/dev/null 2>&1; then wok=1; echo "worker :${port} ready"; break; fi
     sleep 3
   done
-  [ -n "$wok" ] || echo "!! worker :${port} 尚未 healthy（Influx 冷开时可稍后重试）"
+  [ -n "$wok" ] || echo "!! worker :${port} 尚未 ready"
 done
 
 mr_ok=""
 for i in $(seq 1 20); do
-  if docker exec sentiment-market-read wget -q --spider http://127.0.0.1:8080/health >/dev/null 2>&1; then
+  if docker exec sentiment-market-read wget -q --spider http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
     mr_ok=1
-    echo "sentiment-market-read healthy"
+    echo "sentiment-market-read ready"
     break
   fi
   sleep 3
 done
-[ -n "$mr_ok" ] || echo "!! sentiment-market-read 尚未 healthy（Influx 冷开时可稍后重试）"
+[ -n "$mr_ok" ] || echo "!! sentiment-market-read 尚未 ready"
 
 intel_ok=""
 for i in $(seq 1 20); do
-  if docker exec sfp-intel wget -q --spider http://127.0.0.1:8080/health >/dev/null 2>&1; then
+  if docker exec sfp-intel wget -q --spider http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
     intel_ok=1
-    echo "sfp-intel healthy"
+    echo "sfp-intel ready"
     break
   fi
   sleep 3
 done
-[ -n "$intel_ok" ] || echo "!! sfp-intel 尚未 healthy（MySQL 冷开时可稍后重试）"
+[ -n "$intel_ok" ] || echo "!! sfp-intel 尚未 ready"
 
 da_ok=""
 for i in $(seq 1 20); do
-  if docker exec sentiment-data-api wget -q --spider http://127.0.0.1:8081/health >/dev/null 2>&1; then
+  if docker exec sentiment-data-api wget -q --spider http://127.0.0.1:8081/readyz >/dev/null 2>&1; then
     da_ok=1
-    echo "sentiment-data-api healthy"
+    echo "sentiment-data-api ready"
     break
   fi
   sleep 3
 done
-[ -n "$da_ok" ] || echo "!! sentiment-data-api 尚未 healthy（MySQL/Influx 冷开时可稍后重试）"
+[ -n "$da_ok" ] || echo "!! sentiment-data-api 尚未 ready"
 
 $COMPOSE up -d --no-deps --build sentiment-frontend
 front_ok=""
@@ -108,5 +108,5 @@ if [ -n "$TOKEN" ]; then
 fi
 echo "-- 前端首页: $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:12580/)"
 
-echo "==> [5/5] 内存快照（稳态请 Influx healthy 后再跑一次）"
+echo "==> [5/5] 内存快照"
 docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}' 2>/dev/null | head -20 || true

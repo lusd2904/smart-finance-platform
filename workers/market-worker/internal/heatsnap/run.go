@@ -360,7 +360,7 @@ func applyHistory(r *Row, st symStats, tradeDate string, progress float64, marke
 			}
 			avg /= 5
 			if avg > 0 && r.Volume > 0 {
-				v := r.Volume / (avg * progress)
+				v := r.Volume / (avg * intradayVolumeProgress(progress))
 				v = math.Round(v*100) / 100
 				r.VolumeRatio = &v
 			}
@@ -379,47 +379,112 @@ func applyHistory(r *Row, st symStats, tradeDate string, progress float64, marke
 	}
 }
 
+// intradayVolumeProgress converts linear intraday progress (0..1, i.e. sessionProgressPct/100)
+// to a concave U-shaped expectation with a 0.18 open floor so early-morning pace and volume
+// ratios reflect opening volume concentration.
+func intradayVolumeProgress(progress float64) float64 {
+	if progress >= 1 {
+		return 1
+	}
+	if progress <= 0 {
+		return 0.18
+	}
+	return math.Max(0.18, math.Pow(progress, 0.72))
+}
+
 func pctRank(vals []float64) []float64 {
-	idx := make([]int, len(vals))
+	m := len(vals)
+	out := make([]float64, m)
+	if m == 0 {
+		return out
+	}
+	if m == 1 {
+		out[0] = 0.5
+		return out
+	}
+	idx := make([]int, m)
 	for i := range idx {
 		idx[i] = i
 	}
 	sort.SliceStable(idx, func(a, b int) bool { return vals[idx[a]] < vals[idx[b]] })
-	out := make([]float64, len(vals))
-	n := float64(len(vals) - 1)
-	if n <= 0 {
-		return out
-	}
-	for rank, i := range idx {
-		out[i] = float64(rank) / n
+	denom := float64(m - 1)
+	for i := 0; i < m; {
+		j := i + 1
+		for j < m && vals[idx[j]] == vals[idx[i]] {
+			j++
+		}
+		avgRank := float64(i+j-1) / 2.0 / denom
+		for k := i; k < j; k++ {
+			out[idx[k]] = avgRank
+		}
+		i = j
 	}
 	return out
 }
 
 // scoreRows: 热度分 0-100 = 35% 成交额分位 + 20% 换手率分位 + 20% |涨跌幅|分位 + 25% 量比分位.
+// 缺失维度（如 TurnoverRate/VolumeRatio 为 nil）不以 0 参与排序，按其余可用维度权重重归一化，并采用平均秩消除同分字母序偏置。
 func scoreRows(rows []*Row) {
 	n := len(rows)
 	if n == 0 {
 		return
 	}
-	t, tr, ab, vr := make([]float64, n), make([]float64, n), make([]float64, n), make([]float64, n)
-	for i, r := range rows {
-		t[i] = r.Turnover
-		if r.TurnoverRate != nil {
-			tr[i] = *r.TurnoverRate
+	type dimSpec struct {
+		weight float64
+		get    func(r *Row) (float64, bool)
+	}
+	dims := []dimSpec{
+		{weight: 35, get: func(r *Row) (float64, bool) {
+			if r.Turnover <= 0 {
+				return 0, false
+			}
+			return r.Turnover, true
+		}},
+		{weight: 20, get: func(r *Row) (float64, bool) {
+			if r.TurnoverRate == nil || math.IsNaN(*r.TurnoverRate) || math.IsInf(*r.TurnoverRate, 0) {
+				return 0, false
+			}
+			return *r.TurnoverRate, true
+		}},
+		{weight: 20, get: func(r *Row) (float64, bool) {
+			return math.Abs(r.ChangePct), true
+		}},
+		{weight: 25, get: func(r *Row) (float64, bool) {
+			if r.VolumeRatio == nil || math.IsNaN(*r.VolumeRatio) || math.IsInf(*r.VolumeRatio, 0) {
+				return 0, false
+			}
+			return *r.VolumeRatio, true
+		}},
+	}
+	wSum := make([]float64, n)
+	wAvail := make([]float64, n)
+	for _, d := range dims {
+		var indices []int
+		var vals []float64
+		for i, r := range rows {
+			if r.Turnover <= 0 {
+				continue
+			}
+			if v, ok := d.get(r); ok {
+				indices = append(indices, i)
+				vals = append(vals, v)
+			}
 		}
-		ab[i] = math.Abs(r.ChangePct)
-		if r.VolumeRatio != nil {
-			vr[i] = *r.VolumeRatio
+		if len(indices) == 0 {
+			continue
+		}
+		ranks := pctRank(vals)
+		for k, idx := range indices {
+			wSum[idx] += d.weight * ranks[k]
+			wAvail[idx] += d.weight
 		}
 	}
-	pt, ptr, pab, pvr := pctRank(t), pctRank(tr), pctRank(ab), pctRank(vr)
 	for i, r := range rows {
-		if r.Turnover <= 0 {
+		if r.Turnover <= 0 || wAvail[i] <= 0 {
 			r.Heat = 0
 			continue
 		}
-		r.Heat = math.Round((pt[i]*35+ptr[i]*20+pab[i]*20+pvr[i]*25)*10) / 10
+		r.Heat = math.Round((wSum[i]/wAvail[i])*1000) / 10
 	}
 }
 

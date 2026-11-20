@@ -17,6 +17,7 @@ import (
 
 type Service struct {
 	db     *sql.DB
+	ownDB  bool
 	cfg    mwcfg.Config
 	llm    *llm.Client
 	influx *influx.Reader
@@ -32,12 +33,23 @@ func NewService(cfg mwcfg.Config) (*Service, error) {
 	}
 	db.SetMaxOpenConns(8)
 	if err := db.Ping(); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
-	return &Service{db: db, cfg: cfg, llm: llm.NewClient()}, nil
+	return &Service{db: db, ownDB: true, cfg: cfg, llm: llm.NewClient()}, nil
 }
 
-func (s *Service) Close() error { return s.db.Close() }
+// NewServiceWithDB creates a jobs Service sharing an existing *sql.DB pool.
+func NewServiceWithDB(db *sql.DB, cfg mwcfg.Config) *Service {
+	return &Service{db: db, ownDB: false, cfg: cfg, llm: llm.NewClient()}
+}
+
+func (s *Service) Close() error {
+	if s == nil || s.db == nil || !s.ownDB {
+		return nil
+	}
+	return s.db.Close()
+}
 
 func (s *Service) Handle(ctx context.Context, jobType string, payload map[string]interface{}) (map[string]interface{}, error) {
 	switch jobType {

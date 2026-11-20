@@ -1,40 +1,26 @@
+# Smart Finance Platform 生产编排（纯 Go + sfp-algo + MySQL + Redis + Vue3/Nginx；已彻底移除 Python 运行时与 InfluxDB）
+#
 # 监控栈（Prometheus/Grafana）另起：
 #   docker compose -f docker-compose.monitor.yml up -d
 #
-# 内存：16 GiB 及以下云主机用 slim 叠加层（见 docker-compose.sentiment.slim.yml）；
-# 本机大内存仍用单文件全量拆分。
+# 8–16 GiB 云主机推荐叠加 slim 层：
+#   docker compose -f docker-compose.sentiment.yml -f docker-compose.sentiment.slim.yml up -d --build
 #
-# 禁止 compose down 整栈。新增/更新服务：
+# 禁止 compose down 整栈。单服务更新：
 #   docker compose -f docker-compose.sentiment.yml up -d --no-deps --build <service>
-x-backend-image: &backend-image
-  build:
-    context: ./ruoyi-fastapi-backend
-    dockerfile: Dockerfile.sentiment
-  image: sentiment-backend:latest
-  volumes:
-    - ./ruoyi-fastapi-backend/.env.dockersentiment:/app/.env.dockersentiment:ro
-  networks:
-    - sentiment-network
-  restart: unless-stopped
 
-# 登录/系统/AI/交易 HTTP 只等 MySQL+Redis。Influx 冷启动可达 10 分钟，不能挡住登录。
 x-core-depends: &core-depends
   sentiment-mysql:
     condition: service_healthy
   ruoyi-redis:
     condition: service_healthy
 
-# 行情/量化读时序库，等 Influx healthy 再接流量。
-x-data-depends: &data-depends
-  sentiment-mysql:
-    condition: service_healthy
-  ruoyi-redis:
-    condition: service_healthy
-  sentiment-influxdb:
-    condition: service_healthy
+x-go-env-file: &go-env-file
+  - path: ./.env.dockersentiment
+    required: false
 
 services:
-  # 前端服务
+  # 前端服务（Vue 3 桌面端 + 新版 /app H5 + Nginx 网关）
   sentiment-frontend:
     build:
       context: ./ruoyi-fastapi-frontend
@@ -45,15 +31,11 @@ services:
     ports:
       - "12580:8080"
     volumes:
-      - ./ruoyi-fastapi-frontend/bin/nginx.dockersentiment.conf:/etc/nginx/conf.d/default.conf
+      - ./ruoyi-fastapi-frontend/bin/nginx.dockersentiment.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
       sfp-backend:
         condition: service_healthy
-      sentiment-backend:
-        condition: service_healthy
-      sentiment-news:
-        condition: service_healthy
-      sentiment-ai:
+      sfp-intel:
         condition: service_healthy
       sentiment-market-read:
         condition: service_healthy
@@ -61,7 +43,6 @@ services:
         condition: service_healthy
       sentiment-data-api:
         condition: service_healthy
-      # market/quant 等 Influx，冷启动可达 10 分钟；登录页不能跟着等。
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/"]
       interval: 15s
@@ -71,44 +52,16 @@ services:
     networks:
       - sentiment-network
 
-  # 平台 API：登录/系统/任务中心。nginx 将 trade/market/quant/news/ai 分片到独立进程。
-  sentiment-backend:
-    <<: *backend-image
-    container_name: sentiment-backend
-    ports:
-      - "127.0.0.1:19099:9099"
-    environment:
-      APP_ROLE: api
-      APP_MODULE: platform
-      APP_JOB_GROUP: none
-      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
-      INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN:?请在 .env 中设置 INTERNAL_JOB_TOKEN}
-    depends_on: *core-depends
-    mem_limit: 1g
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9099/health', timeout=3)",
-        ]
-      interval: 15s
-      timeout: 5s
-      retries: 8
-      start_period: 25s
-
-  # Go platform API：登录 / getInfo / getRouters / system RBAC（替代 APP_MODULE=platform HTTP）
+  # Go 平台 API：登录 / RBAC / 菜单 / 任务中心 / OpenSync（MySQL klineread）
   sfp-backend:
     build:
-      context: ./services/sfp-backend
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: services/sfp-backend/Dockerfile
     image: sfp-backend:latest
     container_name: sfp-backend
-    env_file:
-      - path: ./ruoyi-fastapi-backend/.env.dockersentiment
-        required: false
+    ports:
+      - "127.0.0.1:19099:9099"
+    env_file: *go-env-file
     environment:
       LISTEN_ADDR: ":9099"
       DB_HOST: sentiment-mysql
@@ -116,297 +69,143 @@ services:
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
       INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN:?请在 .env 中设置 INTERNAL_JOB_TOKEN}
-      INFLUX_TOKEN: ${INFLUXDB_TOKEN}
-      INFLUX_ORG: longbridge
-      INFLUX_BUCKET_US: market_us
-      INFLUX_BUCKET_CN: market_data
-      INTEL_JOBS_URL: ""
+      INTEL_JOBS_URL: http://sfp-intel:8080
       STRATEGY_EVAL_URL: ""
     depends_on: *core-depends
-    mem_limit: 128m
-    cpus: 0.25
-    networks:
-      - sentiment-network
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9099/health"]
-      interval: 15s
-      timeout: 5s
-      retries: 8
-      start_period: 10s
-
-  # Python trade HTTP rollback only (profile trade-python-fallback). Default stack uses Go sentiment-trade-api.
-  sentiment-trade:
-    <<: *backend-image
-    profiles: [trade-python-fallback]
-    container_name: sentiment-trade
-    environment:
-      APP_ROLE: api
-      APP_MODULE: trade
-      APP_JOB_GROUP: none
-      APP_NAME: "Trade API"
-      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
-    depends_on: *core-depends
-    mem_limit: 1g
-    cpus: 1.0
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9099/health', timeout=3)",
-        ]
-      interval: 15s
-      timeout: 5s
-      retries: 8
-      start_period: 25s
-
-  sentiment-market:
-    <<: *backend-image
-    container_name: sentiment-market
-    environment:
-      APP_ROLE: api
-      APP_MODULE: market
-      APP_JOB_GROUP: none
-      APP_NAME: "Market API"
-      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
-      # MARKET_READ_OFFLOAD=true (default via nginx) routes hot read paths to sentiment-market-read
-      MARKET_READ_OFFLOAD: ${MARKET_READ_OFFLOAD:-true}
-    depends_on: *data-depends
-    mem_limit: 1g
-    cpus: 1.0
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9099/health', timeout=3)",
-        ]
-      interval: 15s
-      timeout: 5s
-      retries: 8
-      start_period: 25s
-
-  # 行情只读热路径 + 行情 WS / live quotes。Go 微服务，目标 RSS 数百 MB 级。
-  sentiment-market-read:
-    build:
-      context: ./services/market-read
-      dockerfile: Dockerfile
-    image: sentiment-market-read:latest
-    container_name: sentiment-market-read
-    env_file:
-      - path: ./ruoyi-fastapi-backend/.env.dockersentiment
-        required: false
-    environment:
-      LISTEN_ADDR: ":8080"
-      DB_HOST: sentiment-mysql
-      REDIS_HOST: ruoyi-redis
-      INFLUX_URL: http://sentiment-influxdb:8086
-    depends_on: *data-depends
-    mem_limit: 320m
-    cpus: 0.5
-    networks:
-      - sentiment-network
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/health"]
-      interval: 15s
-      timeout: 5s
-      retries: 8
-      start_period: 10s
-
-  # 交易门户 HTTP（Go）：全部 /trade/* 原生；strategy_evaluate 经 sfp-backend internal jobs（需 STRATEGY_EVAL_URL 或 quant-python-fallback）
-  sentiment-trade-api:
-    build:
-      context: .
-      dockerfile: services/trade-api/Dockerfile
-    image: sentiment-trade-api:latest
-    container_name: sentiment-trade-api
-    env_file:
-      - path: ./ruoyi-fastapi-backend/.env.dockersentiment
-        required: false
-    environment:
-      LISTEN_ADDR: ":8080"
-      DB_HOST: sentiment-mysql
-      REDIS_HOST: ruoyi-redis
-      INFLUX_URL: http://sentiment-influxdb:8086
-      INFLUX_TOKEN: ${INFLUXDB_TOKEN}
-      INFLUX_ORG: longbridge
-      INFLUX_BUCKET_US: market_us
-      INFLUX_BUCKET_CN: market_data
-      INTERNAL_JOBS_URL: http://sfp-backend:9099/internal/jobs/run
-      INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN:?请在 .env 中设置 INTERNAL_JOB_TOKEN}
-    depends_on: *data-depends
-    mem_limit: 384m
-    cpus: 0.5
-    networks:
-      - sentiment-network
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/health"]
-      interval: 15s
-      timeout: 5s
-      retries: 8
-      start_period: 10s
-
-  # 剩余 /market/ + /quant/ HTTP（非热读）。Go 微服务，替代 fat Python sentiment-data。
-  sentiment-data-api:
-    build:
-      context: .
-      dockerfile: services/data-api/Dockerfile
-    image: sentiment-data-api:latest
-    container_name: sentiment-data-api
-    env_file:
-      - path: ./ruoyi-fastapi-backend/.env.dockersentiment
-        required: false
-    environment:
-      LISTEN_ADDR: ":8081"
-      DB_HOST: sentiment-mysql
-      REDIS_HOST: ruoyi-redis
-      INFLUX_URL: http://sentiment-influxdb:8086
-    depends_on: *data-depends
     mem_limit: 256m
     cpus: 0.5
     networks:
       - sentiment-network
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8081/health"]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9099/readyz"]
       interval: 15s
       timeout: 5s
       retries: 8
       start_period: 10s
 
-  sentiment-quant:
-    <<: *backend-image
-    container_name: sentiment-quant
+  # Go 舆情 / AI / Open Sentiment API
+  sfp-intel:
+    build:
+      context: .
+      dockerfile: services/sfp-intel/Dockerfile
+    image: sfp-intel:latest
+    container_name: sfp-intel
+    env_file: *go-env-file
     environment:
-      APP_ROLE: api
-      APP_MODULE: quant
-      APP_JOB_GROUP: none
-      APP_NAME: "Quant API"
+      LISTEN_ADDR: ":8080"
+      DB_HOST: sentiment-mysql
+      REDIS_HOST: ruoyi-redis
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
-    depends_on: *data-depends
-    mem_limit: 1g
-    cpus: 1.0
+      INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN:?请在 .env 中设置 INTERNAL_JOB_TOKEN}
+    depends_on: *core-depends
+    mem_limit: 320m
+    cpus: 0.5
+    networks:
+      - sentiment-network
+    restart: unless-stopped
     healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9099/health', timeout=3)",
-        ]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/readyz"]
       interval: 15s
       timeout: 5s
       retries: 8
-      start_period: 25s
+      start_period: 10s
 
-  sentiment-news:
-    <<: *backend-image
-    container_name: sentiment-news
+  # Go 行情只读热路径 + 行情 WS / live quotes（MySQL + Redis）
+  sentiment-market-read:
+    build:
+      context: .
+      dockerfile: services/market-read/Dockerfile
+    image: sentiment-market-read:latest
+    container_name: sentiment-market-read
+    env_file: *go-env-file
     environment:
-      APP_ROLE: api
-      APP_MODULE: sentiment
-      APP_JOB_GROUP: none
-      APP_NAME: "Sentiment API"
+      LISTEN_ADDR: ":8080"
+      DB_HOST: sentiment-mysql
+      REDIS_HOST: ruoyi-redis
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
     depends_on: *core-depends
-    mem_limit: 1g
-    cpus: 1.0
+    mem_limit: 320m
+    cpus: 0.5
+    networks:
+      - sentiment-network
+    restart: unless-stopped
     healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9099/health', timeout=3)",
-        ]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/readyz"]
       interval: 15s
       timeout: 5s
       retries: 8
-      start_period: 25s
+      start_period: 10s
 
-  sentiment-ai:
-    <<: *backend-image
-    container_name: sentiment-ai
+  # Go 交易门户与风控 API（长桥官方 SDK + 回测 + 组合风控）
+  sentiment-trade-api:
+    build:
+      context: .
+      dockerfile: services/trade-api/Dockerfile
+    image: sentiment-trade-api:latest
+    container_name: sentiment-trade-api
+    env_file: *go-env-file
     environment:
-      APP_ROLE: api
-      APP_MODULE: ai
-      APP_JOB_GROUP: none
-      APP_NAME: "AI API"
+      LISTEN_ADDR: ":8080"
+      DB_HOST: sentiment-mysql
+      REDIS_HOST: ruoyi-redis
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
+      INTERNAL_JOBS_URL: http://sfp-backend:9099/internal/jobs/run
+      INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN:?请在 .env 中设置 INTERNAL_JOB_TOKEN}
     depends_on: *core-depends
-    mem_limit: 1g
-    cpus: 1.0
+    mem_limit: 384m
+    cpus: 0.5
+    networks:
+      - sentiment-network
+    restart: unless-stopped
     healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9099/health', timeout=3)",
-        ]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/readyz"]
       interval: 15s
       timeout: 5s
       retries: 8
-      start_period: 25s
+      start_period: 10s
 
-  # Python APScheduler rollback (profile python-scheduler). Default scheduler is sfp-scheduler.
-  sentiment-jobs:
-    <<: *backend-image
-    container_name: sentiment-jobs
-    profiles: [python-scheduler]
-    command: ["python", "scheduler_app.py", "--env=dockersentiment"]
-    ports:
-      - "127.0.0.1:19098:9098"
+  # Go 选股 / 量化 / 算法只读 / 研报数据 API
+  sentiment-data-api:
+    build:
+      context: .
+      dockerfile: services/data-api/Dockerfile
+    image: sentiment-data-api:latest
+    container_name: sentiment-data-api
+    env_file: *go-env-file
     environment:
-      APP_ROLE: scheduler
-      APP_JOB_GROUP: none
-      APP_PORT: "9098"
-      APP_NAME: "Sentiment Jobs"
-      APP_ROOT_PATH: ""
-      APP_WORKERS: "1"
-      APP_RELOAD: "false"
+      LISTEN_ADDR: ":8081"
+      DB_HOST: sentiment-mysql
+      REDIS_HOST: ruoyi-redis
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
     depends_on: *core-depends
-    mem_limit: 2g
-    cpus: 2.0
+    mem_limit: 256m
+    cpus: 0.5
+    networks:
+      - sentiment-network
+    restart: unless-stopped
     healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9098/health', timeout=3)",
-        ]
-      interval: 10s
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8081/readyz"]
+      interval: 15s
       timeout: 5s
-      retries: 12
-      start_period: 20s
+      retries: 8
+      start_period: 10s
 
-  # Go scheduler: load sys_job + cron, enqueue Redis DB 2 payloads. Replaces sentiment-jobs.
+  # Go 定时调度器（支持 MySQL 单主多备租约锁 + 全量 36 任务路由）
   sfp-scheduler:
     build:
-      context: ./services/sfp-scheduler
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: services/sfp-scheduler/Dockerfile
     image: sfp-scheduler:latest
     container_name: sfp-scheduler
     ports:
       - "127.0.0.1:19098:9098"
     environment:
       SCHEDULER_PORT: "9098"
-      # Existing sys_job hours were authored as container UTC (Python APScheduler
-      # used process-local TZ). Pin UTC so fire times stay identical. Binary
-      # default is Asia/Shanghai when SCHEDULER_TZ is unset.
       TZ: UTC
       SCHEDULER_TZ: UTC
       REDIS_HOST: ruoyi-redis
@@ -424,17 +223,17 @@ services:
     mem_limit: 128m
     cpus: 0.25
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:9098/health"]
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:9098/readyz"]
       interval: 10s
       timeout: 5s
       retries: 12
-      start_period: 20s
+      start_period: 15s
 
-  # 行情队列消费：Go worker（K 线 / 简报 / 看板 / 代码表 / 热度 / 标的内容）
+  # Go 行情队列消费（日K / 分时 / 复权 / 热度 / 简报 / 标的内容）
   sfp-market-worker:
     build:
-      context: ./workers/market-worker
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: workers/market-worker/Dockerfile
     image: sfp-market-worker:latest
     container_name: sfp-market-worker
     ports:
@@ -449,11 +248,6 @@ services:
       DB_USERNAME: root
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       DB_DATABASE: sentiment-ai
-      INFLUX_URL: http://sentiment-influxdb:8086
-      INFLUX_TOKEN: ${INFLUXDB_TOKEN}
-      INFLUX_ORG: longbridge
-      INFLUX_BUCKET_US: market_us
-      INFLUX_BUCKET_CN: market_data
       INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN}
       INTERNAL_JOBS_URL: http://sfp-backend:9099/internal/jobs/run
       LONGPORT_APP_KEY: ${LONGPORT_APP_KEY:-}
@@ -463,29 +257,27 @@ services:
       KLINE_SYMBOL_INTERVAL: "0.4"
       JOB_VISIBILITY_TIMEOUT_S: "900"
       JOB_MAX_RETRIES: "3"
-    depends_on: *data-depends
+    depends_on: *core-depends
     networks:
       - sentiment-network
     restart: unless-stopped
     mem_limit: 384m
     cpus: 0.5
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:9098/health"]
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:9098/readyz"]
       interval: 15s
       timeout: 5s
       retries: 12
-      start_period: 25s
+      start_period: 20s
 
-  # quant 队列：Go worker（#77 因子/策略/清单扫描 + #78 Longbridge 开仓/auto_trade/止损卖出）
+  # Go 量化与自动交易消费（因子扫描 / QC / 策略 / 次日清单 / 自动交易 / 持仓止损）
   sfp-quant-worker:
     build:
       context: .
       dockerfile: workers/quant-worker/Dockerfile
     image: sfp-quant-worker:latest
     container_name: sfp-quant-worker
-    env_file:
-      - path: ./ruoyi-fastapi-backend/.env.dockersentiment
-        required: false
+    env_file: *go-env-file
     ports:
       - "127.0.0.1:19096:9097"
     environment:
@@ -498,11 +290,6 @@ services:
       DB_USERNAME: root
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       DB_DATABASE: sentiment-ai
-      INFLUX_URL: http://sentiment-influxdb:8086
-      INFLUX_TOKEN: ${INFLUXDB_TOKEN}
-      INFLUX_ORG: longbridge
-      INFLUX_BUCKET_US: market_us
-      INFLUX_BUCKET_CN: market_data
       INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN}
       INTERNAL_JOBS_URL: http://sfp-backend:9099/internal/jobs/run
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
@@ -513,26 +300,27 @@ services:
       LONGPORT_REGION: ${LONGPORT_REGION:-cn}
       JOB_VISIBILITY_TIMEOUT_S: "900"
       JOB_MAX_RETRIES: "3"
-    depends_on: *core-depends  # quant-worker 只读 MySQL，不等 Influx
+    depends_on: *core-depends
     networks:
       - sentiment-network
     restart: unless-stopped
     mem_limit: 256m
     cpus: 0.5
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:9097/health"]
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:9097/readyz"]
       interval: 15s
       timeout: 5s
       retries: 12
-      start_period: 25s
+      start_period: 20s
 
-  # llm 队列：Go worker（舆情分析 / 需求沟通 / 飞书推送原生；市场选股类任务暂 stub）
+  # Go 选股 / 自学习 / LLM / 舆情采集 / 通知消费
   sfp-notify-worker:
     build:
-      context: ./workers/notify-worker
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: workers/notify-worker/Dockerfile
     image: sfp-notify-worker:latest
     container_name: sfp-notify-worker
+    env_file: *go-env-file
     ports:
       - "127.0.0.1:19095:9096"
     environment:
@@ -545,134 +333,46 @@ services:
       DB_USERNAME: root
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       DB_DATABASE: sentiment-ai
-      INFLUX_URL: http://sentiment-influxdb:8086
-      INFLUX_TOKEN: ${INFLUXDB_TOKEN}
-      INFLUX_ORG: longbridge
-      INFLUX_BUCKET_US: market_us
-      INFLUX_BUCKET_CN: market_data
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
       CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
       JOB_VISIBILITY_TIMEOUT_S: "900"
       JOB_MAX_RETRIES: "3"
-    depends_on:
-      sentiment-mysql:
-        condition: service_healthy
-      ruoyi-redis:
-        condition: service_healthy
+    depends_on: *core-depends
     networks:
       - sentiment-network
     restart: unless-stopped
     mem_limit: 256m
     cpus: 0.5
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:9096/health"]
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:9096/readyz"]
       interval: 15s
       timeout: 5s
       retries: 12
-      start_period: 25s
+      start_period: 20s
 
-  # 量化计算消费组（full-split 备用；Go sfp-quant-worker 为主消费方）
-  sentiment-jobs-quant:
-    <<: *backend-image
-    container_name: sentiment-jobs-quant
-    command: ["python", "scheduler_app.py", "--env=dockersentiment"]
+  # Python 算法预计算容器（选股回测 / 个股舆情分 / 资讯事件 / 相关性 / 热度异动 / 评级变动）
+  sfp-algo:
+    build:
+      context: ./algo/sfp-algo
+      dockerfile: Dockerfile
+    image: sfp-algo:latest
+    container_name: sfp-algo
     environment:
-      APP_ROLE: worker
-      APP_JOB_GROUP: quant
-      APP_PORT: "9098"
-      APP_NAME: "Jobs Quant"
-      APP_ROOT_PATH: ""
-      APP_WORKERS: "1"
-      APP_RELOAD: "false"
+      DB_HOST: sentiment-mysql
+      DB_PORT: "3306"
+      DB_USER: root
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
-    depends_on: *data-depends
-    mem_limit: 1536m
-    cpus: 1.0
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9098/health', timeout=3)",
-        ]
-      interval: 15s
-      timeout: 5s
-      retries: 12
-      start_period: 25s
-
-  # 舆情与 LLM 消费组
-  sentiment-jobs-llm:
-    <<: *backend-image
-    container_name: sentiment-jobs-llm
-    command: ["python", "scheduler_app.py", "--env=dockersentiment"]
-    environment:
-      APP_ROLE: worker
-      APP_JOB_GROUP: llm
-      APP_PORT: "9098"
-      APP_NAME: "Jobs LLM"
-      APP_ROOT_PATH: ""
-      APP_WORKERS: "1"
-      APP_RELOAD: "false"
-      DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
-    depends_on: *core-depends
-    mem_limit: 1536m
-    cpus: 1.0
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9098/health', timeout=3)",
-        ]
-      interval: 15s
-      timeout: 5s
-      retries: 12
-      start_period: 25s
-
-  # InfluxDB时序库服务（行情/量化数据）
-  sentiment-influxdb:
-    image: influxdb:2.7
-    container_name: sentiment-influxdb
-    restart: unless-stopped
-    # 数据层不对外暴露端口；需要本机调试时改为 "127.0.0.1:18086:8086"
-    environment:
-      DOCKER_INFLUXDB_INIT_MODE: setup
-      DOCKER_INFLUXDB_INIT_USERNAME: admin
-      DOCKER_INFLUXDB_INIT_PASSWORD: ${INFLUXDB_PASSWORD:?请在 .env 中设置 INFLUXDB_PASSWORD}
-      DOCKER_INFLUXDB_INIT_ORG: longbridge
-      DOCKER_INFLUXDB_INIT_BUCKET: market_us
-      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUXDB_TOKEN:?请在 .env 中设置 INFLUXDB_TOKEN}
-      # 1044 shard 冷启动：538 shard ≈ 3GiB。18G 恢复 / ~2992 shard 需 slim overlay
-      # 18G 恢复 / ~2992 shard 需 slim overlay（≥12g + swap）— 本 full 栈 6g 不足。
-      # GOMAXPROCS=1 串行打开 TSI；GOMEMLIMIT 压 Go heap。
-      GOMAXPROCS: "1"
-      GOMEMLIMIT: "5GiB"
-      INFLUXD_STORAGE_CACHE_MAX_MEMORY_SIZE: "268435456"
-      INFLUXD_STORAGE_CACHE_SNAPSHOT_MEMORY_SIZE: "26214400"
-      INFLUXD_STORAGE_MAX_CONCURRENT_COMPACTIONS: "1"
-      INFLUXD_STORAGE_SERIES_ID_SET_CACHE_SIZE: "0"
-      INFLUXD_QUERY_CONCURRENCY: "2"
-      INFLUXD_QUERY_QUEUE_SIZE: "4"
-    mem_limit: 6g
-    cpus: 2.0
-    volumes:
-      - sentiment-influxdb-data:/var/lib/influxdb2
-      - sentiment-influxdb-config:/etc/influxdb2
+      DB_NAME: sentiment-ai
+    depends_on:
+      sentiment-mysql:
+        condition: service_healthy
     networks:
       - sentiment-network
-    healthcheck:
-      test: ["CMD", "influx", "ping"]
-      interval: 15s
-      timeout: 10s
-      retries: 20
-      # 存量分片很多时启动要扫 TSM/WAL，5s 探测会在未监听时把容器打成 unhealthy
-      start_period: 10m
+    restart: unless-stopped
+    mem_limit: 192m
+    cpus: 0.25
 
-  # MySQL服务
+  # MySQL 主库（已全面承接 K 线读写与业务表，充足分配 Buffer Pool 与连接数）
   sentiment-mysql:
     image: mysql:8.0
     container_name: sentiment-mysql
@@ -680,30 +380,35 @@ services:
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 中设置 MYSQL_ROOT_PASSWORD}
       MYSQL_DATABASE: sentiment-ai
-    # 数据层不对外暴露端口；需要本机调试时改为 "127.0.0.1:13306:3306"
     volumes:
       - sentiment-mysql-data:/var/lib/mysql
-      - ./ruoyi-fastapi-backend/sql/ruoyi-fastapi.sql:/docker-entrypoint-initdb.d/01-ruoyi-fastapi.sql
-      - ./ruoyi-fastapi-backend/sql/sentiment-menu.sql:/docker-entrypoint-initdb.d/02-sentiment-menu.sql
-      - ./ruoyi-fastapi-backend/sql/market-menu.sql:/docker-entrypoint-initdb.d/03-market-menu.sql
-      - ./ruoyi-fastapi-backend/sql/quant-menu.sql:/docker-entrypoint-initdb.d/04-quant-menu.sql
-      - ./ruoyi-fastapi-backend/sql/auto-trade.sql:/docker-entrypoint-initdb.d/05-auto-trade.sql
-      - ./ruoyi-fastapi-backend/sql/full-feature-menu.sql:/docker-entrypoint-initdb.d/06-full-feature-menu.sql
-      - ./ruoyi-fastapi-backend/sql/deep-feature-menu.sql:/docker-entrypoint-initdb.d/07-deep-feature-menu.sql
-      # 注：初始化脚本编号跳过08——对应历史迁移脚本已废弃删除，保留编号缺口以维持既有环境的执行顺序一致
-      - ./ruoyi-fastapi-backend/sql/risk-event-workflow.sql:/docker-entrypoint-initdb.d/09-risk-event-workflow.sql
-      - ./ruoyi-fastapi-backend/sql/quant-phase2-snapshots.sql:/docker-entrypoint-initdb.d/10-quant-phase2-snapshots.sql
-      - ./ruoyi-fastapi-backend/sql/quant-factor-qc.sql:/docker-entrypoint-initdb.d/11-quant-factor-qc.sql
-      - ./ruoyi-fastapi-backend/sql/market-watchlist.sql:/docker-entrypoint-initdb.d/12-market-watchlist.sql
-      - ./ruoyi-fastapi-backend/sql/web-polish.sql:/docker-entrypoint-initdb.d/13-web-polish.sql
-      - ./ruoyi-fastapi-backend/sql/analysis-scheduler.sql:/docker-entrypoint-initdb.d/14-analysis-scheduler.sql
-      - ./ruoyi-fastapi-backend/sql/quant-longbridge-user.sql:/docker-entrypoint-initdb.d/15-quant-longbridge-user.sql
-      - ./ruoyi-fastapi-backend/sql/ai-requirement-board.sql:/docker-entrypoint-initdb.d/16-ai-requirement-board.sql
-      - ./ruoyi-fastapi-backend/sql/ai-req-bots.sql:/docker-entrypoint-initdb.d/17-ai-req-bots.sql
-      - ./ruoyi-fastapi-backend/sql/quant-daily-list.sql:/docker-entrypoint-initdb.d/18-quant-daily-list.sql
-      - ./ruoyi-fastapi-backend/sql/plat-feishu-push.sql:/docker-entrypoint-initdb.d/19-plat-feishu-push.sql
-    # max-connections=300：~10 Python 进程 × (DB_POOL_SIZE 8 + DB_MAX_OVERFLOW 4) ≈ 120；旧 50+10 会到 ~600 并饿死此上限
-    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_general_ci --skip-character-set-client-handshake=1 --max-connections=300
+      - ./sql/ruoyi-fastapi.sql:/docker-entrypoint-initdb.d/01-ruoyi-fastapi.sql:ro
+      - ./sql/sentiment-menu.sql:/docker-entrypoint-initdb.d/02-sentiment-menu.sql:ro
+      - ./sql/market-menu.sql:/docker-entrypoint-initdb.d/03-market-menu.sql:ro
+      - ./sql/quant-menu.sql:/docker-entrypoint-initdb.d/04-quant-menu.sql:ro
+      - ./sql/auto-trade.sql:/docker-entrypoint-initdb.d/05-auto-trade.sql:ro
+      - ./sql/full-feature-menu.sql:/docker-entrypoint-initdb.d/06-full-feature-menu.sql:ro
+      - ./sql/deep-feature-menu.sql:/docker-entrypoint-initdb.d/07-deep-feature-menu.sql:ro
+      - ./sql/risk-event-workflow.sql:/docker-entrypoint-initdb.d/09-risk-event-workflow.sql:ro
+      - ./sql/quant-phase2-snapshots.sql:/docker-entrypoint-initdb.d/10-quant-phase2-snapshots.sql:ro
+      - ./sql/quant-factor-qc.sql:/docker-entrypoint-initdb.d/11-quant-factor-qc.sql:ro
+      - ./sql/market-watchlist.sql:/docker-entrypoint-initdb.d/12-market-watchlist.sql:ro
+      - ./sql/web-polish.sql:/docker-entrypoint-initdb.d/13-web-polish.sql:ro
+      - ./sql/analysis-scheduler.sql:/docker-entrypoint-initdb.d/14-analysis-scheduler.sql:ro
+      - ./sql/quant-longbridge-user.sql:/docker-entrypoint-initdb.d/15-quant-longbridge-user.sql:ro
+      - ./sql/ai-requirement-board.sql:/docker-entrypoint-initdb.d/16-ai-requirement-board.sql:ro
+      - ./sql/ai-req-bots.sql:/docker-entrypoint-initdb.d/17-ai-req-bots.sql:ro
+      - ./sql/quant-daily-list.sql:/docker-entrypoint-initdb.d/18-quant-daily-list.sql:ro
+      - ./sql/plat-feishu-push.sql:/docker-entrypoint-initdb.d/19-plat-feishu-push.sql:ro
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_general_ci
+      --skip-character-set-client-handshake=1
+      --max-connections=250
+      --innodb-buffer-pool-size=1G
+      --innodb-log-buffer-size=16M
+      --table-open-cache=512
+    mem_limit: 2g
     networks:
       - sentiment-network
     healthcheck:
@@ -712,14 +417,13 @@ services:
       timeout: 10s
       retries: 30
 
-  # Redis服务
+  # Redis 服务（容器 mem_limit 严格高于 maxmemory，预留 AOF 重写 COW 空间）
   ruoyi-redis:
     image: redis:7-alpine
     container_name: sentiment-redis
     restart: unless-stopped
-    # 数据层不对外暴露端口；需要本机调试时改为 "127.0.0.1:16379:6379"
-    # Redis 密码可选：留空 = 允许无密码访问（与运行栈现状一致），设置则启用 requirepass。
-    # noeviction：内存满时拒绝写入。ticket/JWT 带 TTL，volatile-lru 会在压力下把它们踢掉。
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     command:
       [
         "redis-server",
@@ -732,6 +436,7 @@ services:
         "--maxmemory-policy",
         "noeviction",
       ]
+    mem_limit: 768m
     volumes:
       - sentiment-redis-data:/data
     networks:
@@ -746,35 +451,37 @@ services:
       timeout: 10s
       retries: 30
 
-  # 日备：立刻 dump MySQL+Influx，随后每 86400s。不暴露端口、不 down 栈。
+  # 每日逻辑备份（内网直连 mysqldump，不再挂载宿主机 docker.sock）
   sfp-backup:
-    image: docker:27-cli
+    image: mysql:8.0
     container_name: sentiment-backup
+    profiles: [full-backup]
     restart: unless-stopped
-    command: ["sh", "/scripts/backup_loop.sh"]
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-      SKIP_CD: "1"
+      MYSQL_HOST: sentiment-mysql
+      MYSQL_USER: root
+      MYSQL_PWD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: sentiment-ai
       BACKUP_DIR: /backups
+    command:
+      [
+        "sh",
+        "-c",
+        "mkdir -p /backups && while true; do TS=$$(date +%Y%m%d_%H%M%S); mysqldump -h \"$${MYSQL_HOST}\" -u \"$${MYSQL_USER}\" --single-transaction --routines --triggers \"$${MYSQL_DATABASE}\" | gzip > \"/backups/mysql_$${TS}.sql.gz\" && find /backups -name 'mysql_*.sql.gz' -mtime +14 -delete; sleep 86400; done",
+      ]
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - ./scripts:/scripts:ro
       - ./backups:/backups
     depends_on:
       sentiment-mysql:
         condition: service_healthy
-      sentiment-influxdb:
-        condition: service_healthy
     networks:
       - sentiment-network
+    mem_limit: 256m
 
 volumes:
   sentiment-mysql-data:
-  sentiment-influxdb-data:
-  sentiment-influxdb-config:
   sentiment-redis-data:
 
-# 网络配置
 networks:
   sentiment-network:
     name: sentiment-network

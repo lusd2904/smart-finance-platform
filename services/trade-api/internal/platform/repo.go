@@ -379,10 +379,11 @@ VALUES (?,?,?,?,?,?,?,?,NOW())`, userID, nullIntPtr(ruleID), level, title, conte
 	return err
 }
 
-func (r *Repo) UpdateRiskEventStatus(ctx context.Context, userID, eventID int, handled, review, remark, operator string, handleTime time.Time) (bool, error) {
+func (r *Repo) UpdateRiskEventStatus(ctx context.Context, userID, eventID int, expectedReviewStatus, handled, review, remark, operator string, handleTime time.Time) (bool, error) {
 	res, err := r.DB.ExecContext(ctx, `
 UPDATE plat_risk_event SET handled=?, review_status=?, handle_remark=?, handled_by=?, handle_time=?
-WHERE event_id=? AND user_id=?`, handled, review, nullStr(remark), nullStr(operator), handleTime, eventID, userID)
+WHERE event_id=? AND user_id=? AND COALESCE(review_status, '')=?`,
+		handled, review, nullStr(remark), nullStr(operator), handleTime, eventID, userID, expectedReviewStatus)
 	if err != nil {
 		return false, err
 	}
@@ -471,6 +472,32 @@ UPDATE plat_strategy_profile SET profile_name=?, config_json=?, update_time=NOW(
 INSERT INTO plat_strategy_profile (profile_code, profile_name, config_json, update_time)
 VALUES (?,?,?,NOW())`, code, name, configJSON)
 	return err
+}
+
+func (r *Repo) GetStrategyProfileConfig(ctx context.Context, userID int, code string) map[string]interface{} {
+	if r == nil || r.DB == nil {
+		return nil
+	}
+	code = strings.ToLower(strings.TrimSpace(code))
+	if code == "" {
+		code = "balanced"
+	}
+	if userID > 0 {
+		if p, err := r.GetUserStrategyProfile(ctx, userID, code); err == nil && p != nil && strings.TrimSpace(p.ConfigJSON) != "" {
+			var cfg map[string]interface{}
+			if json.Unmarshal([]byte(p.ConfigJSON), &cfg) == nil && cfg != nil {
+				return cfg
+			}
+		}
+	}
+	var raw string
+	if err := r.DB.QueryRowContext(ctx, `SELECT config_json FROM plat_strategy_profile WHERE profile_code = ?`, code).Scan(&raw); err == nil && strings.TrimSpace(raw) != "" {
+		var cfg map[string]interface{}
+		if json.Unmarshal([]byte(raw), &cfg) == nil && cfg != nil {
+			return cfg
+		}
+	}
+	return nil
 }
 
 func (r *Repo) GetBoundProfile(ctx context.Context, userID int) string {
@@ -720,17 +747,30 @@ SELECT symbol FROM market_top50_snapshot WHERE market = ? AND trade_date = ? ORD
 }
 
 func (r *Repo) TodayStats(ctx context.Context, userID int) (int, float64, error) {
-	today := time.Now().Format("2006-01-02")
-	var count sql.NullInt64
-	var notional sql.NullFloat64
-	err := r.DB.QueryRowContext(ctx, `
-SELECT COUNT(*), COALESCE(SUM(quantity * price), 0)
+	today := tradeexec.BeijingDate()
+	rows, err := r.DB.QueryContext(ctx, `
+SELECT market, side, quantity, COALESCE(price, 0)
 FROM plat_auto_trade_decision
-WHERE user_id = ? AND create_time >= ? AND status IN ('submitted','filled')`, userID, today).Scan(&count, &notional)
+WHERE user_id = ? AND create_time >= ? AND status IN ('submitted','filled')`, userID, today)
 	if err != nil {
 		return 0, 0, err
 	}
-	return int(count.Int64), notional.Float64, nil
+	defer rows.Close()
+	fx := tradeexec.NewFxRates()
+	count := 0
+	buyNotionalUSD := 0.0
+	for rows.Next() {
+		var mkt, side string
+		var qty, price float64
+		if err := rows.Scan(&mkt, &side, &qty, &price); err != nil {
+			return 0, 0, err
+		}
+		count++
+		if tradeexec.IsBuySide(side) && qty > 0 && price > 0 {
+			buyNotionalUSD += fx.OrderNotionalUSD(qty, price, mkt)
+		}
+	}
+	return count, buyNotionalUSD, rows.Err()
 }
 
 func (r *Repo) TodayBought(ctx context.Context, userID int) (map[string]struct{}, error) {

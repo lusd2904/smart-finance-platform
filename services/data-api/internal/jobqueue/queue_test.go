@@ -3,6 +3,8 @@ package jobqueue
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 )
 
 func TestEncodeDecodeRoundTrip(t *testing.T) {
@@ -76,15 +78,7 @@ func TestGroupForAndQueueKey(t *testing.T) {
 }
 
 func TestKnownJobsMatchesPython(t *testing.T) {
-	expected := []string{
-		"market_sync", "finance_briefings", "board_warmup", "symbol_content",
-		"market_heat_collect", "factor_scan", "factor_qc", "indicator_refresh",
-		"strategy_run", "position_monitor", "sentiment_collect", "sentiment_analyze",
-		"watchlist_analyze", "daily_review", "req_send", "req_summarize",
-		"daily_list_scan", "daily_list_open", "auto_trade_scan", "feishu_push",
-		"stock_pick_run", "eod_kline_sync", "market_review", "ai_analyze", "ai_batch",
-		"listings_sync", "klines_slow", "mysql_to_influx", "user_notice",
-	}
+	expected := jobspec.AllTypes()
 	for _, name := range expected {
 		if _, ok := KnownJobs[name]; !ok {
 			t.Fatalf("missing job %s", name)

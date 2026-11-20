@@ -143,20 +143,19 @@ func (s *Service) buildInternalBriefings(ctx context.Context, market string, now
 			}
 			snap := indicators.LatestSnapshot(indBars, dates)
 			techSummary := fmt.Sprintf("%s 技术扫描暂无数据", label)
-			var techScore float64
-			if snap.Has {
-				techScore = indicators.TechScore(snap.RSI12, snap.MACD)
+			payloadMap := map[string]interface{}{
+				"close": snap.Close,
+			}
+			if techScore, ok := indicators.SnapshotTechScore(snap); ok {
 				rsiText := "--"
-				if snap.RSI12 > 0 {
+				if snap.HasRSI {
 					rsiText = fmt.Sprintf("%.1f", snap.RSI12)
+					payloadMap["rsi"] = snap.RSI12
 				}
+				payloadMap["technicalScore"] = techScore
 				techSummary = fmt.Sprintf("%s 收盘%.4f，RSI=%s，技术评分%.1f", name, snap.Close, rsiText, techScore)
 			}
-			payload, _ := json.Marshal(map[string]interface{}{
-				"technicalScore": techScore,
-				"rsi":            snap.RSI12,
-				"close":          snap.Close,
-			})
+			payload, _ := json.Marshal(payloadMap)
 			items = append(items, briefingRow{
 				Market: market, BriefingType: "market-ai-scan", Headline: label + "技术扫描",
 				Summary: techSummary, SourceName: "daily-market-scan", PayloadJSON: string(payload),

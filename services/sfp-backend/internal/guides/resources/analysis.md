@@ -8,8 +8,7 @@
 
 - 「任务中心 → 自动分析任务」默认仅管理员可见。业务账号改自动交易去「量化交易 → 策略配置」。
 - 页顶须显示 **jobs 在线**。离线时不要点启用或立即执行，先让调度容器起来。
-- **16 GiB 生产机（slim 栈）**：定时调度是 Go `sfp-scheduler`（读 `sys_job` 入队）；market/quant/llm 由三个 Go worker 消费。Python `sentiment-jobs` 仅作回滚。详见 `docs/SFP-SCHEDULER.md`。
-- **后续（计划）**：队列消费将逐步迁至 Go/Rust worker；本页启停、立即执行与 ticket 轮询方式不变。
+- **生产栈（纯 Go）**：定时调度由 Go `sfp-scheduler`（MySQL 租约主锁 + Redis 协同，读 `sys_job` 入队）承接；`market` / `quant` / `llm` 分别由 `sfp-market-worker`、`sfp-quant-worker`、`sfp-notify-worker` 三个 Go Worker 消费。
 - 长任务入队后由对应消费组执行，不在登录接口进程里跑模型或采集。页面只提交、刷新、看日志。
 - 新环境要先跑增量 SQL（`python3 scripts/sql_migrate.py apply`）。只起容器不迁移时，登录可能通，热度/选股等表会缺。
 
@@ -28,7 +27,7 @@
 - 自动交易默认纸面（账户开关关闭只扫描不下单）。打开后按该账户长桥凭据下到模拟或真实账户。
 - A 股不参与自动交易扫描与下单。
 - 策略档按登录账户绑定；未指定用户时不会把所有自选混在一起跑。
-- 运维更新不要 `compose down`，不要重建 MySQL / Redis / Influx。滚动业务容器用 `--no-deps`。16 GiB 生产用 `bash scripts/deploy_and_verify_slim.sh`（见 `docs/SFP-TWO-HOST-DEPLOY.md`）。
+- 运维更新不要 `compose down`，不要重建 MySQL / Redis 卷。滚动业务容器用 `--no-deps`。16 GiB 生产用 `bash scripts/deploy_and_verify_slim.sh`。
 - 涨跌颜色：涨红跌绿。
 - 手机底栏是 **自选 / 行情 / 选股 / 持仓 / 我的**。手机没有任务中心，选股结果在底栏「选股」下拉刷新即可。
 - 任务在后台跑，页面刷新看结果。不要把 Grok / 采集和登录接口当成同一个按钮。

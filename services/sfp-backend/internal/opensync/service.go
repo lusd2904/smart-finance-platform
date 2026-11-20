@@ -2,11 +2,11 @@ package opensync
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -15,6 +15,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/lusd2904/smart-finance-platform/services/klineread"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/config"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/store"
 )
@@ -28,11 +29,22 @@ const (
 	syncTextTrim       = 16384
 	syncRedisKeyPrefix = "sync_token"
 	influxDataset      = "influx.daily"
+
+	syncIPFailKey   = "sync_ip_fail"
+	syncUserFailKey = "sync_user_fail"
+	syncUserLockKey = "sync_user_lock"
+	syncMaxFail     = 10
+	syncLockTTL     = 15 * time.Minute
+	syncLoginFail   = "用户名或密码错误"
+	syncLockedMsg   = "登录失败次数过多，请15分钟后再试"
+
+	// Dummy bcrypt hash used to equalize response time when the user does not exist.
+	dummyBcryptHash = "$2a$10$yhGaybKdlHbRgxVjm/1mBuERdVHFDs8HSaBdLpkFnVDne1QF8rTBa"
 )
 
 var (
-	identRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	dateRE  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	identRE        = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	dateRE         = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 	allowedMarkets = map[string]bool{"US": true, "CN": true, "HK": true}
 )
 
@@ -50,11 +62,11 @@ var forbiddenTables = map[string]bool{
 }
 
 type TableSpec struct {
-	Name          string
-	PK            string
-	DateColumn    string
-	MarketColumn  string
-	TrimColumns   map[string]bool
+	Name         string
+	PK           string
+	DateColumn   string
+	MarketColumn string
+	TrimColumns  map[string]bool
 }
 
 var datasetTables = map[string][]TableSpec{
@@ -100,14 +112,74 @@ func init() {
 	}
 }
 
+type dailyPageReader interface {
+	QueryDailyPageKeyset(ctx context.Context, market, since, afterDate, afterSymbol string, pageSize int) ([]klineread.DailyPageRow, error)
+	QueryDailyPage(ctx context.Context, market, since string, pageSize, offset int) ([]klineread.DailyPageRow, error)
+}
+
+type userReader interface {
+	GetUserByName(ctx context.Context, userName string) (*store.SysUser, error)
+	GetUserBundle(ctx context.Context, userID int64) (*store.UserBundle, error)
+}
+
+type kvStore interface {
+	Get(ctx context.Context, key string) (string, error)
+	GetInt64(ctx context.Context, key string) (int64, error)
+	IncrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error)
+	Set(ctx context.Context, key, val string, ttl time.Duration) error
+	Del(ctx context.Context, keys ...string) error
+}
+
+type redisKV struct{ rdb *redis.Client }
+
+func (r redisKV) Get(ctx context.Context, key string) (string, error) {
+	return r.rdb.Get(ctx, key).Result()
+}
+
+func (r redisKV) GetInt64(ctx context.Context, key string) (int64, error) {
+	return r.rdb.Get(ctx, key).Int64()
+}
+
+func (r redisKV) IncrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error) {
+	n, err := r.rdb.Incr(ctx, key).Result()
+	if err != nil {
+		return 0, err
+	}
+	_ = r.rdb.Expire(ctx, key, ttl).Err()
+	return n, nil
+}
+
+func (r redisKV) Set(ctx context.Context, key, val string, ttl time.Duration) error {
+	return r.rdb.Set(ctx, key, val, ttl).Err()
+}
+
+func (r redisKV) Del(ctx context.Context, keys ...string) error {
+	return r.rdb.Del(ctx, keys...).Err()
+}
+
 type Service struct {
 	cfg   *config.Config
 	db    *store.DB
-	redis *redis.Client
+	users userReader
+	kline dailyPageReader
+	kv    kvStore
 }
 
 func New(cfg *config.Config, db *store.DB, rdb *redis.Client) *Service {
-	return &Service{cfg: cfg, db: db, redis: rdb}
+	s := &Service{cfg: cfg, db: db}
+	if db != nil {
+		s.users = db
+		if db.DB != nil {
+			kr := klineread.NewSQL(db.DB)
+			if st, ok := kr.Store.(dailyPageReader); ok {
+				s.kline = st
+			}
+		}
+	}
+	if rdb != nil {
+		s.kv = redisKV{rdb: rdb}
+	}
+	return s
 }
 
 func AvailableDatasets() []string {
@@ -115,43 +187,102 @@ func AvailableDatasets() []string {
 }
 
 func (s *Service) IssueToken(ctx context.Context, username, password string) (map[string]interface{}, error) {
+	return s.IssueTokenFromIP(ctx, username, password, "")
+}
+
+func (s *Service) IssueTokenFromIP(ctx context.Context, username, password, clientIP string) (map[string]interface{}, error) {
 	userName := strings.TrimSpace(username)
 	if userName == "" || password == "" {
 		return nil, errService("用户名或密码不能为空")
 	}
-	user, err := s.db.GetUserByName(ctx, userName)
+	if err := s.checkRateLimit(ctx, userName, clientIP); err != nil {
+		return nil, err
+	}
+	if s.users == nil {
+		return nil, errService("服务未就绪")
+	}
+	user, err := s.users.GetUserByName(ctx, userName)
 	if err != nil {
 		return nil, err
 	}
 	if user == nil {
-		return nil, errService("用户不存在")
+		_ = bcrypt.CompareHashAndPassword([]byte(dummyBcryptHash), []byte(password))
+		return nil, s.recordAuthFailure(ctx, userName, clientIP)
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)); err != nil {
-		return nil, errService("密码错误")
+		return nil, s.recordAuthFailure(ctx, userName, clientIP)
 	}
 	if user.Status == "1" {
-		return nil, errService("用户已停用")
+		return nil, s.recordAuthFailure(ctx, userName, clientIP)
 	}
-	bundle, err := s.db.GetUserBundle(ctx, user.UserID)
+	if s.kv != nil {
+		_ = s.kv.Del(ctx, fmt.Sprintf("%s:%s", syncUserFailKey, userName))
+	}
+
+	bundle, err := s.users.GetUserBundle(ctx, user.UserID)
 	if err != nil {
 		return nil, err
 	}
 	if !isSyncAdmin(user.UserID, bundle) {
 		return nil, errForbidden("仅管理员可同步数据")
 	}
-	sessionID := fmt.Sprintf("%d", time.Now().UnixNano())
+	sessionID, err := generateSessionID()
+	if err != nil {
+		return nil, err
+	}
 	token, err := s.createSyncToken(user, sessionID)
 	if err != nil {
 		return nil, err
 	}
-	if s.redis != nil {
-		_ = s.redis.Set(ctx, fmt.Sprintf("%s:%s", syncRedisKeyPrefix, sessionID), token, syncTokenTTL).Err()
+	if s.kv != nil {
+		_ = s.kv.Set(ctx, fmt.Sprintf("%s:%s", syncRedisKeyPrefix, sessionID), token, syncTokenTTL)
 	}
 	return map[string]interface{}{
 		"token":     token,
 		"expiresIn": int(syncTokenTTL.Seconds()),
 		"datasets":  AvailableDatasets(),
 	}, nil
+}
+
+func (s *Service) checkRateLimit(ctx context.Context, userName, clientIP string) error {
+	if s.kv == nil {
+		return nil
+	}
+	if clientIP != "" {
+		if n, err := s.kv.GetInt64(ctx, fmt.Sprintf("%s:%s", syncIPFailKey, clientIP)); err == nil && n >= syncMaxFail {
+			return errService(syncLockedMsg)
+		}
+	}
+	if lock, err := s.kv.Get(ctx, fmt.Sprintf("%s:%s", syncUserLockKey, userName)); err == nil && lock != "" {
+		return errService(syncLockedMsg)
+	}
+	if n, err := s.kv.GetInt64(ctx, fmt.Sprintf("%s:%s", syncUserFailKey, userName)); err == nil && n >= syncMaxFail {
+		return errService(syncLockedMsg)
+	}
+	return nil
+}
+
+func (s *Service) recordAuthFailure(ctx context.Context, userName, clientIP string) error {
+	if s.kv != nil {
+		if clientIP != "" {
+			_, _ = s.kv.IncrWithTTL(ctx, fmt.Sprintf("%s:%s", syncIPFailKey, clientIP), syncLockTTL)
+		}
+		failKey := fmt.Sprintf("%s:%s", syncUserFailKey, userName)
+		if n, err := s.kv.IncrWithTTL(ctx, failKey, syncLockTTL); err == nil && n >= syncMaxFail {
+			_ = s.kv.Set(ctx, fmt.Sprintf("%s:%s", syncUserLockKey, userName), userName, syncLockTTL)
+			_ = s.kv.Del(ctx, failKey)
+			return errService(syncLockedMsg)
+		}
+	}
+	return errService(syncLoginFail)
+}
+
+func generateSessionID() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
 }
 
 func isSyncAdmin(userID int64, bundle *store.UserBundle) bool {
@@ -169,6 +300,10 @@ func isSyncAdmin(userID int64, bundle *store.UserBundle) bool {
 }
 
 func (s *Service) createSyncToken(user *store.SysUser, sessionID string) (string, error) {
+	alg := s.cfg.JWTAlgorithm
+	if alg == "" {
+		alg = "HS256"
+	}
 	claims := jwt.MapClaims{
 		"user_id":    fmt.Sprintf("%d", user.UserID),
 		"user_name":  user.UserName,
@@ -177,13 +312,23 @@ func (s *Service) createSyncToken(user *store.SysUser, sessionID string) (string
 		"aud":        syncTokenAud,
 		"exp":        time.Now().UTC().Add(syncTokenTTL).Unix(),
 	}
-	return jwt.NewWithClaims(jwt.GetSigningMethod(s.cfg.JWTAlgorithm), claims).SignedString([]byte(s.cfg.JWTSecret))
+	return jwt.NewWithClaims(jwt.GetSigningMethod(alg), claims).SignedString([]byte(s.cfg.JWTSecret))
 }
 
 func (s *Service) VerifyPullToken(ctx context.Context, authorization string) (map[string]interface{}, error) {
-	token := extractBearer(authorization)
+	token, err := extractBearer(authorization)
+	if err != nil {
+		return nil, err
+	}
+	expectedAlg := s.cfg.JWTAlgorithm
+	if expectedAlg == "" {
+		expectedAlg = "HS256"
+	}
 	claims := jwt.MapClaims{}
 	parsed, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (interface{}, error) {
+		if t.Method.Alg() != expectedAlg {
+			return nil, fmt.Errorf("unexpected jwt alg %s", t.Method.Alg())
+		}
 		return []byte(s.cfg.JWTSecret), nil
 	}, jwt.WithAudience(syncTokenAud))
 	if err != nil || !parsed.Valid {
@@ -195,10 +340,13 @@ func (s *Service) VerifyPullToken(ctx context.Context, authorization string) (ma
 	if claims["user_id"] == nil || fmt.Sprint(claims["user_id"]) == "" {
 		return nil, errAuth("同步令牌不合法")
 	}
-	sessionID := fmt.Sprint(claims["session_id"])
-	if s.redis != nil && sessionID != "" {
-		stored, err := s.redis.Get(ctx, fmt.Sprintf("%s:%s", syncRedisKeyPrefix, sessionID)).Result()
-		if err == nil && stored != "" && stored != token {
+	sessionID, _ := claims["session_id"].(string)
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, errAuth("同步令牌不合法")
+	}
+	if s.kv != nil {
+		stored, err := s.kv.Get(ctx, fmt.Sprintf("%s:%s", syncRedisKeyPrefix, sessionID))
+		if err != nil || stored != token {
 			return nil, errAuth("同步令牌已失效，请重新登录")
 		}
 	}
@@ -240,7 +388,7 @@ func (s *Service) Pull(ctx context.Context, req PullRequest) (map[string]interfa
 		return nil, errService("cursor 与 datasets 不匹配")
 	}
 	if dataset == influxDataset {
-		return s.pullInflux(ctx, datasets, markets, since, current, pageSize)
+		return s.pullDailyKlines(ctx, datasets, markets, since, current, pageSize)
 	}
 	return s.pullMySQL(ctx, datasets, markets, since, current, pageSize)
 }
@@ -255,19 +403,19 @@ func (s *Service) pullMySQL(ctx context.Context, datasets, markets []string, sin
 	lastPK := intFrom(cursor["pk"])
 	rows, err := s.fetchTablePage(ctx, spec, lastPK, pageSize, markets, since)
 	if err != nil {
-		nxt := advanceMySQLCursor(datasets, cursor, lastPK, 0, pageSize, markets)
 		return map[string]interface{}{
 			"dataset": dataset, "table": table, "rows": []interface{}{}, "rowCount": 0,
-			"nextCursor": nxt, "skipped": true, "reason": "表不存在或查询失败",
+			"nextCursor": cursorValue(advanceMySQLCursor(datasets, cursor, lastPK, 0, pageSize, markets)),
+			"skipped": true, "reason": "表不存在或查询失败",
 		}, nil
 	}
 	nextPK := lastPK
 	if len(rows) > 0 {
 		nextPK = intFrom(rows[len(rows)-1][spec.PK])
 	}
-	nxt := advanceMySQLCursor(datasets, cursor, nextPK, len(rows), pageSize, markets)
 	return map[string]interface{}{
-		"dataset": dataset, "table": table, "rows": rows, "rowCount": len(rows), "nextCursor": nxt,
+		"dataset": dataset, "table": table, "rows": rows, "rowCount": len(rows),
+		"nextCursor": cursorValue(advanceMySQLCursor(datasets, cursor, nextPK, len(rows), pageSize, markets)),
 	}, nil
 }
 
@@ -319,8 +467,10 @@ func (s *Service) fetchTablePage(ctx context.Context, spec TableSpec, lastPK, pa
 	return out, nil
 }
 
-func (s *Service) pullInflux(ctx context.Context, datasets, markets []string, since string, cursor map[string]interface{}, pageSize int) (map[string]interface{}, error) {
-	market := strings.ToUpper(fmt.Sprint(cursor["market"]))
+// pullDailyKlines serves the legacy "influx.daily" dataset directly from MySQL
+// market_price_history_daily via klineread keyset pagination (no InfluxDB dependency).
+func (s *Service) pullDailyKlines(ctx context.Context, datasets, markets []string, since string, cursor map[string]interface{}, pageSize int) (map[string]interface{}, error) {
+	market := strings.ToUpper(strFrom(cursor["market"]))
 	if market == "" {
 		market = markets[0]
 	}
@@ -328,97 +478,57 @@ func (s *Service) pullInflux(ctx context.Context, datasets, markets []string, si
 		return nil, errService(fmt.Sprintf("不支持的市场: %s", market))
 	}
 	offset := intFrom(cursor["offset"])
-	klines, reason := s.queryInfluxDaily(ctx, market, since, pageSize, offset)
+	afterDate := strFrom(cursor["afterDate"])
+	afterSymbol := strFrom(cursor["afterSymbol"])
+
+	rows, reason := s.queryDailyKlinesMySQL(ctx, market, since, afterDate, afterSymbol, pageSize, offset)
 	if reason != "" {
-		nxt := advanceInfluxCursor(datasets, markets, map[string]interface{}{"dataset": influxDataset, "market": market, "offset": offset}, 0, pageSize)
 		return map[string]interface{}{
 			"dataset": influxDataset, "klines": []interface{}{}, "rowCount": 0,
-			"nextCursor": nxt, "skipped": true, "reason": reason,
+			"nextCursor": cursorValue(advanceDailyCursor(datasets, markets, map[string]interface{}{
+				"dataset": influxDataset, "market": market, "offset": offset,
+			}, nil, pageSize)),
+			"skipped": true, "reason": reason,
 		}, nil
 	}
-	nxt := advanceInfluxCursor(datasets, markets, map[string]interface{}{"dataset": influxDataset, "market": market, "offset": offset}, len(klines), pageSize)
+
+	klines := make([]map[string]interface{}, 0, len(rows))
+	for _, r := range rows {
+		mkt := r.Market
+		if mkt == "" {
+			mkt = market
+		}
+		klines = append(klines, map[string]interface{}{
+			"market": mkt, "symbol": r.Symbol, "date": r.Date,
+			"open": r.Open, "high": r.High, "low": r.Low,
+			"close": r.Close, "volume": r.Volume,
+		})
+	}
 	return map[string]interface{}{
-		"dataset": influxDataset, "market": market, "klines": klines, "rowCount": len(klines), "nextCursor": nxt,
+		"dataset": influxDataset, "market": market, "klines": klines, "rowCount": len(klines),
+		"nextCursor": cursorValue(advanceDailyCursor(datasets, markets, map[string]interface{}{
+			"dataset": influxDataset, "market": market, "offset": offset,
+		}, rows, pageSize)),
 	}, nil
 }
 
-func (s *Service) queryInfluxDaily(ctx context.Context, market, since string, pageSize, offset int) ([]map[string]interface{}, string) {
-	if s.cfg.InfluxToken == "" || s.cfg.InfluxURL == "" {
-		return nil, "Influx 未配置"
+func (s *Service) queryDailyKlinesMySQL(ctx context.Context, market, since, afterDate, afterSymbol string, pageSize, offset int) ([]klineread.DailyPageRow, string) {
+	if s.kline == nil {
+		return nil, "日K数据源未配置"
 	}
-	bucket := s.cfg.InfluxBucketCN
-	if market == "US" {
-		bucket = s.cfg.InfluxBucketUS
+	var (
+		rows []klineread.DailyPageRow
+		err  error
+	)
+	if afterDate != "" || offset <= 0 {
+		rows, err = s.kline.QueryDailyPageKeyset(ctx, market, since, afterDate, afterSymbol, pageSize)
+	} else {
+		rows, err = s.kline.QueryDailyPage(ctx, market, since, pageSize, offset)
 	}
-	if !regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`).MatchString(bucket) {
-		return nil, "Influx bucket 非法"
-	}
-	startClause := "-2y"
-	if since != "" {
-		startClause = fmt.Sprintf(`time(v: "%sT00:00:00Z")`, since)
-	}
-	flux := fmt.Sprintf(`from(bucket: "%s")
-  |> range(start: %s)
-  |> filter(fn: (r) => r._measurement == "daily_kline")
-  |> filter(fn: (r) => r.market == "%s")
-  |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
-  |> sort(columns: ["_time", "symbol"])
-  |> limit(n: %d, offset: %d)`, bucket, startClause, market, pageSize, offset)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(s.cfg.InfluxURL, "/")+"/api/v2/query?org="+s.cfg.InfluxOrg, strings.NewReader(flux))
 	if err != nil {
-		return nil, "Influx 查询失败"
+		return nil, "日K数据查询失败"
 	}
-	req.Header.Set("Authorization", "Token "+s.cfg.InfluxToken)
-	req.Header.Set("Content-Type", "application/vnd.flux")
-	req.Header.Set("Accept", "application/csv")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, "Influx 查询失败"
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, "Influx 查询失败"
-	}
-	body, _ := io.ReadAll(resp.Body)
-	return parseInfluxCSV(body, market), ""
-}
-
-func parseInfluxCSV(body []byte, market string) []map[string]interface{} {
-	lines := strings.Split(string(body), "\n")
-	if len(lines) < 2 {
-		return []map[string]interface{}{}
-	}
-	header := strings.Split(lines[0], ",")
-	idx := map[string]int{}
-	for i, h := range header {
-		idx[strings.TrimSpace(h)] = i
-	}
-	out := []map[string]interface{}{}
-	for _, line := range lines[1:] {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		parts := strings.Split(line, ",")
-		get := func(name string) string {
-			if i, ok := idx[name]; ok && i < len(parts) {
-				return strings.TrimSpace(parts[i])
-			}
-			return ""
-		}
-		ts := get("_time")
-		date := ""
-		if len(ts) >= 10 {
-			date = ts[:10]
-		}
-		out = append(out, map[string]interface{}{
-			"market": market, "symbol": get("symbol"), "date": date,
-			"open": get("open"), "high": get("high"), "low": get("low"),
-			"close": get("close"), "volume": get("volume"),
-		})
-	}
-	return out
+	return rows, ""
 }
 
 func normalizeDatasets(raw []string) ([]string, error) {
@@ -552,24 +662,35 @@ func advanceMySQLCursor(datasets []string, cursor map[string]interface{}, lastPK
 	return map[string]interface{}{"dataset": nxt, "table": datasetTables[nxt][0].Name, "pk": 0}
 }
 
-func advanceInfluxCursor(datasets, markets []string, cursor map[string]interface{}, rowCount, pageSize int) map[string]interface{} {
-	market := strings.ToUpper(fmt.Sprint(cursor["market"]))
-	offset := intFrom(cursor["offset"]) + rowCount
-	if rowCount >= pageSize {
-		return map[string]interface{}{"dataset": influxDataset, "market": market, "offset": offset}
+func advanceDailyCursor(datasets, markets []string, cursor map[string]interface{}, rows []klineread.DailyPageRow, pageSize int) map[string]interface{} {
+	market := strings.ToUpper(strFrom(cursor["market"]))
+	offset := intFrom(cursor["offset"]) + len(rows)
+	if len(rows) >= pageSize {
+		last := rows[len(rows)-1]
+		return map[string]interface{}{
+			"dataset":     influxDataset,
+			"market":      market,
+			"offset":      offset,
+			"afterDate":   last.Date,
+			"afterSymbol": last.Symbol,
+		}
 	}
 	index := indexOf(markets, market)
 	if index >= 0 && index+1 < len(markets) {
 		return map[string]interface{}{"dataset": influxDataset, "market": markets[index+1], "offset": 0}
 	}
 	nxt := nextDataset(datasets, influxDataset)
-	if nxt == "" {
-		return nil
-	}
-	if nxt == influxDataset {
+	if nxt == "" || nxt == influxDataset {
 		return nil
 	}
 	return map[string]interface{}{"dataset": nxt, "table": datasetTables[nxt][0].Name, "pk": 0}
+}
+
+func cursorValue(m map[string]interface{}) interface{} {
+	if m == nil {
+		return nil
+	}
+	return m
 }
 
 func nextDataset(datasets []string, current string) string {
@@ -643,19 +764,30 @@ func trimText(s string) string {
 	return s[:syncTextTrim] + "…"
 }
 
-func extractBearer(authorization string) string {
+func extractBearer(authorization string) (string, error) {
 	raw := strings.TrimSpace(authorization)
+	if raw == "" {
+		return "", errAuth("同步令牌不合法")
+	}
 	if strings.HasPrefix(strings.ToLower(raw), "bearer") {
 		parts := strings.SplitN(raw, " ", 2)
 		if len(parts) != 2 || strings.TrimSpace(parts[1]) == "" {
-			panic(errAuth("同步令牌不合法"))
+			return "", errAuth("同步令牌不合法")
 		}
-		return strings.TrimSpace(parts[1])
+		return strings.TrimSpace(parts[1]), nil
 	}
-	if raw == "" {
-		panic(errAuth("同步令牌不合法"))
+	return raw, nil
+}
+
+func strFrom(v interface{}) string {
+	if v == nil {
+		return ""
 	}
-	return raw
+	s := strings.TrimSpace(fmt.Sprint(v))
+	if s == "<nil>" {
+		return ""
+	}
+	return s
 }
 
 func contains(list []string, item string) bool {
@@ -694,15 +826,18 @@ func intFrom(v interface{}) int {
 }
 
 type serviceError struct{ msg string }
-func errService(msg string) error { return &serviceError{msg: msg} }
+
+func errService(msg string) error    { return &serviceError{msg: msg} }
 func (e *serviceError) Error() string { return e.msg }
 
 type authError struct{ msg string }
-func errAuth(msg string) error { return &authError{msg: msg} }
+
+func errAuth(msg string) error    { return &authError{msg: msg} }
 func (e *authError) Error() string { return e.msg }
 
 type forbiddenError struct{ msg string }
-func errForbidden(msg string) error { return &forbiddenError{msg: msg} }
+
+func errForbidden(msg string) error    { return &forbiddenError{msg: msg} }
 func (e *forbiddenError) Error() string { return e.msg }
 
 func IsAuthError(err error) bool {

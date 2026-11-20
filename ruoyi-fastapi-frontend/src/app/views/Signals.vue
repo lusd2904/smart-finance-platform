@@ -48,11 +48,11 @@
 
 <script setup name="AppSignals">
 import PageBar from '../components/PageBar.vue'
-import PullRefresh from '@/mobile/components/PullRefresh.vue'
-import EmptyState from '@/mobile/components/EmptyState.vue'
-import Skeleton from '@/mobile/components/Skeleton.vue'
+import PullRefresh from '@/app/components/PullRefresh.vue'
+import EmptyState from '@/app/components/EmptyState.vue'
+import Skeleton from '@/app/components/Skeleton.vue'
 import { getAlgoBacktest, getAlgoEvents, getAlgoHeatAnomaly, getAlgoRatingChanges } from '@/api/market'
-import { unwrapList } from '@/mobile/utils/payload'
+import { unwrapList } from '@/app/utils/payload'
 
 const route = useRoute()
 const router = useRouter()

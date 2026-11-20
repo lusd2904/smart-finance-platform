@@ -1,8 +1,13 @@
-FROM golang:1.22-alpine AS build
-WORKDIR /src
-COPY go.mod go.sum ./
+# Build with compose context: . (repo root). go.mod replace points at
+# ../../services/{quantfactor,sfpshared,klineread}.
+FROM golang:1.24-alpine AS build
+WORKDIR /src/workers/notify-worker
+COPY workers/notify-worker/go.mod workers/notify-worker/go.sum ./
+COPY services/quantfactor /src/services/quantfactor
+COPY services/sfpshared /src/services/sfpshared
+COPY services/klineread /src/services/klineread
 RUN go mod download
-COPY . .
+COPY workers/notify-worker .
 RUN CGO_ENABLED=0 go build -o /notify-worker ./cmd/notify-worker
 
 FROM alpine:3.20

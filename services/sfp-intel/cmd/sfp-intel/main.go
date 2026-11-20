@@ -21,6 +21,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/middleware"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/queue"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 )
 
 func main() {
@@ -51,8 +52,17 @@ func main() {
 	}
 	internalJobs := &handlers.InternalJobs{Runner: &jobs.Runner{Store: st}, Token: cfg.InternalJobToken}
 
+	reg := metrics.New("sfp-intel")
+	reg.AttachDB(st.DB())
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", srv.Health)
+	mux.Handle("/metrics", reg.Handler())
+	mux.Handle("/readyz", metrics.ReadyzHandler(
+		"sfp-intel",
+		metrics.Check{Name: "mysql", Fn: func(ctx context.Context) error { return st.Ping(ctx) }},
+		metrics.Check{Name: "redis", Fn: func(ctx context.Context) error { return cacheClient.Ping(ctx) }},
+	))
 	mux.HandleFunc("/internal/jobs/run", internalJobs.Run)
 	mux.HandleFunc("/sentiment/ingest/x_monitor", srv.IngestXMonitor)
 
@@ -70,7 +80,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           mux,
+		Handler:           reg.Middleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

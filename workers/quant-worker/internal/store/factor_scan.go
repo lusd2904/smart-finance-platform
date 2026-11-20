@@ -2,26 +2,34 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"sort"
 	"strings"
 
-	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/factor"
+	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
 )
+
+const alphaInsertBatchSize = 200
+
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
 
 type factorSnap struct {
 	symbol  string
 	market  string
 	name    string
 	asOf    string
-	score   factor.Score
-	metrics factor.Metrics
+	score   quantfactor.Score
+	metrics quantfactor.Metrics
 }
 
 func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string]any, error) {
-	profile = factor.NormalizeProfile(profile)
+	profile = quantfactor.NormalizeProfile(profile)
 	cfg := s.loadProfileConfig(ctx, profile, 0)
-	weights := factor.MergeProfileConfig(profile, cfg)
-	universe := factor.ScanUniverse()
+	weights := quantfactor.MergeProfileConfig(profile, cfg)
+	universe := quantfactor.ScanUniverse()
 
 	items := make([]symbolMarket, 0, len(universe))
 	for _, inst := range universe {
@@ -41,7 +49,7 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 			continue
 		}
 		bars := toFactorBars(klines[inst.Symbol+"|"+inst.Market])
-		res := factor.ComputeFromKlines(bars, profile, weights)
+		res := quantfactor.ComputeFromKlines(bars, profile, weights, inst.Market)
 		if !res.OK {
 			failed = append(failed, map[string]string{"symbol": inst.Symbol, "reason": res.Reason})
 			continue
@@ -52,15 +60,27 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 		})
 	}
 
-	csRows := make([]factor.CSRow, len(snaps))
+	csRows := make([]quantfactor.CSRow, len(snaps))
+	byMkt := map[string][]int{}
 	for i, sn := range snaps {
-		csRows[i] = factor.CSRow{
-			Symbol: sn.symbol, Return20: sn.metrics.Get("return20", 0),
+		csRows[i] = quantfactor.CSRow{
+			Symbol: sn.symbol, Market: sn.market, Return20: sn.metrics.Get("return20", 0),
 			RSI14: sn.metrics.Get("rsi14", 0), VolumeRatio20: sn.metrics.Get("volumeRatio20", 0),
 			DistanceHigh20: sn.metrics.Get("distanceHigh20", 0), Alpha101: sn.metrics.Alpha101,
 		}
+		byMkt[sn.market] = append(byMkt[sn.market], i)
 	}
-	factor.AttachCrossSection(csRows)
+	// Run cross-section ranking per market independently so US/HK/CN never mix.
+	for _, idxs := range byMkt {
+		sub := make([]quantfactor.CSRow, len(idxs))
+		for k, idx := range idxs {
+			sub[k] = csRows[idx]
+		}
+		quantfactor.AttachCrossSection(sub)
+		for k, idx := range idxs {
+			csRows[idx] = sub[k]
+		}
+	}
 
 	if len(snaps) > 0 {
 		if err := s.persistFactorSnaps(ctx, snaps, csRows); err != nil {
@@ -105,7 +125,7 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 	return payload, nil
 }
 
-func (s *Service) persistFactorSnaps(ctx context.Context, snaps []factorSnap, cs []factor.CSRow) error {
+func (s *Service) persistFactorSnaps(ctx context.Context, snaps []factorSnap, cs []quantfactor.CSRow) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -120,7 +140,7 @@ func (s *Service) persistFactorSnaps(ctx context.Context, snaps []factorSnap, cs
 		alphaPayload := map[string]any{
 			"alpha101Count": sn.metrics.Alpha101N,
 			"alpha158Count": sn.metrics.Alpha158N,
-			"alpha158Top":   factor.TopAlpha(sn.metrics.Alpha158, 12),
+			"alpha158Top":   quantfactor.TopAlpha(sn.metrics.Alpha158, 12),
 		}
 		if i < len(cs) && cs[i].AlphaCs != nil {
 			alphaPayload["alphaCs"] = cs[i].AlphaCs
@@ -155,22 +175,51 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
 		if _, err = tx.ExecContext(ctx, `DELETE FROM quant_alpha158_value WHERE symbol=? AND market=?`, sn.symbol, sn.market); err != nil {
 			return err
 		}
-		for k, v := range sn.metrics.Alpha101 {
-			if _, err = tx.ExecContext(ctx, `
-INSERT INTO quant_alpha101_value (symbol, market, as_of, factor_key, factor_value, create_time)
-VALUES (?, ?, ?, ?, ?, NOW())`, sn.symbol, sn.market, asOf, truncate(k, 32), v); err != nil {
-				return err
-			}
+		if err = batchInsertAlphaValues(ctx, tx, "quant_alpha101_value", sn.symbol, sn.market, asOf, sn.metrics.Alpha101); err != nil {
+			return err
 		}
-		for k, v := range sn.metrics.Alpha158 {
-			if _, err = tx.ExecContext(ctx, `
-INSERT INTO quant_alpha158_value (symbol, market, as_of, factor_key, factor_value, create_time)
-VALUES (?, ?, ?, ?, ?, NOW())`, sn.symbol, sn.market, asOf, truncate(k, 32), v); err != nil {
-				return err
-			}
+		if err = batchInsertAlphaValues(ctx, tx, "quant_alpha158_value", sn.symbol, sn.market, asOf, sn.metrics.Alpha158); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
+}
+
+func batchInsertAlphaValues(ctx context.Context, exec sqlExecer, table, symbol, market, asOf string, values map[string]float64) error {
+	if len(values) == 0 {
+		return nil
+	}
+	if table != "quant_alpha101_value" && table != "quant_alpha158_value" {
+		return fmt.Errorf("invalid alpha table: %s", table)
+	}
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for i := 0; i < len(keys); i += alphaInsertBatchSize {
+		end := i + alphaInsertBatchSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		chunk := keys[i:end]
+		var sb strings.Builder
+		sb.WriteString("INSERT INTO ")
+		sb.WriteString(table)
+		sb.WriteString(" (symbol, market, as_of, factor_key, factor_value, create_time) VALUES ")
+		args := make([]any, 0, len(chunk)*5)
+		for j, k := range chunk {
+			if j > 0 {
+				sb.WriteString(",")
+			}
+			sb.WriteString("(?, ?, ?, ?, ?, NOW())")
+			args = append(args, symbol, market, asOf, truncate(k, 32), values[k])
+		}
+		if _, err := exec.ExecContext(ctx, sb.String(), args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) buildOverview(ctx context.Context, factorScan map[string]any) map[string]any {
@@ -204,19 +253,11 @@ func (s *Service) replaceAlphaForSignal(ctx context.Context, symbol, market, asO
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM quant_alpha158_value WHERE symbol=? AND market=?`, symbol, market); err != nil {
 		return err
 	}
-	for k, v := range a101 {
-		if _, err := s.db.ExecContext(ctx, `
-INSERT INTO quant_alpha101_value (symbol, market, as_of, factor_key, factor_value, create_time)
-VALUES (?, ?, ?, ?, ?, NOW())`, symbol, market, asOf, truncate(k, 32), v); err != nil {
-			return err
-		}
+	if err := batchInsertAlphaValues(ctx, s.db, "quant_alpha101_value", symbol, market, asOf, a101); err != nil {
+		return err
 	}
-	for k, v := range a158 {
-		if _, err := s.db.ExecContext(ctx, `
-INSERT INTO quant_alpha158_value (symbol, market, as_of, factor_key, factor_value, create_time)
-VALUES (?, ?, ?, ?, ?, NOW())`, symbol, market, asOf, truncate(k, 32), v); err != nil {
-			return err
-		}
+	if err := batchInsertAlphaValues(ctx, s.db, "quant_alpha158_value", symbol, market, asOf, a158); err != nil {
+		return err
 	}
 	return nil
 }

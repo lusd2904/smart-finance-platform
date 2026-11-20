@@ -7,13 +7,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/auth"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/response"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/timeutil"
-	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/factor"
+	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
 )
 
 func (s *Server) FactorSchema(w http.ResponseWriter, r *http.Request) {
-	Success(w, factor.GetSchema())
+	Success(w, quantfactor.GetSchema())
 }
 
 func (s *Server) FactorSnapshots(w http.ResponseWriter, r *http.Request) {
@@ -136,9 +137,16 @@ func (s *Server) ScanRuns(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ScanRunDetail(w http.ResponseWriter, r *http.Request) {
+	userID, err := requireUser(r.Context())
+	if err != nil {
+		response.Error(w, err.Error())
+		return
+	}
+	u := auth.UserFrom(r.Context())
+	isAdmin := u != nil && u.HasPerm("*:*:*")
 	cycleID := strings.TrimPrefix(r.URL.Path, "/quant/scan-runs/")
 	cycleID = strings.Trim(cycleID, "/")
-	data, err := s.DB.ScanRunDetail(r.Context(), cycleID)
+	data, err := s.DB.ScanRunDetail(r.Context(), userID, isAdmin, cycleID)
 	if err != nil {
 		response.Error(w, err.Error())
 		return

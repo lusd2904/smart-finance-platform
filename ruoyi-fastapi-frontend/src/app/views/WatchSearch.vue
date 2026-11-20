@@ -18,10 +18,10 @@
 <script setup name="AppWatchSearch">
 import PageBar from '../components/PageBar.vue'
 import { listInstrumentUniverse, listMarketWatchlist } from '@/api/market'
-import { unwrapRows, str } from '@/mobile/utils/payload'
-import { marketLabel } from '@/mobile/utils/format'
-import { inferMarket } from '@/mobile/utils/ticketQty'
-import { isWatchlisted } from '@/mobile/utils/watchlist'
+import { unwrapRows, str } from '@/app/utils/payload'
+import { marketLabel } from '@/app/utils/format'
+import { inferMarket } from '@/app/utils/ticketQty'
+import { isWatchlisted } from '@/app/utils/watchlist'
 const router = useRouter()
 const route = useRoute()
 const keyword = ref(String(route.query.q || ''))

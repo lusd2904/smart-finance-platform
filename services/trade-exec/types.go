@@ -62,19 +62,21 @@ type Quote struct {
 
 // SubmitReq is a validated order to send to Longbridge.
 type SubmitReq struct {
-	Symbol      string
-	Side        string
-	Quantity    float64
-	OrderType   string
-	Price       float64
-	TimeInForce string
-	Market      string
+	Symbol        string
+	Side          string
+	Quantity      float64
+	OrderType     string
+	Price         float64
+	TimeInForce   string
+	Market        string
+	ClientOrderID string // optional idempotency / reconciliation tag stored in broker Remark
 }
 
 // SubmitResult matches Python submit_order return shape.
 type SubmitResult struct {
 	Configured bool   `json:"configured"`
 	OK         bool   `json:"ok"`
+	Unknown    bool   `json:"unknown,omitempty"` // true on transport timeout when broker execution status must be reconciled
 	OrderID    string `json:"orderId,omitempty"`
 	Symbol     string `json:"symbol,omitempty"`
 	OutsideRTH string `json:"outsideRth,omitempty"`

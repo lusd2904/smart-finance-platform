@@ -270,23 +270,37 @@ FROM quant_strategy_run WHERE user_id = ? ORDER BY create_time DESC LIMIT ?`, us
 	}, rows.Err()
 }
 
-func (d *DB) ScanRunDetail(ctx context.Context, cycleOrRunID string) (map[string]interface{}, error) {
+func (d *DB) ScanRunDetail(ctx context.Context, userID int64, isAdmin bool, cycleOrRunID string) (map[string]interface{}, error) {
 	var runID int64
 	var cycleID, profile sql.NullString
 	var symbolsCount, signalCount int
 	var createTime sql.NullTime
 	var err error
 	if isDigits(cycleOrRunID) {
-		err = d.sql.QueryRowContext(ctx, `
+		if isAdmin {
+			err = d.sql.QueryRowContext(ctx, `
 SELECT run_id, cycle_id, strategy_profile, symbols_count, signal_count, create_time
 FROM quant_strategy_run WHERE run_id = ?`, cycleOrRunID).Scan(
-			&runID, &cycleID, &profile, &symbolsCount, &signalCount, &createTime)
+				&runID, &cycleID, &profile, &symbolsCount, &signalCount, &createTime)
+		} else {
+			err = d.sql.QueryRowContext(ctx, `
+SELECT run_id, cycle_id, strategy_profile, symbols_count, signal_count, create_time
+FROM quant_strategy_run WHERE run_id = ? AND user_id = ?`, cycleOrRunID, userID).Scan(
+				&runID, &cycleID, &profile, &symbolsCount, &signalCount, &createTime)
+		}
 	}
 	if err == sql.ErrNoRows || !isDigits(cycleOrRunID) {
-		err = d.sql.QueryRowContext(ctx, `
+		if isAdmin {
+			err = d.sql.QueryRowContext(ctx, `
 SELECT run_id, cycle_id, strategy_profile, symbols_count, signal_count, create_time
 FROM quant_strategy_run WHERE cycle_id = ? ORDER BY create_time DESC LIMIT 1`, cycleOrRunID).Scan(
-			&runID, &cycleID, &profile, &symbolsCount, &signalCount, &createTime)
+				&runID, &cycleID, &profile, &symbolsCount, &signalCount, &createTime)
+		} else {
+			err = d.sql.QueryRowContext(ctx, `
+SELECT run_id, cycle_id, strategy_profile, symbols_count, signal_count, create_time
+FROM quant_strategy_run WHERE cycle_id = ? AND user_id = ? ORDER BY create_time DESC LIMIT 1`, cycleOrRunID, userID).Scan(
+				&runID, &cycleID, &profile, &symbolsCount, &signalCount, &createTime)
+		}
 	}
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("扫描记录不存在")
@@ -294,9 +308,16 @@ FROM quant_strategy_run WHERE cycle_id = ? ORDER BY create_time DESC LIMIT 1`, c
 	if err != nil {
 		return nil, err
 	}
-	sigRows, err := d.sql.QueryContext(context.Background(), `
+	sigQuery := `
 SELECT symbol, signal, score, confidence, reason, factor_json
-FROM quant_strategy_signal WHERE run_id = ? ORDER BY score DESC`, runID)
+FROM quant_strategy_signal WHERE run_id = ?`
+	sigArgs := []interface{}{runID}
+	if !isAdmin {
+		sigQuery += ` AND user_id = ?`
+		sigArgs = append(sigArgs, userID)
+	}
+	sigQuery += ` ORDER BY score DESC`
+	sigRows, err := d.sql.QueryContext(ctx, sigQuery, sigArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -430,6 +451,58 @@ FROM quant_daily_list_item WHERE list_id = ? ORDER BY score DESC`, listID)
 			"createTime": fmtTime(createTime), "updateTime": fmtTime(updateTime), "items": items,
 		},
 	}, itemRows.Err()
+}
+
+func (d *DB) ActiveModelWeights(ctx context.Context, market string) map[string]float64 {
+	if d == nil || d.sql == nil {
+		return nil
+	}
+	mkt := strings.ToUpper(strings.TrimSpace(market))
+	if mkt == "" {
+		mkt = "US"
+	}
+	var raw []byte
+	err := d.sql.QueryRowContext(ctx, `
+SELECT params FROM algo_model_versions
+WHERE learner = 'pick_weights' AND market = ? AND active = 1
+ORDER BY id DESC LIMIT 1`, mkt).Scan(&raw)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var wrapped struct {
+		Weights map[string]float64 `json:"weights"`
+	}
+	if json.Unmarshal(raw, &wrapped) == nil && len(wrapped.Weights) > 0 {
+		return wrapped.Weights
+	}
+	var direct map[string]float64
+	if json.Unmarshal(raw, &direct) == nil && len(direct) > 0 {
+		return direct
+	}
+	return nil
+}
+
+func (d *DB) GetSymbolAlphaCs(ctx context.Context, symbol, market string) map[string]interface{} {
+	out := map[string]interface{}{}
+	if d == nil || d.sql == nil {
+		return out
+	}
+	var alphaJSON sql.NullString
+	err := d.sql.QueryRowContext(ctx, `
+SELECT alpha_json FROM quant_factor_snapshot
+WHERE symbol = ? AND market = ?
+ORDER BY create_time DESC, snapshot_id DESC LIMIT 1`,
+		strings.ToUpper(strings.TrimSpace(symbol)), strings.ToUpper(strings.TrimSpace(market))).Scan(&alphaJSON)
+	if err != nil || !alphaJSON.Valid || alphaJSON.String == "" {
+		return out
+	}
+	var alpha map[string]interface{}
+	if json.Unmarshal([]byte(alphaJSON.String), &alpha) == nil {
+		if cs, ok := alpha["alphaCs"].(map[string]interface{}); ok && cs != nil {
+			return cs
+		}
+	}
+	return out
 }
 
 func isDigits(s string) bool {

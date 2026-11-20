@@ -37,29 +37,102 @@ func OrderNotional(quantity, price float64) float64 {
 	return math.Round(quantity*price*100) / 100
 }
 
+// NormalizeOrderStatus strips spaces/underscores/trailing "status" so Longbridge
+// PascalCase enums (e.g. PartialFilledStatus, CanceledStatus, WaitToNew) and
+// snake_case strings compare identically.
+func NormalizeOrderStatus(status string) string {
+	s := strings.ToLower(strings.TrimSpace(status))
+	s = strings.ReplaceAll(s, "_", "")
+	s = strings.ReplaceAll(s, " ", "")
+	s = strings.TrimSuffix(s, "status")
+	return s
+}
+
+func IsCancelledLikeStatus(status string) bool {
+	s := NormalizeOrderStatus(status)
+	switch s {
+	case "cancelled", "canceled", "rejected", "expired", "failed",
+		"partialwithdrawal", "pendingreplace", "replaced":
+		return true
+	}
+	return strings.Contains(s, "cancel") || strings.Contains(s, "reject") ||
+		strings.Contains(s, "expire") || strings.Contains(s, "fail")
+}
+
+func IsOpenOrderStatus(status string) bool {
+	s := NormalizeOrderStatus(status)
+	switch s {
+	case "submitted", "new", "notreported", "waittonew", "partialfilled", "waittocancel", "waittoverify", "replacednotreported":
+		return true
+	}
+	return strings.Contains(s, "partialfilled") || strings.Contains(s, "waittonew") || strings.Contains(s, "waittocancel")
+}
+
 func TodayBuyNotionalFromOrders(orders []Order) (count int, notional float64) {
+	return TodayBuyNotionalFromOrdersUSD(orders, NewFxRates())
+}
+
+// TodayBuyNotionalFromOrdersUSD counts active/executed orders and converts all
+// buy notionals into USD. Partially-filled cancelled orders contribute their
+// executed notional instead of being ignored or overcounted.
+func TodayBuyNotionalFromOrdersUSD(orders []Order, fx FxRates) (count int, notionalUSD float64) {
 	for _, row := range orders {
-		status := strings.ToLower(strings.ReplaceAll(row.Status, " ", "_"))
-		if _, skip := skipOrder[status]; skip {
+		cancelled := IsCancelledLikeStatus(row.Status)
+		if cancelled && row.ExecutedQuantity <= 0 {
 			continue
 		}
 		count++
 		if !IsBuySide(row.Side) {
 			continue
 		}
-		qty := row.Quantity
-		if qty <= 0 {
+		var qty, price float64
+		if cancelled {
 			qty = row.ExecutedQuantity
-		}
-		price := row.Price
-		if price <= 0 {
 			price = row.ExecutedPrice
+			if price <= 0 {
+				price = row.Price
+			}
+		} else {
+			qty = row.Quantity
+			if qty <= 0 {
+				qty = row.ExecutedQuantity
+			}
+			price = row.Price
+			if price <= 0 {
+				price = row.ExecutedPrice
+			}
 		}
-		if qty > 0 && price > 0 {
-			notional += qty * price
+		if qty <= 0 || price <= 0 {
+			continue
+		}
+		cur := strings.ToUpper(strings.TrimSpace(row.Currency))
+		if cur == "" {
+			_, mkt := ParseSymbolMarket(row.Symbol, "US")
+			cur = fx.OrderCurrency(mkt)
+		}
+		notionalUSD += fx.ToUSD(qty*price, cur)
+	}
+	return count, math.Round(notionalUSD*100) / 100
+}
+
+// OpenSellQuantity sums remaining unfilled shares on open sell orders for the
+// target symbol so stop-loss and manual sells cannot over-sell / open shorts.
+func OpenSellQuantity(orders []Order, symbol, market string) float64 {
+	target := ToLongbridgeSymbol(symbol, market)
+	var sum float64
+	for _, row := range orders {
+		if !IsOpenOrderStatus(row.Status) || NormalizeSide(row.Side) != "sell" {
+			continue
+		}
+		if ToLongbridgeSymbol(row.Symbol, market) != target {
+			continue
+		}
+		rem := row.Quantity - row.ExecutedQuantity
+		if rem > 0 {
+			sum += rem
 		}
 	}
-	return count, math.Round(notional*100) / 100
+	return sum
 }
 
 func DailyBuyCap(netAssets, ratio float64) float64 {

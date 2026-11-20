@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestComputeDetailSplit(t *testing.T) {
+func TestComputeDetailNoBlindSplitAdjust(t *testing.T) {
 	var b []dBar
 	for i := 0; i < 300; i++ {
 		p := 2000.0 + float64(i)
@@ -15,10 +15,13 @@ func TestComputeDetailSplit(t *testing.T) {
 		b = append(b, dBar{D: fmt.Sprintf("d%03d", i), O: p, H: p * 1.01, L: p * 0.99, C: p, V: 100})
 	}
 	r := computeDetail("US", "X", b, "d299")
-	if r.Split == "" || *r.High52 > 300 {
-		t.Fatalf("split not adjusted: %+v", r)
+	if r.Split != "" {
+		t.Fatalf("must not apply heuristic ungrounded split adjustment, got Split=%q", r.Split)
 	}
-	if r.RSI == nil || r.ATR == nil || r.Trend != "UP" {
-		t.Fatalf("bad: rsi=%v atr=%v trend=%s", r.RSI, r.ATR, r.Trend)
+	if r.High52 == nil || *r.High52 < 2000 {
+		t.Fatalf("prices must stay unadjusted without verified split event, got High52=%v", r.High52)
+	}
+	if r.RSI == nil || r.ATR == nil {
+		t.Fatalf("bad indicators: rsi=%v atr=%v", r.RSI, r.ATR)
 	}
 }

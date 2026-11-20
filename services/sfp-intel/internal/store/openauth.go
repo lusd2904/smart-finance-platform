@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -11,6 +12,15 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/timeutil"
 )
+
+const (
+	// Dummy bcrypt hash used to equalize response time when the user does not exist or is disabled.
+	dummyBcryptHash = "$2a$10$yhGaybKdlHbRgxVjm/1mBuERdVHFDs8HSaBdLpkFnVDne1QF8rTBa"
+)
+
+// ErrInvalidCredentials is returned for missing, disabled, or wrong-password accounts
+// with a uniform user-facing message to prevent user enumeration.
+var ErrInvalidCredentials = errors.New("用户名或密码错误")
 
 type SysUserAuth struct {
 	UserID   int64
@@ -31,15 +41,17 @@ FROM sys_user WHERE user_name = ? LIMIT 1`, userName)
 	var u SysUserAuth
 	if err := row.Scan(&u.UserID, &u.UserName, &u.Password, &u.Status, &u.DelFlag); err != nil {
 		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("用户不存在/密码错误")
+			_ = bcrypt.CompareHashAndPassword([]byte(dummyBcryptHash), []byte(password))
+			return nil, ErrInvalidCredentials
 		}
 		return nil, err
 	}
 	if u.DelFlag != "0" || u.Status != "0" {
-		return nil, fmt.Errorf("用户不存在/密码错误")
+		_ = bcrypt.CompareHashAndPassword([]byte(dummyBcryptHash), []byte(password))
+		return nil, ErrInvalidCredentials
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(u.Password), []byte(password)); err != nil {
-		return nil, fmt.Errorf("用户不存在/密码错误")
+		return nil, ErrInvalidCredentials
 	}
 	return &u, nil
 }

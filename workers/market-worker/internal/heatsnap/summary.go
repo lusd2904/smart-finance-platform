@@ -258,7 +258,8 @@ func buildSummary(ctx context.Context, db *sql.DB, market string, mc marketConf,
 	if tf.Avg5 != nil && *tf.Avg5 > 0 {
 		tf.RatioAvg5 = p2((total / *tf.Avg5 - 1) * 100)
 		if progress >= 0.05 {
-			tf.Pace = p2((total/(*tf.Avg5*progress) - 1) * 100)
+			vp := intradayVolumeProgress(progress)
+			tf.Pace = p2((total/(*tf.Avg5*vp) - 1) * 100)
 		}
 	}
 	s.Turnover = tf
