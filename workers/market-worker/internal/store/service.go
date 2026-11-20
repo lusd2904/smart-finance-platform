@@ -47,6 +47,9 @@ func NewService(cfg config.Config, writer *influx.Writer, reader *influx.Reader,
 	if err := db.Ping(); err != nil {
 		return nil, err
 	}
+	if reader == nil {
+		reader = influx.NewReader(db)
+	}
 	return &Service{
 		db: db, influx: writer, reader: reader, kline: klineClient, rdb: rdb, cfg: cfg,
 		boardKlines: mysqlBoardKlines{db: db},
@@ -288,66 +291,6 @@ func (s *Service) SyncMinutes(ctx context.Context, market string, interval float
 	return map[string]interface{}{
 		"market": market, "scanned": len(targets),
 		"synced_symbols": synced, "failed": failed, "total_points": total,
-	}, nil
-}
-
-func (s *Service) MySQLToInflux(ctx context.Context, symbol string, market string) (map[string]interface{}, error) {
-	query := `SELECT symbol, market, trade_date, open_price, high_price, low_price, close_price, volume FROM market_price_history_daily`
-	args := []interface{}{}
-	if symbol != "" {
-		query += " WHERE symbol=?"
-		args = append(args, symbol)
-	}
-	query += " ORDER BY symbol, trade_date"
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	byMarket := map[string][]influx.Bar{}
-	symbols := map[string]bool{}
-	for rows.Next() {
-		var sym, mkt string
-		var tradeDate time.Time
-		var open, high, low, close, volume float64
-		if err := rows.Scan(&sym, &mkt, &tradeDate, &open, &high, &low, &close, &volume); err != nil {
-			continue
-		}
-		if close <= 0 {
-			continue
-		}
-		if mkt == "" {
-			mkt = market
-		}
-		mkt = strings.ToUpper(mkt)
-		byMarket[mkt] = append(byMarket[mkt], influx.Bar{
-			Symbol: sym, TradeDate: tradeDate,
-			Open: open, High: high, Low: low, Close: close, Volume: volume,
-		})
-		symbols[sym] = true
-	}
-	total := 0
-	markets := []string{}
-	for mkt, bars := range byMarket {
-		if s.influx == nil {
-			continue
-		}
-		n, err := s.influx.WriteDaily(ctx, mkt, bars)
-		if err != nil {
-			return nil, err
-		}
-		total += n
-		markets = append(markets, mkt)
-	}
-	symList := make([]string, 0, len(symbols))
-	for sym := range symbols {
-		symList = append(symList, sym)
-	}
-	return map[string]interface{}{
-		"total_points": total,
-		"markets":      markets,
-		"symbols":      symList,
-		"message":      fmt.Sprintf("已迁移 %d 点到 Influx", total),
 	}, nil
 }
 

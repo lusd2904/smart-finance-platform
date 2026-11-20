@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -58,9 +59,9 @@ FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(
 	return LongbridgeConfig{
 		ID:                   id,
 		UserID:               userID,
-		AppKey:               tradeexec.NormalizeAppKey(sqlStr(appKey)),
-		AppSecret:            tradeexec.FormatSecretForLog(tradeexec.DecryptOrRaw(secret.String, credKey, jwtSecret, appEnv)),
-		AccessToken:          tradeexec.FormatSecretForLog(tradeexec.DecryptOrRaw(token.String, credKey, jwtSecret, appEnv)),
+		AppKey:               maskSecret(tradeexec.NormalizeAppKey(sqlStr(appKey))),
+		AppSecret:            maskSecret(tradeexec.DecryptOrRaw(secret.String, credKey, jwtSecret, appEnv)),
+		AccessToken:          maskSecret(tradeexec.DecryptOrRaw(token.String, credKey, jwtSecret, appEnv)),
 		Region:               defaultStr(sqlStr(region), "cn"),
 		AutoTradeEnabled:     sqlStr(autoEnabled) == "1",
 		DailyBuyRatio:        nullFloatDefault(ratio, 0.20),
@@ -77,30 +78,42 @@ func sqlStr(v sql.NullString) string {
 }
 
 func (d *DB) SaveLongbridgeConfig(ctx context.Context, userID int64, cfg LongbridgeConfig, credKey, jwtSecret, appEnv string) error {
-	appKey := tradeexec.NormalizeAppKey(cfg.AppKey)
-	secret := cfg.AppSecret
-	token := cfg.AccessToken
-	if isMasked(secret) {
+	appKey := tradeexec.NormalizeAppKey(strings.TrimSpace(cfg.AppKey))
+	secret := strings.TrimSpace(cfg.AppSecret)
+	token := strings.TrimSpace(cfg.AccessToken)
+	needExisting := isMasked(appKey) || isMasked(secret) || isMasked(token)
+	var existing rawSecrets
+	if needExisting {
 		row, err := d.loadRawSecrets(ctx, userID)
 		if err != nil {
 			return err
 		}
-		secret = row.secret
+		existing = row
+	}
+	if isMasked(appKey) {
+		appKey = existing.appKey
+	}
+	if isMasked(secret) {
+		secret = existing.secret
 	} else if secret != "" {
-		secret = encryptCredential(secret, credKey, jwtSecret, appEnv)
+		enc, err := encryptCredential(secret, credKey, jwtSecret, appEnv)
+		if err != nil {
+			return err
+		}
+		secret = enc
 	}
 	if isMasked(token) {
-		row, err := d.loadRawSecrets(ctx, userID)
-		if err != nil {
-			return err
-		}
-		token = row.token
+		token = existing.token
 	} else if token != "" {
 		token = tradeexec.NormalizeAccessToken(token)
 		if err := tradeexec.RejectExpiredAccessToken(token); err != nil {
 			return err
 		}
-		token = encryptCredential(token, credKey, jwtSecret, appEnv)
+		enc, err := encryptCredential(token, credKey, jwtSecret, appEnv)
+		if err != nil {
+			return err
+		}
+		token = enc
 	}
 	region := strings.ToLower(defaultStr(cfg.Region, "cn"))
 	_, err := d.sql.ExecContext(ctx, `
@@ -113,18 +126,19 @@ ON DUPLICATE KEY UPDATE app_key=VALUES(app_key), app_secret=VALUES(app_secret),
 }
 
 type rawSecrets struct {
+	appKey string
 	secret string
 	token  string
 }
 
 func (d *DB) loadRawSecrets(ctx context.Context, userID int64) (rawSecrets, error) {
-	var secret, token sql.NullString
+	var appKey, secret, token sql.NullString
 	err := d.sql.QueryRowContext(ctx, `
-SELECT app_secret, access_token FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(&secret, &token)
+SELECT app_key, app_secret, access_token FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(&appKey, &secret, &token)
 	if err != nil {
 		return rawSecrets{}, err
 	}
-	return rawSecrets{secret: secret.String, token: token.String}, nil
+	return rawSecrets{appKey: appKey.String, secret: secret.String, token: token.String}, nil
 }
 
 func (d *DB) LoadTradeSettings(ctx context.Context, userID int64) tradeexec.UserSettings {
@@ -188,25 +202,31 @@ func defaultStr(v, fallback string) string {
 	return v
 }
 
-func encryptCredential(plain, credKey, jwtSecret, appEnv string) string {
+func encryptCredential(plain, credKey, jwtSecret, appEnv string) (string, error) {
 	if plain == "" {
-		return ""
+		return "", nil
 	}
 	source := strings.TrimSpace(credKey)
 	if source == "" {
-		if strings.EqualFold(appEnv, "prod") {
-			return plain
+		if strings.EqualFold(strings.TrimSpace(appEnv), "prod") {
+			return "", errors.New("CREDENTIAL_ENCRYPTION_KEY required in prod")
 		}
 		source = strings.TrimSpace(jwtSecret)
+		if source == "" {
+			return "", errors.New("CREDENTIAL_ENCRYPTION_KEY or JWT_SECRET_KEY required to encrypt credentials")
+		}
 	}
 	sum := sha256.Sum256([]byte(source))
 	key := base64.URLEncoding.EncodeToString(sum[:])
-	k := fernet.MustDecodeKeys(key)
+	k, err := fernet.DecodeKeys(key)
+	if err != nil {
+		return "", err
+	}
 	tok, err := fernet.EncryptAndSign([]byte(plain), k[0])
 	if err != nil {
-		return plain
+		return "", err
 	}
-	return string(tok)
+	return string(tok), nil
 }
 
 func (d *DB) ToConfigModel(cfg LongbridgeConfig) map[string]interface{} {

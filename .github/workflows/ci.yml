@@ -31,7 +31,7 @@ jobs:
               for(const r of rows)for(const m of r.messages)if(m.severity===2)e++;
               console.log(e);
             });")
-          BUDGET=129
+          BUDGET=0
           echo "eslint errors=$COUNT budget=$BUDGET"
           if [ "$COUNT" -gt "$BUDGET" ]; then
             echo "::error::ESLint 错误数 $COUNT 超出预算 $BUDGET，请修复新增错误"
@@ -96,7 +96,7 @@ jobs:
           go-version: "1.24"
           cache-dependency-path: services/klineread/go.sum
       - name: Test
-        run: go test ./...
+        run: go test -race ./...
 
   market-read:
     name: Go market-read tests
@@ -112,7 +112,7 @@ jobs:
           cache-dependency-path: services/market-read/go.sum
       - name: Test and build
         run: |
-          go test ./...
+          go test -race ./...
           go build -o /tmp/market-read ./cmd/market-read
 
   sfp-intel:
@@ -129,7 +129,7 @@ jobs:
           cache-dependency-path: services/sfp-intel/go.sum
       - name: Test and build
         run: |
-          go test ./...
+          go test -race ./...
           go build -o /tmp/sfp-intel ./cmd/sfp-intel
 
   data-api:
@@ -146,7 +146,7 @@ jobs:
           cache-dependency-path: services/data-api/go.sum
       - name: Test and build
         run: |
-          go test ./...
+          go test -race ./...
           go build -o /tmp/data-api ./cmd/data-api
 
   market-worker:
@@ -163,7 +163,7 @@ jobs:
           cache-dependency-path: workers/market-worker/go.sum
       - name: Test and build
         run: |
-          go test ./...
+          go test -race ./...
           go build -o /tmp/market-worker ./cmd/market-worker
 
   quant-worker:
@@ -180,7 +180,7 @@ jobs:
           cache-dependency-path: workers/quant-worker/go.sum
       - name: Test and build
         run: |
-          go test ./...
+          go test -race ./...
           go build -o /tmp/quant-worker ./cmd/quant-worker
 
   trade-exec:
@@ -196,7 +196,7 @@ jobs:
           go-version: "1.24"
           cache-dependency-path: services/trade-exec/go.sum
       - name: Test
-        run: go test ./...
+        run: go test -race ./...
 
   trade-api:
     name: Go trade-api tests
@@ -212,7 +212,7 @@ jobs:
           cache-dependency-path: services/trade-api/go.sum
       - name: Test and build
         run: |
-          go test ./...
+          go test -race ./...
           go build -o /tmp/trade-api ./cmd/trade-api
 
   notify-worker:
@@ -228,7 +228,7 @@ jobs:
           go-version: "1.24"
       - name: Test and build
         run: |
-          go test ./...
+          go test -race ./...
           go build -o /tmp/notify-worker ./cmd/notify-worker
 
   sfp-scheduler:
@@ -245,7 +245,7 @@ jobs:
           cache-dependency-path: services/sfp-scheduler/go.sum
       - name: Test and build
         run: |
-          go test ./...
+          go test -race ./...
           go build -o /tmp/sfp-scheduler ./cmd/sfp-scheduler
 
   sfp-backend:
@@ -262,7 +262,7 @@ jobs:
           cache-dependency-path: services/sfp-backend/go.sum
       - name: Test and build
         run: |
-          go test ./...
+          go test -race ./...
           go build -o /tmp/sfp-backend ./cmd/sfp-backend
 
   image-build:

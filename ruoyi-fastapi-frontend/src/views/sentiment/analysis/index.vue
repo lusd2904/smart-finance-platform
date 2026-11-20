@@ -215,7 +215,7 @@ const riskEventList = computed(() => {
   try {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) return parsed.map(item => (typeof item === 'string' ? item : JSON.stringify(item)));
-  } catch (e) {
+  } catch (_e) {
     /* 非JSON字符串，按分隔符切分 */
   }
   return String(raw).split(/[\n;；]/).map(s => s.trim()).filter(s => s);

@@ -215,7 +215,7 @@ async function addWatch(row) {
   try {
     await addMarketWatchlist({ symbol: row.symbol, market: row.market || 'US', note: '全部股票' })
     proxy?.$modal?.msgSuccess?.('已加入自选')
-  } catch (e) {
+  } catch (_e) {
     /* request 拦截器已提示 */
   } finally {
     adding.value = ''

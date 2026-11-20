@@ -52,15 +52,6 @@ func (s *Server) MarketSync(w http.ResponseWriter, r *http.Request) {
 	s.submitJob(w, r, "market_sync", body, "已加入后台队列，稍后刷新查看结果")
 }
 
-func (s *Server) MySQLToInflux(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	payload := map[string]interface{}{
-		"symbol": q.Get("symbol"),
-		"market": defaultStr(q.Get("market"), "US"),
-	}
-	s.submitJob(w, r, "mysql_to_influx", payload, "已加入后台队列，稍后刷新查看结果")
-}
-
 func (s *Server) HeatCollect(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	payload := map[string]interface{}{

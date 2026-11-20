@@ -375,11 +375,11 @@ function getList() {
   });
 }
 /** 任务组名字典翻译 */
-function jobGroupFormat(row, column) {
+function jobGroupFormat(row, _column) {
   return proxy.selectDictLabel(sys_job_group.value, row.jobGroup);
 }
 /** 任务执行器名字典翻译 */
-function jobExecutorFormat(row, column) {
+function jobExecutorFormat(row, _column) {
   return proxy.selectDictLabel(sys_job_executor.value, row.jobExecutor);
 }
 /** 取消按钮 */
@@ -416,22 +416,6 @@ function handleSelectionChange(selection) {
   ids.value = selection.map(item => item.jobId);
   single.value = selection.length != 1;
   multiple.value = !selection.length;
-}
-// 更多操作触发
-function handleCommand(command, row) {
-  switch (command) {
-    case "handleRun":
-      handleRun(row);
-      break;
-    case "handleView":
-      handleView(row);
-      break;
-    case "handleJobLog":
-      handleJobLog(row);
-      break;
-    default:
-      break;
-  }
 }
 // 任务状态修改
 function handleStatusChange(row) {
@@ -494,13 +478,13 @@ function submitForm() {
   proxy.$refs["jobRef"].validate(valid => {
     if (valid) {
       if (form.value.jobId != undefined) {
-        updateJob(form.value).then(response => {
+        updateJob(form.value).then(_response => {
           proxy.$modal.msgSuccess("修改成功");
           open.value = false;
           getList();
         });
       } else {
-        addJob(form.value).then(response => {
+        addJob(form.value).then(_response => {
           proxy.$modal.msgSuccess("新增成功");
           open.value = false;
           getList();

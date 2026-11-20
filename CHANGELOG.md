@@ -3,6 +3,17 @@
 所有项目的重要更改都将记录在此文件中。
 
 
+## 2026-11-20（终版收口）安全凭据加固、MySQL 彻底收口与前端 ESLint 清零
+
+- **Longbridge 凭据安全加固（`services/data-api`）**：`GetLongbridgeConfig` 对 `AppKey` 实施脱敏掩码展示（`maskSecret`）；`SaveLongbridgeConfig` 提交脱敏占位值时通过 `loadRawSecrets` 自动保留原敏感字段并统一 JSON 字段序列化（`jsonString`）；生产环境（`APP_ENV=prod`）未配置 `CREDENTIAL_ENCRYPTION_KEY` 时 `encryptCredential` 显式报错拒绝明文落库（附单元测试）。
+- **彻底清除 `market-worker` InfluxDB Flux 残留与 `mysql_to_influx` 死任务**：`workers/market-worker/internal/influx/reader.go` 改用 MySQL `market_price_history_daily` 实现 `QueryKlines` / `ListSymbols`（消除 `finance_briefings` 与 `listings_sync` 请求 `sentiment-influxdb:8086` 隐性报错，同步改名为 `SyncFromMySQL`）；跨 `sfpshared/jobspec`、`sfp-backend`、`data-api`、`trade-api`、`market-worker` 移除废弃 `mysql_to_influx` 任务与路由。
+- **扩展大表分批裁剪与 Prometheus 告警规则**：
+  - 新增 [sql/prune-procedure-expand.sql](sql/prune-procedure-expand.sql)（全仓增量 SQL 增至 64/64），扩充 `sp_sfp_prune_old_data()` 覆盖 10 张高频增量表（含 `market_price_history_minute`、`sys_job_log`、`plat_ai_trade_run_log`、`sentiment_news_dropped`、`sentiment_news`、`sentiment_analysis`、`algo_symbol_sentiment`、`market_heat_daily`、`market_top50_snapshot`、`quant_readmodel_snapshot`），核心表启用有上限 `REPEAT` 分批循环清理。
+  - 新增 [monitoring/prometheus/alerts.yml](monitoring/prometheus/alerts.yml) 并在 [monitoring/prometheus/prometheus.yml](monitoring/prometheus/prometheus.yml) 中挂载，提供 `SfpServiceDown`、`SfpHighHttp5xxRate`、`SfpHighHttpLatencyP99`、`SfpHighGoroutineCount`、`SfpDbPoolHighUtilization` 5 条基础告警规则。
+- **Go 1.24 统一升级与 CI `-race` 开启**：全仓 9 个 Go 模块 `go.mod` 与 6 份 `Dockerfile*` 统一升级至 Go `1.24`；CI 中 13 个 Go 模块测试全部开启 `go test -race ./...`。
+- **整合 X 监控源（PR #56）与前端 ESLint 129 错误彻底清零**：在舆情资讯与 AI 配置页面补齐 `x_monitor`（`X`/`X 监控`）与 `x_morning_report`（`X早报`）；清零前端全部 129 条存量 ESLint `error`，并将 CI 棘轮收紧至 `BUDGET=0`。
+
+
 ## 2026-11-20（续）美股研究底座补齐、自动裁剪调度与开放舆情增强
 
 - **补齐美股研究模块基础 DDL（[sql/research-tables-init.sql](sql/research-tables-init.sql)）**：幂等创建 `research_batch`、`research_company_rating`、`research_company_report`、`research_index_member`、`research_analyst_rating_dict`（含默认中英文评级字典种子）、`research_earnings_calendar`、`research_reanalysis_task`、`research_prompt` 与实时最新批次视图 `v_research_latest`，消除全零初始化环境下美股研究、财报日历与 SEC 财报重分析报缺表问题（全仓 SQL 增量增至 63/63）。

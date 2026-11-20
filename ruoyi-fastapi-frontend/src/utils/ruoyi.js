@@ -142,7 +142,7 @@ export function mergeRecursive(source, target) {
       } else {
         source[p] = target[p];
       }
-    } catch (e) {
+    } catch (_e) {
       source[p] = target[p];
     }
   }

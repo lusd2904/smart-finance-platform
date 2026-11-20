@@ -45,7 +45,7 @@ func TestDecodeRejectsUnknownType(t *testing.T) {
 
 func TestMarketJobTypes(t *testing.T) {
 	for _, jobType := range []string{
-		"market_sync", "eod_kline_sync", "klines_slow", "mysql_to_influx", "market_heat_collect", "symbol_content",
+		"market_sync", "eod_kline_sync", "klines_slow", "market_heat_collect", "symbol_content",
 		"finance_briefings", "board_warmup", "listings_sync", "earnings_calendar_sync",
 		"market_heat_snapshot", "symbol_detail_snapshot", "split_adjust",
 	} {

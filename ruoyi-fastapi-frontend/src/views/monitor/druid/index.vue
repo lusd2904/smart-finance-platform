@@ -26,7 +26,7 @@ async function probe() {
       available.value = true
       return
     }
-  } catch (e) {
+  } catch (_e) {
     /* not deployed */
   }
   available.value = false

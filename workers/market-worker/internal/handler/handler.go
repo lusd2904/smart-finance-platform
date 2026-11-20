@@ -14,7 +14,6 @@ var nativeJobs = map[string]bool{
 	"market_sync":            true,
 	"eod_kline_sync":         true,
 	"klines_slow":            true,
-	"mysql_to_influx":        true,
 	"board_warmup":           true,
 	"listings_sync":          true,
 	"finance_briefings":      true,
@@ -79,17 +78,10 @@ func (h *Handler) handleNative(ctx context.Context, job queue.Job) (interface{},
 	case "klines_slow":
 		years := intFrom(job.Payload["years"], 10)
 		return h.store.SyncUniverse(ctx, years)
-	case "mysql_to_influx":
-		symbol := stringFrom(job.Payload["symbol"])
-		market := stringFrom(job.Payload["market"])
-		if market == "" {
-			market = "US"
-		}
-		return h.store.MySQLToInflux(ctx, symbol, market)
 	case "board_warmup":
 		return h.store.RefreshBoardQuotesCache(ctx)
 	case "listings_sync":
-		return h.store.SyncFromInflux(ctx)
+		return h.store.SyncFromMySQL(ctx)
 	case "finance_briefings":
 		return h.store.RefreshFinanceBriefings(ctx)
 	case "market_heat_collect":

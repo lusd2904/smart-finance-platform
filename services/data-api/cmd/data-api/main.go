@@ -116,7 +116,6 @@ func main() {
 
 	// Market job POST
 	mux.Handle("/market/sync", mw.RequirePerms("market:sync")(http.HandlerFunc(srv.MarketSync)))
-	mux.Handle("/market/sync/mysql-to-influx", mw.RequirePerms("market:sync")(http.HandlerFunc(srv.MySQLToInflux)))
 	// 市场热度快照（预计算，2026-10-29）
 	mux.Handle("/market/heat/snapshot/list", mw.RequirePerms("market:heat:list")(http.HandlerFunc(srv.HeatSnapshotList)))
 	mux.Handle("/market/heat/snapshot/meta", mw.RequirePerms("market:heat:list")(http.HandlerFunc(srv.HeatSnapshotMeta)))

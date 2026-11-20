@@ -64,7 +64,7 @@ const props = defineProps({
 const emit = defineEmits(['update:unit', 'stock'])
 
 const PREF_KEY = 'sfp.heat.treemap.v2'
-const pref = (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY) || '{}') || {} } catch (e) { return {} } })()
+const pref = (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY) || '{}') || {} } catch (_e) { return {} } })()
 const unit = computed(() => props.unit || 'industry')
 const sizeBy = ref(pref.sizeBy || 'cap')
 const showSector = ref(pref.showSector !== false)
@@ -78,7 +78,7 @@ let chart = null
 let ro = null
 
 function savePref() {
-  try { localStorage.setItem(PREF_KEY, JSON.stringify({ unit: unit.value, sizeBy: sizeBy.value, showSector: showSector.value, showSub: showSub.value, view: view.value })) } catch (e) { /* ignore */ }
+  try { localStorage.setItem(PREF_KEY, JSON.stringify({ unit: unit.value, sizeBy: sizeBy.value, showSector: showSector.value, showSub: showSub.value, view: view.value })) } catch (_e) { /* ignore */ }
 }
 
 // ---------- 格式化 / 配色（红涨绿跌，-3%..+3% 连续色阶） ----------
@@ -113,7 +113,7 @@ function colorOf(c) {
   return `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * t)).join(',')})`
 }
 function cssVar(name, fb) {
-  try { return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fb } catch (e) { return fb }
+  try { return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fb } catch (_e) { return fb }
 }
 const legendSteps = [-3, -2, -1, 0, 1, 2, 3]
 
@@ -134,7 +134,7 @@ async function load() {
   try {
     const res = await getHeatSnapshotTreemap({ market: props.market, tradeDate: props.tradeDate || undefined })
     data.value = res.data || null
-  } catch (e) {
+  } catch (_e) {
     data.value = null
   } finally {
     loading.value = false
@@ -286,7 +286,7 @@ const listRows = computed(() => {
 
 // ---------- ECharts treemap ----------
 // 叶子文字：按块的实际宽高决定字号，放不下名字就不显示文字（lay 为首轮布局得到的 id→{w,h}）
-function textLen(str) { return [...str].reduce((w, ch) => w + (/[\x00-\xff]/.test(ch) ? 0.58 : 1), 0) }
+function textLen(str) { return [...str].reduce((w, ch) => w + ((ch.codePointAt(0) || 0) <= 0xff ? 0.58 : 1), 0) }
 function leafLabel(n, w, h) {
   const isOther = n.kind === 'other'
   const name = isOther ? (n.label === '只' ? (n.n ? `其他 ${n.n}只` : '其他') : n.cnt ? `其他 ${n.cnt}个` : '其他') : n.name
@@ -356,7 +356,7 @@ function layoutOf() {
       const id = m && m.option && m.option.id
       if (l && id) lay.set(id, { w: l.width, h: l.height })
     })
-  } catch (e) { /* ignore */ }
+  } catch (_e) { /* ignore */ }
   return lay
 }
 function sizeTree(n) { return n.children ? n.children.reduce((a, k) => a + sizeTree(k), 0) : n.dispSize != null ? n.dispSize : sizeOf(n) }

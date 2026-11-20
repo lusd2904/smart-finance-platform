@@ -208,10 +208,8 @@ const open = ref(false);
 const loading = ref(true);
 const showSearch = ref(true);
 const ids = ref([]);
-const single = ref(true);
 const multiple = ref(true);
 const total = ref(0);
-const title = ref("");
 const dateRange = ref([]);
 const defaultSort = ref({ prop: "operTime", order: "descending" });
 
@@ -240,7 +238,7 @@ function getList() {
   });
 }
 /** 操作日志类型字典翻译 */
-function typeFormat(row, column) {
+function typeFormat(row, _column) {
   return proxy.selectDictLabel(sys_oper_type.value, row.businessType);
 }
 /** 搜索按钮操作 */
@@ -261,7 +259,7 @@ function handleSelectionChange(selection) {
   multiple.value = !selection.length;
 }
 /** 排序触发事件 */
-function handleSortChange(column, prop, order) {
+function handleSortChange(column, _prop, _order) {
   queryParams.value.orderByColumn = column.prop;
   queryParams.value.isAsc = column.order;
   getList();

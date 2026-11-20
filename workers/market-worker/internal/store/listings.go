@@ -8,7 +8,7 @@ import (
 
 const listedCategory = "listed"
 
-func (s *Service) SyncFromInflux(ctx context.Context) (map[string]interface{}, error) {
+func (s *Service) SyncFromMySQL(ctx context.Context) (map[string]interface{}, error) {
 	markets := []string{"US", "CN", "HK"}
 	rows := []map[string]string{}
 	fetched := map[string]int{}
@@ -35,7 +35,7 @@ func (s *Service) SyncFromInflux(ctx context.Context) (map[string]interface{}, e
 		"fetched":  fetched,
 		"upserted": upsert["fetched"],
 		"affected": upsert["affected"],
-		"source":   "influx",
+		"source":   "mysql",
 	}
 	return result, nil
 }

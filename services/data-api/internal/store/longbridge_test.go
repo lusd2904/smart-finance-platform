@@ -45,3 +45,24 @@ func TestFormatSecretForLogUsedOnConfigRead(t *testing.T) {
 		t.Fatalf("token mask leaked: %q", masked)
 	}
 }
+
+func TestSaveLongbridgeConfigRefusesPlaintextInProd(t *testing.T) {
+	d := &DB{}
+	err := d.SaveLongbridgeConfig(context.Background(), 42, LongbridgeConfig{
+		AppKey:    "ak_12345678",
+		AppSecret: "plain-secret-value",
+	}, "", "dev-jwt-secret-ignored-in-prod", "prod")
+	if err == nil || !strings.Contains(err.Error(), "CREDENTIAL_ENCRYPTION_KEY") {
+		t.Fatalf("prod without CREDENTIAL_ENCRYPTION_KEY must fail, got %v", err)
+	}
+}
+
+func TestEncryptCredentialDevEncryptsAsFernet(t *testing.T) {
+	enc, err := encryptCredential("secret-123", "", "dev-jwt-key", "dev")
+	if err != nil {
+		t.Fatalf("unexpected dev encrypt err: %v", err)
+	}
+	if enc == "secret-123" || !strings.HasPrefix(enc, "gAAAA") {
+		t.Fatalf("expected Fernet ciphertext, got %q", enc)
+	}
+}

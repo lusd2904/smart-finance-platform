@@ -230,7 +230,7 @@ func (s *Server) WatchlistBacktest(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) WatchlistCorrelation(w http.ResponseWriter, r *http.Request) {
 	SuccessMsg(w, "操作成功", map[string]interface{}{
-		"message": "Go data-api 简化相关矩阵：完整 Pearson 相关需 Influx 批量查询",
+		"message": "Go data-api 相关矩阵简化响应（完整计算需扩展 MySQL 批量查询）",
 		"symbols": []interface{}{}, "matrix": []interface{}{},
 	})
 }

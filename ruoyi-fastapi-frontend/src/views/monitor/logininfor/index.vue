@@ -181,7 +181,7 @@ function handleSelectionChange(selection) {
   selectName.value = selection.map(item => item.userName);
 }
 /** 排序触发事件 */
-function handleSortChange(column, prop, order) {
+function handleSortChange(column, _prop, _order) {
   queryParams.value.orderByColumn = column.prop;
   queryParams.value.isAsc = column.order;
   getList();

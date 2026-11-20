@@ -1,29 +1,11 @@
 package influx
 
 import (
-	"bytes"
 	"context"
-	"encoding/csv"
-	"fmt"
-	"io"
-	"net/http"
-	"regexp"
-	"sort"
+	"database/sql"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/config"
-)
-
-var (
-	symbolPattern = regexp.MustCompile(`^[A-Za-z0-9.^_-]{1,32}$`)
-	relTimePattern = regexp.MustCompile(`^-\d{1,4}(s|m|h|d|w|mo|y)$`)
-)
-
-const (
-	measurementDaily = "daily_kline"
-	latestChunkSize  = 30
 )
 
 type KlineBar struct {
@@ -35,282 +17,130 @@ type KlineBar struct {
 	Volume float64
 }
 
+// Reader reads daily K-lines and symbol listings exclusively from MySQL
+// (market_price_history_daily); InfluxDB has been retired.
 type Reader struct {
-	cfg    config.Config
-	client *http.Client
+	db *sql.DB
 }
 
-func NewReader(cfg config.Config) *Reader {
-	return &Reader{
-		cfg:    cfg,
-		client: &http.Client{Timeout: 60 * time.Second},
-	}
+func NewReader(db *sql.DB) *Reader {
+	return &Reader{db: db}
 }
 
-func (r *Reader) QueryLatestKlines(ctx context.Context, market string, symbols []string, n int, start string) (map[string][]KlineBar, error) {
-	safe := sanitizeSymbols(symbols)
-	if len(safe) == 0 {
-		return map[string][]KlineBar{}, nil
+func parseStartDate(start string, now time.Time) string {
+	s := strings.TrimSpace(strings.ToLower(start))
+	if s == "" {
+		return now.AddDate(-1, 0, 0).Format("2006-01-02")
 	}
-	if n <= 0 {
-		n = 2
+	if len(s) >= 10 && s[4] == '-' && s[7] == '-' {
+		return s[:10]
 	}
-	if start == "" {
-		start = "-60d"
-	}
-	out := map[string][]KlineBar{}
-	for i := 0; i < len(safe); i += latestChunkSize {
-		end := i + latestChunkSize
-		if end > len(safe) {
-			end = len(safe)
+	if strings.HasPrefix(s, "-") {
+		s = s[1:]
+		for _, spec := range []struct {
+			suffix string
+			scale  int
+			unit   string
+		}{
+			{"mo", 1, "m"},
+			{"y", 1, "y"},
+			{"w", 7, "d"},
+			{"d", 1, "d"},
+		} {
+			if strings.HasSuffix(s, spec.suffix) {
+				if n, err := strconv.Atoi(strings.TrimSuffix(s, spec.suffix)); err == nil && n > 0 {
+					switch spec.unit {
+					case "y":
+						return now.AddDate(-n*spec.scale, 0, 0).Format("2006-01-02")
+					case "m":
+						return now.AddDate(0, -n*spec.scale, 0).Format("2006-01-02")
+					default:
+						return now.AddDate(0, 0, -n*spec.scale).Format("2006-01-02")
+					}
+				}
+			}
 		}
-		chunk, err := r.queryLatestChunk(ctx, market, safe[i:end], n, start)
-		if err != nil {
-			return nil, err
-		}
-		for sym, bars := range chunk {
-			out[sym] = bars
-		}
 	}
-	return out, nil
+	return now.AddDate(-1, 0, 0).Format("2006-01-02")
 }
 
+// QueryKlines returns daily bars in ascending chronological order for a symbol.
 func (r *Reader) QueryKlines(ctx context.Context, market, symbol, start string, limit int) ([]KlineBar, error) {
-	sym := sanitizeSymbol(symbol)
+	if r == nil || r.db == nil {
+		return nil, nil
+	}
+	sym := strings.TrimSpace(symbol)
 	if sym == "" {
 		return nil, nil
 	}
-	startClause, ok := safeTimeClause(start)
-	if !ok {
-		return nil, nil
+	mkt := strings.ToUpper(strings.TrimSpace(market))
+	if mkt == "" {
+		mkt = "US"
 	}
 	if limit <= 0 {
 		limit = 8
 	}
-	bucket := r.cfg.BucketForMarket(market)
-	flux := fmt.Sprintf(`
-from(bucket: "%s")
-  |> range(start: %s, stop: now())
-  |> filter(fn: (r) => r._measurement == "%s")
-  |> filter(fn: (r) => r.symbol == "%s")
-  |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
-  |> sort(columns: ["_time"])
-  |> tail(n: %d)
-`, bucket, startClause, measurementDaily, sym, limit)
-	grouped, err := r.runFlux(ctx, flux)
+	now := time.Now()
+	from := parseStartDate(start, now)
+	to := now.Format("2006-01-02")
+	rows, err := r.db.QueryContext(ctx, `
+SELECT trade_date, open_price, high_price, low_price, close_price, volume
+FROM (
+  SELECT trade_date, open_price, high_price, low_price, close_price, volume
+  FROM market_price_history_daily
+  WHERE market=? AND symbol=? AND trade_date>=? AND trade_date<=?
+  ORDER BY trade_date DESC
+  LIMIT ?
+) t ORDER BY trade_date`, mkt, sym, from, to, limit)
 	if err != nil {
 		return nil, err
 	}
-	return grouped[sym], nil
-}
-
-func (r *Reader) ListSymbols(ctx context.Context, market string) ([]string, error) {
-	bucket := r.cfg.BucketForMarket(market)
-	mkt := strings.ToUpper(market)
-	var flux string
-	if mkt == "US" {
-		flux = fmt.Sprintf(`import "influxdata/influxdb/schema"
-schema.tagValues(bucket: "%s", tag: "symbol")`, bucket)
-	} else {
-		flux = fmt.Sprintf(`import "influxdata/influxdb/schema"
-schema.tagValues(bucket: "%s", tag: "symbol", predicate: (r) => r["market"] == "%s")`, bucket, mkt)
-	}
-	records, err := r.queryRecords(ctx, flux)
-	if err != nil {
-		return nil, err
-	}
-	seen := map[string]bool{}
-	var out []string
-	for _, rec := range records {
-		val := strings.TrimSpace(rec["_value"])
-		if val == "" || val == "symbol" || val == "_value" || val == "_result" || strings.HasPrefix(val, "#") {
+	defer rows.Close()
+	out := make([]KlineBar, 0, limit)
+	for rows.Next() {
+		var dt sql.NullString
+		var o, h, l, c, v sql.NullFloat64
+		if err := rows.Scan(&dt, &o, &h, &l, &c, &v); err != nil {
+			return nil, err
+		}
+		if !c.Valid || c.Float64 <= 0 {
 			continue
 		}
-		if strings.Contains(val, ",") {
-			parts := strings.Split(val, ",")
-			val = strings.TrimSpace(parts[len(parts)-1])
-		}
-		if val == "" || seen[val] {
-			continue
-		}
-		seen[val] = true
-		out = append(out, val)
-	}
-	sort.Strings(out)
-	return out, nil
-}
-
-func (r *Reader) queryLatestChunk(ctx context.Context, market string, symbols []string, n int, start string) (map[string][]KlineBar, error) {
-	startClause, ok := safeTimeClause(start)
-	if !ok {
-		return map[string][]KlineBar{}, nil
-	}
-	bucket := r.cfg.BucketForMarket(market)
-	clause := symbolOrClause(symbols)
-	flux := fmt.Sprintf(`
-from(bucket: "%s")
-  |> range(start: %s, stop: now())
-  |> filter(fn: (r) => r._measurement == "%s")
-  |> filter(fn: (r) => %s)
-  |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
-  |> group(columns: ["symbol"])
-  |> sort(columns: ["_time"])
-  |> tail(n: %d)
-`, bucket, startClause, measurementDaily, clause, n)
-	return r.runFlux(ctx, flux)
-}
-
-func (r *Reader) runFlux(ctx context.Context, flux string) (map[string][]KlineBar, error) {
-	records, err := r.queryRecords(ctx, flux)
-	if err != nil {
-		return nil, err
-	}
-	grouped := map[string][]KlineBar{}
-	for _, rec := range records {
-		sym := strings.TrimSpace(rec["symbol"])
-		if sym == "" {
-			continue
-		}
-		ts := strings.TrimSpace(rec["_time"])
-		date := ts
-		if len(ts) >= 10 {
-			date = ts[:10]
-		}
-		bar := KlineBar{
-			Date:   date,
-			Open:   parseFloat(rec["open"]),
-			High:   parseFloat(rec["high"]),
-			Low:    parseFloat(rec["low"]),
-			Close:  parseFloat(rec["close"]),
-			Volume: parseFloat(rec["volume"]),
-		}
-		grouped[sym] = append(grouped[sym], bar)
-	}
-	for sym := range grouped {
-		sort.Slice(grouped[sym], func(i, j int) bool {
-			return grouped[sym][i].Date < grouped[sym][j].Date
+		out = append(out, KlineBar{
+			Date:   dt.String,
+			Open:   o.Float64,
+			High:   h.Float64,
+			Low:    l.Float64,
+			Close:  c.Float64,
+			Volume: v.Float64,
 		})
 	}
-	return grouped, nil
+	return out, rows.Err()
 }
 
-func (r *Reader) queryRecords(ctx context.Context, flux string) ([]map[string]string, error) {
-	endpoint := fmt.Sprintf("%s/api/v2/query?org=%s",
-		strings.TrimRight(r.cfg.InfluxURL, "/"),
-		urlEscape(r.cfg.InfluxOrg),
-	)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader([]byte(flux)))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Token "+r.cfg.InfluxToken)
-	req.Header.Set("Content-Type", "application/vnd.flux")
-	req.Header.Set("Accept", "application/csv")
-	resp, err := r.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("influx query %d: %s", resp.StatusCode, string(body))
-	}
-	return parseFluxCSV(body)
-}
-
-func parseFluxCSV(raw []byte) ([]map[string]string, error) {
-	reader := csv.NewReader(bytes.NewReader(raw))
-	reader.FieldsPerRecord = -1
-	rows, err := reader.ReadAll()
-	if err != nil {
-		return nil, err
-	}
-	if len(rows) == 0 {
+// ListSymbols lists distinct symbols with stored daily bars for a market.
+func (r *Reader) ListSymbols(ctx context.Context, market string) ([]string, error) {
+	if r == nil || r.db == nil {
 		return nil, nil
 	}
-	headerIdx := -1
-	for i, row := range rows {
-		if len(row) > 0 && row[0] == "#datatype" {
-			continue
-		}
-		if len(row) > 0 && row[0] == "result" {
-			headerIdx = i
-			break
-		}
+	mkt := strings.ToUpper(strings.TrimSpace(market))
+	if mkt == "" {
+		mkt = "US"
 	}
-	if headerIdx < 0 {
-		return nil, nil
+	rows, err := r.db.QueryContext(ctx, `SELECT DISTINCT symbol FROM market_price_history_daily WHERE market=? ORDER BY symbol`, mkt)
+	if err != nil {
+		return nil, err
 	}
-	header := rows[headerIdx]
-	var out []map[string]string
-	for _, row := range rows[headerIdx+1:] {
-		if len(row) == 0 || row[0] == "" {
-			continue
-		}
-		rec := map[string]string{}
-		for i, col := range header {
-			if i >= len(row) {
-				break
-			}
-			rec[col] = row[i]
-		}
-		if rec["_field"] != "" && rec["_value"] != "" {
-			// long format row — skip, pivot queries return wide rows
-			continue
-		}
-		if rec["symbol"] == "" && rec["_time"] == "" {
-			continue
-		}
-		out = append(out, rec)
-	}
-	return out, nil
-}
-
-func sanitizeSymbol(symbol string) string {
-	text := strings.TrimSpace(symbol)
-	if symbolPattern.MatchString(text) {
-		return text
-	}
-	return ""
-}
-
-func sanitizeSymbols(symbols []string) []string {
-	seen := map[string]bool{}
+	defer rows.Close()
 	var out []string
-	for _, raw := range symbols {
-		s := sanitizeSymbol(raw)
-		if s == "" || seen[s] {
-			continue
+	for rows.Next() {
+		var sym string
+		if err := rows.Scan(&sym); err != nil {
+			return nil, err
 		}
-		seen[s] = true
-		out = append(out, s)
+		if sym = strings.TrimSpace(sym); sym != "" {
+			out = append(out, sym)
+		}
 	}
-	return out
-}
-
-func symbolOrClause(symbols []string) string {
-	parts := make([]string, 0, len(symbols))
-	for _, s := range symbols {
-		parts = append(parts, fmt.Sprintf(`r.symbol == "%s"`, s))
-	}
-	return strings.Join(parts, " or ")
-}
-
-func safeTimeClause(value string) (string, bool) {
-	text := strings.TrimSpace(value)
-	if text == "" || text == "now()" || text == "0" || relTimePattern.MatchString(text) {
-		return text, true
-	}
-	if len(text) >= 10 && text[4] == '-' {
-		return fmt.Sprintf(`time(v: "%s")`, text), true
-	}
-	return "", false
-}
-
-func parseFloat(v string) float64 {
-	f, _ := strconv.ParseFloat(strings.TrimSpace(v), 64)
-	return f
+	return out, rows.Err()
 }

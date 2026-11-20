@@ -487,7 +487,6 @@ function renderChart() {
   const dates = list.map(d => d.date);
   // candlestick 需要 [open, close, low, high]
   const candle = list.map(d => [d.open, d.close, d.low, d.high]);
-  const volumes = list.map((d, i) => [i, d.volume, d.close >= d.open ? 1 : -1]);
 
   const legendData = ['K线'];
   const series = [
@@ -580,7 +579,6 @@ function renderChart() {
 /** 构建副图 series */
 function buildSubSeries(series, subLegend) {
   const list = klineData.value || [];
-  const dates = list.map(d => d.date);
   if (subIndicator.value === 'VOL') {
     const volObj = indSeries('volMa', 'VOL', 'vol') || {};
     subLegend.push('成交量');
