@@ -380,13 +380,16 @@ func (s *Service) CheckCaptcha(ctx context.Context, uuid, code string) error {
 }
 
 func (s *Service) checkCaptcha(ctx context.Context, uuid, code string) error {
-	v, err := s.redis.Get(ctx, fmt.Sprintf("%s:%s", captchaCodesKey, uuid)).Result()
+	key := fmt.Sprintf("%s:%s", captchaCodesKey, uuid)
+	v, err := s.redis.Get(ctx, key).Result()
 	if err != nil {
 		return errors.New("验证码已失效")
 	}
 	if strings.TrimSpace(code) != strings.TrimSpace(v) {
 		return errors.New("验证码错误")
 	}
+	// One-time use: consume only after a successful match so failed retries remain possible before TTL.
+	_ = s.redis.Del(ctx, key).Err()
 	return nil
 }
 

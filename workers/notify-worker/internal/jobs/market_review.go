@@ -184,7 +184,7 @@ WHERE market = ? ORDER BY publish_time DESC LIMIT ?`, marketName, limit)
 func (s *Service) loadMatchingSentiment(ctx context.Context, marketName string, limit int) []map[string]interface{} {
 	keywords := marketNewsKeywords[marketName]
 	rows, err := s.db.QueryContext(ctx, `
-SELECT title, source, content FROM sentiment_news ORDER BY create_time DESC LIMIT 40`)
+SELECT title, source, content FROM sentiment_news WHERE skip_analysis = 0 ORDER BY create_time DESC LIMIT 40`)
 	if err != nil {
 		return []map[string]interface{}{}
 	}

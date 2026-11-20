@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -280,8 +281,9 @@ func (s *Service) fetchGoogleNews(ctx context.Context, market string, now time.T
 func (s *Service) pullSentimentNews(ctx context.Context, market string, now time.Time) ([]briefingRow, error) {
 	keywords := marketKeywords[market]
 	rows, err := s.db.QueryContext(ctx, `
-SELECT title, content, source_name, source_url, pub_time
+SELECT title, content, source, url, pub_time
 FROM sentiment_news
+WHERE skip_analysis = 0
 ORDER BY pub_time DESC
 LIMIT 40`)
 	if err != nil {
@@ -293,7 +295,7 @@ LIMIT 40`)
 	items := []briefingRow{}
 	for rows.Next() {
 		var title, content, sourceName string
-		var sourceURL *string
+		var sourceURL sql.NullString
 		var pubTime time.Time
 		if err := rows.Scan(&title, &content, &sourceName, &sourceURL, &pubTime); err != nil {
 			continue
@@ -310,10 +312,15 @@ LIMIT 40`)
 		if dup {
 			continue
 		}
+		var link *string
+		if sourceURL.Valid && strings.TrimSpace(sourceURL.String) != "" {
+			u := strings.TrimSpace(sourceURL.String)
+			link = &u
+		}
 		payload, _ := json.Marshal(map[string]string{"kind": "sentiment-news"})
 		items = append(items, briefingRow{
 			Market: market, BriefingType: "market-news", Headline: truncate(title, 190),
-			Summary: truncate(content, 800), SourceName: sourceName, SourceLink: sourceURL,
+			Summary: truncate(content, 800), SourceName: sourceName, SourceLink: link,
 			PayloadJSON: string(payload), GeneratedAt: now, ExpiresAt: expires,
 		})
 		if len(items) >= 5 {

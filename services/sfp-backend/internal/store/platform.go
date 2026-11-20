@@ -371,18 +371,18 @@ func (db *DB) ListFinanceBriefings(ctx context.Context, limit int) ([]map[string
 func (db *DB) SentimentStats(ctx context.Context) (map[string]int, error) {
 	stats := map[string]int{"total": 0, "today": 0, "unanalyzed": 0}
 	var total int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sentiment_news`).Scan(&total); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sentiment_news WHERE skip_analysis = 0`).Scan(&total); err != nil {
 		return nil, err
 	}
 	stats["total"] = total
 	start := timeutil.TodayBeijingStart()
 	var today int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sentiment_news WHERE create_time >= ?`, start).Scan(&today); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sentiment_news WHERE skip_analysis = 0 AND create_time >= ?`, start).Scan(&today); err != nil {
 		return nil, err
 	}
 	stats["today"] = today
 	var unanalyzed int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sentiment_news WHERE analyzed = '0'`).Scan(&unanalyzed); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sentiment_news WHERE skip_analysis = 0 AND analyzed = '0'`).Scan(&unanalyzed); err != nil {
 		return nil, err
 	}
 	stats["unanalyzed"] = unanalyzed

@@ -95,6 +95,7 @@ Web 管理端基于 RuoYi-Vue3，后端与任务全部为 Go 服务（Python 运
 
 ## 近期更新（2026 年 10–11 月）
 
+- **2026-11-20（续）** 补齐美股研究全套基础表与 `v_research_latest` 视图、启用 MySQL 定时裁剪事件 `ev_sfp_prune_old_data`、整合开放舆情增强（`/open/sentiment/{market,news,analysis,symbols}` 与 `skip_analysis=0` 早报过滤）及验证码防重放加固。
 - **2026-11-20** 全栈深度优化与架构收敛：删除独立门户 `apps/frontend/web-portal/`、移动端仅保留新版 `/app/*`、彻底移除 InfluxDB 依赖；抽取 Go 共享基座 `sfpshared` / `quantfactor` 并增强 `klineread` / `trade-exec`；重修 8 因子/Alpha101、自学习防前视偏差与显著性门控、T+1 无未来函数回测、Fail-Closed 交易护栏、MySQL 集群主锁、数据库幂等 DDL 补全与全栈容器上线验证。
 - **2026-11-02** 选股自学习第一期：权重入库与版本化、每周自动回测调权重、20 天实盘自动降级、智能选股页“自学习权重”卡片。
 - **2026-11-02** 港股 / A 股改用个股舆情分，热度与指数改为控制仓位；按市场调整因子权重（港股加强趋势回调、A 股加强低波动），美股保持原规则。

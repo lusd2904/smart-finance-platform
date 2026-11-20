@@ -3,6 +3,17 @@
 所有项目的重要更改都将记录在此文件中。
 
 
+## 2026-11-20（续）美股研究底座补齐、自动裁剪调度与开放舆情增强
+
+- **补齐美股研究模块基础 DDL（[sql/research-tables-init.sql](sql/research-tables-init.sql)）**：幂等创建 `research_batch`、`research_company_rating`、`research_company_report`、`research_index_member`、`research_analyst_rating_dict`（含默认中英文评级字典种子）、`research_earnings_calendar`、`research_reanalysis_task`、`research_prompt` 与实时最新批次视图 `v_research_latest`，消除全零初始化环境下美股研究、财报日历与 SEC 财报重分析报缺表问题（全仓 SQL 增量增至 63/63）。
+- **舆情表增量列补齐与开放舆情接口增强（整合 PR #129）**：
+  - 新增 [sql/sentiment-open-api-columns.sql](sql/sentiment-open-api-columns.sql)，无 `DELIMITER` 幂等补齐 `sentiment_news.skip_analysis`（及复合索引）与 `sentiment_analysis.{title, stance, raw_response}`。
+  - 升级 `sfp-intel` 只读开放舆情接口 `/open/sentiment/*`：支持 `Authorization: Bearer`、`X-API-Token` 与 `X-Sentiment-Token` 鉴权；`/open/sentiment/news` 支持分页、时间窗、来源与 `skip_analysis`/`type`（`single`/`brief`）过滤及批次 AI 结果附带；新增 `/open/sentiment/analysis` 批次分页端点，并完整保留 PR #130 的 `X-Cache: HIT` 优先免扣限流与 500 条热缓存淘汰策略；同步补充 `handlers` 与 `store` 单元测试。
+  - 全链路舆情消费与统计（`sfp-intel` `ListNews`/`CountNews`/`listUnanalyzedNews`、`sfp-backend` `SentimentStats`、`market-worker` `pullSentimentNews` 及 `source/url` 字段修正、`notify-worker` 实时分析/补分析/市场复盘）统一过滤 `skip_analysis = 0`（早报不计入统计或 AI 队列）。
+- **大表定时裁剪事件自动化（[sql/prune-schedule-event.sql](sql/prune-schedule-event.sql)）**：在 `docker-compose.sentiment.yml` 与 `docker-compose.sentiment.slim.yml` 中为 `sentiment-mysql` 显式开启 `--event-scheduler=ON`，并注册每日凌晨 03:00 自动调用 `sp_sfp_prune_old_data()` 的幂等 MySQL 事件 `ev_sfp_prune_old_data`。
+- **登录验证码一次性消费加固（整合 PR #118 未合入安全点）**：`sfp-backend` `checkCaptcha` 校验匹配后立即删除 Redis 验证码键，防止 TTL 内重放（错误输入不提前作废以保留重试体验），并补齐 `miniredis` 单测。
+
+
 ## 2026-11-20 全栈架构收敛、指标算法与安全稳定性深度优化
 
 > 围绕「美/港/A 股行情、舆情、智能选股（自学习权重）、量化、交易与 AI 研判」核心能力完成全仓级重构与实机容器验证。

@@ -87,7 +87,7 @@ func (s *Store) listUnanalyzedNews(ctx context.Context, limit int, windowMinutes
 	rows, err := s.db.QueryContext(ctx, `
 SELECT news_id, source, title, content, url, pub_time, uniq_hash, analyzed, create_time
 FROM sentiment_news
-WHERE analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
+WHERE skip_analysis = 0 AND analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
 ORDER BY pub_time DESC LIMIT ?`, windowMinutes, limit)
 	if err != nil {
 		return nil, err
