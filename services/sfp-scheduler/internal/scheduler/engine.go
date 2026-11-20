@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -607,6 +608,7 @@ func (e *Engine) fireDue(ctx context.Context, now time.Time) {
 	}
 	e.mu.Unlock()
 
+	sort.Slice(due, func(i, j int) bool { return due[i].row.JobID < due[j].row.JobID })
 	for i := range due {
 		if ctx.Err() != nil || !e.IsLeader() {
 			return

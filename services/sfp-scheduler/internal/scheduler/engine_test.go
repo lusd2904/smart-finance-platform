@@ -462,7 +462,11 @@ func TestEngineConcurrent1DedupPreventsDuplicateEnqueue(t *testing.T) {
 	}
 
 	// Simulate market-worker completing job 123 (ticket status="done") and notify-worker completing job 200 (removed from llm queue).
-	_ = ops.Set(context.Background(), fmt.Sprintf(queue.TicketKeyFmt, "job-1"), `{"status":"done"}`, time.Hour)
+	prev123, ok, _ := ops.Get(context.Background(), fmt.Sprintf(runningKeyFmt, 123))
+	if !ok || prev123 == "" {
+		t.Fatalf("expected running marker for job 123")
+	}
+	_ = ops.Set(context.Background(), fmt.Sprintf(queue.TicketKeyFmt, prev123), `{"status":"done"}`, time.Hour)
 	ops.mu.Lock()
 	delete(ops.lists, jobs.QueueKey(jobs.QueueLLM))
 	ops.mu.Unlock()
