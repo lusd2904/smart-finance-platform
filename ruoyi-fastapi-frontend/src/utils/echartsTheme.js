@@ -6,7 +6,7 @@ import useSettingsStore from '@/store/modules/settings'
 export function isDarkTheme() {
   try {
     return !!useSettingsStore().isDark || document.documentElement.classList.contains('dark')
-  } catch (e) {
+  } catch (_e) {
     return document.documentElement.classList.contains('dark')
   }
 }

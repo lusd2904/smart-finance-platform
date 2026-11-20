@@ -6,13 +6,12 @@ Low-memory consumer for Redis `sfp:job:queue:market`. Replaces the Python `senti
 
 | Job type | Runtime | Notes |
 |----------|---------|-------|
-| `eod_kline_sync` | **Go** | EOD daily K + minute K → Influx |
+| `eod_kline_sync` | **Go** | EOD daily K + minute K → MySQL |
 | `market_sync` | **Go** | Featured/target pool sync |
 | `klines_slow` | **Go** | Full-universe slow daily K |
-| `mysql_to_influx` | **Go** | MySQL → Influx migration |
-| `board_warmup` | **Go** | Influx latest bars → Redis `sfp:cache:board:quotes` |
-| `listings_sync` | **Go** | Influx symbol tags → `market_instrument` (listed) |
-| `finance_briefings` | **Go** | RSS + internal pulse/tech scan → `finance_briefing` |
+| `board_warmup` | **Go** | MySQL latest bars → Redis `sfp:cache:board:quotes` |
+| `listings_sync` | **Go** | MySQL daily symbol tags → `market_instrument` (listed) |
+| `finance_briefings` | **Go** | RSS + MySQL pulse/tech scan → `finance_briefing` |
 | `market_heat_collect` | **Go** | Public EOD ranks (Sina / Tencent / Eastmoney) → `market_heat_daily` + Top50 |
 | `symbol_content` | **Go** | Longbridge HTTP filings/news/topics (HMAC, no Python SDK) |
 
@@ -21,12 +20,9 @@ Low-memory consumer for Redis `sfp:job:queue:market`. Replaces the Python `senti
 - `sfp-quant-worker` — quant queue: #77 factor/strategy/daily_list_scan + #78 Longbridge trade (`daily_list_open`, `auto_trade_scan`, position_monitor MO sell)
 - `sfp-notify-worker` — `feishu_push` on llm queue
 
-## Influx contract (unchanged)
+## Data storage (MySQL only)
 
-- `daily_kline` / `minute_kline` measurements
-- Tags: `symbol`, `market`
-- Fields: `open`, `high`, `low`, `close`, `volume`
-- US bucket → `market_us`; CN/HK → `market_data`
+- `market_price_history_daily` / `market_price_history_minute` (InfluxDB 已下线)
 
 ## Local build
 
@@ -42,7 +38,7 @@ Service name: `sfp-market-worker` in `docker-compose.sentiment.yml`.
 
 Health: `http://127.0.0.1:19097/health` (host) or `http://sfp-market-worker:9098/health` (compose network).
 
-Required env: `REDIS_*`, `DB_*`, `INFLUX_*`.
+Required env: `REDIS_*`, `DB_*`.
 
 Optional: `LONGPORT_APP_KEY` / `LONGPORT_APP_SECRET` / `LONGPORT_ACCESS_TOKEN` / `LONGPORT_REGION` (default `cn`) for `symbol_content`. Heat does not need Longbridge. `INTERNAL_JOBS_URL` / `INTERNAL_JOB_TOKEN` for emergency job fallback via `sfp-backend`.
 

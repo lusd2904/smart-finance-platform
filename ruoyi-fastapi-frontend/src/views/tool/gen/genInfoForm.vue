@@ -128,7 +128,7 @@
         </el-form-item>
       </el-col>
     </el-row>
-    
+
     <template v-if="info.tplCategory == 'tree'">
       <h4 class="form-header">其他信息</h4>
       <el-row v-show="info.tplCategory == 'tree'">
@@ -261,7 +261,7 @@ const rules = ref({
   functionName: [{ required: true, message: "请输入生成功能名", trigger: "blur" }]
 });
 
-function subSelectChange(value) {
+function subSelectChange(_value) {
   props.info.subTableFkName = "";
 }
 

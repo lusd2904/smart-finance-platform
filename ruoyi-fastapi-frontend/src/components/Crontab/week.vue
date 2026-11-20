@@ -73,15 +73,15 @@ const emit = defineEmits(['update'])
 const props = defineProps({
     cron: {
         type: Object,
-        default: {
+        default: () => ({
             second: "*",
             min: "*",
             hour: "*",
             day: "*",
             month: "*",
             week: "?",
-            year: ""
-        }
+            year: "",
+        })
     },
     check: {
         type: Function,

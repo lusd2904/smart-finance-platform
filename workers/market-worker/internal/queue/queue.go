@@ -43,7 +43,6 @@ type Handler func(ctx context.Context, job Job) (interface{}, error)
 var slowJobTypes = map[string]bool{
 	"eod_kline_sync":         true,
 	"klines_slow":            true,
-	"mysql_to_influx":        true,
 	"listings_sync":          true,
 	"symbol_detail_snapshot": true,
 	"split_adjust":           true,

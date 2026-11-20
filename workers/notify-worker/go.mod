@@ -1,6 +1,6 @@
 module github.com/lusd2904/smart-finance-platform/workers/notify-worker
 
-go 1.22
+go 1.24
 
 require (
 	github.com/alicebob/miniredis/v2 v2.33.0

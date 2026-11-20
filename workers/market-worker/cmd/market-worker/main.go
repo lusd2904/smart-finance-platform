@@ -36,7 +36,7 @@ func main() {
 	}
 	defer writer.Close()
 
-	reader := influx.NewReader(cfg)
+	reader := (*influx.Reader)(nil)
 	klineClient := kline.NewClient(cfg.SourceInterval)
 
 	rdb := redis.NewClient(&redis.Options{

@@ -16,7 +16,7 @@ const useDictStore = defineStore(
               return this.dict[i].value;
             }
           }
-        } catch (e) {
+        } catch (_e) {
           return null;
         }
       },
@@ -39,7 +39,7 @@ const useDictStore = defineStore(
               return true;
             }
           }
-        } catch (e) {
+        } catch (_e) {
           bln = false;
         }
         return bln;

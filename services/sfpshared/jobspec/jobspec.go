@@ -34,7 +34,6 @@ var JobGroups = map[string]QueueName{
 	"earnings_calendar_sync": QueueMarket,
 	"symbol_detail_snapshot": QueueMarket,
 	"split_adjust":           QueueMarket,
-	"mysql_to_influx":        QueueMarket,
 
 	// quant-worker queue
 	"factor_scan":       QueueQuant,

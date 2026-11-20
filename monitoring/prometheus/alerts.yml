@@ -1,0 +1,63 @@
+groups:
+  - name: sfp_platform_alerts
+    rules:
+      - alert: SfpServiceDown
+        expr: up{job=~"sfp-go-apis|sfp-go-workers"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "服务实例失联 ({{ $labels.instance }})"
+          description: "Prometheus 连续 2 分钟无法采集 {{ $labels.job }} / {{ $labels.instance }} 的 /metrics。"
+
+      - alert: SfpHighHttp5xxRate
+        expr: |
+          (
+            sum by (service) (rate(http_requests_total{status=~"5.."}[5m]))
+            /
+            clamp_min(sum by (service) (rate(http_requests_total[5m])), 0.001)
+          ) > 0.05
+          and
+          sum by (service) (rate(http_requests_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }} 5xx 错误率过高"
+          description: "{{ $labels.service }} 近 5 分钟 5xx 比例超过 5%（当前值 {{ $value | humanizePercentage }}）。"
+
+      - alert: SfpHighHttpLatencyP99
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (service, le) (rate(http_request_duration_seconds_bucket[5m]))
+          ) > 3.0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }} P99 响应延迟超过 3s"
+          description: "{{ $labels.service }} HTTP 请求 P99 延迟持续 5 分钟高于 3 秒（当前 {{ printf \"%.2f\" $value }}s）。"
+
+      - alert: SfpHighGoroutineCount
+        expr: go_goroutines > 1500
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }} 协程数量异常升高"
+          description: "{{ $labels.service }} 协程数连续 10 分钟超过 1500（当前 {{ $value }}），请排查阻塞或泄露。"
+
+      - alert: SfpDbPoolHighUtilization
+        expr: |
+          sfp_db_in_use_connections
+          /
+          clamp_min(sfp_db_open_connections, 1) > 0.85
+          and
+          sfp_db_open_connections >= 4
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }} 数据库连接池接近饱和"
+          description: "{{ $labels.service }} 在用连接占比超过 85% 持续 5 分钟。"

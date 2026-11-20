@@ -24,7 +24,7 @@ func TestUnknownJobRejected(t *testing.T) {
 
 func TestExistingNativeJobsUnchanged(t *testing.T) {
 	for _, jobType := range []string{
-		"market_sync", "eod_kline_sync", "klines_slow", "mysql_to_influx",
+		"market_sync", "eod_kline_sync", "klines_slow",
 		"board_warmup", "listings_sync", "finance_briefings",
 	} {
 		if !nativeJobs[jobType] {

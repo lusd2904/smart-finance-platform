@@ -721,19 +721,6 @@ function handleStatusChange(row) {
       row.status = row.status === "0" ? "1" : "0";
     });
 }
-/** 更多操作 */
-function handleCommand(command, row) {
-  switch (command) {
-    case "handleResetPwd":
-      handleResetPwd(row);
-      break;
-    case "handleAuthRole":
-      handleAuthRole(row);
-      break;
-    default:
-      break;
-  }
-}
 /** 跳转角色分配 */
 function handleAuthRole(row) {
   const userId = row.userId;
@@ -755,7 +742,7 @@ function handleResetPwd(row) {
       },
     })
     .then(({ value }) => {
-      resetUserPwd(row.userId, value).then((response) => {
+      resetUserPwd(row.userId, value).then((_response) => {
         proxy.$modal.msgSuccess("修改成功，新密码是：" + value);
       });
     })
@@ -782,19 +769,19 @@ function importTemplate() {
   );
 }
 /**文件上传中处理 */
-const handleFileUploadProgress = (event, file, fileList) => {
+const handleFileUploadProgress = (_event, _file, _fileList) => {
   upload.isUploading = true;
 };
 /** 文件选择处理 */
-const handleFileChange = (file, fileList) => {
+const handleFileChange = (file, _fileList) => {
   upload.selectedFile = file;
 };
 /** 文件删除处理 */
-const handleFileRemove = (file, fileList) => {
+const handleFileRemove = (_file, _fileList) => {
   upload.selectedFile = null;
 };
 /** 文件上传成功处理 */
-const handleFileSuccess = (response, file, fileList) => {
+const handleFileSuccess = (response, file, _fileList) => {
   upload.open = false;
   upload.isUploading = false;
   proxy.$refs["uploadRef"].handleRemove(file);
@@ -875,13 +862,13 @@ function submitForm() {
   proxy.$refs["userRef"].validate((valid) => {
     if (valid) {
       if (form.value.userId != undefined) {
-        updateUser(form.value).then((response) => {
+        updateUser(form.value).then((_response) => {
           proxy.$modal.msgSuccess("修改成功");
           open.value = false;
           getList();
         });
       } else {
-        addUser(form.value).then((response) => {
+        addUser(form.value).then((_response) => {
           proxy.$modal.msgSuccess("新增成功");
           open.value = false;
           getList();

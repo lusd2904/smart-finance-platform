@@ -86,7 +86,6 @@ import { getFinanceBriefings } from '@/api/market'
 import { useIsPhone } from '@/composables/useIsPhone'
 const isPhone = useIsPhone()
 
-const { proxy } = getCurrentInstance()
 
 const market = ref('')
 const keyword = ref('')

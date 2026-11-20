@@ -108,7 +108,7 @@ const useTagsViewStore = defineStore(
           })
         })
       },
-      delAllVisitedViews(view) {
+      delAllVisitedViews(_view) {
         return new Promise(resolve => {
           const affixTags = this.visitedViews.filter(tag => tag.meta.affix)
           this.visitedViews = affixTags
@@ -116,7 +116,7 @@ const useTagsViewStore = defineStore(
           resolve([...this.visitedViews])
         })
       },
-      delAllCachedViews(view) {
+      delAllCachedViews(_view) {
         return new Promise(resolve => {
           this.cachedViews = []
           resolve([...this.cachedViews])

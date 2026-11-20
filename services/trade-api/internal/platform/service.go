@@ -79,7 +79,7 @@ func (s *Service) RunBacktest(ctx context.Context, userID int, symbol, market st
 	}
 	profile = normalizeProfile(profile)
 	if s.Influx == nil {
-		return map[string]interface{}{"ok": false, "message": "Influx 未配置", "symbol": symbol}, nil
+		return map[string]interface{}{"ok": false, "message": "K 线数据源未初始化", "symbol": symbol}, nil
 	}
 	window := days
 	if window < backtestMinDays {

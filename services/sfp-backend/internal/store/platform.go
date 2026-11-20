@@ -276,7 +276,7 @@ var analysisGoInvokeTargets = map[string]string{
 	"sentiment_collect": "sentiment", "sentiment_analyze": "sentiment",
 	"market_sync": "market", "finance_briefings": "market", "symbol_content": "market",
 	"market_heat_collect": "market", "eod_kline_sync": "market", "listings_sync": "market",
-	"klines_slow": "market", "board_warmup": "market", "mysql_to_influx": "market",
+	"klines_slow": "market", "board_warmup": "market",
 	"split_adjust": "market", "earnings_calendar_sync": "market", "market_heat_snapshot": "market", "symbol_detail_snapshot": "market",
 	"watchlist_analyze": "market", "stock_pick_run": "market", "market_review": "market",
 	"factor_scan": "quant", "factor_qc": "quant", "indicator_refresh": "quant",

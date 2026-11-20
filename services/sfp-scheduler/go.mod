@@ -1,6 +1,6 @@
 module github.com/lusd2904/smart-finance-platform/services/sfp-scheduler
 
-go 1.22
+go 1.24
 
 require (
 	github.com/go-sql-driver/mysql v1.8.1

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Build stage (repo-root build context)
-FROM golang:1.22-alpine AS build
+FROM golang:1.24-alpine AS build
 WORKDIR /src
 RUN apk add --no-cache git ca-certificates
 COPY services/sfpshared /src/services/sfpshared

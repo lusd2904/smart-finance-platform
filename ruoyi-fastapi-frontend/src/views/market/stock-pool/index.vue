@@ -93,7 +93,7 @@ async function enrichQuotes(items) {
       item.up = change != null ? change >= 0 : true
       item.changeText = change == null ? '--' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`
       ready += 1
-    } catch (e) { /* skip */ }
+    } catch (_e) { /* skip */ }
   }
   quoteReady.value = ready
 }

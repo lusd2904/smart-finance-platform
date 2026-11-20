@@ -253,7 +253,7 @@ const router = useRouter()
 const MARKETS = ['CN', 'HK', 'US']
 const market = ref(MARKETS.includes(String(route.query.market || '').toUpperCase()) ? String(route.query.market).toUpperCase() : 'CN')
 const tradeDate = ref('')
-const tmUnit = ref((() => { try { return (JSON.parse(localStorage.getItem('sfp.heat.treemap.v2') || '{}') || {}).unit || 'industry' } catch (e) { return 'industry' } })())
+const tmUnit = ref((() => { try { return (JSON.parse(localStorage.getItem('sfp.heat.treemap.v2') || '{}') || {}).unit || 'industry' } catch (_e) { return 'industry' } })())
 const meta = ref({})
 const metaLoading = ref(false)
 const loading = ref(false)
@@ -342,11 +342,11 @@ function loadCols() {
   try {
     const v = JSON.parse(localStorage.getItem(COLS_KEY) || 'null')
     if (Array.isArray(v) && v.length) return v.filter(k => columns.some(c => c.key === k))
-  } catch (e) { /* ignore */ }
+  } catch (_e) { /* ignore */ }
   return [...defaultCols]
 }
 function saveCols() {
-  try { localStorage.setItem(COLS_KEY, JSON.stringify(visibleCols.value)) } catch (e) { /* ignore */ }
+  try { localStorage.setItem(COLS_KEY, JSON.stringify(visibleCols.value)) } catch (_e) { /* ignore */ }
 }
 const shownColumns = computed(() => columns.filter(c => visibleCols.value.includes(c.key)))
 
@@ -448,7 +448,7 @@ async function loadMeta() {
   try {
     const res = await getHeatSnapshotMeta({ market: market.value, tradeDate: tradeDate.value || undefined })
     meta.value = res.data || {}
-  } catch (e) {
+  } catch (_e) {
     meta.value = {}
   } finally {
     metaLoading.value = false
@@ -480,7 +480,7 @@ async function loadList() {
     rows.value = res.rows || []
     total.value = res.total || 0
     listSnap.value = res.snapTime || ''
-  } catch (e) {
+  } catch (_e) {
     if (seq === listSeq) { rows.value = []; total.value = 0 }
   } finally {
     if (seq === listSeq) loading.value = false
@@ -510,10 +510,6 @@ function resetFilters() {
 }
 function toggleFlag(f) {
   query.flag = query.flag === f ? '' : f
-  search()
-}
-function filterIndustry(name) {
-  query.industry = [name]
   search()
 }
 function onSort({ prop, order }) {
@@ -562,7 +558,7 @@ async function openTreemapStock(st) {
   try {
     const res = await listHeatSnapshot({ market: market.value, tradeDate: tradeDate.value || undefined, keyword: st.symbol, pageNum: 1, pageSize: 10 })
     row = (res.rows || []).find(r => r.symbol === st.symbol) || null
-  } catch (e) { /* fall back to tile data */ }
+  } catch (_e) { /* fall back to tile data */ }
   openDetail(row || { ...st, market: market.value })
 }
 async function loadDetailKline() {
@@ -589,7 +585,7 @@ async function loadDetailKline() {
         data: ks.map(k => [k.open, k.close, k.low, k.high])
       }]
     })
-  } catch (e) {
+  } catch (_e) {
     klineEmpty.value = true
   } finally {
     klineLoading.value = false
@@ -611,7 +607,7 @@ async function addWatch(row) {
     await addMarketWatchlist({ symbol: row.symbol, market: symbolMarket(row), groups: '热度' })
     row.inWatchlist = true
     ElMessage.success(`已将 ${row.name || row.symbol} 加入自选`)
-  } catch (e) {
+  } catch (_e) {
     /* request 拦截器已提示 */
   } finally {
     adding.value = ''
