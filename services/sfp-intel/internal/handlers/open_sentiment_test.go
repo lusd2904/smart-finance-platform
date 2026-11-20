@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -33,17 +34,64 @@ func TestOpenSentimentAuth(t *testing.T) {
 			t.Fatalf("token %q: got %d", tok, rec.Code)
 		}
 	}
-	rec = httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/open/sentiment/nope", nil)
-	req.Header.Set("X-Sentiment-Token", "test-token")
-	o.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("unknown path: got %d", rec.Code)
+	// Bearer, X-API-Token, X-Sentiment-Token all accepted
+	for _, hdr := range []struct {
+		k string
+		v string
+	}{
+		{"X-Sentiment-Token", "test-token"},
+		{"X-API-Token", "test-token"},
+		{"Authorization", "Bearer test-token"},
+		{"Authorization", "bearer test-token"},
+	} {
+		rec = httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/open/sentiment/nope", nil)
+		req.Header.Set(hdr.k, hdr.v)
+		o.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s=%q unknown path: got %d", hdr.k, hdr.v, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "analysis") {
+			t.Fatalf("expected 404 body to mention /analysis route, got %s", rec.Body.String())
+		}
 	}
 	rec = httptest.NewRecorder()
 	o.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/open/sentiment/market", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST: got %d", rec.Code)
+	}
+}
+
+func TestOpenSentimentParamHelpers(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/open/sentiment/news?skip_analysis=1", nil)
+	if v := parseSkipFilter(req); v == nil || *v != 1 {
+		t.Fatalf("skip_analysis=1 -> %v", v)
+	}
+	for _, tp := range []string{"brief", "morning", "zaobao", "早报"} {
+		r := httptest.NewRequest(http.MethodGet, "/open/sentiment/news?type="+tp, nil)
+		if v := parseSkipFilter(r); v == nil || *v != 1 {
+			t.Fatalf("type=%s -> %v", tp, v)
+		}
+	}
+	for _, tp := range []string{"single", "news", "单条"} {
+		r := httptest.NewRequest(http.MethodGet, "/open/sentiment/news?type="+tp, nil)
+		if v := parseSkipFilter(r); v == nil || *v != 0 {
+			t.Fatalf("type=%s -> %v", tp, v)
+		}
+	}
+	if v := parseSkipFilter(httptest.NewRequest(http.MethodGet, "/open/sentiment/news?type=other", nil)); v != nil {
+		t.Fatalf("invalid type should return nil, got %v", *v)
+	}
+
+	rTime := httptest.NewRequest(http.MethodGet, "/open/sentiment/news?start=2026-11-20+09:30:00", nil)
+	ts := parseTimeParam(rTime, "start")
+	if ts.IsZero() || ts.UTC().Hour() != 1 || ts.Minute() != 30 {
+		t.Fatalf("unexpected CST->UTC parsed time: %v", ts.UTC())
+	}
+	rDate := httptest.NewRequest(http.MethodGet, "/open/sentiment/analysis?updated_since=2026-11-20", nil)
+	td := parseTimeParam(rDate, "updated_since")
+	if td.IsZero() || td.Format("2006-01-02") != "2026-11-20" {
+		t.Fatalf("unexpected date parse: %v", td)
 	}
 }
 

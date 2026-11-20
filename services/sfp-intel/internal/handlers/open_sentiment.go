@@ -18,9 +18,12 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
 )
 
-// 只读舆情开放接口 GET /open/sentiment/{market,news,symbols}
-// 鉴权：请求头 X-Sentiment-Token，与环境变量 OPEN_SENTIMENT_TOKEN_SHA256（令牌的 SHA-256 十六进制）比对；
-// 未配置则接口返回 503。服务端 60s 缓存，按令牌整体限流（默认 60 次/分钟，OPEN_SENTIMENT_RATE_PER_MIN）。
+// 只读舆情开放接口 GET /open/sentiment/{market,news,analysis,symbols}
+// 鉴权：Authorization: Bearer <token> 或 X-API-Token 或 X-Sentiment-Token，
+// 与环境变量 OPEN_SENTIMENT_TOKEN_SHA256（令牌的 SHA-256 十六进制）比对；未配置则 503。
+// 服务端 60s 缓存（命中缓存不消耗限流配额），按令牌整体限流（默认 60 次/分钟，OPEN_SENTIMENT_RATE_PER_MIN）。
+
+var openCST = time.FixedZone("CST", 8*3600)
 
 type OpenSentiment struct {
 	Store   *store.Store
@@ -64,6 +67,20 @@ func openJSON(w http.ResponseWriter, code int, v interface{}) {
 	_, _ = w.Write(b)
 }
 
+func extractOpenToken(r *http.Request) string {
+	if v := strings.TrimSpace(r.Header.Get("X-Sentiment-Token")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(r.Header.Get("X-API-Token")); v != "" {
+		return v
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) >= 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
+}
+
 func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		openJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"code": 405, "msg": "only GET"})
@@ -73,10 +90,10 @@ func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		openJSON(w, http.StatusServiceUnavailable, map[string]interface{}{"code": 503, "msg": "open sentiment api disabled"})
 		return
 	}
-	tok := strings.TrimSpace(r.Header.Get("X-Sentiment-Token"))
+	tok := extractOpenToken(r)
 	sum := sha256.Sum256([]byte(tok))
 	if tok == "" || subtle.ConstantTimeCompare(sum[:], o.hash) != 1 {
-		openJSON(w, http.StatusUnauthorized, map[string]interface{}{"code": 401, "msg": "invalid or missing X-Sentiment-Token"})
+		openJSON(w, http.StatusUnauthorized, map[string]interface{}{"code": 401, "msg": "invalid or missing token (Authorization: Bearer / X-API-Token / X-Sentiment-Token)"})
 		return
 	}
 	now := time.Now()
@@ -119,17 +136,19 @@ func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		data, err = o.market(r)
 	case "/open/sentiment/news":
 		data, err = o.news(r)
+	case "/open/sentiment/analysis":
+		data, err = o.analysis(r)
 	case "/open/sentiment/symbols":
 		data, err = o.symbols(r)
 	default:
-		openJSON(w, http.StatusNotFound, map[string]interface{}{"code": 404, "msg": "use /open/sentiment/{market,news,symbols}"})
+		openJSON(w, http.StatusNotFound, map[string]interface{}{"code": 404, "msg": "use /open/sentiment/{market,news,analysis,symbols}"})
 		return
 	}
 	if err != nil {
 		openJSON(w, http.StatusBadGateway, map[string]interface{}{"code": 502, "msg": "query failed"})
 		return
 	}
-	body, _ := json.Marshal(map[string]interface{}{"code": 200, "generatedAt": now.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02T15:04:05+08:00"), "cacheTtlSec": int(openCacheTTL.Seconds()), "data": data})
+	body, _ := json.Marshal(map[string]interface{}{"code": 200, "generatedAt": now.In(openCST).Format("2006-01-02T15:04:05+08:00"), "cacheTtlSec": int(openCacheTTL.Seconds()), "data": data})
 	o.mu.Lock()
 	if len(o.cache) >= openCacheMaxItems {
 		o.evictCacheLocked(now)
@@ -199,6 +218,43 @@ func intParam(r *http.Request, k string, def, min, max int) int {
 	return v
 }
 
+func parseTimeParam(r *http.Request, keys ...string) time.Time {
+	layouts := []string{
+		time.RFC3339,
+		"2006-01-02T15:04:05+08:00",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, k := range keys {
+		raw := strings.TrimSpace(r.URL.Query().Get(k))
+		if raw == "" {
+			continue
+		}
+		for _, layout := range layouts {
+			if t, err := time.ParseInLocation(layout, raw, openCST); err == nil {
+				return t
+			}
+		}
+	}
+	return time.Time{}
+}
+
+func parseSkipFilter(r *http.Request) *int {
+	if v := strings.TrimSpace(r.URL.Query().Get("skip_analysis")); v == "0" || v == "1" {
+		n, _ := strconv.Atoi(v)
+		return &n
+	}
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("type"))) {
+	case "brief", "morning", "zaobao", "早报":
+		n := 1
+		return &n
+	case "single", "news", "单条":
+		n := 0
+		return &n
+	}
+	return nil
+}
+
 func avg(bs []store.OpenBatch, since time.Time, live bool) (*float64, int) {
 	var s float64
 	n := 0
@@ -255,8 +311,55 @@ func (o *OpenSentiment) market(r *http.Request) (interface{}, error) {
 	}, nil
 }
 
-// GET /open/sentiment/news?hours=6&limit=50&market=US — 近 N 小时 AI 研判批次（含风险事件）+ 资讯标题 + 个股资讯突增事件
+// GET /open/sentiment/news
+// - 兼容：hours/limit/market → 含 batches + news + events（news 已带来源/类型/分析结果）
+// - 分页：page/page_size + start/end/source/skip_analysis|type/updated_since → {total,page,pageSize,items}
 func (o *OpenSentiment) news(r *http.Request) (interface{}, error) {
+	page := r.URL.Query().Get("page")
+	pageSize := r.URL.Query().Get("page_size")
+	if pageSize == "" {
+		pageSize = r.URL.Query().Get("pageSize")
+	}
+	paginated := page != "" || pageSize != "" || r.URL.Query().Get("start") != "" || r.URL.Query().Get("updated_since") != "" || r.URL.Query().Get("updatedSince") != ""
+
+	skip := parseSkipFilter(r)
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	start := parseTimeParam(r, "start", "begin", "begin_time")
+	end := parseTimeParam(r, "end", "end_time")
+	updatedSince := parseTimeParam(r, "updated_since", "updatedSince")
+
+	if paginated {
+		pg := intParam(r, "page", 1, 1, 100000)
+		ps := intParam(r, "page_size", 0, 1, 200)
+		if ps == 0 {
+			ps = intParam(r, "pageSize", 50, 1, 200)
+		}
+		if start.IsZero() && updatedSince.IsZero() {
+			start = time.Now().Add(-24 * time.Hour)
+		}
+		items, total, err := o.Store.OpenNewsPage(r.Context(), store.OpenNewsQuery{
+			Start: start, End: end, UpdatedSince: updatedSince, Source: source, SkipAnalysis: skip, Page: pg, PageSize: ps,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if items == nil {
+			items = []store.OpenNews{}
+		}
+		return map[string]interface{}{
+			"total": total, "page": pg, "pageSize": ps, "items": items,
+			"fieldNotes": map[string]string{
+				"source":         "来源渠道代码（如 sina、wallstreetcn、x_morning_report）",
+				"url":            "原文链接",
+				"newsType":       "早报（skip_analysis=1）或 单条（skip_analysis=0）",
+				"skipAnalysis":   "1=早报不需 AI 分析；0=单条资讯需 AI 分析",
+				"analysisStatus": "not_applicable|pending|ready",
+				"analysis":       "早报恒为 null；单条未分析为 null+pending；已分析为所属批次结果",
+				"timeZone":       "所有时间字段均为北京时间（+08:00）",
+			},
+		}, nil
+	}
+
 	hours := intParam(r, "hours", 6, 1, 48)
 	limit := intParam(r, "limit", 50, 1, 200)
 	market := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("market")))
@@ -274,14 +377,16 @@ func (o *OpenSentiment) news(r *http.Request) (interface{}, error) {
 			batches = append(batches, b)
 		}
 	}
-	news, err := o.Store.OpenNewsSince(r.Context(), since, limit)
+	news, _, err := o.Store.OpenNewsPage(r.Context(), store.OpenNewsQuery{
+		Start: since, End: time.Now().UTC().Add(10 * time.Minute), Source: source, SkipAnalysis: skip, Page: 1, PageSize: limit,
+	})
 	if err != nil {
 		return nil, err
 	}
 	if news == nil {
 		news = []store.OpenNews{}
 	}
-	ev, err := o.Store.OpenEvents(r.Context(), time.Now().Add(-48*time.Hour).In(time.FixedZone("CST", 8*3600)).Format("2006-01-02"), market, 30)
+	ev, err := o.Store.OpenEvents(r.Context(), time.Now().Add(-48*time.Hour).In(openCST).Format("2006-01-02"), market, 30)
 	if err != nil {
 		return nil, err
 	}
@@ -289,6 +394,40 @@ func (o *OpenSentiment) news(r *http.Request) (interface{}, error) {
 		ev = []store.OpenEvent{}
 	}
 	return map[string]interface{}{"hours": hours, "since": store.BJ(since.UTC()), "batches": batches, "news": news, "events": ev}, nil
+}
+
+// GET /open/sentiment/analysis?page=1&page_size=50&start=&end=&updated_since=
+func (o *OpenSentiment) analysis(r *http.Request) (interface{}, error) {
+	pg := intParam(r, "page", 1, 1, 100000)
+	ps := intParam(r, "page_size", 0, 1, 200)
+	if ps == 0 {
+		ps = intParam(r, "pageSize", 50, 1, 200)
+	}
+	start := parseTimeParam(r, "start", "begin", "begin_time")
+	end := parseTimeParam(r, "end", "end_time")
+	updatedSince := parseTimeParam(r, "updated_since", "updatedSince")
+	if start.IsZero() && updatedSince.IsZero() {
+		start = time.Now().Add(-24 * time.Hour)
+	}
+	items, total, err := o.Store.OpenAnalysisPage(r.Context(), store.OpenAnalysisQuery{
+		Start: start, End: end, UpdatedSince: updatedSince, Page: pg, PageSize: ps,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if items == nil {
+		items = []store.OpenAnalysisItem{}
+	}
+	return map[string]interface{}{
+		"total": total, "page": pg, "pageSize": ps, "items": items,
+		"scoreRange": "-10~10（us/hk/a）",
+		"fieldNotes": map[string]string{
+			"newsIds":  "本批次覆盖的 sentiment_news.news_id 列表",
+			"backfill": "true 表示补分析批次",
+			"status":   "0=成功",
+			"timeZone": "time 为北京时间（+08:00）",
+		},
+	}, nil
 }
 
 var symRe = regexp.MustCompile(`^[A-Z0-9.\-]{1,16}$`)
