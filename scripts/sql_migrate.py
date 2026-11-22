@@ -42,8 +42,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 SQL_DIR = REPO / "sql"
 
-# PostgreSQL 版本基线，不适用于 MySQL，永不扫描
-EXCLUDE_FILES = {"ruoyi-fastapi-pg.sql"}
+# PostgreSQL 版本基线与含占位符的 DBA 手工账号脚本不纳入自动增量扫描
+EXCLUDE_FILES = {"ruoyi-fastapi-pg.sql", "fix-20261122-db-least-privilege.sql"}
 
 # compose 首次挂载初始化执行的基线（对应 docker-entrypoint-initdb.d 编号 01-19，08 废弃跳过）。
 # 首建 schema_version 时自动预登记，避免对老环境重复执行全量基线。

@@ -3,6 +3,28 @@
 所有项目的重要更改都将记录在此文件中。
 
 
+## 2026-11-22 全栈安全加固、核心链路大重构与 CI 全链路完善
+
+> 逐条审计、大重构细节及本机 Docker 全栈验证记录见 [FIX_CHANGES_20261122.md](FIX_CHANGES_20261122.md)。
+
+- **跨服务共享基座与高可用（`services/sfpshared`）**：
+  - 新增 `rbac`（优先读取 Redis `current_user:<uid>`，缓存缺失/epoch 失配透明回退 MySQL RBAC 表并自动回填缓存，DB 故障返回 `ErrUserLoadFailed` 触发 5xx 避免误踢 401）、`halt`（单次 `MGET` 同时校验全局与用户级紧急停机）、`logx`（结构化 JSON `slog` 与上下文 `X-Request-ID` 传播）及 `crypto.KeyRing`（支持 `v2:<kid>:<token>` 多版本密钥轮换）。
+  - 修复 `sfpshared/leader` `TryAcquire` 中 `ON DUPLICATE KEY UPDATE` 因列赋值求值顺序导致的过期租约无法更换 `holder_id` 缺陷，改写为 `INSERT IGNORE` + 两阶段单表主键 `UPDATE`。
+- **交易链路、幂等对账与精确计算（`trade-exec` / `trade-api` / `data-api` / `quant-worker`）**：
+  - 全链路补齐用户级交易锁与 1/3 TTL 续期看门狗、下单前 `pending` 意向/决策预写与独立收口 `ctx`、`T+0` 未知异常识别（`unknown`）计入当日额度、北京自然日 UTC 起点对齐及新增 `reconcile_unknown_orders` 定时对账任务（`job_id=124`）。
+  - 新增 `TradeContext` / `lbhttp.Client` 池化（`trade_pool.go`）、长桥 `static_info.lot_size` 港股真实整手缓存（`lot_cache.go`）与 `shopspring/decimal` 精确金额/风控上限运算（`decmath.go`）；`trade-api/internal/platform` 拆分为多文件并引入强类型领域 DTO（`types.go`）。
+- **权限、SSRF、AI 安全与前端工程治理**：
+  - `sfp-backend` 补齐超管保护与 `data_scope` 数据范围守卫（`user_guard.go`）、一次性算术验证码（`GETDEL`）与密码强度策略（前后端对齐 `passwordPolicy`）、会签注销与 `/ws/jobs` 定期重鉴权。
+  - `sfp-intel` / `data-api` / `trade-api` / `notify-worker` 统一飞书/资讯外呼 SSRF 防护（禁用环境代理 + 拨号阶段阻断私网/Metadata IP）、AI 会话归属防 IDOR、新闻列表并行 `COUNT(*)` + 游标分页 + 240 字 `summaryOnly=1` 摘要。
+  - 前端清零全部 82 条 ESLint warning（`lint` 收紧为 `--max-warnings 0`），`heat/index.vue` 移除 `v-html` 改为结构化 DOM 渲染，`passwordPolicy.test.js` 迁移至原生 `node:test`。
+- **量化因子、回测精度与队列索引**：
+  - 新增历史成分股时点快照表 `quant_universe_snapshot`（消除因子 QC 幸存者偏差）、`quantfactor` 严格预热门禁（`GetStrict` / `WarmupValid`）以及回测增强选项 `SimOptions`（整手约束、涨跌停/一字板过滤、无风险利率扣除与短样本提示）。
+  - 引入 Redis `sfp:job:active_idx:<queue>` 与 `sfp:job:slow_idx:llm` Hash 索引，将调度器防重检测与 `notify-worker` 慢车道提升降为 `O(1)` / `O(k)`。
+- **依赖安全、增量 SQL 与 CI/监控完善**：
+  - 升级受影响模块的 `golang-jwt/jwt/v5@v5.2.2`、`go-redis/v9@v9.7.3`、`golang.org/x/crypto@v0.35.0`、`gorilla/websocket@v1.5.3`（第三方 Go 依赖 CVE 清零）；新增 7 份幂等 SQL 迁移脚本并在 `sql_migrate.py` 中排除含占位符的 DBA 手工模板 `fix-20261122-db-least-privilege.sql`。
+  - `.github/workflows/ci.yml` 补全 13 模块 `golangci-lint`、`gitleaks` 密钥扫描与全量服务镜像 `tzdata` 冒烟校验；`monitoring/` 接入 Alertmanager 与业务指标告警规则。
+
+
 ## 2026-11-20（终版收口）安全凭据加固、MySQL 彻底收口与前端 ESLint 清零
 
 - **Longbridge 凭据安全加固（`services/data-api`）**：`GetLongbridgeConfig` 对 `AppKey` 实施脱敏掩码展示（`maskSecret`）；`SaveLongbridgeConfig` 提交脱敏占位值时通过 `loadRawSecrets` 自动保留原敏感字段并统一 JSON 字段序列化（`jsonString`）；生产环境（`APP_ENV=prod`）未配置 `CREDENTIAL_ENCRYPTION_KEY` 时 `encryptCredential` 显式报错拒绝明文落库（附单元测试）。

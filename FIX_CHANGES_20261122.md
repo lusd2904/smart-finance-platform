@@ -1,10 +1,9 @@
 # smart-finance-platform 修复记录（2026-11-22）
 
-> 依据：`smart_finance_问题清单.md`（103 条）与《smart_finance_深度审查报告》。直接在原目录修改；完整备份位于 `/Users/lusd/工程/smart/smart-finance-platform.bak-20261122`。
-> 修改环境无法执行 go / git 等子进程，**所有 Go 改动均未经编译**，已做静态自检（与备份逐文件 diff、各包 import 使用情况、重复声明、括号配平、调用方签名同步，含 _test.go）。请务必按文末命令逐模块编译、vet、测试。
-> 未修改 `.env`、`.env.dockersentiment` 等密钥文件；未执行任何 SQL；未修改 go.mod / go.sum；未修改历史 SQL 脚本。
+> 依据：`smart_finance_问题清单.md`（103 条）与《smart_finance_深度审查报告》。
+> **文档结构说明**：第 1–5 节保留第一轮静态修复归档与初版统计（当时记录了首批 58 项已修复 / 23 项部分修复 / 22 项仅提供方案）；**第七、八节（及 103 项中后续完成的 `T6`、`T7`、`T9`、`T10`、`R6`、`S12`、`P2`、`P3`、`P5`、`T2e`、`S9b`、`A1/A2`、`A5`、`A6b`、`Q1/Q3/Q4/Q5b-d`、`E3b`、`E3c`）** 为后续大重构与全栈实机验证的最终实况——包括 `go.mod/go.sum` 依赖升级、全部 13 个 Go 模块 `-race` + `golangci-lint`、前端 `--max-warnings 0`、Python 单测、本地 MySQL 7 份幂等 DDL 迁移、Docker 全栈部署（含 [leader.go](file:///Users/lusd/工程/smart/smart-finance-platform/services/sfpshared/leader/leader.go) 修复）及 GitHub Actions CI 30/30 全绿。
 
-## 一、统计
+## 一、第一轮静态审计统计（后续第七、八节已继续补齐大重构与实机迁移）
 
 | 状态 | 条数 |
 |---|---|

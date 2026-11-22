@@ -10,11 +10,10 @@
 1. S7a：形如 Fernet 密文但解密失败时返回空串并计数告警，不再把密文当明文发给券商；历史明文仍兼容放行但会告警。
 2. S7b：trade-exec 仅在 APP_ENV ∈ {dev, development, local, test, ci} 时允许 JWT 派生，其余环境（含 staging / 空值）必须配置 CREDENTIAL_ENCRYPTION_KEY；
    compose 中 sfp-intel 透传 CREDENTIAL_ENCRYPTION_KEY。
+3. S7c 密钥环底座已合入代码：`services/sfpshared/crypto/fernet.go` 已提供 `KeyRing`、`ParseKeyRing`、`NewKeyRingFromEnv`（读取 `CREDENTIAL_ENCRYPTION_ACTIVE_KID` 与 `CREDENTIAL_ENCRYPTION_KEYRING`，支持 `v2:<kid>:<fernet-token>`、向下兼容 `v1:` 与无前缀旧密文）；`trade-exec/crypto.go` 的 `looksLikeFernetToken` 与测试已兼容 `v1:` / `v2:` 前缀。
 
-## 后续步骤（需排期，涉及数据迁移）
-1. **密文格式升级**：统一为 `v2:<kid>:<fernet-token>`；`KeyRing{Primary kid, Keys map[kid]key}` 放入 sfpshared/crypto，
-   trade-exec / sfp-intel / data-api 统一调用（同时解决 A1 代码复制问题）。
-2. **只读兼容期**：解密顺序 `v2:<kid>` → `v1:` → 无前缀 Fernet（当前密钥）→ 无前缀 Fernet（JWT 派生，仅迁移任务使用）→ 判定为历史明文（ErrLegacyPlaintext）。
+## 后续步骤（需排期，涉及存量数据重加密迁移）
+1. **业务入口接入与只读兼容期**：在确认需要启用多密钥轮换的环境配置 `CREDENTIAL_ENCRYPTION_ACTIVE_KID` / `CREDENTIAL_ENCRYPTION_KEYRING`，保持解密兼容顺序：`v2:<kid>` → `v1:` → 无前缀 Fernet（当前密钥）→ 无前缀 Fernet（JWT 派生，仅迁移任务使用）→ 判定为历史明文（ErrLegacyPlaintext）。
 3. **一次性迁移任务**（建议做成 market-worker / quant-worker 的一次性 job，或单独 cmd）：
    ```sql
    -- 1) 备份

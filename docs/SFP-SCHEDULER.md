@@ -70,8 +70,9 @@ sudo docker exec sentiment-redis redis-cli -n 2 -a "$REDIS_PASSWORD" LRANGE sfp:
 | 121 | [ ] | `eod_kline_sync` | market | `{"market":"CN"}` |
 | 122 | [ ] | `eod_kline_sync` | market | `{"market":"HK"}` |
 | 123 | [ ] | `eod_kline_sync` | market | `{"market":"US"}` |
+| 124 | [ ] | `reconcile_unknown_orders` | quant | `{}` |
 
-JSON 还必须带 `jobId`（32 hex）、`queue`、`enqueuedAt`（`YYYY-MM-DD HH:MM:SS`）。
+JSON 还必须带 `jobId`（32 hex）、`queue`、`enqueuedAt`（`YYYY-MM-DD HH:MM:SS`）。并同步写入 Redis Hash 活跃索引 `sfp:job:active_idx:<queue>`（由 Worker 消费结束时 `HDEL` 清理）。
 
 立即执行：平台 API 往 `sfp:scheduler:command` 发 `{action:run,jobId}`；Go 入队后写 `sys_job_log`。
 
@@ -101,7 +102,7 @@ Go `sfp-scheduler` **不忽略** `invoke_target`：`jobs.Resolve` 用整串 Pyth
 |--------|--------------------|----|
 | `3`（库默认，注释写「放弃」） | `misfire_grace_time≈1e12`，迟到仍跑 | 进程内错过的一拍仍入队一次 |
 | `2` | `coalesce=True` | 错过窗口 24h 内入队一次 |
-| `1` / 其他 | grace `None`（约 1s） | 迟到 >1s 跳过 |
+| `1` / 其他 | grace `None`（约 1s） | 迟到 >30s 跳过（累计 `sfp_scheduler_misfire_total` 指标） |
 
 冷启动**不会**把过去 7 天的周期任务全部补入队（避免重启踩踏）。只对**本进程运行期间**错过的 `next` 做一次补发。
 

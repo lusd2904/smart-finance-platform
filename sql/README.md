@@ -2,6 +2,7 @@
 
 本目录包含 MySQL 增量/基线脚本（已从已删除的 `ruoyi-fastapi-backend/sql/` 迁出）。
 `ruoyi-fastapi-pg.sql` 是历史 PostgreSQL 版基线，**永不**在 MySQL 路径中执行，也不被迁移器扫描。
+`fix-20261122-db-least-privilege.sql` 为包含密码占位符的 DBA 最小权限账号创建模板，同样已在 `sql_migrate.py` 中排除自动扫描，请先替换占位符后手工执行。
 
 ## 两条执行路径（已统一登记制）
 

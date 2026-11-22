@@ -42,7 +42,7 @@ Web 管理端基于 RuoYi-Vue3，后端与任务全部为 Go 服务（Python 运
 | 目录 | 说明 |
 | --- | --- |
 | `ruoyi-fastapi-frontend/` | 生产 Web 前端（桌面 + 新版移动端 `/app`） |
-| `services/sfpshared` | 共享基础库（任务目录 `jobspec`、严格 Fernet 加密、MySQL 集群主锁、Prometheus `/metrics` & `/readyz`） |
+| `services/sfpshared` | 共享基础库（任务目录 `jobspec`、严格 Fernet / `KeyRing` 加密、MySQL 集群主锁 `leader`、全局/用户停机 `halt`、共享鉴权回退 `rbac`、结构化日志 `logx`、Prometheus `/metrics` & `/readyz`） |
 | `services/quantfactor` | 统一量化因子与 $O(N)$ 技术指标库（归一化权重、8 大标准化家族、Alpha101/158） |
 | `services/sfp-backend` | 系统、权限、门户 API |
 | `services/sfp-intel` | 舆情采集与 AI 研判 |
@@ -95,6 +95,7 @@ Web 管理端基于 RuoYi-Vue3，后端与任务全部为 Go 服务（Python 运
 
 ## 近期更新（2026 年 10–11 月）
 
+- **2026-11-22** 完成全栈安全/交易/量化/运维深度加固与跨服务大重构（详见 [CHANGELOG.md](./CHANGELOG.md) 与 [FIX_CHANGES_20261122.md](./FIX_CHANGES_20261122.md)）：`sfpshared` 统一沉淀 `rbac`（Redis 失配/过期自动回退 MySQL DB 权限表）、`halt`、`logx`、`crypto.KeyRing`（`v2:<kid>`）与集群主锁两阶段原子抢占；`trade-exec` 新增 `TradeContext` 连接池、`lot_size` 港股整手缓存与 `shopspring/decimal` 精确计算；接入 Redis Active/Slow Hash 索引（`active_idx:*`/`slow_idx:llm`）、`reconcile_unknown_orders` 异常委托对账（`job_id=124`）、历史成分股时点快照 `quant_universe_snapshot`、`trade-api` 强类型平台 DTO 与回测防歪曲选项；升级 `gorilla/websocket@v1.5.3` 清零第三方 Go CVE、前端 ESLint 告警清零（`--max-warnings 0`）并补齐 CI 13 模块静态分析与密钥扫描。
 - **2026-11-20（终版收口）** 加固 `data-api` Longbridge `AppKey` 脱敏与生产无密钥拒写保护；`market-worker` 彻底移除 InfluxDB Flux 读路径并全仓清理 `mysql_to_influx` 死任务；扩展 `sp_sfp_prune_old_data()` 至 10 张高增长表并接入 5 条 Prometheus 告警规则；全仓 Go 升级 `1.24` 且 CI 全量启用 `-race`；整合 `x_monitor` 舆情来源并将前端 ESLint 存量错误清零（`BUDGET=0`）。
 - **2026-11-20（续）** 补齐美股研究全套基础表与 `v_research_latest` 视图、启用 MySQL 定时裁剪事件 `ev_sfp_prune_old_data`、整合开放舆情增强（`/open/sentiment/{market,news,analysis,symbols}` 与 `skip_analysis=0` 早报过滤）及验证码防重放加固。
 - **2026-11-20** 全栈深度优化与架构收敛：删除独立门户 `apps/frontend/web-portal/`、移动端仅保留新版 `/app/*`、彻底移除 InfluxDB 依赖；抽取 Go 共享基座 `sfpshared` / `quantfactor` 并增强 `klineread` / `trade-exec`；重修 8 因子/Alpha101、自学习防前视偏差与显著性门控、T+1 无未来函数回测、Fail-Closed 交易护栏、MySQL 集群主锁、数据库幂等 DDL 补全与全栈容器上线验证。
