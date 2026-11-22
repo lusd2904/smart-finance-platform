@@ -20,9 +20,9 @@ const (
 )
 
 type Middleware struct {
-	Provider       *Provider
-	EnabledPaths   map[string]bool
-	RequiredPaths  map[string]bool
+	Provider      *Provider
+	EnabledPaths  map[string]bool
+	RequiredPaths map[string]bool
 }
 
 func NewMiddleware(p *Provider, enabledPaths, requiredPaths []string) *Middleware {

@@ -291,7 +291,7 @@ func isSyncAdmin(userID int64, bundle *store.UserBundle) bool {
 	}
 	if bundle != nil {
 		for _, role := range bundle.Roles {
-			if role.RoleID == 1 {
+			if role.RoleID == 1 || strings.EqualFold(strings.TrimSpace(role.RoleKey), "admin") {
 				return true
 			}
 		}
@@ -406,7 +406,7 @@ func (s *Service) pullMySQL(ctx context.Context, datasets, markets []string, sin
 		return map[string]interface{}{
 			"dataset": dataset, "table": table, "rows": []interface{}{}, "rowCount": 0,
 			"nextCursor": cursorValue(advanceMySQLCursor(datasets, cursor, lastPK, 0, pageSize, markets)),
-			"skipped": true, "reason": "表不存在或查询失败",
+			"skipped":    true, "reason": "表不存在或查询失败",
 		}, nil
 	}
 	nextPK := lastPK
@@ -827,17 +827,17 @@ func intFrom(v interface{}) int {
 
 type serviceError struct{ msg string }
 
-func errService(msg string) error    { return &serviceError{msg: msg} }
+func errService(msg string) error     { return &serviceError{msg: msg} }
 func (e *serviceError) Error() string { return e.msg }
 
 type authError struct{ msg string }
 
-func errAuth(msg string) error    { return &authError{msg: msg} }
+func errAuth(msg string) error     { return &authError{msg: msg} }
 func (e *authError) Error() string { return e.msg }
 
 type forbiddenError struct{ msg string }
 
-func errForbidden(msg string) error    { return &forbiddenError{msg: msg} }
+func errForbidden(msg string) error     { return &forbiddenError{msg: msg} }
 func (e *forbiddenError) Error() string { return e.msg }
 
 func IsAuthError(err error) bool {

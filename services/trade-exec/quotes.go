@@ -161,6 +161,9 @@ func (s *SDKBroker) GetQuoteSnapshot(ctx context.Context, creds Creds, symbol, m
 	staticMap := map[string]interface{}{}
 	if rows, serr := qctx.StaticInfo(ctx, []string{lb}); serr == nil && len(rows) > 0 {
 		staticMap = mapStaticInfo(rows[0])
+		if rows[0] != nil && rows[0].LotSize > 0 {
+			sharedLotCache.set(lb, int(rows[0].LotSize))
+		}
 	}
 	calcMap := map[string]interface{}{}
 	indexes := []quote.CalcIndex{

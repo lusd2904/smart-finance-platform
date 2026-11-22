@@ -17,6 +17,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/jobs"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/queue"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/leader"
 )
 
@@ -487,5 +488,20 @@ func TestEngineConcurrent1DedupPreventsDuplicateEnqueue(t *testing.T) {
 	eng.fireDue(context.Background(), now.Add(3*time.Second))
 	if enq.count() != 7 {
 		t.Fatalf("expected external running marker to skip job 123, got %d", enq.count())
+	}
+
+	// P5: active_idx:<queue> allows O(1) active detection without scanning list items.
+	_ = ops.Del(context.Background(), fmt.Sprintf(runningKeyFmt, 123))
+	_ = ops.Set(context.Background(), fmt.Sprintf(runningKeyFmt, 200), "job-idx-only", time.Minute)
+	eng.enqueued.Store(int64(200), "job-idx-only")
+	ops.mu.Lock()
+	if ops.hashes == nil {
+		ops.hashes = map[string]map[string]bool{}
+	}
+	ops.hashes[jobspec.ActiveIndexKey(jobspec.QueueLLM)] = map[string]bool{"job-idx-only": true}
+	ops.mu.Unlock()
+	activeIdx, qErr := eng.isJobIDActiveInQueues(context.Background(), "job-idx-only", jobs.QueueKey(jobs.QueueLLM), "sfp:job:processing:llm")
+	if qErr != nil || !activeIdx {
+		t.Fatalf("expected active_idx lookup to report active=true, got active=%v err=%v", activeIdx, qErr)
 	}
 }

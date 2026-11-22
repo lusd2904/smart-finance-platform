@@ -144,8 +144,19 @@ func (q *Queue) Submit(ctx context.Context, jobType string, payload map[string]i
 	if err != nil {
 		return nil, err
 	}
+	qGroup := jobspec.GroupFor(jobType)
 	pipe := q.rdb.Pipeline()
 	pipe.LPush(ctx, QueueKeyFor(jobType), raw)
+	if idxKey := jobspec.ActiveIndexKey(qGroup); idxKey != "" {
+		pipe.HSet(ctx, idxKey, jobID, jobType)
+		pipe.Expire(ctx, idxKey, 48*time.Hour)
+	}
+	if jobspec.SlowLLMJobTypes[jobType] {
+		if slowKey := jobspec.SlowIndexKey(qGroup); slowKey != "" {
+			pipe.HSet(ctx, slowKey, jobID, raw)
+			pipe.Expire(ctx, slowKey, 48*time.Hour)
+		}
+	}
 	pipe.SetEx(ctx, ticketKey(jobID), string(ticketRaw), TicketTTLSeconds*time.Second)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return nil, err

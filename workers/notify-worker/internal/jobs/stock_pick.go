@@ -220,7 +220,7 @@ FROM market_heat_snapshot_meta WHERE market = ?`
 }
 
 type snapRow struct {
-	Symbol, Name           string
+	Symbol, Name            string
 	Last, Prev, Volume, Chg float64
 }
 

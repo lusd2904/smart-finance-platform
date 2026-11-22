@@ -24,16 +24,21 @@ type stubConnector struct{ rec *stubTxRecorder }
 type stubConn struct{ rec *stubTxRecorder }
 type stubTx struct{ rec *stubTxRecorder }
 
-func (c stubConnector) Connect(context.Context) (driver.Conn, error) { return stubConn{rec: c.rec}, nil }
-func (c stubConnector) Driver() driver.Driver                        { return nil }
+func (c stubConnector) Connect(context.Context) (driver.Conn, error) {
+	return stubConn{rec: c.rec}, nil
+}
+func (c stubConnector) Driver() driver.Driver { return nil }
 
 func (c stubConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
 func (c stubConn) Close() error                        { return nil }
-func (c stubConn) Begin() (driver.Tx, error)           { return c.BeginTx(context.Background(), driver.TxOptions{}) }
+func (c stubConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
 func (c stubConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	c.rec.begins++
 	return stubTx{rec: c.rec}, nil
 }
+
 type stubResult struct {
 	lastID   int64
 	affected int64

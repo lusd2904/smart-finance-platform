@@ -45,6 +45,7 @@ var Catalog = []JobSpec{
 	{121, "eod_kline_cn", "market", "A股收盘拉日K与分时", "15:00 收盘后增量日K与分时写入 MySQL。", "module_task.market_task.eod_kline_sync_cn_job", "0 25 7 * * ?", "每天 15:25 北京时间", true, "eod_kline_sync", "0"},
 	{122, "eod_kline_hk", "market", "港股收盘拉日K与分时", "16:00 收盘后增量日K与分时写入 MySQL。", "module_task.market_task.eod_kline_sync_hk_job", "0 25 8 * * ?", "每天 16:25 北京时间", true, "eod_kline_sync", "0"},
 	{123, "eod_kline_us", "market", "美股收盘拉日K与分时", "美股收盘后增量日K与分时写入 MySQL。", "module_task.market_task.eod_kline_sync_us_job", "0 25 21 * * ?", "每天 05:25 北京时间", true, "eod_kline_sync", "0"},
+	{124, "reconcile_unknown_orders", "trade", "异常/超时委托自动对账", "每 5 分钟核对 unknown 及长期 pending 委托并同步券商真实状态。", "module_task.quant_task.run_reconcile_unknown_orders_job", "0 0/5 * * * ?", "每 5 分钟", false, "reconcile_unknown_orders", "0"},
 }
 
 var ByID = map[int]JobSpec{}

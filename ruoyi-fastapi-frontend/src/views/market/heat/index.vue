@@ -65,7 +65,24 @@
             <div v-if="analysisSections.length" class="analysis-grid">
               <section v-for="s in analysisSections" :key="s.title" class="an-sec">
                 <h4>{{ s.title }}</h4>
-                <div class="an-body" v-html="s.html"></div>
+                <div class="an-body">
+                  <template v-for="(blk, bi) in s.blocks" :key="bi">
+                    <ul v-if="blk.type === 'ul'">
+                      <li v-for="(item, li) in blk.items" :key="li">
+                        <template v-for="(seg, si) in item" :key="si">
+                          <b v-if="seg.bold">{{ seg.text }}</b>
+                          <template v-else>{{ seg.text }}</template>
+                        </template>
+                      </li>
+                    </ul>
+                    <p v-else>
+                      <template v-for="(seg, si) in blk.segments" :key="si">
+                        <b v-if="seg.bold">{{ seg.text }}</b>
+                        <template v-else>{{ seg.text }}</template>
+                      </template>
+                    </p>
+                  </template>
+                </div>
               </section>
             </div>
             <el-empty v-else :image-size="64" description="暂无分析，生成快照后自动更新" />
@@ -400,12 +417,24 @@ const cards = computed(() => {
 
 const dateOptions = computed(() => (meta.value.history || []).map(h => h.tradeDate))
 
-// ---------- 分析文本（### 小标题分段，简单安全渲染） ----------
-function esc(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
-function inline(s) {
-  return esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
+// ---------- 分析文本（### 小标题分段，结构化安全渲染，无需 v-html） ----------
+function parseInlineBold(s) {
+  const str = String(s || '')
+  const segs = []
+  const re = /\*\*(.+?)\*\*/g
+  let lastIdx = 0
+  let m
+  while ((m = re.exec(str)) !== null) {
+    if (m.index > lastIdx) {
+      segs.push({ text: str.slice(lastIdx, m.index), bold: false })
+    }
+    segs.push({ text: m[1], bold: true })
+    lastIdx = re.lastIndex
+  }
+  if (lastIdx < str.length) {
+    segs.push({ text: str.slice(lastIdx), bold: false })
+  }
+  return segs.length ? segs : [{ text: '', bold: false }]
 }
 const analysisSections = computed(() => {
   const text = meta.value.analysis || ''
@@ -425,20 +454,22 @@ const analysisSections = computed(() => {
     cur.lines.push(line)
   }
   return out.map(s => {
-    let html = ''
-    let inList = false
+    const blocks = []
+    let listItems = null
     for (const l of s.lines) {
       const li = l.match(/^[-*•]\s+(.*)$/) || l.match(/^\d+[.、)]\s+(.*)$/)
       if (li) {
-        if (!inList) { html += '<ul>'; inList = true }
-        html += `<li>${inline(li[1])}</li>`
+        if (!listItems) {
+          listItems = []
+          blocks.push({ type: 'ul', items: listItems })
+        }
+        listItems.push(parseInlineBold(li[1]))
       } else {
-        if (inList) { html += '</ul>'; inList = false }
-        html += `<p>${inline(l)}</p>`
+        listItems = null
+        blocks.push({ type: 'p', segments: parseInlineBold(l) })
       }
     }
-    if (inList) html += '</ul>'
-    return { title: s.title, html }
+    return { title: s.title, blocks }
   })
 })
 

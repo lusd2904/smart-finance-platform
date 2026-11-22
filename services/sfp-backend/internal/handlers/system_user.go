@@ -10,13 +10,18 @@ import (
 )
 
 func (s *Server) UserList(w http.ResponseWriter, r *http.Request) {
+	pageNum, pageSize := queryPage(r)
 	q := store.UserListQuery{
-		PageNum:     queryInt(r, "pageNum", 1),
-		PageSize:    queryInt(r, "pageSize", 10),
+		PageNum:     pageNum,
+		PageSize:    pageSize,
 		UserName:    r.URL.Query().Get("userName"),
 		Phonenumber: r.URL.Query().Get("phonenumber"),
 		Status:      r.URL.Query().Get("status"),
 		DeptID:      queryInt64(r, "deptId"),
+	}
+	if op := auth.UserFrom(r.Context()); op != nil {
+		q.OperatorID = op.UserID
+		q.OperatorAdmin = operatorIsAdmin(op)
 	}
 	rows, total, err := s.DB.ListUsers(r.Context(), q)
 	if err != nil {
@@ -31,6 +36,9 @@ func (s *Server) UserGet(w http.ResponseWriter, r *http.Request) {
 	id := pathInt64(r.URL.Path, "/system/user/", "")
 	if id <= 0 {
 		response.Success(w, map[string]interface{}{})
+		return
+	}
+	if !s.guardTargetUsers(w, r, []int64{id}, nil) {
 		return
 	}
 	user, postIDs, posts, roleIDs, roles, err := s.DB.GetUserDetail(r.Context(), id)
@@ -50,23 +58,32 @@ func (s *Server) UserAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userName := strField(body, "userName")
+	roleIDs := intSliceFromJSON(body["roleIds"])
+	postIDs := intSliceFromJSON(body["postIds"])
+	if !s.guardRoleGrant(w, r, roleIDs) {
+		return
+	}
 	if exists, _ := s.DB.UserNameExists(r.Context(), userName, 0); exists {
 		response.Warn(w, "新增用户"+userName+"失败，登录账号已存在")
 		return
 	}
-	hash, err := auth.HashPassword(strField(body, "password"))
+	password := strField(body, "password")
+	delete(body, "password") // S9c: 明文密码不再随通用 map 传入存储层
+	if err := validatePassword(userName, password); err != nil {
+		response.Warn(w, err.Error())
+		return
+	}
+	hash, err := auth.HashPassword(password)
 	if err != nil {
 		response.Error(w, "密码加密失败")
 		return
 	}
 	op := operatorName(r)
-	roleIDs := intSliceFromJSON(body["roleIds"])
-	postIDs := intSliceFromJSON(body["postIds"])
 	if _, err := s.DB.InsertUser(r.Context(), body, roleIDs, postIDs, hash, op); err != nil {
 		response.Error(w, err.Error())
 		return
 	}
-	s.Auth.InvalidateAllUsers(r.Context())
+	// R6: 新增用户不影响其他用户的权限缓存，不再全局 epoch+1（避免所有在线用户在下游服务被 401）。
 	response.SuccessMsg(w, "新增成功")
 }
 
@@ -84,12 +101,17 @@ func (s *Server) UserEdit(w http.ResponseWriter, r *http.Request) {
 	op := operatorName(r)
 	roleIDs := intSliceFromJSON(body["roleIds"])
 	postIDs := intSliceFromJSON(body["postIds"])
+	if !s.guardTargetUsers(w, r, []int64{userID}, roleIDs) {
+		return
+	}
 	if err := s.DB.UpdateUser(r.Context(), userID, body, roleIDs, postIDs, op); err != nil {
 		response.Error(w, err.Error())
 		return
 	}
-	s.Auth.InvalidateUser(r.Context(), userID)
-	s.Auth.InvalidateAllUsers(r.Context())
+	if strField(body, "status") == "1" {
+		s.Auth.RevokeUserSessions(r.Context(), userID) // S10: 停用后立即踢掉已有会话
+	}
+	s.Auth.InvalidateUser(r.Context(), userID) // R6: 仅失效被修改用户的缓存
 	response.SuccessMsg(w, "更新成功")
 }
 
@@ -102,11 +124,16 @@ func (s *Server) UserDelete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !s.guardTargetUsers(w, r, ids, nil) {
+		return
+	}
 	if err := s.DB.DeleteUsers(r.Context(), ids); err != nil {
 		response.Error(w, err.Error())
 		return
 	}
-	s.Auth.InvalidateAllUsers(r.Context())
+	for _, id := range ids {
+		s.Auth.RevokeUserSessions(r.Context(), id) // S10（同时清理该用户权限缓存，R6 不再全局失效）
+	}
 	response.SuccessMsg(w, "删除成功")
 }
 
@@ -117,7 +144,15 @@ func (s *Server) UserResetPwd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userID := intField(body, "userId")
-	hash, err := auth.HashPassword(strField(body, "password"))
+	if !s.guardTargetUsers(w, r, []int64{userID}, nil) {
+		return
+	}
+	password := strField(body, "password")
+	if err := validatePassword("", password); err != nil {
+		response.Warn(w, err.Error())
+		return
+	}
+	hash, err := auth.HashPassword(password)
 	if err != nil {
 		response.Error(w, "密码加密失败")
 		return
@@ -126,7 +161,8 @@ func (s *Server) UserResetPwd(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, err.Error())
 		return
 	}
-	s.Auth.InvalidateUser(r.Context(), userID)
+	// S10: 重置密码后吊销该用户全部已登录会话，并清理权限缓存。
+	s.Auth.RevokeUserSessions(r.Context(), userID)
 	response.SuccessMsg(w, "重置成功")
 }
 
@@ -137,9 +173,18 @@ func (s *Server) UserChangeStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userID := intField(body, "userId")
-	if err := s.DB.ChangeUserStatus(r.Context(), userID, strField(body, "status"), operatorName(r)); err != nil {
+	if !s.guardTargetUsers(w, r, []int64{userID}, nil) {
+		return
+	}
+	status := strField(body, "status")
+	if err := s.DB.ChangeUserStatus(r.Context(), userID, status, operatorName(r)); err != nil {
 		response.Error(w, err.Error())
 		return
+	}
+	if status == "1" {
+		s.Auth.RevokeUserSessions(r.Context(), userID) // S10: 停用即下线
+	} else {
+		s.Auth.InvalidateUser(r.Context(), userID)
 	}
 	response.SuccessMsg(w, "操作成功")
 }
@@ -173,12 +218,14 @@ func (s *Server) UserAuthRoleGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) UserAuthRolePut(w http.ResponseWriter, r *http.Request) {
 	userID := queryInt64(r, "userId")
 	roleIDs := parseIDList(r.URL.Query().Get("roleIds"))
+	if !s.guardTargetUsers(w, r, []int64{userID}, roleIDs) {
+		return
+	}
 	if err := s.DB.UpdateUserRoles(r.Context(), userID, roleIDs); err != nil {
 		response.Error(w, err.Error())
 		return
 	}
-	s.Auth.InvalidateUser(r.Context(), userID)
-	s.Auth.InvalidateAllUsers(r.Context())
+	s.Auth.InvalidateUser(r.Context(), userID) // R6: 仅失效被授权用户的缓存
 	response.SuccessMsg(w, "授权成功")
 }
 

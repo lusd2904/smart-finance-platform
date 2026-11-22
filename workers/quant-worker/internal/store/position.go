@@ -46,10 +46,10 @@ WHERE app_key IS NOT NULL AND app_key <> '' AND access_token IS NOT NULL AND acc
 	}
 	if len(accounts) == 0 {
 		payload := map[string]any{
-			"configured": false,
-			"message":    "没有已配置长桥的账户，跳过持仓监控",
-			"alerts":     []any{},
-			"asOf":       beijingNow(),
+			"configured":   false,
+			"message":      "没有已配置长桥的账户，跳过持仓监控",
+			"alerts":       []any{},
+			"asOf":         beijingNow(),
 			"orderHandoff": "p1",
 		}
 		_ = s.putScheduled(ctx, "positions", payload, boardTTL)

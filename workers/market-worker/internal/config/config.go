@@ -104,7 +104,7 @@ func Load() Config {
 		WorkerPort:        envInt("WORKER_PORT", 9098),
 
 		InternalJobsURL:  internalJobsURL(),
-		InternalJobToken:  env("INTERNAL_JOB_TOKEN", ""),
+		InternalJobToken: env("INTERNAL_JOB_TOKEN", ""),
 
 		ConsumerPollInterval: 200 * time.Millisecond,
 		ReclaimInterval:      30 * time.Second,

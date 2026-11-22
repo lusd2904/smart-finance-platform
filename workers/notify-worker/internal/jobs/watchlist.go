@@ -169,7 +169,7 @@ func (s *Service) analyzeWatchlistOne(ctx context.Context, symbol, marketName st
 			"user_id": userID,
 			"title":   fmt.Sprintf("自选建议 %s %s", symbol, rec),
 			"content": fmt.Sprintf("%s %s · 置信度 %v · %s", symbol, analyzed["stance"], analyzed["confidence"], truncateText(stringFrom(analyzed["summary"]), 180)),
-			"level": level, "category": "watchlist",
+			"level":   level, "category": "watchlist",
 		})
 	}
 	return map[string]interface{}{

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -48,10 +49,10 @@ type ChatMessageRow struct {
 }
 
 type ChatSessionDetail struct {
-	Summary   ChatSessionSummary
-	AgentData map[string]interface{}
+	Summary     ChatSessionSummary
+	AgentData   map[string]interface{}
 	SessionData map[string]interface{}
-	Messages  []ChatMessageRow
+	Messages    []ChatMessageRow
 }
 
 func (s *Store) EnsureChatSchema(ctx context.Context) error {
@@ -301,13 +302,17 @@ FROM sfp_chat_message WHERE session_id = ? ORDER BY created_at ASC`, sessionID)
 	return out, rows.Err()
 }
 
-func (s *Store) DeleteChatSession(ctx context.Context, sessionID string) error {
+// ErrChatSessionForbidden 表示会话不存在或不属于当前用户（S3）。
+var ErrChatSessionForbidden = errors.New("会话不存在或无权访问")
+
+// FIX 2026-11-22 (S3): 删除会话必须校验归属用户。
+func (s *Store) DeleteChatSession(ctx context.Context, sessionID string, userID int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, "DELETE FROM sfp_chat_session WHERE session_id = ?", sessionID)
+	res, err := tx.ExecContext(ctx, "DELETE FROM sfp_chat_session WHERE session_id = ? AND user_id = ?", sessionID, userID)
 	if err != nil {
 		return err
 	}
@@ -326,8 +331,19 @@ func (s *Store) EnsureChatSession(ctx context.Context, sessionID string, userID 
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO sfp_chat_session (session_id, user_id, title, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?)
-ON DUPLICATE KEY UPDATE updated_at = VALUES(updated_at)`, sessionID, userID, truncateStr(title, 200), now, now)
-	return err
+ON DUPLICATE KEY UPDATE updated_at = IF(user_id = VALUES(user_id), VALUES(updated_at), updated_at)`, sessionID, userID, truncateStr(title, 200), now, now)
+	if err != nil {
+		return err
+	}
+	// FIX 2026-11-22 (S3): 复用已存在的 sessionId 时回查归属，不一致则拒绝（防止读取 / 注入他人对话历史）。
+	var owner int64
+	if err := s.db.QueryRowContext(ctx, "SELECT user_id FROM sfp_chat_session WHERE session_id = ?", sessionID).Scan(&owner); err != nil {
+		return err
+	}
+	if owner != userID {
+		return ErrChatSessionForbidden
+	}
+	return nil
 }
 
 func (s *Store) TouchChatSession(ctx context.Context, sessionID, title string, agentData map[string]interface{}) error {
@@ -490,7 +506,7 @@ func FormatChatSessionSummary(s ChatSessionSummary) map[string]interface{} {
 	}
 	return map[string]interface{}{
 		"sessionId": s.SessionID, "sessionTitle": title,
-		"userId": fmt.Sprintf("%d", s.UserID),
+		"userId":    fmt.Sprintf("%d", s.UserID),
 		"createdAt": timeutil.FormatBeijing(s.CreatedAt),
 		"updatedAt": timeutil.FormatBeijing(s.UpdatedAt),
 	}
@@ -534,10 +550,14 @@ func FormatChatSessionDetail(d *ChatSessionDetail) map[string]interface{} {
 }
 
 func truncateStr(s string, n int) string {
-	if len(s) <= n {
+	if n <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= n {
 		return s
 	}
-	return s[:n]
+	return string(r[:n])
 }
 
 func strField(m map[string]interface{}, key, fallback string) string {

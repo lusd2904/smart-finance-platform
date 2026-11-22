@@ -27,10 +27,12 @@ import { updateUserProfile } from "@/api/system/user";
 
 const props = defineProps({
   user: {
-    type: Object
+    type: Object,
+    default: () => ({})
   }
 });
 
+const emit = defineEmits(["updated"]);
 const { proxy } = getCurrentInstance();
 
 const form = ref({});
@@ -46,8 +48,12 @@ function submit() {
     if (valid) {
       updateUserProfile(form.value).then(_response => {
         proxy.$modal.msgSuccess("修改成功");
-        props.user.phonenumber = form.value.phonenumber;
-        props.user.email = form.value.email;
+        emit("updated", {
+          nickName: form.value.nickName,
+          phonenumber: form.value.phonenumber,
+          email: form.value.email,
+          sex: form.value.sex
+        });
       });
     }
   });

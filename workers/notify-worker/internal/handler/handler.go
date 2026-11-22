@@ -10,15 +10,15 @@ import (
 )
 
 var nativeJobs = map[string]bool{
-	"feishu_push": true,
-	"user_notice": true,
+	"feishu_push":       true,
+	"user_notice":       true,
 	"sentiment_collect": true, "sentiment_analyze": true, "daily_review": true,
 	"req_send": true, "req_summarize": true,
 	"watchlist_analyze": true, "stock_pick_run": true, "market_review": true,
 	"ai_analyze": true, "ai_batch": true,
 	"research_reanalyze": true,
-	"symbol_ai_digest": true,
-	"learner_run": true,
+	"symbol_ai_digest":   true,
+	"learner_run":        true,
 }
 
 type Handler struct {

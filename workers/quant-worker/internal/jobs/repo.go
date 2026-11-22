@@ -8,6 +8,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
@@ -251,11 +252,11 @@ func todayStatsWithQuerier(ctx context.Context, q sqlQuerier, userID int, fxOpt 
 	if len(fxOpt) > 0 && fxOpt[0].USDHKD > 0 && fxOpt[0].USDCNY > 0 {
 		fx = fxOpt[0]
 	}
-	today := tradeexec.BeijingDate()
+	today := tradeexec.BeijingDayStartUTC()
 	rows, err := q.QueryContext(ctx, `
 SELECT IFNULL(market,'US'), IFNULL(symbol,''), IFNULL(quantity,0), IFNULL(price,0)
 FROM plat_auto_trade_decision
-WHERE user_id = ? AND create_time >= ? AND UPPER(side) = 'BUY' AND status IN ('submitted','filled')`, userID, today)
+WHERE user_id = ? AND create_time >= ? AND UPPER(side) = 'BUY' AND status IN ('submitted','filled','pending','unknown')`, userID, today)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -284,10 +285,10 @@ func (r *Repo) TodayBought(ctx context.Context, userID int) (map[string]struct{}
 	if r == nil || r.DB == nil {
 		return map[string]struct{}{}, nil
 	}
-	today := tradeexec.BeijingDate()
+	today := tradeexec.BeijingDayStartUTC()
 	rows, err := r.DB.QueryContext(ctx, `
 SELECT symbol FROM plat_auto_trade_decision
-WHERE user_id = ? AND create_time >= ? AND UPPER(side) = 'BUY' AND status IN ('submitted','filled','pending')`, userID, today)
+WHERE user_id = ? AND create_time >= ? AND UPPER(side) = 'BUY' AND status IN ('submitted','filled','pending','unknown')`, userID, today)
 	if err != nil {
 		return nil, err
 	}
@@ -319,6 +320,41 @@ INSERT INTO plat_auto_trade_decision
 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())`,
 		d.CycleID, d.UserID, d.Symbol, d.Market, d.Side, d.Quantity, nullFloat(d.Price),
 		nullInt(d.Confidence), d.Status, nullStr(d.Reason), d.Source, nullStr(d.OrderID), nullStr(d.Error))
+	return err
+}
+
+// InsertPendingDecision 在下单前先写入 status=pending 的决策（T4），返回 decision_id。
+// pending / unknown 会被 TodayStats、TodayBought 计入（宁可少买），写入失败时调用方必须放弃下单。
+// mock / 无 DB 模式返回 0，此时 FinalizeDecision 退化为 InsertDecision。
+func (r *Repo) InsertPendingDecision(ctx context.Context, d DecisionRow) (int64, error) {
+	if r == nil || r.mock != nil || r.DB == nil {
+		return 0, nil
+	}
+	res, err := r.DB.ExecContext(ctx, `
+INSERT INTO plat_auto_trade_decision
+(cycle_id, user_id, symbol, market, side, quantity, price, confidence, status, reason, source, order_id, error, create_time)
+VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?,?,NOW())`,
+		d.CycleID, d.UserID, d.Symbol, d.Market, d.Side, d.Quantity, nullFloat(d.Price),
+		nullInt(d.Confidence), nullStr(d.Reason), d.Source, nullStr(d.OrderID), nullStr(d.Error))
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// FinalizeDecision 用下单结果更新 InsertPendingDecision 写入的决策（T3/T4）。
+func (r *Repo) FinalizeDecision(ctx context.Context, decisionID int64, d DecisionRow) error {
+	if decisionID <= 0 {
+		return r.InsertDecision(ctx, d)
+	}
+	if r == nil || r.DB == nil {
+		return nil
+	}
+	_, err := r.DB.ExecContext(ctx, `
+UPDATE plat_auto_trade_decision
+SET status=?, quantity=?, price=?, order_id=?, error=?
+WHERE decision_id=? AND user_id=?`,
+		d.Status, d.Quantity, nullFloat(d.Price), nullStr(d.OrderID), nullStr(d.Error), decisionID, d.UserID)
 	return err
 }
 
@@ -597,10 +633,20 @@ func nullInt(v int) interface{} {
 }
 
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	if n <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= n {
 		return s
 	}
-	return s[:n]
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }
 
 func mustJSON(v interface{}) string {

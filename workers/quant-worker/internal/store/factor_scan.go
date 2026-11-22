@@ -86,6 +86,8 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 		if err := s.persistFactorSnaps(ctx, snaps, csRows); err != nil {
 			return nil, err
 		}
+		asOfToday := nowBeijing().Format("2006-01-02")
+		SaveUniverseSnapshot(ctx, s.db, "", asOfToday, universe)
 	}
 	okItems := []map[string]any{}
 	for i, sn := range snaps {
@@ -94,7 +96,7 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 			"total": sn.score.Total, "riskLevel": sn.score.RiskLevel,
 			"trendDirection": sn.score.TrendDirection,
 			"alpha101Count":  sn.metrics.Alpha101N, "alpha158Count": sn.metrics.Alpha158N,
-			"alphaCsCount":   csRows[i].AlphaCsCount,
+			"alphaCsCount": csRows[i].AlphaCsCount,
 		})
 	}
 	sort.Slice(okItems, func(i, j int) bool {

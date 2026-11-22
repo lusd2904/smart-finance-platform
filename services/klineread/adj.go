@@ -3,7 +3,10 @@ package klineread
 import (
 	"context"
 	"database/sql"
+	"log"
 	"math"
+	"sort"
+	"strings"
 )
 
 // AdjMode controls dynamic price adjustment on read.
@@ -17,26 +20,48 @@ const (
 
 // ApplyAdjFactors multiplies OHLC by factor[date]/latestFactor (and divides
 // volume by split ratio when available) so historical bars are forward-adjusted
-// without mutating raw OHLCV storage. Missing dates default to factor 1.0.
+// without mutating raw OHLCV storage.
+// FIX 2026-11-22 (Q2): 复权因子是分段常数，缺失日期按"最近一个更早日期的因子"前向填充
+// （稀疏存储时不再产生除权日前后的假跳空）；早于首个因子的日期保持不复权（ratio=1）。
 func ApplyAdjFactors(bars []Bar, factors map[string]float64) []Bar {
 	if len(bars) == 0 || len(factors) == 0 {
 		return bars
 	}
-	latestFactor := 1.0
-	for i := len(bars) - 1; i >= 0; i-- {
-		if f, ok := factors[bars[i].Date]; ok && f > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
-			latestFactor = f
-			break
+	validFactor := func(v float64) bool { return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) }
+	dates := make([]string, 0, len(factors))
+	for d, v := range factors {
+		if validFactor(v) {
+			dates = append(dates, d)
 		}
 	}
-	if latestFactor <= 0 {
+	if len(dates) == 0 {
+		return bars
+	}
+	sort.Strings(dates)
+	lookup := func(date string) (float64, bool) {
+		if v, ok := factors[date]; ok && validFactor(v) {
+			return v, true
+		}
+		if i := sort.SearchStrings(dates, date); i > 0 {
+			return factors[dates[i-1]], true
+		}
+		return 0, false
+	}
+	lastDate := bars[0].Date
+	for _, b := range bars {
+		if b.Date > lastDate {
+			lastDate = b.Date
+		}
+	}
+	latestFactor, ok := lookup(lastDate)
+	if !ok || latestFactor <= 0 {
 		return bars
 	}
 	out := make([]Bar, len(bars))
 	for i, b := range bars {
 		nb := b
 		f := latestFactor
-		if v, ok := factors[b.Date]; ok && v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+		if v, found := lookup(b.Date); found {
 			f = v
 		}
 		ratio := f / latestFactor
@@ -80,6 +105,10 @@ WHERE market=? AND symbol=? AND trade_date>=? AND trade_date<=?`,
 		normalizeMarket(market), symbol, startDate, endDate,
 	)
 	if err != nil {
+		// Q2: 查询失败不再完全静默（签名保持不变以兼容调用方），记录日志后按不复权返回。
+		if !strings.Contains(err.Error(), "1146") { // 表未迁移（Error 1146）时保持原有静默行为
+			log.Printf("klineread: query adj factors %s/%s failed: %v", market, symbol, err)
+		}
 		return out
 	}
 	defer rows.Close()

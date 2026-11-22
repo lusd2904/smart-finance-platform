@@ -542,4 +542,3 @@ ORDER BY analysis_id DESC LIMIT 1`,
 	}
 	return result, nil
 }
-

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -78,6 +79,16 @@ func (e *Enqueuer) Submit(ctx context.Context, jobType string, payload map[strin
 	}
 	pipe := e.redis.TxPipeline()
 	pipe.LPush(ctx, queueLLM, string(raw))
+	if idxKey := jobspec.ActiveIndexKey(jobspec.QueueLLM); idxKey != "" {
+		pipe.HSet(ctx, idxKey, jobID, jobType)
+		pipe.Expire(ctx, idxKey, 48*time.Hour)
+	}
+	if jobspec.SlowLLMJobTypes[jobType] {
+		if slowKey := jobspec.SlowIndexKey(jobspec.QueueLLM); slowKey != "" {
+			pipe.HSet(ctx, slowKey, jobID, string(raw))
+			pipe.Expire(ctx, slowKey, 48*time.Hour)
+		}
+	}
 	pipe.Set(ctx, fmt.Sprintf(ticketKeyFmt, jobID), ticketRaw, ticketTTLSeconds*time.Second)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return nil, err

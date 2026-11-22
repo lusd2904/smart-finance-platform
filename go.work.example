@@ -1,0 +1,20 @@
+// FIX 2026-11-22 (A3): go.work 示例（未直接启用，避免改变各服务独立构建与 Docker 构建行为）。
+// 本地开发时可：cp go.work.example go.work && go work sync
+// 启用后可逐步删除各 go.mod 中指向兄弟模块的 replace（Dockerfile 仍按模块目录构建，需同步调整）。
+go 1.24.0
+
+use (
+	./services/sfpshared
+	./services/quantfactor
+	./services/klineread
+	./services/trade-exec
+	./services/sfp-backend
+	./services/sfp-intel
+	./services/market-read
+	./services/data-api
+	./services/trade-api
+	./services/sfp-scheduler
+	./workers/market-worker
+	./workers/quant-worker
+	./workers/notify-worker
+)

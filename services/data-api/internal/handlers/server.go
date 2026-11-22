@@ -5,24 +5,24 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/flow"
+	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/jobqueue"
+	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/auth"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/cache"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/influx"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/timeutil"
-	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/flow"
-	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/jobqueue"
-	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
 type Server struct {
-	Auth    *auth.Authenticator
-	Cache   *cache.Cache
-	Influx  *influx.Client
-	DB      *store.DB
-	Queue   *jobqueue.Queue
-	Flow    *flow.Service
-	Broker  tradeexec.Broker
+	Auth   *auth.Authenticator
+	Cache  *cache.Cache
+	Influx *influx.Client
+	DB     *store.DB
+	Queue  *jobqueue.Queue
+	Flow   *flow.Service
+	Broker tradeexec.Broker
 }
 
 func Health(w http.ResponseWriter, _ *http.Request) {

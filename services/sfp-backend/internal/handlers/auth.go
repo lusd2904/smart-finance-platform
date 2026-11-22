@@ -1,8 +1,8 @@
 package handlers
 
 import (
-	"encoding/json"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -50,10 +50,10 @@ func (s *Server) CaptchaImage(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.Auth.StoreCaptcha(ctx, uuid, answer)
 	response.SuccessModel(w, "操作成功", map[string]interface{}{
-		"captchaEnabled": captchaEnabled,
+		"captchaEnabled":  captchaEnabled,
 		"registerEnabled": registerEnabled,
-		"img":            img,
-		"uuid":           uuid,
+		"img":             img,
+		"uuid":            uuid,
 	})
 }
 

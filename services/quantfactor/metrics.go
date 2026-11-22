@@ -38,6 +38,50 @@ func (m Metrics) Get(key string, def float64) float64 {
 	return def
 }
 
+// Has reports whether key exists in Values with a finite numeric value (Q3).
+func (m Metrics) Has(key string) bool {
+	_, ok := m.GetStrict(key)
+	return ok
+}
+
+// GetStrict returns (val, true) when key exists and is finite AND its indicator
+// warmup period (Q3/Q4) is satisfied by HistoryCount, otherwise (0, false).
+func (m Metrics) GetStrict(key string) (float64, bool) {
+	if m.Values == nil {
+		return 0, false
+	}
+	v, ok := m.Values[key]
+	if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	if minBars, hasMin := metricMinHistory[key]; hasMin && m.HistoryCount < minBars {
+		return 0, false
+	}
+	return v, true
+}
+
+// WarmupValid returns per-indicator readiness flags based on HistoryCount (Q4).
+func (m Metrics) WarmupValid() map[string]bool {
+	out := make(map[string]bool, len(metricMinHistory))
+	for k, minBars := range metricMinHistory {
+		out[k] = m.HistoryCount >= minBars
+	}
+	return out
+}
+
+var metricMinHistory = map[string]int{
+	"ma5": 5, "ma10": 10, "ma20": 20, "ma30": 30, "ma60": 60, "ma120": 120,
+	"ema12": 12, "ema26": 26, "macdHist": 35,
+	"bollMid20": 20, "bollUpper20": 20, "bollLower20": 20, "bollBandwidth20": 20, "bollPercentB20": 20,
+	"vwap20": 20, "vwapDistance20": 20,
+	"rsi6": 7, "rsi14": 15, "rsi28": 29,
+	"return5": 6, "roc12": 13, "return20": 21, "return60": 61,
+	"adx14": 28, "atr14": 15, "atr14Percent": 15,
+	"mfi14": 15, "cmf20": 20, "stochK14": 14, "williamsR14": 14, "cci20": 20,
+	"volatility5": 5, "volatility20": 20, "volatility60": 60,
+	"avgVolume5": 5, "avgVolume20": 20, "avgVolume60": 60,
+}
+
 // ComputeMetrics computes all core technical metrics plus Alpha101 & Alpha158.
 func ComputeMetrics(bars []Bar) Metrics {
 	return computeMetrics(bars, true)

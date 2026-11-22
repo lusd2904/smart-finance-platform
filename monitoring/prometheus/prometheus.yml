@@ -5,9 +5,19 @@ global:
 rule_files:
   - 'alerts.yml'
 
+# FIX 2026-11-22 (E3a): 告警规则此前只评估、不投递；接入 Alertmanager。
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+
 scrape_configs:
   - job_name: 'sfp-go-apis'
     metrics_path: '/metrics'
+    # S13d: 若各服务设置了 METRICS_TOKEN，在此启用：
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /etc/prometheus/metrics_token
     static_configs:
       - targets:
           - 'sfp-backend:9099'

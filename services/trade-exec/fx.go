@@ -72,22 +72,27 @@ func (f FxRates) ToUSD(amount float64, currency string) float64 {
 	if cur == "" {
 		cur = "USD"
 	}
-	if amount == 0 {
+	amtD, ok := decFromFloatSafe(amount)
+	if !ok || amtD.IsZero() {
 		return 0
 	}
 	switch cur {
 	case "USD", "US":
 		return amount
 	case "HKD":
-		if f.USDHKD == 0 {
+		rateD, rok := decFromFloatSafe(f.USDHKD)
+		if !rok || rateD.IsZero() {
 			return amount
 		}
-		return amount / f.USDHKD
+		v, _ := amtD.Div(rateD).Float64()
+		return v
 	case "CNY", "CNH", "CN":
-		if f.USDCNY == 0 {
+		rateD, rok := decFromFloatSafe(f.USDCNY)
+		if !rok || rateD.IsZero() {
 			return amount
 		}
-		return amount / f.USDCNY
+		v, _ := amtD.Div(rateD).Float64()
+		return v
 	default:
 		return amount
 	}
@@ -98,16 +103,27 @@ func (f FxRates) FromUSD(amountUSD float64, currency string) float64 {
 	if cur == "" {
 		cur = "USD"
 	}
-	if amountUSD == 0 {
+	amtD, ok := decFromFloatSafe(amountUSD)
+	if !ok || amtD.IsZero() {
 		return 0
 	}
 	switch cur {
 	case "USD", "US":
 		return amountUSD
 	case "HKD":
-		return amountUSD * f.USDHKD
+		rateD, rok := decFromFloatSafe(f.USDHKD)
+		if !rok {
+			return amountUSD
+		}
+		v, _ := amtD.Mul(rateD).Float64()
+		return v
 	case "CNY", "CNH", "CN":
-		return amountUSD * f.USDCNY
+		rateD, rok := decFromFloatSafe(f.USDCNY)
+		if !rok {
+			return amountUSD
+		}
+		v, _ := amtD.Mul(rateD).Float64()
+		return v
 	default:
 		return amountUSD
 	}
@@ -125,7 +141,17 @@ func (f FxRates) OrderCurrency(market string) string {
 }
 
 func (f FxRates) OrderNotionalUSD(quantity, price float64, market string) float64 {
-	return math.Round(f.ToUSD(OrderNotional(quantity, price), f.OrderCurrency(market))*100) / 100
+	qD, qok := decFromFloatSafe(quantity)
+	pD, pok := decFromFloatSafe(price)
+	if !qok || !pok || qD.Sign() <= 0 || pD.Sign() <= 0 {
+		return 0
+	}
+	local, _ := qD.Mul(pD).Float64()
+	usdD, ok := decFromFloatSafe(f.ToUSD(local, f.OrderCurrency(market)))
+	if !ok {
+		return 0
+	}
+	return decRoundFloat(usdD, 2)
 }
 
 func (f FxRates) Snapshot() map[string]interface{} {
@@ -142,10 +168,10 @@ func (f FxRates) Snapshot() map[string]interface{} {
 		cnySrc = "fallback"
 	}
 	return map[string]interface{}{
-		"USDHKD":         math.Round(f.USDHKD*1e6) / 1e6,
-		"USDCNH":         math.Round(f.USDCNY*1e6) / 1e6,
-		"USDHKD_source":  hkdSrc,
-		"USDCNH_source":  cnySrc,
+		"USDHKD":        math.Round(f.USDHKD*1e6) / 1e6,
+		"USDCNH":        math.Round(f.USDCNY*1e6) / 1e6,
+		"USDHKD_source": hkdSrc,
+		"USDCNH_source": cnySrc,
 	}
 }
 

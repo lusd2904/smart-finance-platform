@@ -6,7 +6,9 @@ type User = iauth.User
 type Authenticator = iauth.Authenticator
 
 var (
-	WithUser = iauth.WithUser
-	UserFrom = iauth.UserFrom
-	New      = iauth.New
+	WithUser          = iauth.WithUser
+	UserFrom          = iauth.UserFrom
+	New               = iauth.New
+	NewWithDB         = iauth.NewWithDB
+	ErrUserLoadFailed = iauth.ErrUserLoadFailed
 )

@@ -343,6 +343,7 @@ func (b *sentimentBackfill) statsLoop(ctx context.Context) {
 // dropStale (2026-11-01)：按「失败 → 重试 → 丢弃」规则清理补不上的资讯。
 //   - 未分析且入库超过 maxAgeDays（默认 3 天 = 72h）的；
 //   - 本进程内已失败 3 次的；
+//
 // 先整行复制到 sentiment_news_dropped（附原因），再从 sentiment_news 删除。
 func (b *sentimentBackfill) dropStale(ctx context.Context) {
 	if b.maxAgeDays <= 0 {

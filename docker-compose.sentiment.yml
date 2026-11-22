@@ -19,17 +19,26 @@ x-go-env-file: &go-env-file
   - path: ./.env.dockersentiment
     required: false
 
+# FIX 2026-11-22 (E4b): 统一日志轮转，避免 json-file 日志无限增长占满磁盘。
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 services:
   # 前端服务（Vue 3 桌面端 + 新版 /app H5 + Nginx 网关）
   sentiment-frontend:
     build:
       context: ./ruoyi-fastapi-frontend
       dockerfile: Dockerfile
-    image: sentiment-frontend:latest
+    image: sentiment-frontend:${SFP_IMAGE_TAG:-latest} # E4a: 发布时设置 SFP_IMAGE_TAG=<git sha / 版本号> 以便回滚
     container_name: sentiment-frontend
+    logging: *default-logging
     restart: unless-stopped
     ports:
-      - "12580:8080"
+      # E4e: 默认仅绑定本机回环（生产经 tunnel / 反向代理访问）；如确需对外暴露，设置 FRONTEND_BIND_ADDR=0.0.0.0
+      - "${FRONTEND_BIND_ADDR:-127.0.0.1}:12580:8080"
     volumes:
       - ./ruoyi-fastapi-frontend/bin/nginx.dockersentiment.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
@@ -57,8 +66,11 @@ services:
     build:
       context: .
       dockerfile: services/sfp-backend/Dockerfile
-    image: sfp-backend:latest
+    image: sfp-backend:${SFP_IMAGE_TAG:-latest} # E4a: 发布时设置 SFP_IMAGE_TAG=<git sha / 版本号> 以便回滚
     container_name: sfp-backend
+    logging: *default-logging
+    # R2: 给进行中的任务 / 请求留出收尾时间（Docker 默认 10s 后 SIGKILL）
+    stop_grace_period: 20s
     ports:
       - "127.0.0.1:19099:9099"
     env_file: *go-env-file
@@ -71,6 +83,7 @@ services:
       INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN:?请在 .env 中设置 INTERNAL_JOB_TOKEN}
       INTEL_JOBS_URL: http://sfp-intel:8080
       STRATEGY_EVAL_URL: ""
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
     depends_on: *core-depends
     mem_limit: 256m
     cpus: 0.5
@@ -89,8 +102,11 @@ services:
     build:
       context: .
       dockerfile: services/sfp-intel/Dockerfile
-    image: sfp-intel:latest
+    image: sfp-intel:${SFP_IMAGE_TAG:-latest} # E4a: 发布时设置 SFP_IMAGE_TAG=<git sha / 版本号> 以便回滚
     container_name: sfp-intel
+    logging: *default-logging
+    # R2: 给进行中的任务 / 请求留出收尾时间（Docker 默认 10s 后 SIGKILL）
+    stop_grace_period: 30s
     env_file: *go-env-file
     environment:
       LISTEN_ADDR: ":8080"
@@ -99,6 +115,8 @@ services:
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
       INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN:?请在 .env 中设置 INTERNAL_JOB_TOKEN}
+      # S7b: AI 模型 API Key 使用独立的凭据加密密钥（未设置时才回退 JWT 派生，仅兼容历史数据）
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
     depends_on: *core-depends
     mem_limit: 320m
     cpus: 0.5
@@ -117,8 +135,11 @@ services:
     build:
       context: .
       dockerfile: services/market-read/Dockerfile
-    image: sentiment-market-read:latest
+    image: sentiment-market-read:${SFP_IMAGE_TAG:-latest} # E4a: 发布时设置 SFP_IMAGE_TAG=<git sha / 版本号> 以便回滚
     container_name: sentiment-market-read
+    logging: *default-logging
+    # R2: 给进行中的任务 / 请求留出收尾时间（Docker 默认 10s 后 SIGKILL）
+    stop_grace_period: 20s
     env_file: *go-env-file
     environment:
       LISTEN_ADDR: ":8080"
@@ -144,8 +165,11 @@ services:
     build:
       context: .
       dockerfile: services/trade-api/Dockerfile
-    image: sentiment-trade-api:latest
+    image: sentiment-trade-api:${SFP_IMAGE_TAG:-latest} # E4a: 发布时设置 SFP_IMAGE_TAG=<git sha / 版本号> 以便回滚
     container_name: sentiment-trade-api
+    logging: *default-logging
+    # R2: 给进行中的任务 / 请求留出收尾时间（Docker 默认 10s 后 SIGKILL）
+    stop_grace_period: 30s
     env_file: *go-env-file
     environment:
       LISTEN_ADDR: ":8080"
@@ -153,6 +177,7 @@ services:
       REDIS_HOST: ruoyi-redis
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
       INTERNAL_JOBS_URL: http://sfp-backend:9099/internal/jobs/run
       INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN:?请在 .env 中设置 INTERNAL_JOB_TOKEN}
     depends_on: *core-depends
@@ -173,8 +198,11 @@ services:
     build:
       context: .
       dockerfile: services/data-api/Dockerfile
-    image: sentiment-data-api:latest
+    image: sentiment-data-api:${SFP_IMAGE_TAG:-latest} # E4a: 发布时设置 SFP_IMAGE_TAG=<git sha / 版本号> 以便回滚
     container_name: sentiment-data-api
+    logging: *default-logging
+    # R2: 给进行中的任务 / 请求留出收尾时间（Docker 默认 10s 后 SIGKILL）
+    stop_grace_period: 30s
     env_file: *go-env-file
     environment:
       LISTEN_ADDR: ":8081"
@@ -200,8 +228,11 @@ services:
     build:
       context: .
       dockerfile: services/sfp-scheduler/Dockerfile
-    image: sfp-scheduler:latest
+    image: sfp-scheduler:${SFP_IMAGE_TAG:-latest} # E4a: 发布时设置 SFP_IMAGE_TAG=<git sha / 版本号> 以便回滚
     container_name: sfp-scheduler
+    logging: *default-logging
+    # R2: 给进行中的任务 / 请求留出收尾时间（Docker 默认 10s 后 SIGKILL）
+    stop_grace_period: 30s
     ports:
       - "127.0.0.1:19098:9098"
     environment:
@@ -213,7 +244,7 @@ services:
       REDIS_DATABASE: "2"
       DB_HOST: sentiment-mysql
       DB_PORT: "3306"
-      DB_USERNAME: root
+      DB_USERNAME: ${DB_USERNAME:-root}
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       DB_DATABASE: sentiment-ai
     depends_on: *core-depends
@@ -234,8 +265,11 @@ services:
     build:
       context: .
       dockerfile: workers/market-worker/Dockerfile
-    image: sfp-market-worker:latest
+    image: sfp-market-worker:${SFP_IMAGE_TAG:-latest} # E4a: 发布时设置 SFP_IMAGE_TAG=<git sha / 版本号> 以便回滚
     container_name: sfp-market-worker
+    logging: *default-logging
+    # R2: 给进行中的任务 / 请求留出收尾时间（Docker 默认 10s 后 SIGKILL）
+    stop_grace_period: 60s
     ports:
       - "127.0.0.1:19097:9098"
     environment:
@@ -245,7 +279,7 @@ services:
       REDIS_DATABASE: "2"
       DB_HOST: sentiment-mysql
       DB_PORT: "3306"
-      DB_USERNAME: root
+      DB_USERNAME: ${DB_USERNAME:-root}
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       DB_DATABASE: sentiment-ai
       INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN}
@@ -275,8 +309,11 @@ services:
     build:
       context: .
       dockerfile: workers/quant-worker/Dockerfile
-    image: sfp-quant-worker:latest
+    image: sfp-quant-worker:${SFP_IMAGE_TAG:-latest} # E4a: 发布时设置 SFP_IMAGE_TAG=<git sha / 版本号> 以便回滚
     container_name: sfp-quant-worker
+    logging: *default-logging
+    # R2: 给进行中的任务 / 请求留出收尾时间（Docker 默认 10s 后 SIGKILL）
+    stop_grace_period: 60s
     env_file: *go-env-file
     ports:
       - "127.0.0.1:19096:9097"
@@ -287,7 +324,7 @@ services:
       REDIS_DATABASE: "2"
       DB_HOST: sentiment-mysql
       DB_PORT: "3306"
-      DB_USERNAME: root
+      DB_USERNAME: ${DB_USERNAME:-root}
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       DB_DATABASE: sentiment-ai
       INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN}
@@ -299,6 +336,7 @@ services:
       LONGPORT_ACCESS_TOKEN: ${LONGPORT_ACCESS_TOKEN:-}
       LONGPORT_REGION: ${LONGPORT_REGION:-cn}
       JOB_VISIBILITY_TIMEOUT_S: "900"
+      # R4: 仅对非交易类任务生效；auto_trade_scan / daily_list_open / position_monitor 在代码中强制不重试
       JOB_MAX_RETRIES: "3"
     depends_on: *core-depends
     networks:
@@ -318,8 +356,11 @@ services:
     build:
       context: .
       dockerfile: workers/notify-worker/Dockerfile
-    image: sfp-notify-worker:latest
+    image: sfp-notify-worker:${SFP_IMAGE_TAG:-latest} # E4a: 发布时设置 SFP_IMAGE_TAG=<git sha / 版本号> 以便回滚
     container_name: sfp-notify-worker
+    logging: *default-logging
+    # R2: 给进行中的任务 / 请求留出收尾时间（Docker 默认 10s 后 SIGKILL）
+    stop_grace_period: 120s
     env_file: *go-env-file
     ports:
       - "127.0.0.1:19095:9096"
@@ -330,7 +371,7 @@ services:
       REDIS_DATABASE: "2"
       DB_HOST: sentiment-mysql
       DB_PORT: "3306"
-      DB_USERNAME: root
+      DB_USERNAME: ${DB_USERNAME:-root}
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       DB_DATABASE: sentiment-ai
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
@@ -355,8 +396,9 @@ services:
     build:
       context: ./algo/sfp-algo
       dockerfile: Dockerfile
-    image: sfp-algo:latest
+    image: sfp-algo:${SFP_IMAGE_TAG:-latest} # E4a: 发布时设置 SFP_IMAGE_TAG=<git sha / 版本号> 以便回滚
     container_name: sfp-algo
+    logging: *default-logging
     environment:
       DB_HOST: sentiment-mysql
       DB_PORT: "3306"
@@ -374,8 +416,12 @@ services:
 
   # MySQL 主库（已全面承接 K 线读写与业务表，充足分配 Buffer Pool 与连接数）
   sentiment-mysql:
+    # E4a: 建议固定到当前线上实际运行的补丁版本（如 mysql:8.0.x@sha256:...），切勿降级；见 FIX_CHANGES_20261122.md
     image: mysql:8.0
     container_name: sentiment-mysql
+    logging: *default-logging
+    # R2: 给进行中的任务 / 请求留出收尾时间（Docker 默认 10s 后 SIGKILL）
+    stop_grace_period: 60s
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 中设置 MYSQL_ROOT_PASSWORD}
@@ -420,8 +466,12 @@ services:
 
   # Redis 服务（容器 mem_limit 严格高于 maxmemory，预留 AOF 重写 COW 空间）
   ruoyi-redis:
+    # E4a: 建议固定补丁版本（如 redis:7.2.x-alpine@sha256:...）；E4c/E4d 见 FIX_CHANGES_20261122.md
     image: redis:7-alpine
     container_name: sentiment-redis
+    logging: *default-logging
+    # R2: 给进行中的任务 / 请求留出收尾时间（Docker 默认 10s 后 SIGKILL）
+    stop_grace_period: 30s
     restart: unless-stopped
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
@@ -456,6 +506,7 @@ services:
   sfp-backup:
     image: mysql:8.0
     container_name: sentiment-backup
+    logging: *default-logging
     profiles: [full-backup]
     restart: unless-stopped
     environment:

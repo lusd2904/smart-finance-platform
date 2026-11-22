@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,8 +17,8 @@ func (s *Server) AiModelList(w http.ResponseWriter, r *http.Request) {
 		Provider:  r.URL.Query().Get("provider"),
 		Status:    r.URL.Query().Get("status"),
 		Scope:     r.URL.Query().Get("scope"),
-		PageNum:   queryInt(r, "pageNum", 1),
-		PageSize:  queryInt(r, "pageSize", 10),
+		PageNum:   queryPageNum(r),
+		PageSize:  queryPageSize(r),
 	}
 	rows, total, err := s.Store.ListAiModels(r.Context(), q, true)
 	if err != nil {
@@ -68,8 +67,12 @@ func (s *Server) AiModelAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
+		return
+	}
 	var body map[string]interface{}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(r, &body); err != nil {
 		response.Error(w, "invalid json")
 		return
 	}
@@ -87,10 +90,17 @@ func (s *Server) AiModelEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
+		return
+	}
 	var body map[string]interface{}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(r, &body); err != nil {
 		response.Error(w, "invalid json")
 		return
+	}
+	if body == nil {
+		body = map[string]interface{}{}
 	}
 	body["updateBy"] = user.UserName
 	if err := s.Store.UpdateAiModel(r.Context(), body, user.UserName); err != nil {
@@ -124,4 +134,26 @@ func (s *Server) AiModelDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.SuccessMsg(w, "删除成功", nil)
+}
+
+// FIX 2026-11-22 (S13b): 列表接口分页参数上限，防止 pageSize=1000000 拉全表。
+const maxListPageSize = 200
+
+func queryPageSize(r *http.Request) int {
+	n := queryInt(r, "pageSize", 10)
+	if n < 1 {
+		return 10
+	}
+	if n > maxListPageSize {
+		return maxListPageSize
+	}
+	return n
+}
+
+func queryPageNum(r *http.Request) int {
+	n := queryInt(r, "pageNum", 1)
+	if n < 1 {
+		return 1
+	}
+	return n
 }

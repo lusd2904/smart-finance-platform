@@ -193,6 +193,7 @@ type fakeTradeBroker struct {
 	account     tradeexec.Account
 	positions   []tradeexec.Position
 	todayOrders []tradeexec.Order
+	ordersErr   error
 	quotes      []tradeexec.Quote
 	submitted   []tradeexec.SubmitReq
 	submitRes   tradeexec.SubmitResult
@@ -205,7 +206,7 @@ func (b *fakeTradeBroker) Positions(ctx context.Context, creds tradeexec.Creds) 
 	return b.positions, nil
 }
 func (b *fakeTradeBroker) TodayOrders(ctx context.Context, creds tradeexec.Creds) ([]tradeexec.Order, error) {
-	return b.todayOrders, nil
+	return b.todayOrders, b.ordersErr
 }
 func (b *fakeTradeBroker) HistoryOrders(ctx context.Context, creds tradeexec.Creds, limit int) ([]tradeexec.Order, error) {
 	return nil, nil
@@ -425,6 +426,56 @@ func TestRunPositionMonitor_HaltOpenSellAndCollarLO(t *testing.T) {
 	sReq := brokerSell.submitted[0]
 	if sReq.OrderType != "LO" || sReq.Side != "SELL" || math.Abs(sReq.Price-88.65) > 1e-6 {
 		t.Fatalf("unexpected stop-loss sell order: %+v", sReq)
+	}
+}
+
+func TestRunPositionMonitor_OrdErrBlocksSellAndUnknownKeepsCooldown(t *testing.T) {
+	ctx := context.Background()
+	c, r := newTestCache(t)
+	db := &fakeDailyStore{
+		users:       []int64{7},
+		credsByUser: map[int64]tradeexec.Creds{7: testCreds(7)},
+		settings:    tradeexec.UserSettings{UserID: 7, AutoTradeEnabled: true},
+	}
+	pos := tradeexec.Position{Symbol: "AAPL.US", Quantity: 10, CostPrice: 100, LastPrice: 80}
+
+	// 1) TodayOrders error must fail-closed (no blind sell)
+	brokerErr := &fakeTradeBroker{
+		positions: []tradeexec.Position{pos},
+		ordersErr: fmt.Errorf("longbridge timeout"),
+	}
+	srv := &Server{Cache: c, Broker: brokerErr}
+	res, err := srv.runPositionMonitorWithStore(ctx, db)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if res["soldCount"] != 0 || len(brokerErr.submitted) != 0 {
+		t.Fatalf("TodayOrders err must block stop-loss sell, got res=%+v submitted=%+v", res, brokerErr.submitted)
+	}
+
+	// 2) Unknown order result keeps 4h cooldown so next poll won't duplicate sell
+	brokerUnk := &fakeTradeBroker{
+		positions: []tradeexec.Position{pos},
+		submitRes: tradeexec.SubmitResult{Configured: true, OK: false, Unknown: true, Message: "502"},
+	}
+	srv.Broker = brokerUnk
+	if _, err := srv.runPositionMonitorWithStore(ctx, db); err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(brokerUnk.submitted) != 1 {
+		t.Fatalf("expected 1 sell attempt, got %d", len(brokerUnk.submitted))
+	}
+	r.mu.Lock()
+	coolVal := r.kv["sfp:trade:stoploss:cool:7:AAPL.US"]
+	r.mu.Unlock()
+	if coolVal != "1" {
+		t.Fatalf("expected unknown order to keep cooldown lock '1', got %q", coolVal)
+	}
+	if _, err := srv.runPositionMonitorWithStore(ctx, db); err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(brokerUnk.submitted) != 1 {
+		t.Fatalf("expected cooldown to suppress duplicate sell on second poll, got %d submits", len(brokerUnk.submitted))
 	}
 }
 

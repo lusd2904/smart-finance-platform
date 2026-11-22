@@ -61,3 +61,79 @@ groups:
         annotations:
           summary: "{{ $labels.service }} 数据库连接池接近饱和"
           description: "{{ $labels.service }} 在用连接占比超过 85% 持续 5 分钟。"
+
+  # FIX 2026-11-22 (E3b): 交易与队列相关告警（基于现有指标；更多业务指标见 FIX_CHANGES_20261122.md 的后续步骤）。
+  - name: sfp_business_alerts
+    rules:
+      - alert: SfpQuantQueueBacklog
+        expr: sfp_quant_queue_depth > 50
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "量化 / 自动交易队列积压"
+          description: "sfp:job:queue:quant 深度持续 10 分钟超过 50（当前 {{ $value }}），自动交易与止损可能延迟。"
+
+      - alert: SfpWorkerDown
+        expr: up{job="sfp-go-workers"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Worker 失联 ({{ $labels.instance }})"
+          description: "{{ $labels.instance }} 1 分钟内无法采集，自动交易 / 止损 / 推送任务可能停止。"
+
+      - alert: SfpTradeApiErrors
+        expr: |
+          sum(rate(http_requests_total{service="trade-api",path=~"/trade/order.*",status=~"5.."}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "下单接口出现 5xx"
+          description: "trade-api 下单相关接口近 5 分钟持续返回 5xx，请检查券商连通性与幂等 / 意向落库。"
+
+      - alert: SfpDeadLettersNonZero
+        expr: sfp_job_dead_letters > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }} 存在死信任务"
+          description: "{{ $labels.service }} 死信队列连续 5 分钟非空（当前 {{ $value }}），请排查失败任务。"
+
+      - alert: SfpSchedulerMisfireSpike
+        expr: increase(sfp_scheduler_misfire_total[15m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "调度器发生任务错过触发 (Misfire)"
+          description: "sfp-scheduler 近 15 分钟发生 {{ $value }} 次定时任务跳过，请检查数据库连接与调度阻塞情况。"
+
+      - alert: SfpSchedulerNoLeader
+        expr: max(sfp_scheduler_leader) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "调度器无主节点"
+          description: "连续 2 分钟未检测到 sfp-scheduler 主节点，所有定时任务已暂停触发。"
+
+      - alert: SfpTradeHalted
+        expr: max(sfp_trade_halt) == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "全局自动/手动交易处于停机状态"
+          description: "sfp:trade:halt 已激活，所有自动及手动委托提交均已被阻断。"
+
+      - alert: SfpOrderUnknownSpike
+        expr: sum(increase(sfp_orders_total{outcome="unknown"}[10m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "出现券商结果未知 (unknown) 委托"
+          description: "近 10 分钟内发生 {{ $value }} 笔超时/结果未知委托，等待 reconcile_unknown_orders 自动对账。"

@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -25,13 +24,15 @@ type Service struct {
 }
 
 func NewService(cfg mwcfg.Config) (*Service, error) {
-	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=Local",
+	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=Local&timeout=5s&readTimeout=120s&writeTimeout=60s",
 		cfg.MySQLUser, cfg.MySQLPassword, cfg.MySQLHost, cfg.MySQLPort, cfg.MySQLDatabase)
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(4)
+	db.SetConnMaxLifetime(30 * time.Minute) // P6: 统一连接生命周期，避免被 MySQL wait_timeout / 代理断开的陈旧连接
+	db.SetConnMaxIdleTime(5 * time.Minute)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -192,21 +193,26 @@ func dueNow(pushTime, timezone string, now time.Time) bool {
 	return local.Hour() == hour && local.Minute() >= minute && local.Minute() < minute+5
 }
 
+// FIX 2026-11-22 (S4/R5c): 推送前再次做白名单校验（库中可能存有历史恶意地址），
+// 使用带超时 / 禁重定向 / 拒绝内网的专用客户端，响应体限制 64KB 且不原样回显。
 func postWebhook(ctx context.Context, webhook string, payload map[string]interface{}) (bool, string) {
+	if err := ValidateFeishuWebhook(webhook); err != nil || strings.TrimSpace(webhook) == "" {
+		return false, "webhook rejected: not a feishu/lark bot hook"
+	}
 	raw, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhook, bytes.NewReader(raw))
 	if err != nil {
 		return false, err.Error()
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := feishuHTTPClient.Do(req)
 	if err != nil {
 		return false, err.Error()
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body := readLimited(resp.Body, 64<<10)
 	if resp.StatusCode >= 400 {
-		return false, string(body)
+		return false, fmt.Sprintf("HTTP %d", resp.StatusCode)
 	}
 	var data map[string]interface{}
 	_ = json.Unmarshal(body, &data)

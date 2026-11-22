@@ -10,12 +10,12 @@ import (
 )
 
 const (
-	typeDir      = "M"
-	typeMenu     = "C"
-	layout       = "Layout"
-	innerLink    = "InnerLink"
-	parentView   = "ParentView"
-	noFrame      = 1
+	typeDir    = "M"
+	typeMenu   = "C"
+	layout     = "Layout"
+	innerLink  = "InnerLink"
+	parentView = "ParentView"
+	noFrame    = 1
 )
 
 type Meta struct {

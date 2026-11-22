@@ -10,10 +10,10 @@ import (
 )
 
 type Service struct {
-	db       *store.DB
-	sched    *scheduler.Runtime
-	command  *scheduler.Commander
-	appRole  string
+	db      *store.DB
+	sched   *scheduler.Runtime
+	command *scheduler.Commander
+	appRole string
 }
 
 func New(db *store.DB, sched *scheduler.Runtime, cmd *scheduler.Commander, appRole string) *Service {
@@ -102,9 +102,9 @@ func (s *Service) Overview(ctx context.Context) (map[string]interface{}, error) 
 		log := latestLogs[job.JobName]
 		jobs = append(jobs, map[string]interface{}{
 			"jobId": int(job.JobID), "code": fmt.Sprintf("custom_%d", job.JobID),
-			"category": store.CategoryFromTarget(job.InvokeTarget),
+			"category":      store.CategoryFromTarget(job.InvokeTarget),
 			"categoryLabel": CategoryLabel(store.CategoryFromTarget(job.InvokeTarget)),
-			"title": job.JobName, "description": nullableRemark(job.Remark, "平台自动分析任务"),
+			"title":         job.JobName, "description": nullableRemark(job.Remark, "平台自动分析任务"),
 			"invokeTarget": job.InvokeTarget, "cronExpression": job.CronExpression,
 			"scheduleLabel": HumanizeCron(job.CronExpression), "status": status, "registered": true,
 			"heavy": true, "queueType": nil, "remark": nullableRemark(job.Remark, ""),
@@ -131,11 +131,11 @@ func (s *Service) Overview(ctx context.Context) (map[string]interface{}, error) 
 	}
 	return map[string]interface{}{
 		"schedulerAlive": alive, "appRole": s.appRole,
-		"workerId": heartbeatValue(heartbeat, "workerId"),
-		"hostname": heartbeatValue(heartbeat, "hostname"),
-		"pid":      heartbeatValue(heartbeat, "pid"),
+		"workerId":    heartbeatValue(heartbeat, "workerId"),
+		"hostname":    heartbeatValue(heartbeat, "hostname"),
+		"pid":         heartbeatValue(heartbeat, "pid"),
 		"heartbeatAt": heartbeatValue(heartbeat, "ts"),
-		"queueDepth": queueDepth, "running": running,
+		"queueDepth":  queueDepth, "running": running,
 		"enabledCount": enabledCount, "pausedCount": pausedCount, "missingCount": missingCount,
 		"todaySuccess": todaySuccess, "todayFailed": todayFailed, "jobs": jobs,
 	}, nil
@@ -152,7 +152,7 @@ func buildJobRow(spec JobSpec, dbJob store.SysJobRow, status, cron string, log s
 		"invokeTarget": spec.InvokeTarget, "cronExpression": cron,
 		"scheduleLabel": HumanizeCron(cron), "status": displayStatus,
 		"registered": dbJob.JobID > 0, "heavy": spec.Heavy, "queueType": spec.QueueType,
-		"remark": nullableRemark(dbJob.Remark, spec.Description),
+		"remark":      nullableRemark(dbJob.Remark, spec.Description),
 		"lastRunTime": nullableString(log.CreateTime), "lastRunStatus": nullableStatus(log.Status),
 		"lastRunMessage": nullableMessage(log), "nextRunTime": nextRun[fmt.Sprint(spec.JobID)],
 	}

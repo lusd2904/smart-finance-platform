@@ -58,36 +58,59 @@ func runDailyListOpenWithStore(ctx context.Context, repo *Repo, broker tradeexec
 	}
 
 	allowed := map[int]bool{}
-	userRisk := map[int]*dailyListRiskState{}
-	var skippedUsers []int
-	var done []map[string]interface{}
+	userOrder := []int{}
+	byUser := map[int][]DailyItem{}
 	for _, it := range items {
 		if !tradeexec.IsMarketSessionOpen(it.Market, now) {
 			continue
 		}
-		if _, ok := allowed[it.UserID]; !ok {
-			settings := repo.LoadSettings(ctx, it.UserID)
-			allowed[it.UserID] = settings.AutoTradeEnabled
-			if !settings.AutoTradeEnabled {
-				skippedUsers = append(skippedUsers, it.UserID)
-			}
+		if _, seen := byUser[it.UserID]; !seen {
+			userOrder = append(userOrder, it.UserID)
 		}
-		if !allowed[it.UserID] {
+		byUser[it.UserID] = append(byUser[it.UserID], it)
+	}
+	var skippedUsers []int
+	var done []map[string]interface{}
+	for _, uid := range userOrder {
+		userItems := byUser[uid]
+		settings := repo.LoadSettings(ctx, uid)
+		allowed[uid] = settings.AutoTradeEnabled
+		if !settings.AutoTradeEnabled {
+			skippedUsers = append(skippedUsers, uid)
 			continue
 		}
-		creds, err := repo.LoadCreds(ctx, it.UserID, keys.CredentialKey, keys.JWTSecret, keys.AppEnv)
+		creds, err := repo.LoadCreds(ctx, uid, keys.CredentialKey, keys.JWTSecret, keys.AppEnv)
 		if err != nil || !creds.Configured() {
 			continue
 		}
-		state := userRisk[it.UserID]
-		if state == nil {
-			state = loadUserDailyRiskState(ctx, repo, broker, creds, it.UserID)
-			userRisk[it.UserID] = state
+		// FIX 2026-11-22: 同用户维度加分布式交易锁（带续期与有界释放），防止与 auto_trade_scan / stop_loss 并发超买或超限。
+		acquired, releaseLock, lockErr := acquireUserTradeLock(ctx, kv, uid, fmt.Sprintf("dl_%d_%d", uid, now.UnixNano()))
+		if lockErr != nil || !acquired {
+			skippedUsers = append(skippedUsers, uid)
+			continue
 		}
-		outcome := placeOrQueueWithRisk(ctx, repo, broker, creds, it, true, haltMsg, now, state)
-		done = append(done, outcome)
+		done = append(done, executeUserDailyListOpen(ctx, repo, broker, kv, creds, uid, userItems, haltMsg, now, releaseLock)...)
 	}
 	return map[string]interface{}{"count": len(done), "outcomes": done, "skippedUsers": skippedUsers}, nil
+}
+
+func executeUserDailyListOpen(ctx context.Context, repo *Repo, broker tradeexec.Broker, kv kvStore, creds tradeexec.Creds, uid int, userItems []DailyItem, haltMsg string, now time.Time, releaseLock func()) []map[string]interface{} {
+	defer releaseLock()
+	// 全局未停机时，检查该用户的用户级停机键（Fail-Closed）。
+	itemHalt := haltMsg
+	if itemHalt == "" {
+		st, uerr := readHaltFailClosed(ctx, kv, uid)
+		itemHalt = tradeexec.HaltBlockReason(st)
+		if uerr != nil && itemHalt == "" {
+			itemHalt = "停机状态校验异常(Fail-Closed)，已阻断每日清单开盘委托"
+		}
+	}
+	state := loadUserDailyRiskState(ctx, repo, broker, creds, uid)
+	var outcomes []map[string]interface{}
+	for _, it := range userItems {
+		outcomes = append(outcomes, placeOrQueueWithRisk(ctx, repo, broker, creds, it, true, itemHalt, now, state))
+	}
+	return outcomes
 }
 
 func loadUserDailyRiskState(ctx context.Context, repo *Repo, broker tradeexec.Broker, creds tradeexec.Creds, userID int) *dailyListRiskState {
@@ -111,8 +134,18 @@ func loadUserDailyRiskState(ctx context.Context, repo *Repo, broker tradeexec.Br
 	st.netAssets = tradeexec.PickNetAssets(acct, fx)
 	st.availableCash = tradeexec.PickAvailableCash(acct, fx)
 	st.totalMV = tradeexec.TotalPositionMarketValue(pos, &fx, nil)
-	st.todayOrders, st.todayNotional, _ = repo.TodayStats(ctx, userID, fx)
-	st.todayBought, _ = repo.TodayBought(ctx, userID)
+	// FIX 2026-11-22 (T4): 风控统计读取失败 Fail-Closed（state.loaded=false → 跳过下单）。
+	var serr, berr error
+	st.todayOrders, st.todayNotional, serr = repo.TodayStats(ctx, userID, fx)
+	if serr != nil {
+		st.loadErr = "日内风控统计读取失败(Fail-Closed): " + serr.Error()
+		return st
+	}
+	st.todayBought, berr = repo.TodayBought(ctx, userID)
+	if berr != nil {
+		st.loadErr = "当日已买标的读取失败(Fail-Closed): " + berr.Error()
+		return st
+	}
 	if st.todayBought == nil {
 		st.todayBought = map[string]struct{}{}
 	}
@@ -127,6 +160,9 @@ func placeOrQueue(ctx context.Context, repo *Repo, broker tradeexec.Broker, cred
 func placeOrQueueWithRisk(ctx context.Context, repo *Repo, broker tradeexec.Broker, creds tradeexec.Creds, row DailyItem, forceSubmit bool, haltMsg string, now time.Time, state *dailyListRiskState) map[string]interface{} {
 	if (row.Status == "submitted" || row.Status == "filled") && row.OrderID != "" {
 		return map[string]interface{}{"itemId": row.ItemID, "ok": true, "idempotent": true, "message": "当日已下单", "orderId": row.OrderID}
+	}
+	if row.Status == "unknown" {
+		return map[string]interface{}{"itemId": row.ItemID, "ok": true, "unknown": true, "idempotent": true, "message": "当日已提交(结果待对账)", "orderId": row.OrderID}
 	}
 	if row.Status == "skipped" || row.Status == "submitting" {
 		msg := row.Error
@@ -179,7 +215,7 @@ func placeOrQueueWithRisk(ctx context.Context, repo *Repo, broker tradeexec.Brok
 	}
 
 	maxDaily := tradeexec.DailyBuyCap(state.netAssets, state.settings.DailyBuyRatio)
-	if reason := tradeexec.CheckDailyLimits(state.todayOrders, 10, state.todayNotional, maxDaily); reason != "" {
+	if reason := tradeexec.CheckDailyLimits(state.todayOrders, tradeexec.DefaultMaxDailyOrders, state.todayNotional, maxDaily); reason != "" { // T14
 		return skipWith(reason)
 	}
 	if tradeexec.ShouldSkipDuplicateBuy(row.Symbol, state.todayBought) {
@@ -206,7 +242,8 @@ func placeOrQueueWithRisk(ctx context.Context, repo *Repo, broker tradeexec.Brok
 		refPrice = row.Price
 	}
 
-	qty := tradeexec.SizeDailyListOrder(state.account, row.Market, row.Price, quoteLast, state.fx)
+	lot := tradeexec.ResolveLotSize(ctx, broker, creds, row.Symbol, row.Market)
+	qty := tradeexec.SizeDailyListOrderWithLot(state.account, row.Market, row.Price, quoteLast, lot, state.fx)
 	if qty <= 0 {
 		return skipWith("仓位不足或无法买入 1 手，跳过下单")
 	}
@@ -218,7 +255,7 @@ func placeOrQueueWithRisk(ctx context.Context, repo *Repo, broker tradeexec.Brok
 	maxBudget := math.Min(remainingDaily, math.Min(room, math.Min(grossRoom, state.availableCash)))
 	notionalUSD := state.fx.OrderNotionalUSD(float64(qty), refPrice, row.Market)
 	if notionalUSD > maxBudget {
-		qty = tradeexec.BuyQuantityFromUSD(maxBudget, refPrice, row.Market, state.fx)
+		qty = tradeexec.BuyQuantityWithLot(maxBudget, refPrice, row.Market, lot, state.fx)
 		if qty <= 0 {
 			return skipWith(fmt.Sprintf("剩余风控额度不足 ($%.2f)，跳过下单", maxBudget))
 		}
@@ -236,20 +273,28 @@ func placeOrQueueWithRisk(ctx context.Context, repo *Repo, broker tradeexec.Brok
 		return skipWith("限价委托价格无效，跳过下单")
 	}
 
-	res := broker.SubmitOrder(ctx, creds, tradeexec.SubmitReq{
+	clientOrderID := fmt.Sprintf("dl_%d_%d", row.ItemID, now.Unix())
+	res := broker.SubmitOrder(tradeexec.WithHaltUserID(ctx, int64(row.UserID)), creds, tradeexec.SubmitReq{
 		Symbol:        row.Symbol,
 		Side:          "buy",
 		Quantity:      float64(qty),
 		OrderType:     "LO",
 		Price:         limitPrice,
 		Market:        row.Market,
-		ClientOrderID: fmt.Sprintf("dl_%d_%d", row.ItemID, now.Unix()),
+		ClientOrderID: clientOrderID,
 	})
 	row.Quantity = qty
-	if res.OK {
-		row.Status = "submitted"
-		row.OrderID = res.OrderID
-		row.Error = ""
+	// FIX 2026-11-22 (T3): Unknown（超时 / 连接中断，券商可能已受理）记为 unknown 而非 rejected，
+	// 并与成功一样计入当日额度与已买集合；unknown 条目不会再被 ClaimDailyItem 抢占，从而阻止重复下单。
+	if res.OK || res.Unknown {
+		if res.OK {
+			row.Status = "submitted"
+			row.OrderID = res.OrderID
+			row.Error = ""
+		} else {
+			row.Status = "unknown"
+			row.Error = truncate(fmt.Sprintf("cid=%s 下单结果未知，待对账: %s", clientOrderID, res.Message), 500)
+		}
 		actualUSD := state.fx.OrderNotionalUSD(float64(qty), limitPrice, row.Market)
 		state.todayOrders++
 		state.todayNotional += actualUSD
@@ -264,8 +309,14 @@ func placeOrQueueWithRisk(ctx context.Context, repo *Repo, broker tradeexec.Brok
 			row.Error = "下单失败"
 		}
 	}
-	_ = repo.UpdateDailyItem(ctx, row)
-	return map[string]interface{}{"itemId": row.ItemID, "ok": res.OK, "message": res.Message, "orderId": row.OrderID}
+	// 结果写回使用独立 context（任务 ctx 取消时也要落库），失败记入返回信息。
+	updCtx, updCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	uerr := repo.UpdateDailyItem(updCtx, row)
+	updCancel()
+	if uerr != nil {
+		return map[string]interface{}{"itemId": row.ItemID, "ok": res.OK, "unknown": res.Unknown, "message": res.Message + "；结果写回失败: " + uerr.Error(), "orderId": row.OrderID}
+	}
+	return map[string]interface{}{"itemId": row.ItemID, "ok": res.OK, "unknown": res.Unknown, "message": res.Message, "orderId": row.OrderID}
 }
 
 func RunDailyListScan(ctx context.Context, repo *Repo, strategy StrategyClient, payload map[string]interface{}) (map[string]interface{}, error) {

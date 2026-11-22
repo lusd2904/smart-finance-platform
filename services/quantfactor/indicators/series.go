@@ -119,18 +119,21 @@ func BOLL(close []float64, length int, mult float64) (mid, upper, lower []*float
 	if length <= 1 || n < length {
 		return
 	}
+	// FIX 2026-11-22 (Q4b): 以首个价格为偏移量做"平移求和"，避免 sumSq − sum²/n 在价格量级大、
+	// 波动小时的灾难性抵消（结果与原公式数学等价）。
+	shift := close[0]
 	var sum, sumSq float64
 	for i := 0; i < n; i++ {
-		x := close[i]
+		x := close[i] - shift
 		sum += x
 		sumSq += x * x
 		if i >= length {
-			old := close[i-length]
+			old := close[i-length] - shift
 			sum -= old
 			sumSq -= old * old
 		}
 		if i+1 >= length {
-			m := sum / float64(length)
+			m := shift + sum/float64(length)
 			// Numerically safe variance with sample denominator (length-1)
 			v := (sumSq - sum*sum/float64(length)) / float64(length-1)
 			if v < 0 {
@@ -149,7 +152,8 @@ func BOLL(close []float64, length int, mult float64) (mid, upper, lower []*float
 func ATR(high, low, close []float64, length int) []*float64 {
 	n := len(close)
 	out := make([]*float64, n)
-	if length <= 0 || n < length {
+	// Q4c: high / low / close 长度不一致时直接返回空序列，避免越界 panic。
+	if length <= 0 || n < length || len(high) != n || len(low) != n {
 		return out
 	}
 	tr := make([]float64, n)
@@ -180,7 +184,7 @@ func KDJ(high, low, close []float64, length, signal int) (kOut, dOut, jOut []*fl
 	kOut = make([]*float64, n)
 	dOut = make([]*float64, n)
 	jOut = make([]*float64, n)
-	if length <= 0 || n == 0 {
+	if length <= 0 || n == 0 || len(high) != n || len(low) != n { // Q4c
 		return
 	}
 	if signal <= 0 {
@@ -212,7 +216,7 @@ func KDJ(high, low, close []float64, length, signal int) (kOut, dOut, jOut []*fl
 func WilliamsR(high, low, close []float64, length int) []*float64 {
 	n := len(close)
 	out := make([]*float64, n)
-	if length <= 0 || n == 0 {
+	if length <= 0 || n == 0 || len(high) != n || len(low) != n { // Q4c
 		return out
 	}
 	rMax := rollingMaxSeries(high, length)

@@ -53,7 +53,10 @@ import { isExternal } from "@/utils/validate";
 import Sortable from 'sortablejs';
 
 const props = defineProps({
-  modelValue: [String, Object, Array],
+  modelValue: {
+    type: [String, Object, Array],
+    default: ""
+  },
   // 上传接口地址
   action: {
     type: String,
@@ -61,7 +64,8 @@ const props = defineProps({
   },
   // 上传携带的参数
   data: {
-    type: Object
+    type: Object,
+    default: () => ({})
   },
   // 图片数量限制
   limit: {

@@ -20,7 +20,7 @@
               <div class="check-line"></div>
               <template v-for="(item, key) in columns" :key="item.key">
                 <el-dropdown-item>
-                  <el-checkbox v-model="item.visible" @change="checkboxChange($event, key)" :label="item.label" />
+                  <el-checkbox :model-value="item.visible" @change="checkboxChange($event, key)" :label="item.label" />
                 </el-dropdown-item>
               </template>
             </el-dropdown-menu>
@@ -68,7 +68,7 @@ const props = defineProps({
   },
 })
 
-const emits = defineEmits(['update:showSearch', 'queryTable'])
+const emits = defineEmits(['update:showSearch', 'queryTable', 'update:columns'])
 
 // 显隐数据
 const value = ref([])
@@ -106,14 +106,14 @@ function refresh() {
 // 右侧列表元素变化
 function dataChange(data) {
   if (Array.isArray(props.columns)) {
-    for (let item in props.columns) {
-      const key = props.columns[item].key
-      props.columns[item].visible = !data.includes(key)
-    }
+    const next = props.columns.map(col => ({ ...col, visible: !data.includes(col.key) }))
+    emits("update:columns", next)
   } else {
+    const next = {}
     Object.keys(props.columns).forEach((key, index) => {
-      props.columns[key].visible = !data.includes(index)
+      next[key] = { ...props.columns[key], visible: !data.includes(index) }
     })
+    emits("update:columns", next)
   }
 }
 
@@ -142,9 +142,11 @@ if (props.showColumnsType == "transfer") {
 // 单勾选
 function checkboxChange(event, key) {
   if (Array.isArray(props.columns)) {
-    props.columns.filter(item => item.key == key)[0].visible = event
+    const next = props.columns.map(item => (item.key == key ? { ...item, visible: event } : { ...item }))
+    emits("update:columns", next)
   } else {
-    props.columns[key].visible = event
+    const next = { ...props.columns, [key]: { ...props.columns[key], visible: event } }
+    emits("update:columns", next)
   }
 }
 
@@ -152,9 +154,14 @@ function checkboxChange(event, key) {
 function toggleCheckAll() {
   const newValue = !isChecked.value
   if (Array.isArray(props.columns)) {
-    props.columns.forEach((col) => (col.visible = newValue))
+    const next = props.columns.map(col => ({ ...col, visible: newValue }))
+    emits("update:columns", next)
   } else {
-    Object.values(props.columns).forEach((col) => (col.visible = newValue))
+    const next = {}
+    Object.keys(props.columns).forEach(k => {
+      next[k] = { ...props.columns[k], visible: newValue }
+    })
+    emits("update:columns", next)
   }
 }
 </script>

@@ -58,19 +58,39 @@ func (l *Locker) TryAcquire(ctx context.Context) (Lease, error) {
 	if l == nil || l.db == nil {
 		return Lease{}, fmt.Errorf("leader db is nil")
 	}
-	// Atomic upsert: only take over when expired or already owned by holderID.
-	_, err := l.db.ExecContext(ctx, `
-INSERT INTO sfp_cluster_leader (lock_name, holder_id, epoch, lease_until, updated_at)
-VALUES (?, ?, 1, DATE_ADD(UTC_TIMESTAMP(), INTERVAL ? SECOND), UTC_TIMESTAMP())
-ON DUPLICATE KEY UPDATE
-  epoch = IF(holder_id = VALUES(holder_id), epoch, IF(lease_until <= UTC_TIMESTAMP(), epoch + 1, epoch)),
-  lease_until = IF(holder_id = VALUES(holder_id) OR lease_until <= UTC_TIMESTAMP(), VALUES(lease_until), lease_until),
-  holder_id = IF(holder_id = VALUES(holder_id) OR lease_until <= UTC_TIMESTAMP(), VALUES(holder_id), holder_id),
-  updated_at = UTC_TIMESTAMP()`,
+	// 1. 首次建行（已存在时 no-op）
+	if _, err := l.db.ExecContext(ctx, `
+INSERT IGNORE INTO sfp_cluster_leader (lock_name, holder_id, epoch, lease_until, updated_at)
+VALUES (?, ?, 1, DATE_ADD(UTC_TIMESTAMP(), INTERVAL ? SECOND), UTC_TIMESTAMP())`,
 		l.lockName, l.holderID, l.ttlSec,
+	); err != nil {
+		return Lease{}, err
+	}
+	// 2. 若已由本实例持有则直接续租；拆分两条单表主键 UPDATE 避免 ON DUPLICATE KEY UPDATE
+	//    中 lease_until 先被覆盖为未来时间导致后续 holder_id 判定永远失效的求值顺序缺陷。
+	res, err := l.db.ExecContext(ctx, `
+UPDATE sfp_cluster_leader
+SET lease_until = DATE_ADD(UTC_TIMESTAMP(), INTERVAL ? SECOND),
+    updated_at = UTC_TIMESTAMP()
+WHERE lock_name = ? AND holder_id = ?`,
+		l.ttlSec, l.lockName, l.holderID,
 	)
 	if err != nil {
 		return Lease{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		// 3. 否则仅当旧租约已过期时原子接管并递增 epoch
+		if _, err := l.db.ExecContext(ctx, `
+UPDATE sfp_cluster_leader
+SET epoch = epoch + 1,
+    holder_id = ?,
+    lease_until = DATE_ADD(UTC_TIMESTAMP(), INTERVAL ? SECOND),
+    updated_at = UTC_TIMESTAMP()
+WHERE lock_name = ? AND holder_id <> ? AND lease_until <= UTC_TIMESTAMP()`,
+			l.holderID, l.ttlSec, l.lockName, l.holderID,
+		); err != nil {
+			return Lease{}, err
+		}
 	}
 	return l.Inspect(ctx)
 }

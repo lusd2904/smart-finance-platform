@@ -203,14 +203,16 @@ LIMIT 3`, runID)
 		})
 		items = append(items, briefingRow{
 			Market: market, BriefingType: "recommendation",
-			Headline: fmt.Sprintf("%s推荐关注 %s", label, symbol),
-			Summary:  reason,
+			Headline:   fmt.Sprintf("%s推荐关注 %s", label, symbol),
+			Summary:    reason,
 			SourceName: "quant-strategy", PayloadJSON: string(payload),
 			GeneratedAt: now, ExpiresAt: expires,
 		})
 	}
 	return items, nil
 }
+
+var newsHTTPClient = &http.Client{Timeout: 20 * time.Second}
 
 func (s *Service) fetchGoogleNews(ctx context.Context, market string, now time.Time) ([]briefingRow, error) {
 	query := externalNewsQueries[market]
@@ -223,7 +225,8 @@ func (s *Service) fetchGoogleNews(ctx context.Context, market string, now time.T
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 RuoYi-Sentiment/1.0")
-	resp, err := http.DefaultClient.Do(req)
+	// FIX 2026-11-22 (R5c): 专用客户端带总超时，响应体限制 8MB。
+	resp, err := newsHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +234,7 @@ func (s *Service) fetchGoogleNews(ctx context.Context, market string, now time.T
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("google news http %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return nil, err
 	}

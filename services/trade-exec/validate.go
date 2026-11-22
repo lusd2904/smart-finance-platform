@@ -86,7 +86,9 @@ func QuoteLastForSymbol(quotes []Quote, symbol, market string, remainingCount in
 			matched = append(matched, row)
 		}
 	}
-	if len(matched) == 0 && remainingCount == 1 {
+	// FIX 2026-11-22 (T8b): 未匹配到标的时不再回退使用列表中的任意一条行情；
+	// 仅当券商只返回一条且未携带代码的行情时才兜底使用。
+	if len(matched) == 0 && remainingCount == 1 && len(quotes) == 1 && strings.TrimSpace(quotes[0].Symbol) == "" {
 		matched = quotes
 	}
 	return ExtractLastPrice(matched, lb)

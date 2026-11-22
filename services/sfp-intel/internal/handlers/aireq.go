@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -28,7 +27,7 @@ func (s *Server) ReqBotsPut(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Bots []store.ReqBot `json:"bots"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(r, &body); err != nil {
 		response.Error(w, "invalid json")
 		return
 	}
@@ -75,10 +74,14 @@ func (s *Server) ReqMessagesPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
+		return
+	}
 	var body struct {
 		Content string `json:"content"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(r, &body); err != nil {
 		response.Error(w, "invalid json")
 		return
 	}
@@ -118,6 +121,10 @@ func (s *Server) ReqSummarize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
+		return
+	}
 	if !s.Store.IsReqMember(user.UserName) {
 		response.Error(w, "admin / niangao 不在需求沟通群中")
 		return
@@ -194,7 +201,7 @@ func (s *Server) ReqItemStatusPut(w http.ResponseWriter, r *http.Request) {
 		Status string `json:"status"`
 		Remark string `json:"remark"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(r, &body); err != nil {
 		response.Error(w, "invalid json")
 		return
 	}

@@ -32,6 +32,24 @@ func queryInt(r *http.Request, key string, fallback int) int {
 	return n
 }
 
+// FIX 2026-11-22 (S13b): 列表接口统一分页上限。
+const maxPageSize = 200
+
+func queryPage(r *http.Request) (int, int) {
+	pageNum := queryInt(r, "pageNum", 1)
+	pageSize := queryInt(r, "pageSize", 10)
+	if pageNum < 1 {
+		pageNum = 1
+	}
+	if pageSize < 1 {
+		pageSize = 10
+	}
+	if pageSize > maxPageSize {
+		pageSize = maxPageSize
+	}
+	return pageNum, pageSize
+}
+
 func queryInt64(r *http.Request, key string) int64 {
 	v := strings.TrimSpace(r.URL.Query().Get(key))
 	if v == "" {

@@ -11,17 +11,193 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
 
-const versionPrefixV1 = "v1:"
+const (
+	versionPrefixV1 = "v1:"
+	versionPrefixV2 = "v2:"
+)
 
 // ErrMissingEncryptionKey is returned when strict credential encryption is
 // invoked without any configured encryption key.
 var ErrMissingEncryptionKey = errors.New("credential encryption key is empty")
+
+// ErrDecryptFailed is returned when strict decryption cannot verify ciphertext against any key.
+var ErrDecryptFailed = errors.New("credential decryption failed")
+
+// KeyRing manages versioned Fernet encryption keys ("v2:<kid>:<token>")
+// while transparently decrypting legacy "v1:" and raw tokens during key rotation.
+type KeyRing struct {
+	ActiveKID string
+	Keys      map[string]string
+	Fallbacks []string
+}
+
+// ParseKeyRing builds a KeyRing from activeKID, a JSON object or comma-separated "kid=secret" list,
+// and optional fallback secrets (e.g., CREDENTIAL_ENCRYPTION_KEY, JWT_SECRET_KEY).
+func ParseKeyRing(activeKID, spec string, fallbacks ...string) *KeyRing {
+	kr := &KeyRing{
+		ActiveKID: strings.TrimSpace(activeKID),
+		Keys:      map[string]string{},
+	}
+	trimmed := strings.TrimSpace(spec)
+	if trimmed != "" {
+		if strings.HasPrefix(trimmed, "{") {
+			var parsed map[string]string
+			if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+				for k, v := range parsed {
+					k = strings.TrimSpace(k)
+					v = strings.TrimSpace(v)
+					if k != "" && v != "" {
+						kr.Keys[k] = v
+					}
+				}
+			}
+		} else {
+			for _, part := range strings.Split(trimmed, ",") {
+				kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+				if len(kv) != 2 {
+					continue
+				}
+				k := strings.TrimSpace(kv[0])
+				v := strings.TrimSpace(kv[1])
+				if k != "" && v != "" {
+					kr.Keys[k] = v
+				}
+			}
+		}
+	}
+	for _, fb := range fallbacks {
+		fb = strings.TrimSpace(fb)
+		if fb != "" {
+			kr.Fallbacks = append(kr.Fallbacks, fb)
+		}
+	}
+	if kr.ActiveKID != "" && kr.Keys[kr.ActiveKID] == "" {
+		kr.ActiveKID = ""
+	}
+	return kr
+}
+
+// NewKeyRingFromEnv reads CREDENTIAL_ENCRYPTION_ACTIVE_KID, CREDENTIAL_ENCRYPTION_KEYRING,
+// and optional fallback keys.
+func NewKeyRingFromEnv(fallbacks ...string) *KeyRing {
+	return ParseKeyRing(
+		os.Getenv("CREDENTIAL_ENCRYPTION_ACTIVE_KID"),
+		os.Getenv("CREDENTIAL_ENCRYPTION_KEYRING"),
+		fallbacks...,
+	)
+}
+
+func (kr *KeyRing) Encrypt(plain string) (string, error) {
+	if plain == "" {
+		return "", nil
+	}
+	if kr != nil && kr.ActiveKID != "" {
+		if secret := kr.Keys[kr.ActiveKID]; secret != "" {
+			tok, err := EncryptFernet(plain, secret)
+			if err != nil {
+				return "", err
+			}
+			return versionPrefixV2 + kr.ActiveKID + ":" + tok, nil
+		}
+	}
+	var credKey, jwtKey string
+	if kr != nil {
+		if len(kr.Fallbacks) > 0 {
+			credKey = kr.Fallbacks[0]
+		}
+		if len(kr.Fallbacks) > 1 {
+			jwtKey = kr.Fallbacks[1]
+		}
+	}
+	return EncryptCredentialStrict(plain, credKey, jwtKey)
+}
+
+func (kr *KeyRing) DecryptStrict(token string) (string, error) {
+	if token == "" {
+		return "", nil
+	}
+	trySecret := func(tok, secret string) (string, bool) {
+		if strings.TrimSpace(secret) == "" {
+			return "", false
+		}
+		if p, err := DecryptFernet(tok, secret); err == nil {
+			return p, true
+		}
+		return "", false
+	}
+
+	if strings.HasPrefix(token, versionPrefixV2) {
+		rest := strings.TrimPrefix(token, versionPrefixV2)
+		parts := strings.SplitN(rest, ":", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return "", ErrDecryptFailed
+		}
+		kid, fernetTok := parts[0], parts[1]
+		if kr != nil {
+			if secret := kr.Keys[kid]; secret != "" {
+				if p, ok := trySecret(fernetTok, secret); ok {
+					return p, nil
+				}
+			}
+			for _, secret := range kr.Keys {
+				if p, ok := trySecret(fernetTok, secret); ok {
+					return p, nil
+				}
+			}
+			for _, fb := range kr.Fallbacks {
+				if p, ok := trySecret(fernetTok, fb); ok {
+					return p, nil
+				}
+			}
+		}
+		return "", ErrDecryptFailed
+	}
+
+	if kr != nil {
+		if kr.ActiveKID != "" {
+			if p, ok := trySecret(token, kr.Keys[kr.ActiveKID]); ok {
+				return p, nil
+			}
+		}
+		for _, secret := range kr.Keys {
+			if p, ok := trySecret(token, secret); ok {
+				return p, nil
+			}
+		}
+		for _, fb := range kr.Fallbacks {
+			if p, ok := trySecret(token, fb); ok {
+				return p, nil
+			}
+		}
+	}
+	if strings.HasPrefix(token, versionPrefixV1) {
+		return "", ErrDecryptFailed
+	}
+	return "", ErrDecryptFailed
+}
+
+// DecryptOrRaw decrypts v2:/v1:/raw Fernet tokens with the keyring and returns ""
+// if an encrypted v1:/v2: payload fails decryption; legacy unprefixed plaintext passes through.
+func (kr *KeyRing) DecryptOrRaw(token string) string {
+	if token == "" {
+		return ""
+	}
+	if plain, err := kr.DecryptStrict(token); err == nil {
+		return plain
+	}
+	if strings.HasPrefix(token, versionPrefixV1) || strings.HasPrefix(token, versionPrefixV2) {
+		return ""
+	}
+	return token
+}
 
 func FernetKeyFromSecret(source string) []byte {
 	sum := sha256.Sum256([]byte(source))
@@ -136,11 +312,13 @@ func EncryptCredentialStrict(plain, credentialKey, jwtSecret string) (string, er
 }
 
 // DecryptCredential decrypts a stored credential. It tries credentialKey first,
-// then jwtSecret (for seamless key rotation away from JWT secret), and finally
-// returns the original value only for legacy unencrypted rows.
+// then jwtSecret (for seamless key rotation away from JWT secret), and also supports KeyRing v2 tokens.
 func DecryptCredential(token, credentialKey, jwtSecret string) string {
 	if token == "" {
 		return token
+	}
+	if strings.HasPrefix(token, versionPrefixV2) {
+		return NewKeyRingFromEnv(credentialKey, jwtSecret).DecryptOrRaw(token)
 	}
 	if ck := strings.TrimSpace(credentialKey); ck != "" {
 		if plain, err := DecryptFernet(token, ck); err == nil {

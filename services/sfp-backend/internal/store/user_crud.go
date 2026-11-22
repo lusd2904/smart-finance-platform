@@ -5,18 +5,19 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/timeutil"
 )
 
 type UserListQuery struct {
-	PageNum      int
-	PageSize     int
-	UserName     string
-	Phonenumber  string
-	Status       string
-	DeptID       int64
+	PageNum       int
+	PageSize      int
+	UserName      string
+	Phonenumber   string
+	Status        string
+	DeptID        int64
+	OperatorID    int64
+	OperatorAdmin bool
 }
 
 func (db *DB) ListUsers(ctx context.Context, q UserListQuery) ([]map[string]interface{}, int, error) {
@@ -38,6 +39,16 @@ func (db *DB) ListUsers(ctx context.Context, q UserListQuery) ([]map[string]inte
 		where = append(where, "(u.dept_id=? OR u.dept_id IN (SELECT dept_id FROM sys_dept WHERE FIND_IN_SET(?, ancestors)))")
 		args = append(args, q.DeptID, fmt.Sprintf("%d", q.DeptID))
 	}
+	if !q.OperatorAdmin && q.OperatorID > 0 {
+		scopeSQL, scopeArgs, err := db.userListDataScopeClause(ctx, q.OperatorID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if scopeSQL != "" {
+			where = append(where, scopeSQL)
+			args = append(args, scopeArgs...)
+		}
+	}
 	w := strings.Join(where, " AND ")
 
 	var total int
@@ -51,6 +62,9 @@ func (db *DB) ListUsers(ctx context.Context, q UserListQuery) ([]map[string]inte
 	}
 	if pageSize <= 0 {
 		pageSize = 10
+	}
+	if pageSize > maxListPageSize {
+		pageSize = maxListPageSize
 	}
 	offset := (pageNum - 1) * pageSize
 	queryArgs := append(args, pageSize, offset)
@@ -119,12 +133,17 @@ func (db *DB) InsertUser(ctx context.Context, u map[string]interface{}, roleIDs,
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// FIX 2026-11-22 (S9b): 显式插入 NULL 不会触发列默认值，登录查询要求 status='0'。
+	status := u["status"]
+	if sv, ok := status.(string); !ok || strings.TrimSpace(sv) == "" {
+		status = "0"
+	}
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO sys_user (dept_id, user_name, nick_name, email, phonenumber, sex, password, status,
 		                      create_by, create_time, update_by, update_time, remark, del_flag, pwd_update_date)
-		VALUES (?,?,?,?,?,?,?,?,?,NOW(),?,?,?,'0',NOW())`,
+		VALUES (?,?,?,?,?,?,?,?,?,NOW(),?,NOW(),?,'0',NOW())`,
 		u["deptId"], u["userName"], u["nickName"], u["email"], u["phonenumber"], u["sex"],
-		passwordHash, u["status"], operator, operator, time.Now(), u["remark"])
+		passwordHash, status, operator, operator, u["remark"])
 	if err != nil {
 		return 0, err
 	}
@@ -265,6 +284,123 @@ func roleToMap(r SysRole) map[string]interface{} {
 		"roleId": r.RoleID, "roleName": r.RoleName, "roleKey": r.RoleKey,
 		"roleSort": r.RoleSort, "status": r.Status, "remark": r.Remark,
 	}
+}
+
+// FIX 2026-11-22 (S13b): 列表分页上限。
+const maxListPageSize = 200
+
+// UserHasAdminRole 判断用户是否持有管理员角色（role_id=1 或 role_key='admin'）。
+func (db *DB) UserHasAdminRole(ctx context.Context, userID int64) (bool, error) {
+	var n int
+	if err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM sys_user_role ur
+		JOIN sys_role r ON ur.role_id = r.role_id
+		WHERE ur.user_id=? AND r.del_flag='0' AND (r.role_id=1 OR LOWER(TRIM(r.role_key))='admin')`, userID).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// userListDataScopeClause 为 ListUsers 生成与 UserInDataScope 等价的 SQL 过滤条件。
+func (db *DB) userListDataScopeClause(ctx context.Context, operatorID int64) (string, []interface{}, error) {
+	roles, err := db.getUserRoles(ctx, operatorID)
+	if err != nil {
+		return "", nil, err
+	}
+	var opDept sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT dept_id FROM sys_user WHERE user_id=?`, operatorID).Scan(&opDept); err != nil && err != sql.ErrNoRows {
+		return "", nil, err
+	}
+	clauses := []string{"u.user_id=?"}
+	args := []interface{}{operatorID}
+	for _, role := range roles {
+		if role.RoleID == 1 || strings.EqualFold(strings.TrimSpace(role.RoleKey), "admin") {
+			return "", nil, nil
+		}
+		switch strings.TrimSpace(role.DataScope) {
+		case "", "1":
+			return "", nil, nil
+		case "2":
+			clauses = append(clauses, "u.dept_id IN (SELECT dept_id FROM sys_role_dept WHERE role_id=?)")
+			args = append(args, role.RoleID)
+		case "3":
+			if opDept.Valid {
+				clauses = append(clauses, "u.dept_id=?")
+				args = append(args, opDept.Int64)
+			}
+		case "4":
+			if opDept.Valid {
+				clauses = append(clauses, "(u.dept_id=? OR u.dept_id IN (SELECT dept_id FROM sys_dept WHERE FIND_IN_SET(?, ancestors)))")
+				args = append(args, opDept.Int64, fmt.Sprintf("%d", opDept.Int64))
+			}
+		}
+	}
+	return "(" + strings.Join(clauses, " OR ") + ")", args, nil
+}
+
+// UserInDataScope 按 RuoYi sys_role.data_scope 语义判断目标用户是否在操作者的数据范围内（S1）。
+// 1=全部 2=自定义(sys_role_dept) 3=本部门 4=本部门及以下 5=仅本人；任一角色满足即放行。
+func (db *DB) UserInDataScope(ctx context.Context, operatorID, targetID int64) (bool, error) {
+	if operatorID == targetID {
+		return true, nil
+	}
+	roles, err := db.getUserRoles(ctx, operatorID)
+	if err != nil {
+		return false, err
+	}
+	var targetDept sql.NullInt64
+	err = db.QueryRowContext(ctx, `SELECT dept_id FROM sys_user WHERE user_id=? AND del_flag='0'`, targetID).Scan(&targetDept)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var opDept sql.NullInt64
+	err = db.QueryRowContext(ctx, `SELECT dept_id FROM sys_user WHERE user_id=?`, operatorID).Scan(&opDept)
+	if err != nil && err != sql.ErrNoRows {
+		return false, err
+	}
+	for _, role := range roles {
+		if role.RoleID == 1 || strings.EqualFold(strings.TrimSpace(role.RoleKey), "admin") {
+			return true, nil
+		}
+		switch strings.TrimSpace(role.DataScope) {
+		case "", "1":
+			return true, nil
+		case "2":
+			if !targetDept.Valid {
+				continue
+			}
+			var n int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys_role_dept WHERE role_id=? AND dept_id=?`, role.RoleID, targetDept.Int64).Scan(&n); err != nil {
+				return false, err
+			}
+			if n > 0 {
+				return true, nil
+			}
+		case "3":
+			if opDept.Valid && targetDept.Valid && opDept.Int64 == targetDept.Int64 {
+				return true, nil
+			}
+		case "4":
+			if !opDept.Valid || !targetDept.Valid {
+				continue
+			}
+			if opDept.Int64 == targetDept.Int64 {
+				return true, nil
+			}
+			var n int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys_dept WHERE dept_id=? AND FIND_IN_SET(?, ancestors)`,
+				targetDept.Int64, fmt.Sprintf("%d", opDept.Int64)).Scan(&n); err != nil {
+				return false, err
+			}
+			if n > 0 {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func (db *DB) UserNameExists(ctx context.Context, userName string, excludeID int64) (bool, error) {

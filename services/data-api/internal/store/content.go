@@ -8,10 +8,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/longbridge"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
@@ -168,7 +172,7 @@ func (d *DB) refreshSymbolContent(ctx context.Context, symbol, market, contentTy
 		}
 		return lastErr
 	}
-	httpClient := &http.Client{Timeout: 15 * time.Second}
+	httpClient := safeContentHTTPClient(15 * time.Second)
 	now := time.Now()
 	for _, item := range bundle[contentType] {
 		summary := stripHTML(item.Description)
@@ -178,12 +182,10 @@ func (d *DB) refreshSymbolContent(ctx context.Context, symbol, market, contentTy
 				summary = fetched
 			}
 		}
-		if len(summary) > 12000 {
-			summary = summary[:12000]
-		}
+		summary = truncate(summary, 12000)
 		payload, _ := json.Marshal(item.Raw)
 		if len(payload) > 60000 {
-			payload = payload[:60000]
+			payload = []byte(`{"truncated":true}`)
 		}
 		ttl := contentTTL[contentType]
 		if ttl == 0 {
@@ -213,9 +215,17 @@ type lbCredCandidate struct {
 	exp   *time.Time
 }
 
-// loadLongbridgeCredCandidates 返回可用长桥凭据，最近更新的优先；环境变量凭据兜底。
+// loadLongbridgeCredCandidates 返回资讯抓取使用的长桥凭据。
+// FIX 2026-11-22 (S5): 默认只使用平台级专用凭据（环境变量 LONGBRIDGE_*），不再解密并轮流使用全部用户的券商凭据；
+// 如确需沿用旧行为（过渡期），显式设置 CONTENT_ALLOW_USER_CREDS=1。
 func (d *DB) loadLongbridgeCredCandidates(ctx context.Context) ([]lbCredCandidate, error) {
 	out := []lbCredCandidate{}
+	if env := longbridge.LoadCredsFromEnv(); env.Configured() {
+		out = append(out, lbCredCandidate{label: "env", creds: env, exp: jwtExpiry(env.AccessToken)})
+	}
+	if !contentAllowUserCreds() {
+		return out, nil
+	}
 	rows, err := d.sql.QueryContext(ctx, `
 SELECT user_id, app_key, app_secret, access_token, region FROM quant_longbridge_config
 WHERE app_key IS NOT NULL AND app_key != '' AND access_token IS NOT NULL AND access_token != ''
@@ -228,7 +238,7 @@ ORDER BY update_time DESC, user_id ASC`)
 			if rows.Scan(&uid, &appKey, &secret, &token, &region) != nil {
 				continue
 			}
-			decoded := tradeexec.DecodeLongbridgeCreds(0, appKey.String, secret.String, token.String, region.String, credKey, jwtSecret, appEnv)
+			decoded := tradeexec.DecodeLongbridgeCreds(int(uid.Int64), appKey.String, secret.String, token.String, region.String, credKey, jwtSecret, appEnv)
 			c := longbridge.Creds{AppKey: decoded.AppKey, AppSecret: decoded.AppSecret, AccessToken: decoded.AccessToken, Region: decoded.Region}
 			if !c.Configured() {
 				continue
@@ -237,10 +247,12 @@ ORDER BY update_time DESC, user_id ASC`)
 		}
 		rows.Close()
 	}
-	if env := longbridge.LoadCredsFromEnv(); env.Configured() {
-		out = append(out, lbCredCandidate{label: "env", creds: env, exp: jwtExpiry(env.AccessToken)})
-	}
 	return out, err
+}
+
+func contentAllowUserCreds() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("CONTENT_ALLOW_USER_CREDS")))
+	return v == "1" || v == "true" || v == "yes" || v == "on"
 }
 
 // jwtExpiry 解析 JWT 的 exp（不校验签名），解析不了返回 nil。
@@ -268,7 +280,94 @@ func stripHTML(text string) string {
 	return strings.TrimSpace(htmlTagRe.ReplaceAllString(text, " "))
 }
 
+func isPublicHostIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		// 100.64.0.0/10 (CGNAT) and 198.18.0.0/15 (benchmarking) and 169.254.0.0/16 (link-local/metadata)
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return false
+		}
+		if ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19) {
+			return false
+		}
+	}
+	return true
+}
+
+func validatePublicURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("invalid url")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("disallowed url scheme")
+	}
+	if u.User != nil {
+		return fmt.Errorf("userinfo disallowed in url")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return fmt.Errorf("disallowed internal host")
+	}
+	if ip := net.ParseIP(host); ip != nil && !isPublicHostIP(ip) {
+		return fmt.Errorf("disallowed non-public ip")
+	}
+	return nil
+}
+
+func safeContentHTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, fmt.Errorf("resolve failed: %w", err)
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("resolve failed: no addresses returned")
+			}
+			var allowedIP string
+			for _, ipAddr := range ips {
+				if !isPublicHostIP(ipAddr.IP) {
+					return nil, fmt.Errorf("ssrf blocked non-public ip: %s", ipAddr.IP.String())
+				}
+				if allowedIP == "" {
+					allowedIP = ipAddr.IP.String()
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(allowedIP, port))
+		},
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 || req == nil || req.URL == nil {
+				return http.ErrUseLastResponse
+			}
+			if err := validatePublicURL(req.URL.String()); err != nil {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
+}
+
 func fetchPageText(client *http.Client, rawURL string) string {
+	if err := validatePublicURL(rawURL); err != nil {
+		return ""
+	}
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
 		return ""
@@ -288,20 +387,27 @@ func fetchPageText(client *http.Client, rawURL string) string {
 	}
 	text := stripHTML(string(body))
 	text = strings.TrimSpace(spaceRe.ReplaceAllString(text, " "))
-	if len(text) < 80 {
+	if utf8.RuneCountInString(text) < 80 {
 		return ""
 	}
-	if len(text) > 12000 {
-		text = text[:12000]
-	}
-	return text
+	return truncate(text, 12000)
 }
 
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	if n <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= n {
 		return s
 	}
-	return s[:n]
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }
 
 func nullTimePtr(t *time.Time) interface{} {

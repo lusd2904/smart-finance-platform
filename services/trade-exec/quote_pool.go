@@ -29,6 +29,8 @@ const (
 	quoteMaxBackoff  = 30 * time.Second
 	quoteMaxFails    = 5
 	quoteCircuitHold = 60 * time.Second
+	// quoteIdleTTL：超过该时长未被使用的用户行情连接会被关闭回收（R11a）。
+	quoteIdleTTL = 30 * time.Minute
 )
 
 var (
@@ -54,6 +56,7 @@ type quoteEntry struct {
 	failures int
 	nextTry  time.Time
 	create   *quoteCreate
+	lastUsed time.Time
 }
 
 type quotePool struct {
@@ -120,9 +123,11 @@ func (p *quotePool) acquire(creds Creds) (quoteSession, error) {
 		p.entries[key] = e
 	}
 	p.evictStaleLocked(creds.UserID, key)
+	p.evictIdleLocked(key)
 
 	if e.sess != nil {
 		sess := e.sess
+		e.lastUsed = p.now()
 		p.mu.Unlock()
 		return sess, nil
 	}
@@ -168,6 +173,7 @@ func (p *quotePool) acquire(creds Creds) (quoteSession, error) {
 	e.sess = sess
 	e.failures = 0
 	e.nextTry = time.Time{}
+	e.lastUsed = p.now()
 	call.sess = sess
 	close(call.done)
 	p.mu.Unlock()
@@ -184,6 +190,21 @@ func (p *quotePool) evictStaleLocked(userID int, keepKey string) {
 			continue
 		}
 		if strings.HasPrefix(k, prefix) {
+			old := e.sess
+			e.sess = nil
+			go func(s quoteSession) { _ = s.Close() }(old)
+		}
+	}
+}
+
+// evictIdleLocked 关闭长时间未使用的其他用户行情连接（R11a），避免常驻连接随用户数无限增长。
+func (p *quotePool) evictIdleLocked(keepKey string) {
+	now := p.now()
+	for k, e := range p.entries {
+		if k == keepKey || e == nil || e.sess == nil || e.create != nil || e.lastUsed.IsZero() {
+			continue
+		}
+		if now.Sub(e.lastUsed) > quoteIdleTTL {
 			old := e.sess
 			e.sess = nil
 			go func(s quoteSession) { _ = s.Close() }(old)

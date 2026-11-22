@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -20,6 +22,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/jobs"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/queue"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/leader"
 )
 
@@ -140,6 +143,11 @@ func (g goRedisOps) Subscribe(ctx context.Context, channels ...string) (<-chan p
 	out := make(chan pubsubMsg, 16)
 	go func() {
 		defer close(out)
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("redis subscribe goroutine panic recovered", "panic", r, "stack", string(debug.Stack()))
+			}
+		}()
 		for m := range rawCh {
 			if m == nil {
 				continue
@@ -185,6 +193,12 @@ type Engine struct {
 	jobs    map[int64]*scheduledJob
 	leader  atomic.Bool
 	running atomic.Bool
+
+	// enqueued 记录本进程为 concurrent=1 任务写入的 running marker（sysJobID -> 队列 jobId），
+	// 用于 ticket 缺失时判断 marker 是否由本调度器写入（R8b）。
+	enqueued sync.Map
+	// misfireSkipped 统计因超过宽限被跳过的触发次数（R8a），可暴露为 sfp_scheduler_misfire_total。
+	misfireSkipped atomic.Int64
 }
 
 func New(cfg config.Config, st *store.Store, rdb *redis.Client, loc *time.Location, logger *slog.Logger, workerID string) *Engine {
@@ -238,6 +252,11 @@ func (e *Engine) EnsureLeaderTable(ctx context.Context) error {
 		return nil
 	}
 	return e.locker.EnsureTable(ctx)
+}
+
+// MisfireSkipped 返回自启动以来因超过宽限期而跳过触发的定时任务次数。
+func (e *Engine) MisfireSkipped() int64 {
+	return e.misfireSkipped.Load()
 }
 
 func (e *Engine) IsLeader() bool {
@@ -372,6 +391,14 @@ func (e *Engine) runLeaderSession(ctx context.Context) {
 	renewDone := make(chan struct{})
 	go func() {
 		defer close(renewDone)
+		defer func() {
+			if r := recover(); r != nil {
+				leadCancel()
+				e.setLeader(false)
+				e.setRunning(false)
+				e.logger.Error("lock renew goroutine panic recovered", "panic", r, "stack", string(debug.Stack()))
+			}
+		}()
 		renewInterval := e.cfg.LockRenewInterval
 		if renewInterval <= 0 {
 			renewInterval = 20 * time.Second
@@ -400,6 +427,11 @@ func (e *Engine) runLeaderSession(ctx context.Context) {
 	cmdDone := make(chan struct{})
 	go func() {
 		defer close(cmdDone)
+		defer func() {
+			if r := recover(); r != nil {
+				e.logger.Error("command listener panic recovered", "panic", r, "stack", string(debug.Stack()))
+			}
+		}()
 		e.listenCommands(leadCtx)
 	}()
 
@@ -425,27 +457,54 @@ func (e *Engine) runLeaderSession(ctx context.Context) {
 	defer beatTick.Stop()
 	defer fireTick.Stop()
 
+	var syncBusy atomic.Bool
+	var syncWG sync.WaitGroup
+
 loop:
 	for {
 		select {
 		case <-leadCtx.Done():
 			break loop
 		case <-syncTick.C:
-			if err := e.Sync(leadCtx); err != nil && leadCtx.Err() == nil {
-				e.logger.Warn("job sync failed", "err", err)
+			// 非阻塞单飞触发 Sync，避免慢 MySQL 查询阻塞 fireDue / WriteHeartbeat。
+			if syncBusy.CompareAndSwap(false, true) {
+				syncWG.Add(1)
+				go func() {
+					defer syncWG.Done()
+					defer syncBusy.Store(false)
+					defer func() {
+						if r := recover(); r != nil {
+							e.logger.Error("job sync panic recovered", "panic", r, "stack", string(debug.Stack()))
+						}
+					}()
+					sCtx, sCancel := context.WithTimeout(leadCtx, 15*time.Second)
+					err := e.Sync(sCtx)
+					sCancel()
+					if err != nil && leadCtx.Err() == nil {
+						e.logger.Warn("job sync failed", "err", err)
+					}
+				}()
 			}
 		case <-beatTick.C:
 			if err := e.WriteHeartbeat(leadCtx); err != nil && leadCtx.Err() == nil {
 				e.logger.Warn("heartbeat failed", "err", err)
 			}
 		case <-fireTick.C:
-			e.fireDue(leadCtx, time.Now().In(e.loc))
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						e.logger.Error("fireDue panic recovered", "panic", r, "stack", string(debug.Stack()))
+					}
+				}()
+				e.fireDue(leadCtx, time.Now().In(e.loc))
+			}()
 		}
 	}
 
 	leadCancel()
 	<-renewDone
 	<-cmdDone
+	syncWG.Wait()
 	e.release(context.Background())
 }
 
@@ -583,7 +642,8 @@ func misfireGrace(policy string) time.Duration {
 		return 24 * time.Hour
 	default:
 		// Policy 1 / other: Python sets misfire_grace_time=None (~1s default).
-		return time.Second
+		// FIX 2026-11-22 (R8a): Sync 查询 / 心跳 / 入队偶发耗时超过 1s 会导致任务被静默跳过，放宽到 30s。
+		return 30 * time.Second
 	}
 }
 
@@ -600,7 +660,8 @@ func (e *Engine) fireDue(ctx context.Context, now time.Time) {
 		late := now.Sub(job.next)
 		grace := misfireGrace(job.row.MisfirePolicy)
 		if late > grace {
-			e.logger.Info("misfire skipped", "jobId", job.row.JobID, "late", late.String(), "policy", job.row.MisfirePolicy)
+			n := e.misfireSkipped.Add(1)
+			e.logger.Warn("misfire skipped", "jobId", job.row.JobID, "late", late.String(), "policy", job.row.MisfirePolicy, "misfireTotal", n)
 		} else {
 			due = append(due, *job)
 		}
@@ -638,6 +699,8 @@ func (e *Engine) enqueueJob(ctx context.Context, job *scheduledJob, reason strin
 	if job.row.Concurrent == "1" && e.ops != nil && job.row.JobID > 0 {
 		if rerr := e.ops.Set(ctx, fmt.Sprintf(runningKeyFmt, job.row.JobID), queued.JobID, runningKeyTTL); rerr != nil {
 			e.logger.Warn("set running marker failed", "sysJobId", job.row.JobID, "err", rerr)
+		} else {
+			e.enqueued.Store(job.row.JobID, queued.JobID)
 		}
 	}
 	e.logger.Info("enqueued",
@@ -671,7 +734,11 @@ func (e *Engine) isJobRunning(ctx context.Context, job *scheduledJob) bool {
 	prevJobID = strings.TrimSpace(prevJobID)
 
 	ticketRaw, ticketOK, ticketErr := e.ops.Get(ctx, fmt.Sprintf(queue.TicketKeyFmt, prevJobID))
-	if ticketErr == nil && ticketOK {
+	if ticketErr != nil {
+		e.logger.Warn("check job ticket failed, treat as running (conservative)", "sysJobId", job.row.JobID, "err", ticketErr)
+		return true
+	}
+	if ticketOK {
 		var ticket struct {
 			Status string `json:"status"`
 		}
@@ -684,6 +751,16 @@ func (e *Engine) isJobRunning(ctx context.Context, job *scheduledJob) bool {
 				return true
 			}
 		}
+	}
+	// FIX 2026-11-22 (R8b): ticket 缺失时，若 marker 由本调度器写入，则继续检查 claims 与队列，
+	// 查不到即视为已结束（worker 崩溃未写 ticket 等），不再最长跳过 1 小时；外部写入的 marker 仍保守视为运行中。
+	mine := false
+	if v, ok := e.enqueued.Load(job.row.JobID); ok {
+		if s, _ := v.(string); s == prevJobID {
+			mine = true
+		}
+	}
+	if ticketOK || mine {
 		qName := jobs.GroupFor(job.spec.JobType)
 		qKey := jobs.QueueKey(qName)
 		procKey := fmt.Sprintf("sfp:job:processing:%s", qName)
@@ -700,7 +777,7 @@ func (e *Engine) isJobRunning(ctx context.Context, job *scheduledJob) bool {
 }
 
 func (e *Engine) isJobIDActiveInQueues(ctx context.Context, jobID, qKey, procKey string) (bool, error) {
-	for _, claimsKey := range []string{"sfp:job:claims", "sfp:job:claims:llm"} {
+	for _, claimsKey := range []string{"sfp:job:claims", "sfp:job:claims:llm", "sfp:job:claims:quant"} {
 		claimed, err := e.ops.HExists(ctx, claimsKey, jobID)
 		if err != nil {
 			return false, err
@@ -709,11 +786,23 @@ func (e *Engine) isJobIDActiveInQueues(ctx context.Context, jobID, qKey, procKey
 			return true, nil
 		}
 	}
+	// P5: O(1) 优先查活跃作业哈希索引；未命中时降级到有界扫描（前 200 条）兼容外部/历史入队。
+	for _, q := range []jobs.QueueName{jobs.QueueMarket, jobs.QueueQuant, jobs.QueueLLM} {
+		if jobs.QueueKey(q) == qKey {
+			if idxKey := jobspec.ActiveIndexKey(q); idxKey != "" {
+				active, err := e.ops.HExists(ctx, idxKey, jobID)
+				if err == nil && active {
+					return true, nil
+				}
+			}
+			break
+		}
+	}
 	for _, listKey := range []string{qKey, procKey} {
 		if listKey == "" {
 			continue
 		}
-		items, err := e.ops.LRange(ctx, listKey, 0, -1)
+		items, err := e.ops.LRange(ctx, listKey, 0, 199)
 		if err != nil {
 			return false, err
 		}
@@ -857,8 +946,18 @@ func asInt64(v any) (int64, error) {
 }
 
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	if n <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= n {
 		return s
 	}
-	return s[:n]
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }

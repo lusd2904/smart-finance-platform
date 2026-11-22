@@ -16,5 +16,8 @@ WORKDIR /app
 COPY --from=build /notify-worker /app/notify-worker
 ENV WORKER_PORT=9096
 EXPOSE 9096
+# E4f: 镜像自带健康检查（compose 中亦有 readyz 检查）
+HEALTHCHECK --interval=15s --timeout=5s --retries=12 --start-period=20s \
+  CMD wget -q -O- http://127.0.0.1:9096/health >/dev/null || exit 1
 USER 65532:65532
 CMD ["/app/notify-worker"]

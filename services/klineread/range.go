@@ -8,9 +8,9 @@ import (
 )
 
 var (
-	symbolPattern = regexp.MustCompile(`^[A-Za-z0-9.^_-]{1,32}$`)
+	symbolPattern  = regexp.MustCompile(`^[A-Za-z0-9.^_-]{1,32}$`)
 	relTimePattern = regexp.MustCompile(`^-(\d{1,4})(s|m|h|d|w|mo|y)$`)
-	beijing       = time.FixedZone("CST", 8*3600)
+	beijing        = time.FixedZone("CST", 8*3600)
 )
 
 const maxQueryLimit = 5000

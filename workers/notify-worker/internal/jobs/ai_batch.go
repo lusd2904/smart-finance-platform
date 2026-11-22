@@ -74,7 +74,7 @@ UPDATE plat_ai_batch_run SET success_count = ?, status = '1', summary = ? WHERE 
 	_, _ = s.RunUserNotice(ctx, map[string]interface{}{
 		"user_id": 1, "title": "批量AI研判完成",
 		"content": fmt.Sprintf("批次 %s 成功 %d/%d", cycle, success, len(symbols)),
-		"level": "success", "category": "ai",
+		"level":   "success", "category": "ai",
 	})
 	return map[string]interface{}{
 		"batchId": batchID, "cycleId": cycle, "total": len(symbols), "success": success,

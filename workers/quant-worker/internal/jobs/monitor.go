@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
@@ -45,6 +46,15 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 	sold := 0
 	positionCount := 0
 	for _, uid := range userIDs {
+		// FIX 2026-11-22 (T1): 全局未停机时检查用户级停机键（Fail-Closed）。
+		userHaltMsg := haltMsg
+		if userHaltMsg == "" {
+			uh, uerr := readHaltFailClosed(ctx, kv, uid)
+			userHaltMsg = tradeexec.HaltBlockReason(uh)
+			if uerr != nil && userHaltMsg == "" {
+				userHaltMsg = "停机状态校验异常(Fail-Closed)，已阻断止损卖出"
+			}
+		}
 		settings := repo.LoadSettings(ctx, uid)
 		creds, err := repo.LoadCreds(ctx, uid, keys.CredentialKey, keys.JWTSecret, keys.AppEnv)
 		if err != nil || !creds.Configured() {
@@ -56,8 +66,16 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 		}
 		var todayOrders []tradeexec.Order
 		var ordErr error
-		if settings.AutoTradeEnabled && haltMsg == "" {
-			todayOrders, ordErr = broker.TodayOrders(ctx, creds)
+		var releaseLock func()
+		lockBusy := false
+		if settings.AutoTradeEnabled && userHaltMsg == "" {
+			acquired, rel, lerr := acquireUserTradeLock(ctx, kv, uid, fmt.Sprintf("sl_%d_%d", uid, now.UnixNano()))
+			if lerr != nil || !acquired {
+				lockBusy = true
+			} else {
+				releaseLock = rel
+				todayOrders, ordErr = broker.TodayOrders(ctx, creds)
+			}
 		}
 
 		positionCount += len(positions)
@@ -102,8 +120,10 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 			var orderOK bool
 			if !settings.AutoTradeEnabled {
 				alert["content"] = alert["content"].(string) + "；本账户自动交易未开，仅记录"
-			} else if haltMsg != "" {
-				alert["content"] = alert["content"].(string) + "；" + haltMsg
+			} else if userHaltMsg != "" {
+				alert["content"] = alert["content"].(string) + "；" + userHaltMsg
+			} else if lockBusy {
+				alert["content"] = alert["content"].(string) + "；该账户存在并发自动交易任务执行中，本次暂缓自动卖出"
 			} else if !tradeexec.IsMarketSessionOpen(market, now) {
 				alert["content"] = alert["content"].(string) + "；非交易时段，暂不自动卖出"
 			} else if ordErr != nil {
@@ -129,14 +149,31 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 							_ = kv.Set(ctx, coolKey, "invalid_price", time.Minute).Err()
 							alert["content"] = alert["content"].(string) + "；限价计算无效，跳过卖出"
 						} else {
-							res := broker.SubmitOrder(ctx, creds, tradeexec.SubmitReq{
+							cycleID := fmt.Sprintf("stoploss_%s", now.Format("20060102_150405"))
+							cleanSym := strings.NewReplacer(".", "_", "-", "_", " ", "_").Replace(strings.ToUpper(strings.TrimSpace(symbol)))
+							clientOrderID := fmt.Sprintf("sl_%d_%s_%s", uid, cleanSym, now.Format("20060102150405"))
+							decision := DecisionRow{
+								CycleID:  cycleID,
+								UserID:   uid,
+								Symbol:   symbol,
+								Market:   market,
+								Side:     "SELL",
+								Quantity: sellQty,
+								Price:    limitPrice,
+								Status:   "pending",
+								Reason:   alert["content"].(string),
+								Source:   "stop_loss",
+								Error:    "cid=" + clientOrderID,
+							}
+							decisionID, _ := repo.InsertPendingDecision(ctx, decision)
+							res := broker.SubmitOrder(tradeexec.WithHaltUserID(ctx, int64(uid)), creds, tradeexec.SubmitReq{
 								Symbol:        symbol,
 								Side:          "SELL",
 								Quantity:      float64(sellQty),
 								OrderType:     "LO",
 								Price:         limitPrice,
 								Market:        market,
-								ClientOrderID: fmt.Sprintf("sl_%d_%s", uid, now.Format("20060102150405")),
+								ClientOrderID: clientOrderID,
 							})
 							orderOK = res.OK
 							status := "rejected"
@@ -152,26 +189,22 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 								if !res.Unknown {
 									// Explicit rejection: shorten cooldown to 1m so next poll can recover without spamming.
 									_ = kv.Set(ctx, coolKey, "rejected", time.Minute).Err()
+								} else {
+									status = "unknown" // T3: 结果未知，保留冷却锁与 cid 供对账
+									errText = fmt.Sprintf("cid=%s 止损下单结果未知，待对账: %s", clientOrderID, res.Message)
 								}
 								if errText == "" {
 									errText = "止损下单失败"
 								}
 								alert["content"] = alert["content"].(string) + "；下单失败 " + res.Message
 							}
-							_ = repo.InsertDecision(ctx, DecisionRow{
-								CycleID:  fmt.Sprintf("stoploss_%s", now.Format("20060102_150405")),
-								UserID:   uid,
-								Symbol:   symbol,
-								Market:   market,
-								Side:     "SELL",
-								Quantity: sellQty,
-								Price:    limitPrice,
-								Status:   status,
-								Reason:   alert["content"].(string),
-								Source:   "stop_loss",
-								OrderID:  orderID,
-								Error:    errText,
-							})
+							decision.Status = status
+							decision.Reason = alert["content"].(string)
+							decision.OrderID = orderID
+							decision.Error = truncate(errText, 500)
+							finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+							_ = repo.FinalizeDecision(finCtx, decisionID, decision)
+							finCancel()
 						}
 					}
 				}
@@ -187,6 +220,9 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 				}
 				_ = repo.InsertRiskEvent(ctx, uid, "danger", alert["title"].(string), alert["content"].(string), symbol, review, handled)
 			}
+		}
+		if releaseLock != nil {
+			releaseLock()
 		}
 	}
 	payload := map[string]interface{}{

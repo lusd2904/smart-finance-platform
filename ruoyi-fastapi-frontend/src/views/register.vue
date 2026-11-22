@@ -79,6 +79,7 @@
 import { ElMessageBox } from "element-plus";
 import { getCodeImg, register } from "@/api/login";
 import { captchaDataUrl } from "@/utils/captcha";
+import { createPasswordValidator } from "@/utils/passwordPolicy";
 import defaultSettings from '@/settings'
 
 const title = import.meta.env.VITE_APP_TITLE;
@@ -109,8 +110,7 @@ const registerRules = {
   ],
   password: [
     { required: true, trigger: "blur", message: "请输入您的密码" },
-    { min: 5, max: 20, message: "用户密码长度必须介于 5 和 20 之间", trigger: "blur" },
-    { pattern: /^[^<>"'|\\]+$/, message: "不能包含非法字符：< > \" ' \\ |", trigger: "blur" }
+    { validator: createPasswordValidator(() => registerForm.value.username), trigger: "blur" }
   ],
   confirmPassword: [
     { required: true, trigger: "blur", message: "请再次输入您的密码" },

@@ -76,14 +76,14 @@ const monthList = ref([
     {key: 12, value: '十二月'}
 ])
 const cycleTotal = computed(() => {
-    cycle01.value = props.check(cycle01.value, 1, 11)
-    cycle02.value = props.check(cycle02.value, cycle01.value + 1, 12)
-    return cycle01.value + '-' + cycle02.value
+    const c1 = props.check(cycle01.value, 1, 11)
+    const c2 = props.check(cycle02.value, c1 + 1, 12)
+    return c1 + '-' + c2
 })
 const averageTotal = computed(() => {
-    average01.value = props.check(average01.value, 1, 11)
-    average02.value = props.check(average02.value, 1, 12 - average01.value)
-    return average01.value + '/' + average02.value
+    const a1 = props.check(average01.value, 1, 11)
+    const a2 = props.check(average02.value, 1, 12 - a1)
+    return a1 + '/' + a2
 })
 const checkboxString = computed(() => {
     return checkboxList.value.join(',')

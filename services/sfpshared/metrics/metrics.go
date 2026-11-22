@@ -5,21 +5,30 @@ package metrics
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/logx"
 )
 
 var defaultBuckets = []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0}
+
+// maxPathSeries 限制 path 标签的不同取值数量（P8），超出后归入 "/:other"。
+const maxPathSeries = 1000
 
 type reqKey struct {
 	service string
@@ -28,27 +37,37 @@ type reqKey struct {
 	status  string
 }
 
+type counterKey struct {
+	name  string
+	label string
+	val   string
+}
+
 type histData struct {
 	counts []uint64
 	sum    float64
 	total  uint64
 }
 
+const maxLabelCounters = 200
+
 type Registry struct {
-	service string
-	mu      sync.RWMutex
-	reqs    map[reqKey]uint64
-	durs    map[string]*histData
-	gauges  map[string]float64
-	db      *sql.DB
+	service  string
+	mu       sync.RWMutex
+	reqs     map[reqKey]uint64
+	counters map[counterKey]uint64
+	durs     map[string]*histData
+	gauges   map[string]float64
+	db       *sql.DB
 }
 
 func New(service string) *Registry {
 	return &Registry{
-		service: service,
-		reqs:    map[reqKey]uint64{},
-		durs:    map[string]*histData{},
-		gauges:  map[string]float64{},
+		service:  service,
+		reqs:     map[reqKey]uint64{},
+		counters: map[counterKey]uint64{},
+		durs:     map[string]*histData{},
+		gauges:   map[string]float64{},
 	}
 }
 
@@ -64,13 +83,38 @@ func (r *Registry) SetGauge(name string, val float64) {
 	r.mu.Unlock()
 }
 
+// IncCounter 递增带单标签的有界业务计数器（超出序列数上限时归入 "other"）。
+func (r *Registry) IncCounter(name, labelName, labelVal string) {
+	if r == nil || name == "" {
+		return
+	}
+	if labelVal == "" {
+		labelVal = "unknown"
+	}
+	k := counterKey{name: name, label: labelName, val: labelVal}
+	r.mu.Lock()
+	if _, ok := r.counters[k]; !ok && len(r.counters) >= maxLabelCounters {
+		k.val = "other"
+	}
+	r.counters[k]++
+	r.mu.Unlock()
+}
+
 func (r *Registry) ObserveHTTP(method, path string, status int, dur time.Duration) {
 	normPath := NormalizePath(path)
+	// FIX 2026-11-22 (P8): 未匹配路由（404 扫描请求等）统一归为一个标签，避免基数膨胀。
+	if status == http.StatusNotFound {
+		normPath = "/:unmatched"
+	}
 	st := strconv.Itoa(status)
 	sec := dur.Seconds()
-	k := reqKey{service: r.service, method: method, path: normPath, status: st}
 	dk := method + "|" + normPath
 	r.mu.Lock()
+	if _, exists := r.durs[dk]; !exists && len(r.durs) >= maxPathSeries {
+		normPath = "/:other"
+		dk = method + "|" + normPath
+	}
+	k := reqKey{service: r.service, method: method, path: normPath, status: st}
 	r.reqs[k]++
 	h := r.durs[dk]
 	if h == nil {
@@ -95,6 +139,15 @@ func (r *Registry) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, req)
 			return
 		}
+		// FIX 2026-11-22 (E3c): 统一 request-id——沿用上游（nginx / 网关）传入的 X-Request-ID，缺失时生成，
+		// 并回写到响应头，便于跨服务日志关联。
+		rid := strings.TrimSpace(req.Header.Get("X-Request-ID"))
+		if rid == "" || len(rid) > 128 {
+			rid = newRequestID()
+			req.Header.Set("X-Request-ID", rid)
+		}
+		w.Header().Set("X-Request-ID", rid)
+		req = req.WithContext(logx.WithRequestID(req.Context(), rid))
 		start := time.Now()
 		rw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rw, req)
@@ -103,7 +156,16 @@ func (r *Registry) Middleware(next http.Handler) http.Handler {
 }
 
 func (r *Registry) Handler() http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
+	return func(w http.ResponseWriter, req *http.Request) {
+		// FIX 2026-11-22 (S13d): 设置 METRICS_TOKEN 后，/metrics 需携带 Authorization: Bearer <token>
+		// （Prometheus 侧配置 authorization.credentials）；未设置时保持兼容（仅建议内网访问）。
+		if tok := strings.TrimSpace(os.Getenv("METRICS_TOKEN")); tok != "" {
+			got := strings.TrimSpace(strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
+			if subtle.ConstantTimeCompare([]byte(got), []byte(tok)) != 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		r.WritePrometheus(w)
 	}
@@ -133,6 +195,12 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	for k, v := range r.gauges {
 		gKeys = append(gKeys, k)
 		gVals[k] = v
+	}
+	cKeys := make([]counterKey, 0, len(r.counters))
+	cVals := make(map[counterKey]uint64, len(r.counters))
+	for k, v := range r.counters {
+		cKeys = append(cKeys, k)
+		cVals[k] = v
 	}
 	db := r.db
 	r.mu.RUnlock()
@@ -194,6 +262,30 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	for _, k := range gKeys {
 		fmt.Fprintf(w, "%s{service=%q} %g\n", k, r.service, gVals[k])
 	}
+	sort.Slice(cKeys, func(i, j int) bool {
+		if cKeys[i].name != cKeys[j].name {
+			return cKeys[i].name < cKeys[j].name
+		}
+		if cKeys[i].label != cKeys[j].label {
+			return cKeys[i].label < cKeys[j].label
+		}
+		return cKeys[i].val < cKeys[j].val
+	})
+	for _, k := range cKeys {
+		if k.label != "" {
+			fmt.Fprintf(w, "%s{service=%q,%s=%q} %d\n", k.name, r.service, k.label, k.val, cVals[k])
+		} else {
+			fmt.Fprintf(w, "%s{service=%q} %d\n", k.name, r.service, cVals[k])
+		}
+	}
+}
+
+func newRequestID() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // NormalizePath collapses numeric IDs and high-cardinality dynamic path segments

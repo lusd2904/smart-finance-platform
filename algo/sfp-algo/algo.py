@@ -92,14 +92,20 @@ def atomic_replace(c, delete_sql, insert_sql, rows, delete_args=None):
 
 
 def acquire_lock(c, lock_name, timeout=0):
-    """使用 MySQL GET_LOCK 防止多容器重叠运行。返回 True 表示获得锁或不支持锁；False 表示锁被占用。"""
+    """使用 MySQL GET_LOCK 防止多容器重叠运行。返回 True 表示获得锁；False 表示锁被占用或加锁异常。
+
+    FIX 2026-11-22 (E6a): 加锁异常 / 返回 NULL 时 Fail-Closed（视为未获得锁，跳过本轮），
+    不再"异常即视为已获得锁"导致多容器重叠执行。需要关闭锁时显式设置 ALGO_USE_LOCK=0。
+    """
     try:
         res = q(c, "SELECT GET_LOCK(%s, %s)", (lock_name, int(timeout)))
-        if not res or res[0][0] is None:
-            return True
-        return int(res[0][0]) == 1
-    except Exception:
-        return True
+    except Exception as e:
+        print(time.strftime("%F %T"), "LOCK_ERROR", repr(e)[:300], file=sys.stderr, flush=True)
+        return False
+    if not res or res[0][0] is None:
+        print(time.strftime("%F %T"), "LOCK_ERROR", "GET_LOCK returned NULL", file=sys.stderr, flush=True)
+        return False
+    return int(res[0][0]) == 1
 
 
 def release_lock(c, lock_name):
@@ -1291,7 +1297,8 @@ def symsent(c):
         rows,
     )
     # 保留 210 天，覆盖 learner.go 120 交易日（≈180 自然日）
-    q(c, f"DELETE FROM algo_symbol_sentiment WHERE as_of < DATE_SUB(CURDATE(), INTERVAL {SENTIMENT_RETENTION_DAYS} DAY)")
+    # E6c: 保留天数强制转为整数后再拼接（常量，不接受外部输入）
+    q(c, f"DELETE FROM algo_symbol_sentiment WHERE as_of < DATE_SUB(CURDATE(), INTERVAL {int(SENTIMENT_RETENTION_DAYS)} DAY)")
     return f"symsent symbols={len(rows)} mentions={len(hits)}"
 
 
@@ -1680,6 +1687,9 @@ def rating(c):
     return f"rating changes={len(rows)}"
 
 
+# E6b: 进程内累计的任务失败次数（task -> count）
+TASK_FAILURES = {}
+
 TASKS = {"backtest": backtest, "symsent": symsent, "corr": corr, "event": event, "anomaly": anomaly, "rating": rating}
 
 
@@ -1697,12 +1707,18 @@ def run(names, use_lock=None):
             if not locked:
                 print(time.strftime("%F %T"), "SKIP", f"lock={lock_name} busy", flush=True)
                 return False
+        failed = []
         for n in names:
             t = time.time()
             try:
                 print(time.strftime("%F %T"), n, TASKS[n](c), f"{time.time()-t:.1f}s", flush=True)
             except Exception as e:
-                print(time.strftime("%F %T"), n, "ERROR", repr(e)[:300], flush=True)
+                # E6b: 任务失败输出到 stderr（含异常类型）并累计计数，便于日志告警采集
+                failed.append(n)
+                TASK_FAILURES[n] = TASK_FAILURES.get(n, 0) + 1
+                print(time.strftime("%F %T"), n, "ERROR", repr(e)[:300], file=sys.stderr, flush=True)
+        if failed:
+            print(time.strftime("%F %T"), "TASK_FAILURES", json.dumps(TASK_FAILURES, ensure_ascii=False), file=sys.stderr, flush=True)
         return True
     finally:
         if locked:

@@ -21,10 +21,12 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/middleware"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/queue"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/logx"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 )
 
 func main() {
+	logx.SetupDefault("sfp-intel")
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("config: %v", err)
@@ -43,7 +45,7 @@ func main() {
 		log.Fatalf("chat schema: %v", err)
 	}
 
-	authn := auth.New(cfg, cacheClient.Client())
+	authn := auth.NewWithDB(cfg, cacheClient.Client(), st.DB())
 	mw := &middleware.Middleware{Auth: authn}
 	enq := queue.NewEnqueuer(cacheClient.Client())
 	srv := &handlers.Server{
@@ -82,6 +84,10 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           reg.Middleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
+		// FIX 2026-11-22 (R5a): 增加整体读超时与空闲超时。注意 net/http 的 ReadTimeout 从请求开始计时，
+		// 超时后会取消仍在执行的 handler 的 ctx，因此取值需大于该服务最长的请求处理时间（SSE / 回测等）。
+		ReadTimeout: 600 * time.Second,
+		IdleTimeout: 120 * time.Second,
 	}
 
 	go func() {

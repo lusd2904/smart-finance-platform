@@ -81,18 +81,17 @@ const workday = ref(1)
 const checkboxList = ref([])
 const checkCopy = ref([1])
 const cycleTotal = computed(() => {
-    cycle01.value = props.check(cycle01.value, 1, 30)
-    cycle02.value = props.check(cycle02.value, cycle01.value + 1, 31)
-    return cycle01.value + '-' + cycle02.value
+    const c1 = props.check(cycle01.value, 1, 30)
+    const c2 = props.check(cycle02.value, c1 + 1, 31)
+    return c1 + '-' + c2
 })
 const averageTotal = computed(() => {
-    average01.value = props.check(average01.value, 1, 30)
-    average02.value = props.check(average02.value, 1, 31 - average01.value)
-    return average01.value + '/' + average02.value
+    const a1 = props.check(average01.value, 1, 30)
+    const a2 = props.check(average02.value, 1, 31 - a1)
+    return a1 + '/' + a2
 })
 const workdayTotal = computed(() => {
-    workday.value = props.check(workday.value, 1, 31)
-    return workday.value + 'W'
+    return props.check(workday.value, 1, 31) + 'W'
 })
 const checkboxString = computed(() => {
     return checkboxList.value.join(',')

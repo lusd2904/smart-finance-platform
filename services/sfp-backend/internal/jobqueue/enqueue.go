@@ -11,6 +11,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/jobs"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 )
 
 const (
@@ -70,8 +71,19 @@ func (e *Enqueuer) Enqueue(ctx context.Context, jobType string, payload map[stri
 	if err != nil {
 		return Job{}, err
 	}
+	qGroup := jobs.GroupFor(jobType)
 	pipe := e.redis.TxPipeline()
 	pipe.LPush(ctx, key, raw)
+	if idxKey := jobspec.ActiveIndexKey(qGroup); idxKey != "" {
+		pipe.HSet(ctx, idxKey, jobID, jobType)
+		pipe.Expire(ctx, idxKey, 48*time.Hour)
+	}
+	if jobspec.SlowLLMJobTypes[jobType] {
+		if slowKey := jobspec.SlowIndexKey(qGroup); slowKey != "" {
+			pipe.HSet(ctx, slowKey, jobID, string(raw))
+			pipe.Expire(ctx, slowKey, 48*time.Hour)
+		}
+	}
 	pipe.Set(ctx, fmt.Sprintf(TicketKeyFmt, jobID), ticketRaw, time.Duration(TicketTTLSeconds)*time.Second)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return Job{}, err

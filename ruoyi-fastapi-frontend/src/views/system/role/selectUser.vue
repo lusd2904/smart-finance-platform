@@ -65,7 +65,8 @@ import { authUserSelectAll, unallocatedUserList } from "@/api/system/role";
 
 const props = defineProps({
   roleId: {
-    type: [Number, String]
+    type: [Number, String],
+    default: ""
   }
 });
 

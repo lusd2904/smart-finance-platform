@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -30,7 +31,12 @@ const (
 	loginIPMaxFail   = 20
 	loginIPWindow    = 10 * time.Minute
 	loginFailMsg     = "用户名或密码错误"
+	// FIX 2026-11-22 (S10): user -> session key 索引，用于改密/停用/删除时吊销全部会话。
+	userSessionsKey = "user_sessions"
 )
+
+// ErrUserLoadFailed 表示加载用户权限时数据库出错（R7）：调用方应返回 5xx 而不是 401，且不写缓存。
+var ErrUserLoadFailed = errors.New("用户信息加载失败，请稍后重试")
 
 type User struct {
 	UserID      int64
@@ -116,7 +122,7 @@ func (s *Service) verifySession(ctx context.Context, token string) (int64, error
 		redisKey = fmt.Sprintf("%s:%s", accessTokenKey, sessionID)
 	}
 	stored, err := s.redis.Get(ctx, redisKey).Result()
-	if err != nil || stored != token {
+	if err != nil || subtle.ConstantTimeCompare([]byte(stored), []byte(token)) != 1 {
 		return 0, errors.New("用户token已失效，请重新登录")
 	}
 	_ = s.redis.Expire(ctx, redisKey, s.cfg.JWTRedisExpire).Err()
@@ -127,8 +133,8 @@ func (s *Service) loadUser(ctx context.Context, userID int64) (*User, error) {
 	raw, err := s.redis.Get(ctx, fmt.Sprintf("%s:%d", currentUserKey, userID)).Result()
 	if err == nil {
 		var cached struct {
-			Epoch string                     `json:"epoch"`
-			User  store.CurrentUserPayload   `json:"user"`
+			Epoch string                   `json:"epoch"`
+			User  store.CurrentUserPayload `json:"user"`
 		}
 		if json.Unmarshal([]byte(raw), &cached) == nil {
 			epoch, _ := s.redis.Get(ctx, currentUserEpoch).Result()
@@ -141,7 +147,11 @@ func (s *Service) loadUser(ctx context.Context, userID int64) (*User, error) {
 		}
 	}
 	bundle, err := s.db.GetUserBundle(ctx, userID)
-	if err != nil || bundle == nil {
+	if err != nil {
+		// R7: 瞬时 DB 故障不缓存空权限，也不把用户踢下线。
+		return nil, fmt.Errorf("%w: %w", ErrUserLoadFailed, err)
+	}
+	if bundle == nil {
 		return nil, errors.New("用户token不合法")
 	}
 	payload := s.buildPayload(ctx, bundle)
@@ -211,14 +221,16 @@ func (s *Service) recordLoginFailure(ctx context.Context, userName, clientIP str
 			_ = s.redis.Expire(ctx, ipKey, loginIPWindow).Err()
 		}
 	}
-	key := fmt.Sprintf("%s:%s", passwordErrKey, userName)
+	// FIX 2026-11-22 (S8): 锁定维度改为"用户名+IP"，避免攻击者用错误密码定向锁死任意已知账号。
+	lockID := lockSubject(userName, clientIP)
+	key := fmt.Sprintf("%s:%s", passwordErrKey, lockID)
 	n, _ := s.redis.Incr(ctx, key).Result()
 	if n == 1 {
 		_ = s.redis.Expire(ctx, key, 10*time.Minute).Err()
 	}
 	if n > 5 {
 		_ = s.redis.Del(ctx, key).Err()
-		_ = s.redis.Set(ctx, fmt.Sprintf("%s:%s", accountLockKey, userName), userName, 10*time.Minute).Err()
+		_ = s.redis.Set(ctx, fmt.Sprintf("%s:%s", accountLockKey, lockID), userName, 10*time.Minute).Err()
 		return errors.New("10分钟内密码已输错超过5次，账号已锁定，请10分钟后再试")
 	}
 	return errors.New(loginFailMsg)
@@ -230,7 +242,7 @@ func (s *Service) LoginFromIP(ctx context.Context, userName, password, code, uui
 			return "", errors.New("登录失败次数过多，请10分钟后再试")
 		}
 	}
-	lock, _ := s.redis.Get(ctx, fmt.Sprintf("%s:%s", accountLockKey, userName)).Result()
+	lock, _ := s.redis.Get(ctx, fmt.Sprintf("%s:%s", accountLockKey, lockSubject(userName, clientIP))).Result()
 	if lock == userName {
 		return "", errors.New("账号已锁定，请稍后再试")
 	}
@@ -254,18 +266,19 @@ func (s *Service) LoginFromIP(ctx context.Context, userName, password, code, uui
 	if user.Status == "1" {
 		return "", errors.New("用户已停用")
 	}
-	_ = s.redis.Del(ctx, fmt.Sprintf("%s:%s", passwordErrKey, userName)).Err()
+	_ = s.redis.Del(ctx, fmt.Sprintf("%s:%s", passwordErrKey, lockSubject(userName, clientIP))).Err()
 
 	sessionID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), user.UserID)
 	token, err := s.createToken(user, sessionID)
 	if err != nil {
 		return "", err
 	}
+	tokenKey := fmt.Sprintf("%s:%d", accessTokenKey, user.UserID)
 	if s.cfg.AppSameTimeLogin {
-		_ = s.redis.Set(ctx, fmt.Sprintf("%s:%s", accessTokenKey, sessionID), token, s.cfg.JWTRedisExpire).Err()
-	} else {
-		_ = s.redis.Set(ctx, fmt.Sprintf("%s:%d", accessTokenKey, user.UserID), token, s.cfg.JWTRedisExpire).Err()
+		tokenKey = fmt.Sprintf("%s:%s", accessTokenKey, sessionID)
 	}
+	_ = s.redis.Set(ctx, tokenKey, token, s.cfg.JWTRedisExpire).Err()
+	s.trackSession(ctx, user.UserID, tokenKey)
 	_ = s.db.UpdateLoginDate(ctx, user.UserID)
 	bundle, _ := s.db.GetUserBundle(ctx, user.UserID)
 	if bundle != nil {
@@ -276,8 +289,18 @@ func (s *Service) LoginFromIP(ctx context.Context, userName, password, code, uui
 }
 
 func (s *Service) Logout(ctx context.Context, token string) error {
+	if strings.TrimSpace(token) == "" {
+		return nil
+	}
+	alg := s.cfg.JWTAlgorithm
+	if alg == "" {
+		alg = "HS256"
+	}
 	claims := jwt.MapClaims{}
 	parsed, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (interface{}, error) {
+		if t.Method.Alg() != alg {
+			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
+		}
 		return []byte(s.cfg.JWTSecret), nil
 	}, jwt.WithoutClaimsValidation())
 	if err != nil || !parsed.Valid {
@@ -293,12 +316,24 @@ func (s *Service) Logout(ctx context.Context, token string) error {
 			tokenKey = fmt.Sprintf("%s:%s", accessTokenKey, uidRaw)
 		}
 	}
-	if tokenKey != "" {
-		_ = s.redis.Del(ctx, tokenKey).Err()
+	if tokenKey == "" {
+		return nil
 	}
+	// 仅在提交的 token 与 Redis 当前活跃会话完全一致时才注销并清理缓存，
+	// 防止攻击者拿着已作废的旧 token 调用公开 /logout 把受害者的新会话踢下线。
+	stored, _ := s.redis.Get(ctx, tokenKey).Result()
+	if stored == "" || subtle.ConstantTimeCompare([]byte(stored), []byte(token)) != 1 {
+		return nil
+	}
+	_ = s.redis.Del(ctx, tokenKey).Err()
 	if uidRaw, _ := claims["user_id"].(string); uidRaw != "" {
-		if uid, err := parseInt64(uidRaw); err == nil {
-			_ = s.redis.Del(ctx, fmt.Sprintf("%s:%d", currentUserKey, uid)).Err()
+		if uid, err := parseInt64(uidRaw); err == nil && uid > 0 {
+			setKey := fmt.Sprintf("%s:%d", userSessionsKey, uid)
+			_ = s.redis.SRem(ctx, setKey, tokenKey).Err()
+			rem, _ := s.redis.SCard(ctx, setKey).Result()
+			if !s.cfg.AppSameTimeLogin || rem == 0 {
+				_ = s.redis.Del(ctx, fmt.Sprintf("%s:%d", currentUserKey, uid)).Err()
+			}
 		}
 	}
 	return nil
@@ -310,6 +345,37 @@ func (s *Service) InvalidateAllUsers(ctx context.Context) {
 
 func (s *Service) InvalidateUser(ctx context.Context, userID int64) {
 	_ = s.redis.Del(ctx, fmt.Sprintf("%s:%d", currentUserKey, userID), fmt.Sprintf("%s:%d", routersKey, userID)).Err()
+}
+
+// lockSubject 返回登录失败计数 / 锁定所用的主体标识（S8：用户名+IP）。
+func lockSubject(userName, clientIP string) string {
+	if strings.TrimSpace(clientIP) == "" {
+		return userName
+	}
+	return userName + "@" + clientIP
+}
+
+// trackSession 记录 user -> access_token key 的索引（S10）。
+// 集合 TTL 取 JWT 绝对有效期 + Redis 滑动有效期，保证不早于其中任一会话过期。
+func (s *Service) trackSession(ctx context.Context, userID int64, tokenKey string) {
+	setKey := fmt.Sprintf("%s:%d", userSessionsKey, userID)
+	pipe := s.redis.TxPipeline()
+	pipe.SAdd(ctx, setKey, tokenKey)
+	pipe.Expire(ctx, setKey, s.cfg.JWTExpire+s.cfg.JWTRedisExpire)
+	_, _ = pipe.Exec(ctx)
+}
+
+// RevokeUserSessions 吊销用户全部已登录会话并清理权限 / 路由缓存（S10）。
+// 下游服务（trade-api、data-api、market-read、sfp-intel）同样校验 access_token:* 是否存在，因此会同步失效。
+func (s *Service) RevokeUserSessions(ctx context.Context, userID int64) {
+	if userID <= 0 {
+		return
+	}
+	setKey := fmt.Sprintf("%s:%d", userSessionsKey, userID)
+	keys, _ := s.redis.SMembers(ctx, setKey).Result()
+	keys = append(keys, fmt.Sprintf("%s:%d", accessTokenKey, userID), setKey)
+	_ = s.redis.Del(ctx, keys...).Err()
+	s.InvalidateUser(ctx, userID)
 }
 
 // OPS 2026-11-01: per-user getRouters cache, invalidated by InvalidateUser and
@@ -381,15 +447,15 @@ func (s *Service) CheckCaptcha(ctx context.Context, uuid, code string) error {
 
 func (s *Service) checkCaptcha(ctx context.Context, uuid, code string) error {
 	key := fmt.Sprintf("%s:%s", captchaCodesKey, uuid)
-	v, err := s.redis.Get(ctx, key).Result()
+	// FIX 2026-11-22 (S8): GETDEL 原子取出并作废——无论校验成功与否，同一验证码只能使用一次，
+	// 杜绝在 2 分钟 TTL 内对同一验证码无限枚举。
+	v, err := s.redis.GetDel(ctx, key).Result()
 	if err != nil {
 		return errors.New("验证码已失效")
 	}
-	if strings.TrimSpace(code) != strings.TrimSpace(v) {
+	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(code)), []byte(strings.TrimSpace(v))) != 1 {
 		return errors.New("验证码错误")
 	}
-	// One-time use: consume only after a successful match so failed retries remain possible before TTL.
-	_ = s.redis.Del(ctx, key).Err()
 	return nil
 }
 

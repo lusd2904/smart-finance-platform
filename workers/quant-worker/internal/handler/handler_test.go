@@ -13,7 +13,7 @@ func TestAllQuantJobsAreNative(t *testing.T) {
 		"indicator_refresh",
 		"factor_scan", "factor_qc", "strategy_run",
 		"daily_list_scan", "position_monitor",
-		"daily_list_open", "auto_trade_scan",
+		"daily_list_open", "auto_trade_scan", "reconcile_unknown_orders",
 	} {
 		if !nativeJobs[jobType] {
 			t.Fatalf("%s must be native; no Python container fallback exists", jobType)

@@ -149,7 +149,7 @@
               <right-toolbar
                 v-model:showSearch="showSearch"
                 @queryTable="getList"
-                :columns="columns"
+                v-model:columns="columns"
               ></right-toolbar>
             </el-row>
 
@@ -503,6 +503,7 @@
 <script setup name="User">
 import { getToken } from "@/utils/auth";
 import useAppStore from "@/store/modules/app";
+import { createPasswordValidator, checkPasswordPolicy } from "@/utils/passwordPolicy";
 import {
   changeUserStatus,
   listUser,
@@ -592,17 +593,7 @@ const data = reactive({
     ],
     password: [
       { required: true, message: "用户密码不能为空", trigger: "blur" },
-      {
-        min: 5,
-        max: 20,
-        message: "用户密码长度必须介于 5 和 20 之间",
-        trigger: "blur",
-      },
-      {
-        pattern: /^[^<>"'|\\]+$/,
-        message: "不能包含非法字符：< > \" ' \\ |",
-        trigger: "blur",
-      },
+      { validator: createPasswordValidator(() => data.form.userName), trigger: "blur" },
     ],
     email: [
       {
@@ -733,12 +724,9 @@ function handleResetPwd(row) {
       confirmButtonText: "确定",
       cancelButtonText: "取消",
       closeOnClickModal: false,
-      inputPattern: /^.{5,20}$/,
-      inputErrorMessage: "用户密码长度必须介于 5 和 20 之间",
       inputValidator: (value) => {
-        if (/<|>|"|'|\||\\/.test(value)) {
-          return "不能包含非法字符：< > \" ' \\ |";
-        }
+        const msg = checkPasswordPolicy(value, row.userName);
+        return msg || true;
       },
     })
     .then(({ value }) => {

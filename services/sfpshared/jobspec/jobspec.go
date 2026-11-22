@@ -36,14 +36,15 @@ var JobGroups = map[string]QueueName{
 	"split_adjust":           QueueMarket,
 
 	// quant-worker queue
-	"factor_scan":       QueueQuant,
-	"factor_qc":         QueueQuant,
-	"indicator_refresh": QueueQuant,
-	"strategy_run":      QueueQuant,
-	"position_monitor":  QueueQuant,
-	"daily_list_scan":   QueueQuant,
-	"daily_list_open":   QueueQuant,
-	"auto_trade_scan":   QueueQuant,
+	"factor_scan":              QueueQuant,
+	"factor_qc":                QueueQuant,
+	"indicator_refresh":        QueueQuant,
+	"strategy_run":             QueueQuant,
+	"position_monitor":         QueueQuant,
+	"daily_list_scan":          QueueQuant,
+	"daily_list_open":          QueueQuant,
+	"auto_trade_scan":          QueueQuant,
+	"reconcile_unknown_orders": QueueQuant,
 
 	// notify-worker (llm) queue
 	"sentiment_collect":  QueueLLM,
@@ -65,6 +66,27 @@ var JobGroups = map[string]QueueName{
 
 func QueueKey(q QueueName) string {
 	return queueKeys[q]
+}
+
+// ActiveIndexKey returns the Redis Hash key tracking queued/running jobIds for q (P5).
+func ActiveIndexKey(q QueueName) string {
+	if q == "" {
+		return ""
+	}
+	return "sfp:job:active_idx:" + string(q)
+}
+
+// SlowIndexKey returns the Redis Hash key indexing slow-lane jobs for q (P5).
+func SlowIndexKey(q QueueName) string {
+	if q == "" {
+		return ""
+	}
+	return "sfp:job:slow_idx:" + string(q)
+}
+
+// SlowLLMJobTypes identifies slow jobs eligible for fast-lane bypass promotion.
+var SlowLLMJobTypes = map[string]bool{
+	"stock_pick_run": true,
 }
 
 func GroupFor(jobType string) QueueName {

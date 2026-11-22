@@ -18,7 +18,7 @@ func GetSchema() map[string]interface{} {
 		{
 			"key": "momentum", "label": "动量因子",
 			"inputs": []string{"rsi6", "rsi14", "rsi28", "roc12", "returnVolatilityRatio20", "stochK14", "cci20"},
-			"desc": "Wilder RSI / ROC / 风险调整动量 / KDJ / CCI（去除重复威廉指标）",
+			"desc":   "Wilder RSI / ROC / 风险调整动量 / KDJ / CCI（去除重复威廉指标）",
 		},
 		{
 			"key": "breakout", "label": "突破因子",
@@ -29,12 +29,12 @@ func GetSchema() map[string]interface{} {
 		{
 			"key": "volumeFlow", "label": "量能资金因子",
 			"inputs": []string{"volumeRatio5", "volumeRatio20", "obvSlope20", "mfi14", "cmf20", "closeVolumeCorr20"},
-			"desc": "标准化OBV净量占比、MFI/CMF 资金流向、量价相关性",
+			"desc":   "标准化OBV净量占比、MFI/CMF 资金流向、量价相关性",
 		},
 		{
 			"key": "reversion", "label": "回归因子",
 			"inputs": []string{"rsi14", "bollPercentB20", "supportDistance", "distanceLow20", "return5"},
-			"desc": "超卖回升、支撑反弹、布林下轨回归",
+			"desc":   "超卖回升、支撑反弹、布林下轨回归",
 		},
 		{
 			"key": "volatility", "label": "波动因子",
@@ -45,7 +45,7 @@ func GetSchema() map[string]interface{} {
 		{
 			"key": "liquidity", "label": "流动性因子",
 			"inputs": []string{"avgVolume20", "avgDollarVolume20", "volumeTrend20", "vwapDistance20"},
-			"desc": "跨市场汇率归一化美元成交额、量能趋势、VWAP 偏离",
+			"desc":   "跨市场汇率归一化美元成交额、量能趋势、VWAP 偏离",
 		},
 		{
 			"key": "alpha101", "label": "WorldQuant Alpha101",
@@ -55,7 +55,7 @@ func GetSchema() map[string]interface{} {
 		},
 		{
 			"key": "alpha158", "label": "Qlib Alpha158",
-			"desc": "K 线形态 + OPEN/HIGH/LOW/VWAP/VOLUME 相对收盘 + 5/10/20/30/60 滚动算子",
+			"desc":   "K 线形态 + OPEN/HIGH/LOW/VWAP/VOLUME 相对收盘 + 5/10/20/30/60 滚动算子",
 			"inputs": []string{"KMID", "KLEN", "ROC5", "MA20", "STD20", "CORR20", "RSV20", "SUMD20"},
 		},
 		{

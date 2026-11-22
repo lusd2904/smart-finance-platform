@@ -128,6 +128,8 @@ func resolveTarget(target string, args []string, kwargs map[string]any) (Spec, b
 		return Spec{JobType: "daily_list_open", Payload: map[string]any{}}, true
 	case "module_task.trade_task.run_auto_trade_scan_job":
 		return Spec{JobType: "auto_trade_scan", Payload: optionalProfileUser(args, kwargs)}, true
+	case "module_task.quant_task.run_reconcile_unknown_orders_job":
+		return Spec{JobType: "reconcile_unknown_orders", Payload: map[string]any{}}, true
 	case "module_task.trade_task.run_feishu_push_job":
 		return Spec{JobType: "feishu_push", Payload: map[string]any{}}, true
 	default:

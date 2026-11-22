@@ -11,6 +11,9 @@ const (
 	Lookback    = 30
 	DefaultFee  = 0.0005
 	DefaultSlip = 0.0002
+	// factorWindow：回测逐 bar 计算因子时只取最近 N 根（≥ 核心指标最长回看：MA120 / 52 周高低点 / ADX 等），
+	// 把整体复杂度从 O(N²) 降到 O(N·W)（P1）。
+	factorWindow = 260
 )
 
 type Kline struct {
@@ -28,6 +31,17 @@ type EquityPoint struct {
 	Signal string  `json:"signal"`
 }
 
+type SimOptions struct {
+	// LotSize enforces board-lot integer buying when > 1 (Q5b, e.g. 100 for A/H stocks).
+	LotSize int
+	// LimitMovePct skips order fills on one-tick limit-up/down locked bars when > 0 (Q5c).
+	LimitMovePct float64
+	// RiskFreeRate annualizes Sharpe excess return (R_p - R_f) when > 0 (Q5d).
+	RiskFreeRate float64
+	// ShortSampleMinDays avoids misleading CAGR extrapolation when nBars < threshold (Q5d).
+	ShortSampleMinDays int
+}
+
 type SimResult struct {
 	OK              bool          `json:"ok"`
 	Trades          int           `json:"trades"`
@@ -41,12 +55,19 @@ type SimResult struct {
 	Sortino         float64       `json:"sortino"`
 	Calmar          float64       `json:"calmar"`
 	Turnover        float64       `json:"turnover"`
+	SampleWarning   string        `json:"sampleWarning,omitempty"`
 	Equity          []EquityPoint `json:"equity"`
 }
 
 // SimulateLongOnly executes T-day close signals on T+1 open prices to avoid lookahead bias.
 // When volume data is present in klines, bars with Volume <= 0 are treated as suspended and do not trade.
 func SimulateLongOnly(klines []Kline, signals []string, initialCapital, feeRate, slippage float64) SimResult {
+	return SimulateLongOnlyWithOptions(klines, signals, initialCapital, feeRate, slippage, SimOptions{})
+}
+
+// SimulateLongOnlyWithOptions extends SimulateLongOnly with board-lot sizing (Q5b),
+// limit-up/down unfilled bar filtering (Q5c), and risk-free / short-sample safeguards (Q5d).
+func SimulateLongOnlyWithOptions(klines []Kline, signals []string, initialCapital, feeRate, slippage float64, opts SimOptions) SimResult {
 	if initialCapital <= 0 {
 		initialCapital = 100000
 	}
@@ -81,21 +102,22 @@ func SimulateLongOnly(klines []Kline, signals []string, initialCapital, feeRate,
 	equityVals := make([]float64, 0, n)
 	equitySum := 0.0
 	lastClose := 0.0
+	// FIX 2026-11-22 (Q5a): 使用"上一个有效 bar"的信号，跳过坏 bar 时不再与信号错位。
+	pendingSig := "HOLD"
 
 	for i := 0; i < n; i++ {
 		closePx := klines[i].Close
 		if closePx <= 0 {
 			continue
 		}
+		prevValidClose := lastClose
 		lastClose = closePx
 
-		// Eliminate lookahead bias: signal generated after bar i-1 close is filled at bar i open.
-		sig := "HOLD"
-		if i > 0 {
-			sig = strings.ToUpper(strings.TrimSpace(signals[i-1]))
-			if sig == "" {
-				sig = "HOLD"
-			}
+		// Eliminate lookahead bias: signal generated after the previous valid bar close is filled at bar i open.
+		sig := pendingSig
+		pendingSig = strings.ToUpper(strings.TrimSpace(signals[i]))
+		if pendingSig == "" {
+			pendingSig = "HOLD"
 		}
 
 		execBase := klines[i].Open
@@ -103,23 +125,44 @@ func SimulateLongOnly(klines []Kline, signals []string, initialCapital, feeRate,
 			execBase = closePx
 		}
 		suspended := hasVolumeData && klines[i].Volume <= 0
+		limitBlocked := false
+		if opts.LimitMovePct > 0 && prevValidClose > 0 {
+			chg := (execBase - prevValidClose) / prevValidClose
+			oneTick := klines[i].High > 0 && klines[i].Low > 0 && math.Abs(klines[i].High-klines[i].Low) <= 1e-9
+			if sig == "BUY" && (chg >= opts.LimitMovePct || (oneTick && chg >= opts.LimitMovePct*0.95)) {
+				limitBlocked = true
+			} else if sig == "SELL" && (chg <= -opts.LimitMovePct || (oneTick && chg <= -opts.LimitMovePct*0.95)) {
+				limitBlocked = true
+			}
+		}
 
-		if !suspended {
+		if !suspended && !limitBlocked {
 			if sig == "BUY" && pos <= 0 && cash > 0 {
 				execPrice := execBase * (1 + slippage)
 				costPerShare := execPrice * (1 + feeRate)
 				if costPerShare > 0 {
-					pos = cash / costPerShare
-					netBuyCost = cash
-					totalTradedNotional += pos * execPrice
-					cash = 0
-					trades++
+					bought := cash / costPerShare
+					if opts.LotSize > 1 {
+						lots := int(math.Floor(bought / float64(opts.LotSize)))
+						bought = float64(lots * opts.LotSize)
+					}
+					if bought > 0 {
+						spent := bought * costPerShare
+						pos = bought
+						netBuyCost = spent
+						totalTradedNotional += bought * execPrice
+						cash -= spent
+						if cash < 0 {
+							cash = 0
+						}
+						trades++
+					}
 				}
 			} else if sig == "SELL" && pos > 0 {
 				execPrice := execBase * (1 - slippage)
 				sellNotional := pos * execPrice
 				netProceeds := sellNotional * (1 - feeRate)
-				cash = netProceeds
+				cash += netProceeds
 				roundTrips++
 				if netProceeds > netBuyCost {
 					winning++
@@ -163,16 +206,21 @@ func SimulateLongOnly(klines []Kline, signals []string, initialCapital, feeRate,
 
 	cagr := 0.0
 	nBars := len(equityVals)
+	sampleWarning := ""
 	if nBars > 0 && initialCapital > 0 {
 		if finalEquity <= 0 {
 			cagr = -100
+		} else if opts.ShortSampleMinDays > 0 && nBars < opts.ShortSampleMinDays {
+			// Q5d: 短样本不做年度外推，避免几天收益被放大成失真高年化。
+			cagr = returnPct
+			sampleWarning = "样本天数较短，年化收益未作外推"
 		} else {
 			years := float64(nBars) / 252.0
 			cagr = (math.Pow(finalEquity/initialCapital, 1.0/years) - 1.0) * 100.0
 		}
 	}
 
-	sharpe, sortino := riskAdjustedRatios(equityVals)
+	sharpe, sortino := riskAdjustedRatiosWithRF(equityVals, opts.RiskFreeRate)
 	calmar := 0.0
 	if maxDD > 0 {
 		calmar = round4(cagr / (maxDD * 100.0))
@@ -198,13 +246,22 @@ func SimulateLongOnly(klines []Kline, signals []string, initialCapital, feeRate,
 		Sortino:         sortino,
 		Calmar:          calmar,
 		Turnover:        turnover,
+		SampleWarning:   sampleWarning,
 		Equity:          equityCurve,
 	}
 }
 
 func riskAdjustedRatios(equityVals []float64) (sharpe, sortino float64) {
+	return riskAdjustedRatiosWithRF(equityVals, 0)
+}
+
+func riskAdjustedRatiosWithRF(equityVals []float64, riskFreeAnnual float64) (sharpe, sortino float64) {
 	if len(equityVals) < 3 {
 		return 0, 0
+	}
+	rfDaily := 0.0
+	if riskFreeAnnual > 0 {
+		rfDaily = riskFreeAnnual / 252.0
 	}
 	rets := make([]float64, 0, len(equityVals)-1)
 	for i := 1; i < len(equityVals); i++ {
@@ -227,17 +284,18 @@ func riskAdjustedRatios(equityVals []float64) (sharpe, sortino float64) {
 	for _, r := range rets {
 		d := r - mean
 		varSum += d * d
-		if r < 0 {
-			downSum += r * r
+		if r < rfDaily {
+			ex := r - rfDaily
+			downSum += ex * ex
 		}
 	}
 	std := math.Sqrt(varSum / float64(m-1))
 	if std > 0 {
-		sharpe = round4(mean / std * math.Sqrt(252.0))
+		sharpe = round4((mean - rfDaily) / std * math.Sqrt(252.0))
 	}
 	downDev := math.Sqrt(downSum / float64(m))
 	if downDev > 0 {
-		sortino = round4(mean / downDev * math.Sqrt(252.0))
+		sortino = round4((mean - rfDaily) / downDev * math.Sqrt(252.0))
 	}
 	return sharpe, sortino
 }
@@ -273,7 +331,11 @@ func FactorSignalsForMarket(klines []Kline, profile, market string, weights map[
 		start = 20
 	}
 	for i := start; i < len(fbars); i++ {
-		res := quantfactor.ComputeCoreFromKlines(fbars[:i+1], profile, mergedWeights, market)
+		lo := i + 1 - factorWindow
+		if lo < 0 {
+			lo = 0
+		}
+		res := quantfactor.ComputeCoreFromKlines(fbars[lo:i+1], profile, mergedWeights, market)
 		if !res.OK {
 			continue
 		}

@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"encoding/json"
 	"net/http"
 	"os"
 	"strings"
@@ -37,7 +36,7 @@ func (h *InternalJobs) Run(w http.ResponseWriter, r *http.Request) {
 		Type    string                 `json:"type"`
 		Payload map[string]interface{} `json:"payload"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(r, &body); err != nil {
 		response.Error(w, "invalid json")
 		return
 	}

@@ -2,17 +2,25 @@ package captcha
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
-	"math/rand"
+	"math/big"
 )
 
+// randInt 使用 crypto/rand 返回 [0, n) 的均匀随机数（S8：不再使用可预测的 math/rand）。
+func randInt(n int) int {
+	v, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		return 0
+	}
+	return int(v.Int64())
+}
+
 func Generate() (imgBase64 string, answer string, err error) {
-	num1 := rand.Intn(10)
-	num2 := rand.Intn(10)
 	ops := []struct {
 		op string
 		fn func(a, b int) int
@@ -26,7 +34,16 @@ func Generate() (imgBase64 string, answer string, err error) {
 		}},
 		{"*", func(a, b int) int { return a * b }},
 	}
-	choice := ops[rand.Intn(len(ops))]
+	choice := ops[randInt(len(ops))]
+	// FIX 2026-11-22 (S8): 扩大答案空间（两位数运算，乘法 2~9 × 10~99），配合 GETDEL 一次性校验。
+	var num1, num2 int
+	if choice.op == "*" {
+		num1 = 2 + randInt(8)
+		num2 = 10 + randInt(90)
+	} else {
+		num1 = 10 + randInt(90)
+		num2 = 10 + randInt(90)
+	}
 	if choice.op == "-" && num1 < num2 {
 		num1, num2 = num2, num1
 	}

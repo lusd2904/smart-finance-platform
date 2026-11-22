@@ -114,9 +114,9 @@ func (q *qcMemConn) ExecContext(_ context.Context, query string, _ []driver.Name
 
 type emptyDriverRows struct{}
 
-func (e *emptyDriverRows) Columns() []string              { return []string{"qc_id"} }
-func (e *emptyDriverRows) Close() error                   { return nil }
-func (e *emptyDriverRows) Next([]driver.Value) error      { return io.EOF }
+func (e *emptyDriverRows) Columns() []string         { return []string{"qc_id"} }
+func (e *emptyDriverRows) Close() error              { return nil }
+func (e *emptyDriverRows) Next([]driver.Value) error { return io.EOF }
 
 func TestPersistQCHistoryByAsOfAndPropagatesDBErrors(t *testing.T) {
 	conn := &qcMemConnector{}

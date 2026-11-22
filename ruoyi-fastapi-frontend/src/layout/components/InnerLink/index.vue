@@ -17,7 +17,8 @@ defineProps({
     default: "/"
   },
   iframeId: {
-    type: String
+    type: String,
+    default: ""
   }
 });
 

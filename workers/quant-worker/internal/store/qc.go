@@ -19,7 +19,9 @@ func (s *Service) RunFactorQC(ctx context.Context, market string) (map[string]an
 	if market == "" {
 		market = "US"
 	}
-	insts := quantfactor.UniverseForMarket(market)
+	today := nowBeijing().Format("2006-01-02")
+	insts := LoadPointInTimeUniverse(ctx, s.db, market, today)
+	SaveUniverseSnapshot(ctx, s.db, market, today, quantfactor.UniverseForMarket(market))
 	symbols := make([]string, 0, len(insts))
 	for _, inst := range insts {
 		symbols = append(symbols, inst.Symbol)
@@ -66,8 +68,22 @@ func (s *Service) RunFactorQC(ctx context.Context, market string) (map[string]an
 	}, nil
 }
 
+// persistQC 在单个事务中写入整份 QC 报告（P7：避免部分写入导致报告不一致）。
+// 逐条 SELECT+UPDATE/INSERT 的 N+1 仍保留（依赖唯一键语义），后续可改为批量 INSERT ... ON DUPLICATE KEY UPDATE。
 func (s *Service) persistQC(ctx context.Context, report factorqc.Report) (int, error) {
-	return persistQCWithDB(ctx, s.db, report)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	n, err := persistQCWithDB(ctx, tx, report)
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func persistQCWithDB(ctx context.Context, db dbExecQuerier, report factorqc.Report) (int, error) {

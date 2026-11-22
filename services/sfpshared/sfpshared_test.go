@@ -17,15 +17,16 @@ import (
 
 func TestJobSpecContainsAllNewJobs(t *testing.T) {
 	required := map[string]jobspec.QueueName{
-		"learner_run":            jobspec.QueueLLM,
-		"research_reanalyze":     jobspec.QueueLLM,
-		"symbol_ai_digest":       jobspec.QueueLLM,
-		"split_adjust":           jobspec.QueueMarket,
-		"earnings_calendar_sync": jobspec.QueueMarket,
-		"market_heat_snapshot":   jobspec.QueueMarket,
-		"symbol_detail_snapshot": jobspec.QueueMarket,
-		"factor_scan":            jobspec.QueueQuant,
-		"auto_trade_scan":        jobspec.QueueQuant,
+		"learner_run":              jobspec.QueueLLM,
+		"research_reanalyze":       jobspec.QueueLLM,
+		"symbol_ai_digest":         jobspec.QueueLLM,
+		"split_adjust":             jobspec.QueueMarket,
+		"earnings_calendar_sync":   jobspec.QueueMarket,
+		"market_heat_snapshot":     jobspec.QueueMarket,
+		"symbol_detail_snapshot":   jobspec.QueueMarket,
+		"factor_scan":              jobspec.QueueQuant,
+		"auto_trade_scan":          jobspec.QueueQuant,
+		"reconcile_unknown_orders": jobspec.QueueQuant,
 	}
 	for jt, wantQ := range required {
 		if !jobspec.KnownType(jt) {
@@ -62,10 +63,29 @@ func TestFernetStrictAndRotation(t *testing.T) {
 	if !crypto.ConstantTimeEqual("abc", "abc") || crypto.ConstantTimeEqual("abc", "abd") || crypto.ConstantTimeEqual("", "") {
 		t.Fatal("ConstantTimeEqual failed")
 	}
+
+	// Versioned KeyRing v2:<kid>:<token> rotation and strict ciphertext protection
+	kr := crypto.ParseKeyRing("k2", "k1=old-key-1,k2=new-key-2", "fallback-cred", "jwt-secret")
+	encV2, err := kr.Encrypt("broker-secret")
+	if err != nil {
+		t.Fatalf("keyring encrypt failed: %v", err)
+	}
+	if !strings.HasPrefix(encV2, "v2:k2:") {
+		t.Fatalf("expected v2:k2 prefix, got %q", encV2)
+	}
+	if plain, err := kr.DecryptStrict(encV2); err != nil || plain != "broker-secret" {
+		t.Fatalf("keyring decrypt v2 failed: plain=%q err=%v", plain, err)
+	}
+	if got := crypto.ParseKeyRing("k3", "k3=wrong-key").DecryptOrRaw(encV2); got != "" {
+		t.Fatalf("failed v2 decrypt must return empty string, got %q", got)
+	}
 }
 
 func TestMetricsAndReadyz(t *testing.T) {
 	reg := metrics.New("test-svc")
+	reg.IncCounter("sfp_orders_total", "outcome", "submitted")
+	reg.IncCounter("sfp_orders_total", "outcome", "submitted")
+	reg.IncCounter("sfp_orders_total", "outcome", "unknown")
 	h := reg.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 	}))

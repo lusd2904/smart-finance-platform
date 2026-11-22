@@ -8,7 +8,7 @@ import (
 func (p *Provider) FrontendConfig(excludePaths, enabledPaths, requiredPaths string, maxGetURL int, configTTL int) map[string]interface{} {
 	active := p.Enabled()
 	return map[string]interface{}{
-		"transportCryptoEnabled":      p.enabled,
+		"transportCryptoEnabled":    p.enabled,
 		"transportCryptoMode":       p.mode,
 		"transportCryptoActive":     active,
 		"envelopeVersion":           EnvelopeVersion,

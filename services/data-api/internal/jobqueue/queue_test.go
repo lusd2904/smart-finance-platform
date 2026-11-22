@@ -50,9 +50,9 @@ func TestDecodeInvalidJSON(t *testing.T) {
 
 func TestDecodeUnknownType(t *testing.T) {
 	raw, _ := json.Marshal(map[string]interface{}{
-		"type":   "bogus",
-		"jobId":  "x",
-		"queue":  "market",
+		"type":    "bogus",
+		"jobId":   "x",
+		"queue":   "market",
 		"payload": map[string]interface{}{},
 	})
 	if _, err := Decode(string(raw)); err == nil {

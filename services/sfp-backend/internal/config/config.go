@@ -32,17 +32,17 @@ type Config struct {
 	IntelJobsURL     string
 	StrategyEvalURL  string
 
-	TransportCryptoEnabled      bool
-	TransportCryptoMode         string
-	TransportCryptoAlgorithm    string
-	TransportCryptoKID          string
-	TransportCryptoPublicKey    string
-	TransportCryptoPrivateKey   string
-	TransportCryptoLegacyPairs  string
-	TransportCryptoEnabledPaths string
-	TransportCryptoRequiredPaths string
-	TransportCryptoExcludePaths  string
-	TransportCryptoPublicKeyTTL  int
+	TransportCryptoEnabled           bool
+	TransportCryptoMode              string
+	TransportCryptoAlgorithm         string
+	TransportCryptoKID               string
+	TransportCryptoPublicKey         string
+	TransportCryptoPrivateKey        string
+	TransportCryptoLegacyPairs       string
+	TransportCryptoEnabledPaths      string
+	TransportCryptoRequiredPaths     string
+	TransportCryptoExcludePaths      string
+	TransportCryptoPublicKeyTTL      int
 	TransportCryptoFrontendConfigTTL int
 	TransportCryptoMaxGetURLLength   int
 
@@ -75,17 +75,17 @@ func Load() (*Config, error) {
 		IntelJobsURL:     env("INTEL_JOBS_URL", ""),
 		StrategyEvalURL:  strategyEvalURL(),
 
-		TransportCryptoEnabled:       envBool("TRANSPORT_CRYPTO_ENABLED", false),
-		TransportCryptoMode:          env("TRANSPORT_CRYPTO_MODE", "optional"),
-		TransportCryptoAlgorithm:     env("TRANSPORT_CRYPTO_ALGORITHM", "RSA_OAEP_AES_256_GCM"),
-		TransportCryptoKID:           env("TRANSPORT_CRYPTO_KID", "default"),
-		TransportCryptoPublicKey:     os.Getenv("TRANSPORT_CRYPTO_PUBLIC_KEY"),
-		TransportCryptoPrivateKey:    os.Getenv("TRANSPORT_CRYPTO_PRIVATE_KEY"),
-		TransportCryptoLegacyPairs:   env("TRANSPORT_CRYPTO_LEGACY_KEY_PAIRS", "[]"),
-		TransportCryptoEnabledPaths:  env("TRANSPORT_CRYPTO_ENABLED_PATHS", "/open/sync/token,/open/sync/pull"),
-		TransportCryptoRequiredPaths: env("TRANSPORT_CRYPTO_REQUIRED_PATHS", "/open/sync/token,/open/sync/pull"),
-		TransportCryptoExcludePaths:  env("TRANSPORT_CRYPTO_EXCLUDE_PATHS", "/transport/crypto/frontend-config,/transport/crypto/public-key,/common/download,/common/download/resource"),
-		TransportCryptoPublicKeyTTL:  envInt("TRANSPORT_CRYPTO_PUBLIC_KEY_TTL_SECONDS", 3600),
+		TransportCryptoEnabled:           envBool("TRANSPORT_CRYPTO_ENABLED", false),
+		TransportCryptoMode:              env("TRANSPORT_CRYPTO_MODE", "optional"),
+		TransportCryptoAlgorithm:         env("TRANSPORT_CRYPTO_ALGORITHM", "RSA_OAEP_AES_256_GCM"),
+		TransportCryptoKID:               env("TRANSPORT_CRYPTO_KID", "default"),
+		TransportCryptoPublicKey:         os.Getenv("TRANSPORT_CRYPTO_PUBLIC_KEY"),
+		TransportCryptoPrivateKey:        os.Getenv("TRANSPORT_CRYPTO_PRIVATE_KEY"),
+		TransportCryptoLegacyPairs:       env("TRANSPORT_CRYPTO_LEGACY_KEY_PAIRS", "[]"),
+		TransportCryptoEnabledPaths:      env("TRANSPORT_CRYPTO_ENABLED_PATHS", "/open/sync/token,/open/sync/pull"),
+		TransportCryptoRequiredPaths:     env("TRANSPORT_CRYPTO_REQUIRED_PATHS", "/open/sync/token,/open/sync/pull"),
+		TransportCryptoExcludePaths:      env("TRANSPORT_CRYPTO_EXCLUDE_PATHS", "/transport/crypto/frontend-config,/transport/crypto/public-key,/common/download,/common/download/resource"),
+		TransportCryptoPublicKeyTTL:      envInt("TRANSPORT_CRYPTO_PUBLIC_KEY_TTL_SECONDS", 3600),
 		TransportCryptoFrontendConfigTTL: envInt("TRANSPORT_CRYPTO_FRONTEND_CONFIG_TTL_SECONDS", 300),
 		TransportCryptoMaxGetURLLength:   envInt("TRANSPORT_CRYPTO_MAX_GET_URL_LENGTH", 4096),
 
@@ -111,7 +111,7 @@ func Load() (*Config, error) {
 }
 
 func (c *Config) MySQLDSN() string {
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=Local&charset=utf8mb4&interpolateParams=true",
+	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=Local&charset=utf8mb4&interpolateParams=true&timeout=5s&readTimeout=120s&writeTimeout=60s",
 		c.MySQLUser, c.MySQLPassword, c.MySQLHost, c.MySQLPort, c.MySQLDatabase)
 }
 

@@ -17,7 +17,7 @@ func (s *Server) Notifications(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.Platform.ListNotifications(r.Context(), userID(r), limit)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -38,7 +38,7 @@ func (s *Server) NotificationsRead(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.Platform.MarkNotificationRead(r.Context(), userID(r), noticeID)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -60,16 +60,16 @@ func (s *Server) BacktestRun(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.Platform.RunBacktest(r.Context(), userID(r), strOr(body["symbol"], "AAPL"), strOr(body["market"], "US"), days, profile)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
-	response.SuccessMsg(w, data, str(data["message"]))
+	response.SuccessMsg(w, data, data.Message)
 }
 
 func (s *Server) BacktestList(w http.ResponseWriter, r *http.Request) {
 	data, err := s.Platform.ListBacktests(r.Context(), userID(r))
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -80,7 +80,7 @@ func (s *Server) BacktestDetail(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(idStr)
 	data, err := s.Platform.GetBacktest(r.Context(), userID(r), id)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -141,7 +141,7 @@ func (s *Server) AiTradeRuns(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.Platform.ListAiTradeRuns(r.Context(), userID(r), limit)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -149,12 +149,12 @@ func (s *Server) AiTradeRuns(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) AutoDecisions(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 {
+	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	data, err := s.Platform.ListAutoDecisions(r.Context(), limit, r.URL.Query().Get("cycle_id"))
+	data, err := s.Platform.ListAutoDecisions(r.Context(), userID(r), limit, r.URL.Query().Get("cycle_id"))
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -163,7 +163,7 @@ func (s *Server) AutoDecisions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) Coverage(w http.ResponseWriter, r *http.Request) {
 	data, err := s.Platform.HistoryCoverage(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -172,7 +172,7 @@ func (s *Server) Coverage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) StrategyProfiles(w http.ResponseWriter, r *http.Request) {
 	data, err := s.Platform.ListStrategyProfiles(r.Context(), userID(r))
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -191,7 +191,7 @@ func (s *Server) SaveStrategyProfile(w http.ResponseWriter, r *http.Request) {
 		cfg = c
 	}
 	if err := s.Platform.SaveStrategyProfile(r.Context(), userID(r), code, name, cfg); err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.SuccessMsg(w, nil, "已保存本账户策略档位")
@@ -205,7 +205,7 @@ func (s *Server) BindStrategy(w http.ResponseWriter, r *http.Request) {
 	}
 	code, err := s.Platform.BindStrategy(r.Context(), userID(r), strOr(body["profileCode"], str(body["profile"])))
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.SuccessMsg(w, map[string]interface{}{"profileCode": code}, "已绑定本账户生效策略")
@@ -221,7 +221,11 @@ func (s *Server) RiskTearsheet(w http.ResponseWriter, r *http.Request) {
 		writeTradeErr(w, err)
 		return
 	}
-	response.SuccessMsg(w, data, strOr(data["message"], "操作成功"))
+	msg := data.Message
+	if msg == "" {
+		msg = "操作成功"
+	}
+	response.SuccessMsg(w, data, msg)
 }
 
 func (s *Server) RiskRules(w http.ResponseWriter, r *http.Request) {
@@ -229,7 +233,7 @@ func (s *Server) RiskRules(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		data, err := s.Platform.ListRiskRules(r.Context())
 		if err != nil {
-			response.Error(w, err.Error())
+			writeSafeErr(w, err)
 			return
 		}
 		response.Success(w, data)
@@ -241,7 +245,7 @@ func (s *Server) RiskRules(w http.ResponseWriter, r *http.Request) {
 		}
 		id, err := s.Platform.SaveRiskRule(r.Context(), body)
 		if err != nil {
-			response.Error(w, err.Error())
+			writeSafeErr(w, err)
 			return
 		}
 		response.SuccessMsg(w, map[string]interface{}{"ruleId": id}, "保存成功")
@@ -254,7 +258,7 @@ func (s *Server) DeleteRiskRule(w http.ResponseWriter, r *http.Request) {
 	idStr := strings.TrimPrefix(r.URL.Path, "/trade/risk/rules/")
 	id, _ := strconv.Atoi(idStr)
 	if err := s.Platform.DeleteRiskRule(r.Context(), id); err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.SuccessMsg(w, nil, "删除成功")
@@ -267,7 +271,7 @@ func (s *Server) RiskEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.Platform.ListRiskEvents(r.Context(), userID(r), limit, r.URL.Query().Get("status"))
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -276,10 +280,10 @@ func (s *Server) RiskEvents(w http.ResponseWriter, r *http.Request) {
 func (s *Server) RiskEvaluate(w http.ResponseWriter, r *http.Request) {
 	data, err := s.Platform.EvaluateRisk(r.Context(), userID(r))
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
-	response.SuccessMsg(w, data, "生成 "+str(data["created"])+" 条事件")
+	response.SuccessMsg(w, data, "生成 "+strconv.Itoa(data.Created)+" 条事件")
 }
 
 func (s *Server) UpdateRiskEventStatus(w http.ResponseWriter, r *http.Request) {
@@ -297,7 +301,7 @@ func (s *Server) UpdateRiskEventStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.Platform.UpdateRiskEventStatus(r.Context(), userID(r), id, body, operator)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.SuccessMsg(w, data, "更新风控状态成功")
@@ -310,7 +314,7 @@ func (s *Server) Notices(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.Platform.ListNotices(r.Context(), userID(r), limit)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -330,7 +334,7 @@ func (s *Server) NoticesRead(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.Platform.MarkNoticeRead(r.Context(), userID(r), noticeID); err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.SuccessMsg(w, nil, "ok")
@@ -354,7 +358,7 @@ func (s *Server) SubmitAiBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.Platform.SubmitAiBatch(r.Context(), symbols, market, days)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.SuccessMsg(w, data, "已加入后台队列")
@@ -363,7 +367,7 @@ func (s *Server) SubmitAiBatch(w http.ResponseWriter, r *http.Request) {
 func (s *Server) AiBatches(w http.ResponseWriter, r *http.Request) {
 	data, err := s.Platform.ListAiBatches(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -375,7 +379,7 @@ func (s *Server) AiBatchItems(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(idStr)
 	data, err := s.Platform.ListAiBatchItems(r.Context(), id)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -384,7 +388,7 @@ func (s *Server) AiBatchItems(w http.ResponseWriter, r *http.Request) {
 func (s *Server) GetFeishuConfig(w http.ResponseWriter, r *http.Request) {
 	data, err := s.Platform.GetFeishuConfig(r.Context(), userID(r))
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -398,7 +402,7 @@ func (s *Server) PutFeishuConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.Platform.SaveFeishuConfig(r.Context(), userID(r), body)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.SuccessMsg(w, data, "订阅已保存")
@@ -413,10 +417,14 @@ func (s *Server) TestFeishu(w http.ResponseWriter, r *http.Request) {
 	channel := strOr(body["channel"], "personal")
 	data, err := s.Platform.TestFeishu(r.Context(), userID(r), channel)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
-	response.SuccessMsg(w, data, strOr(data["message"], "已发送"))
+	msg := data.Message
+	if msg == "" {
+		msg = "已发送"
+	}
+	response.SuccessMsg(w, data, msg)
 }
 
 func parseSymbolMarket(symbol, market string) (string, string) {

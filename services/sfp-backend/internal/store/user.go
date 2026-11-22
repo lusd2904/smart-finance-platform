@@ -26,20 +26,33 @@ func (db *DB) GetUserBundle(ctx context.Context, userID int64) (*UserBundle, err
 	if user == nil {
 		return nil, nil
 	}
+	// FIX 2026-11-22 (R7): 任一子查询失败都返回错误，避免把不完整/空权限写入缓存。
 	bundle := &UserBundle{User: *user}
-	dept, _ := db.getUserDept(ctx, userID)
+	dept, err := db.getUserDept(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("load user dept: %w", err)
+	}
 	bundle.Dept = dept
-	roles, _ := db.getUserRoles(ctx, userID)
+	roles, err := db.getUserRoles(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("load user roles: %w", err)
+	}
 	bundle.Roles = roles
 	for _, r := range roles {
-		if r.RoleID == 1 {
+		if r.RoleID == 1 || strings.EqualFold(strings.TrimSpace(r.RoleKey), "admin") {
 			bundle.IsAdmin = true
 			break
 		}
 	}
-	posts, _ := db.getUserPosts(ctx, userID)
+	posts, err := db.getUserPosts(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("load user posts: %w", err)
+	}
 	bundle.Posts = posts
-	menus, _ := db.getUserMenus(ctx, userID, bundle.IsAdmin)
+	menus, err := db.getUserMenus(ctx, userID, bundle.IsAdmin)
+	if err != nil {
+		return nil, fmt.Errorf("load user menus: %w", err)
+	}
 	bundle.Menus = menus
 	return bundle, nil
 }

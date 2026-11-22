@@ -26,6 +26,12 @@ func LotForMarket(market string) int {
 // net assets. Returns 0 (skip order) whenever net assets, price, or budget cannot
 // afford at least 1 board lot—never forcing an unbacked minimum lot.
 func SizeDailyListOrder(account Account, market string, rowPrice, quoteLast float64, fxOpt ...FxRates) int {
+	return SizeDailyListOrderWithLot(account, market, rowPrice, quoteLast, 0, fxOpt...)
+}
+
+// SizeDailyListOrderWithLot computes board-lot-aligned order quantity using an explicit
+// lot size (e.g. from static_info.lot_size for HK stocks) when lot > 0.
+func SizeDailyListOrderWithLot(account Account, market string, rowPrice, quoteLast float64, lot int, fxOpt ...FxRates) int {
 	fx := NewFxRates()
 	if len(fxOpt) > 0 && fxOpt[0].USDHKD > 0 && fxOpt[0].USDCNY > 0 {
 		fx = fxOpt[0]
@@ -42,24 +48,37 @@ func SizeDailyListOrder(account Account, market string, rowPrice, quoteLast floa
 		return 0
 	}
 	notionalUSD := math.Min(netUSD*DailyListMaxPositionRatio, DailyListMaxNameNotional)
-	return BuyQuantityFromUSD(notionalUSD, price, market, fx)
+	return BuyQuantityWithLot(notionalUSD, price, market, lot, fx)
 }
 
 // BuyQuantityFromUSD converts a USD budget into local currency and floors to the
 // market board lot. Returns 0 when the budget cannot afford one board lot.
 func BuyQuantityFromUSD(targetUSD, realtimePrice float64, market string, fx FxRates) int {
+	return BuyQuantityWithLot(targetUSD, realtimePrice, market, 0, fx)
+}
+
+// BuyQuantityWithLot converts a USD budget into local currency and floors to the
+// given board lot (falling back to LotForMarket when lot <= 0).
+func BuyQuantityWithLot(targetUSD, realtimePrice float64, market string, lot int, fx FxRates) int {
 	if targetUSD <= 0 || realtimePrice <= 0 {
 		return 0
 	}
 	if fx.USDHKD <= 0 || fx.USDCNY <= 0 {
 		fx = NewFxRates()
 	}
-	lot := LotForMarket(market)
+	if lot <= 0 {
+		lot = LotForMarket(market)
+	}
 	if lot <= 0 {
 		lot = 1
 	}
 	orderAmount := fx.FromUSD(targetUSD, fx.OrderCurrency(market))
-	raw := int(math.Floor(orderAmount / realtimePrice))
+	amtD, aok := decFromFloatSafe(orderAmount)
+	pxD, pok := decFromFloatSafe(realtimePrice)
+	if !aok || !pok || amtD.Sign() <= 0 || pxD.Sign() <= 0 {
+		return 0
+	}
+	raw := int(amtD.Div(pxD).Floor().IntPart())
 	qty := raw - (raw % lot)
 	if qty < lot {
 		return 0
@@ -82,21 +101,21 @@ func ClampDailyBuyRatio(ratio float64) float64 {
 
 func MergeRuntimeConfig(custom map[string]interface{}) map[string]interface{} {
 	cfg := map[string]interface{}{
-		"enabled":                  true,
-		"auto_execute":             false,
-		"interval":                 900,
-		"strategy_profile":         "balanced",
-		"max_symbols":              3,
-		"max_amount_per_symbol":    0.0,
-		"max_daily_orders":         10,
+		"enabled":                   true,
+		"auto_execute":              false,
+		"interval":                  900,
+		"strategy_profile":          "balanced",
+		"max_symbols":               3,
+		"max_amount_per_symbol":     0.0,
+		"max_daily_orders":          10,
 		"max_daily_notional_amount": 0.0,
-		"max_position_ratio":       DailyBuyPositionRatio,
-		"max_symbol_position_pct":  DefaultMaxSymbolPositionPct,
-		"min_confidence":           65,
-		"price_slippage_tolerance": 0.03,
-		"max_gross_exposure_pct":   MaxGrossExposurePct,
-		"skip_held_buy":            true,
-		"skip_cn":                  true,
+		"max_position_ratio":        DailyBuyPositionRatio,
+		"max_symbol_position_pct":   DefaultMaxSymbolPositionPct,
+		"min_confidence":            65,
+		"price_slippage_tolerance":  0.03,
+		"max_gross_exposure_pct":    MaxGrossExposurePct,
+		"skip_held_buy":             true,
+		"skip_cn":                   true,
 	}
 	allowed := map[string]struct{}{
 		"max_symbols": {}, "min_confidence": {}, "strategy_profile": {}, "custom_thresholds": {},
@@ -108,7 +127,20 @@ func MergeRuntimeConfig(custom map[string]interface{}) map[string]interface{} {
 	}
 	cfg["max_symbols"] = clampInt(asInt(cfg["max_symbols"], 3), 1, 20)
 	cfg["min_confidence"] = clampInt(asInt(cfg["min_confidence"], 65), 0, 100)
+	cfg["max_daily_orders"] = clampInt(asInt(cfg["max_daily_orders"], DefaultMaxDailyOrders), 1, 50)
 	return cfg
+}
+
+// DefaultMaxDailyOrders 是日内最大自动 / 手动买入订单数的默认值（T14）。
+const DefaultMaxDailyOrders = 10
+
+// MaxDailyOrdersFromConfig 从运行时配置读取 max_daily_orders（T14：不再在调用处写死 10）。
+// 注意：max_daily_orders 属于风控上限，仍不在用户自定义白名单内（见 guard_test），只能由服务端配置调整。
+func MaxDailyOrdersFromConfig(cfg map[string]interface{}) int {
+	if cfg == nil {
+		return DefaultMaxDailyOrders
+	}
+	return clampInt(asInt(cfg["max_daily_orders"], DefaultMaxDailyOrders), 1, 50)
 }
 
 func asInt(v interface{}, fallback int) int {
@@ -183,15 +215,18 @@ func RoundLimitPrice(price float64, market string) float64 {
 // (buy: last*(1+slip), sell: last*(1-slip)), avoiding unexecutable MO orders
 // during US extended/overnight hours and protecting against flash crashes.
 func CollarLimitPrice(lastPrice float64, side, market string, maxSlippage float64) float64 {
-	if lastPrice <= 0 {
+	pxD, ok := decFromFloatSafe(lastPrice)
+	if !ok || pxD.Sign() <= 0 {
 		return 0
 	}
-	if maxSlippage <= 0 || maxSlippage > 0.10 {
+	if math.IsNaN(maxSlippage) || math.IsInf(maxSlippage, 0) || maxSlippage <= 0 || maxSlippage > 0.10 {
 		maxSlippage = 0.015
 	}
-	raw := lastPrice * (1 + maxSlippage)
+	slipD := decimal.NewFromFloat(maxSlippage)
+	factor := decimal.NewFromInt(1).Add(slipD)
 	if NormalizeSide(side) == "sell" {
-		raw = lastPrice * (1 - maxSlippage)
+		factor = decimal.NewFromInt(1).Sub(slipD)
 	}
+	raw, _ := pxD.Mul(factor).Float64()
 	return RoundLimitPrice(raw, market)
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -50,9 +51,24 @@ if n == 1 then
 end
 return n
 `)
+	// popClaimScript 把"弹出到 processing"与"写入 claim"合并为一个原子操作（R1），
+	// 避免其他副本的 recoverStale 在两步之间把正在执行的任务当作无主条目重新入队。
+	popClaimScript = redis.NewScript(`
+local v = redis.call("RPOPLPUSH", KEYS[1], KEYS[2])
+if v then
+	local ok, job = pcall(cjson.decode, v)
+	if ok and type(job) == "table" and job["jobId"] ~= nil and job["jobId"] ~= "" then
+		redis.call("HSET", KEYS[3], tostring(job["jobId"]), ARGV[1])
+	end
+end
+return v
+`)
 	redeferScript = redis.NewScript(`
 local n = redis.call("LREM", KEYS[1], 1, ARGV[1])
 if n == 1 then
+	if #KEYS >= 3 and ARGV[2] and ARGV[2] ~= "" then
+		redis.call("HDEL", KEYS[3], ARGV[2])
+	end
 	redis.call("LPUSH", KEYS[2], ARGV[1])
 end
 return n
@@ -144,9 +160,9 @@ func (c *Consumer) retryBackoff(retries int) time.Duration {
 
 func (c *Consumer) Run(ctx context.Context) error {
 	c.logger.Info("notify worker consumer started", "queue", QueueKeyLLM, "slowLane", true)
-	go c.slowLane(ctx)
-	go c.heartbeat(ctx)
-	go c.promoteSlow(ctx)
+	c.goSafe("slowLane", func() { c.slowLane(ctx) })
+	c.goSafe("heartbeat", func() { c.heartbeat(ctx) })
+	c.goSafe("promoteSlow", func() { c.promoteSlow(ctx) })
 	nextReclaim := time.Now()
 	for {
 		if ctx.Err() != nil {
@@ -158,7 +174,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 			}
 			nextReclaim = time.Now().Add(c.reclaimInterval)
 		}
-		raw, err := c.redis.RPopLPush(ctx, QueueKeyLLM, processingKey()).Result()
+		raw, err := popClaimScript.Run(ctx, c.redis, []string{QueueKeyLLM, processingKey(), ClaimsKey}, time.Now().Unix()).Text()
 		if err == redis.Nil {
 			time.Sleep(c.pollInterval)
 			continue
@@ -170,7 +186,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		}
 		if job, derr := decode(raw); derr == nil && job != nil {
 			if rem := job.NotBefore - time.Now().UnixMilli(); rem > 0 {
-				_, _ = redeferScript.Run(ctx, c.redis, []string{processingKey(), QueueKeyLLM}, raw).Result()
+				_, _ = redeferScript.Run(ctx, c.redis, []string{processingKey(), QueueKeyLLM, ClaimsKey}, raw, job.JobID).Result()
 				sleep := c.pollInterval
 				if d := time.Duration(rem) * time.Millisecond; d < sleep {
 					sleep = d
@@ -213,29 +229,29 @@ func (c *Consumer) promoteSlow(ctx context.Context) {
 }
 
 func (c *Consumer) promoteOnce(ctx context.Context) int {
-	items, err := c.redis.LRange(ctx, QueueKeyLLM, 0, -1).Result()
-	if err != nil {
-		return 0
-	}
 	n := 0
 	nowUnix := time.Now().Unix()
 	nowMilli := time.Now().UnixMilli()
-	for _, raw := range items {
+
+	tryPromoteRaw := func(raw string) bool {
 		job, derr := decode(raw)
 		if derr != nil || job == nil || !slowJobTypes[job.Type] || job.JobID == "" {
-			continue
+			return false
 		}
 		if job.NotBefore > nowMilli {
-			continue
+			return false
 		}
 		if len(c.slow) >= cap(c.slow) {
-			return n
+			return true
 		}
 		c.inflight.Store(job.JobID, struct{}{})
 		moved, perr := promoteScript.Run(ctx, c.redis, []string{QueueKeyLLM, processingKey(), ClaimsKey}, raw, job.JobID, nowUnix).Int64()
+		if slowKey := jobspec.SlowIndexKey(jobspec.QueueLLM); slowKey != "" {
+			_ = c.redis.HDel(ctx, slowKey, job.JobID).Err()
+		}
 		if perr != nil || moved != 1 {
 			c.inflight.Delete(job.JobID)
-			continue
+			return false
 		}
 		select {
 		case c.slow <- raw:
@@ -244,6 +260,39 @@ func (c *Consumer) promoteOnce(ctx context.Context) int {
 		default:
 			c.inflight.Delete(job.JobID)
 			_, _ = rollbackPromoteScript.Run(ctx, c.redis, []string{QueueKeyLLM, processingKey(), ClaimsKey}, raw, job.JobID).Result()
+			if slowKey := jobspec.SlowIndexKey(jobspec.QueueLLM); slowKey != "" && jobspec.SlowLLMJobTypes[job.Type] {
+				_ = c.redis.HSet(ctx, slowKey, job.JobID, raw).Err()
+			}
+			return true
+		}
+		return false
+	}
+
+	// P5: 优先查慢车道 Redis Hash 索引；仅在索引为空且兼容旧入队器时做有界扫描（前 200 条）。
+	if slowKey := jobspec.SlowIndexKey(jobspec.QueueLLM); slowKey != "" {
+		if idxItems, err := c.redis.HGetAll(ctx, slowKey).Result(); err == nil && len(idxItems) > 0 {
+			for jid, raw := range idxItems {
+				if len(c.slow) >= cap(c.slow) {
+					return n
+				}
+				if raw == "" {
+					_ = c.redis.HDel(ctx, slowKey, jid).Err()
+					continue
+				}
+				if stop := tryPromoteRaw(raw); stop {
+					return n
+				}
+			}
+			return n
+		}
+	}
+
+	items, err := c.redis.LRange(ctx, QueueKeyLLM, 0, 199).Result()
+	if err != nil {
+		return 0
+	}
+	for _, raw := range items {
+		if stop := tryPromoteRaw(raw); stop {
 			return n
 		}
 	}
@@ -298,10 +347,18 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 	c.claim(ctx, job)
 	c.writeTicket(ctx, job, "running", "", nil)
 	c.logger.Info("job started", "jobId", job.JobID, "type", job.Type)
-	result, runErr := c.handler(ctx, *job)
+	result, runErr := c.safeHandle(ctx, *job)
+	// FIX 2026-11-22 (R2): 收尾使用不随 SIGTERM 取消的 context，避免优雅退出时任务滞留 processing / ticket 停在 running。
+	cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cleanCancel()
+	ctx = cleanCtx
 	removed, remErr := c.redis.LRem(ctx, processingKey(), 1, raw).Result()
 	c.unclaim(ctx, job)
 	if runErr == nil {
+		if job.JobID != "" {
+			_ = c.redis.HDel(ctx, jobspec.ActiveIndexKey(jobspec.QueueLLM), job.JobID).Err()
+			_ = c.redis.HDel(ctx, jobspec.SlowIndexKey(jobspec.QueueLLM), job.JobID).Err()
+		}
 		c.writeTicket(ctx, job, "done", "", result)
 		c.logger.Info("job succeeded", "jobId", job.JobID, "type", job.Type)
 		return
@@ -320,6 +377,10 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 		c.logger.Warn("job will retry", "jobId", job.JobID, "type", job.Type, "retries", job.Retries, "error", runErr)
 		return
 	}
+	if job.JobID != "" {
+		_ = c.redis.HDel(ctx, jobspec.ActiveIndexKey(jobspec.QueueLLM), job.JobID).Err()
+		_ = c.redis.HDel(ctx, jobspec.SlowIndexKey(jobspec.QueueLLM), job.JobID).Err()
+	}
 	c.writeTicket(ctx, job, "failed", runErr.Error(), nil)
 	deadRaw, _ := json.Marshal(map[string]interface{}{
 		"job":      job,
@@ -328,6 +389,30 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 	})
 	c.pushDeadLetter(ctx, deadRaw)
 	c.logger.Error("job dead-lettered", "jobId", job.JobID, "type", job.Type, "error", runErr)
+}
+
+// safeHandle 捕获任务 panic（R3），转为任务失败，避免整个 worker 进程退出。
+func (c *Consumer) safeHandle(ctx context.Context, job Job) (result interface{}, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.logger.Error("job panicked", "jobId", job.JobID, "type", job.Type, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			result = nil
+			err = fmt.Errorf("job panic: %v", r)
+		}
+	}()
+	return c.handler(ctx, job)
+}
+
+// goSafe 启动长驻 goroutine 并捕获 panic（R3）。
+func (c *Consumer) goSafe(name string, fn func()) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				c.logger.Error("goroutine panicked", "name", name, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			}
+		}()
+		fn()
+	}()
 }
 
 func (c *Consumer) pushDeadLetter(ctx context.Context, deadRaw []byte) {
@@ -456,6 +541,14 @@ func (c *Consumer) requeueOrDead(ctx context.Context, raw string, job *Job, reas
 
 func (c *Consumer) QueueDepth(ctx context.Context) int64 {
 	n, _ := c.redis.LLen(ctx, QueueKeyLLM).Result()
+	return n
+}
+
+func (c *Consumer) DeadLetterDepth(ctx context.Context) int64 {
+	n, err := c.redis.LLen(ctx, deadKey()).Result()
+	if err != nil {
+		return 0
+	}
 	return n
 }
 

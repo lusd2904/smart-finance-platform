@@ -38,6 +38,11 @@ type openUserAuth interface {
 	AuthenticateUser(ctx context.Context, userName, password string) (*store.SysUserAuth, error)
 }
 
+// openPermChecker 由真实 Store 实现（S6）：签发 Open Token 及访问开放接口时校验权限。
+type openPermChecker interface {
+	UserHasPerm(ctx context.Context, userID int64, perm string) (bool, error)
+}
+
 type openKV interface {
 	Get(ctx context.Context, key string) (string, error)
 	GetInt64(ctx context.Context, key string) (int64, error)
@@ -112,7 +117,7 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 		IsReasoning *bool    `json:"isReasoning"`
 		Images      []string `json:"images"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(r, &req); err != nil {
 		response.Error(w, "invalid json")
 		return
 	}
@@ -121,6 +126,10 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if err := checkUserLLMRateLimit(ctx, s.openKVStore(), user.UserID); err != nil {
+		response.Error(w, err.Error())
+		return
+	}
 	model, err := s.Store.ResolveChatModel(ctx, req.ModelID)
 	if err != nil {
 		response.Error(w, err.Error())
@@ -140,7 +149,11 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 		title = string(rTitle[:20]) + "..."
 	}
 	if err := s.Store.EnsureChatSession(ctx, sessionID, user.UserID, title); err != nil {
-		response.Error(w, err.Error())
+		if errors.Is(err, store.ErrChatSessionForbidden) {
+			response.Error(w, err.Error())
+			return
+		}
+		response.Error(w, "会话创建失败")
 		return
 	}
 	_, _ = s.Store.AddChatMessage(ctx, sessionID, "user", req.Message, "", req.Images, nil, false)
@@ -173,7 +186,7 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 
 	runID := strings.ReplaceAll(uuid.NewString(), "-", "")
 	streamCtx, cancel := context.WithCancel(ctx)
-	s.Runs.Register(runID, cancel)
+	s.Runs.RegisterOwner(runID, user.UserID, cancel)
 	defer s.Runs.Done(runID)
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -213,12 +226,19 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 			"temperature": temperature,
 		},
 	}
-	_ = s.Store.TouchChatSession(ctx, sessionID, title, agentData)
-	_, _ = s.Store.AddChatMessage(ctx, sessionID, "assistant", result.Content, result.Reasoning, nil, result.Metrics, false)
+	// 客户端在最后一块输出完成瞬间断开时，仍应有界完成会话归档写入。
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	_ = s.Store.TouchChatSession(saveCtx, sessionID, title, agentData)
+	_, _ = s.Store.AddChatMessage(saveCtx, sessionID, "assistant", result.Content, result.Reasoning, nil, result.Metrics, false)
+	saveCancel()
 }
 
 func (s *Server) ChatConfigGet(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
+		return
+	}
 	cfg, err := s.Store.GetChatConfig(r.Context(), user.UserID)
 	if err != nil {
 		response.Error(w, err.Error())
@@ -233,10 +253,17 @@ func (s *Server) ChatConfigSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
+		return
+	}
 	var body map[string]interface{}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(r, &body); err != nil {
 		response.Error(w, "invalid json")
 		return
+	}
+	if body == nil {
+		body = map[string]interface{}{}
 	}
 	body["userId"] = user.UserID
 	if err := s.Store.SaveChatConfig(r.Context(), user.UserID, body); err != nil {
@@ -248,6 +275,10 @@ func (s *Server) ChatConfigSave(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) ChatSessionList(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
+		return
+	}
 	rows, err := s.Store.ListChatSessions(r.Context(), user.UserID)
 	if err != nil {
 		response.Error(w, err.Error())
@@ -264,6 +295,10 @@ func (s *Server) ChatSessionDetail(w http.ResponseWriter, r *http.Request) {
 	sessionID := strings.TrimPrefix(r.URL.Path, "/ai/chat/session/")
 	sessionID = strings.Trim(sessionID, "/")
 	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
+		return
+	}
 	detail, err := s.Store.GetChatSession(r.Context(), sessionID, user.UserID)
 	if err != nil {
 		response.Error(w, err.Error())
@@ -279,7 +314,12 @@ func (s *Server) ChatSessionDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionID := strings.TrimPrefix(r.URL.Path, "/ai/chat/session/")
 	sessionID = strings.Trim(sessionID, "/")
-	if err := s.Store.DeleteChatSession(r.Context(), sessionID); err != nil {
+	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
+		return
+	}
+	if err := s.Store.DeleteChatSession(r.Context(), sessionID, user.UserID); err != nil {
 		response.Error(w, err.Error())
 		return
 	}
@@ -294,11 +334,16 @@ func (s *Server) ChatCancel(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		RunID string `json:"runId"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(r, &body); err != nil {
 		response.Error(w, "invalid json")
 		return
 	}
-	if !s.Runs.Cancel(body.RunID) {
+	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
+		return
+	}
+	if !s.Runs.CancelOwner(body.RunID, user.UserID) { // S3: 只能取消自己的运行
 		response.Error(w, "取消运行失败")
 		return
 	}
@@ -310,17 +355,26 @@ func (s *Server) ChatConsultant(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
+		return
+	}
 	var body struct {
 		Message string                   `json:"message"`
 		History []map[string]interface{} `json:"history"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(r, &body); err != nil {
 		response.Error(w, "invalid json")
 		return
 	}
 	message := strings.TrimSpace(body.Message)
 	if message == "" {
 		response.Success(w, map[string]interface{}{"ok": false, "message": "请输入要咨询的问题"})
+		return
+	}
+	if err := checkUserLLMRateLimit(r.Context(), s.openKVStore(), user.UserID); err != nil {
+		response.Success(w, map[string]interface{}{"ok": false, "message": err.Error()})
 		return
 	}
 	model, err := s.Store.ResolveChatModelByScope(r.Context(), "chat")
@@ -335,12 +389,10 @@ func (s *Server) ChatConsultant(w http.ResponseWriter, r *http.Request) {
 		if len(msgs) >= 7 {
 			break
 		}
-		role, _ := h["role"].(string)
+		rawRole, _ := h["role"].(string)
 		content, _ := h["content"].(string)
-		if role == "" {
-			role = "user"
-		}
-		msgs = append(msgs, llm.ChatMessage{Role: role, Content: content})
+		// 仅允许 user / assistant 历史角色，严禁客户端注入 system / developer 指令覆盖系统提示词。
+		msgs = append(msgs, llm.ChatMessage{Role: sanitizeHistoryRole(rawRole), Content: content})
 	}
 	msgs = append(msgs, llm.ChatMessage{Role: "user", Content: message})
 	client := llm.NewStreamClient(120 * time.Second)
@@ -360,21 +412,27 @@ func (s *Server) ChatOneshot(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
+		return
+	}
 	var body struct {
 		Symbol string `json:"symbol"`
 		Market string `json:"market"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(r, &body); err != nil {
 		response.Error(w, "invalid json")
 		return
 	}
-	symbol := strings.TrimSpace(body.Symbol)
-	if symbol == "" {
-		symbol = "NVDA.US"
+	symbol, market, verr := validateChatSymbolMarket(body.Symbol, body.Market)
+	if verr != nil {
+		response.Success(w, map[string]interface{}{"ok": false, "message": verr.Error()})
+		return
 	}
-	market := strings.TrimSpace(body.Market)
-	if market == "" {
-		market = "US"
+	if err := checkUserLLMRateLimit(r.Context(), s.openKVStore(), user.UserID); err != nil {
+		response.Success(w, map[string]interface{}{"ok": false, "message": err.Error()})
+		return
 	}
 	model, err := s.Store.ResolveChatModelByScope(r.Context(), "sentiment")
 	if err != nil {
@@ -423,7 +481,7 @@ func (s *Server) OpenToken(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(r, &body); err != nil {
 		response.Error(w, "invalid json")
 		return
 	}
@@ -454,6 +512,18 @@ func (s *Server) OpenToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if kv != nil {
 		_ = kv.Del(r.Context(), fmt.Sprintf("%s:%s", openUserFailKey, userName))
+	}
+	// FIX 2026-11-22 (S6): 只对持有 ai:req:list 的账号签发开放令牌。
+	if pc, ok := authn.(openPermChecker); ok {
+		allowed, perr := pc.UserHasPerm(r.Context(), user.UserID, store.OpenReqExportPerm)
+		if perr != nil {
+			response.Error(w, "权限校验失败")
+			return
+		}
+		if !allowed {
+			response.Forbidden(w, "该账号无开放接口访问权限")
+			return
+		}
 	}
 	sessionID, err := generateOpenSessionID()
 	if err != nil {
@@ -544,6 +614,18 @@ func (s *Server) OpenRequirements(w http.ResponseWriter, r *http.Request) {
 		response.Unauthorized(w, err.Error())
 		return
 	}
+	// FIX 2026-11-22 (S6): 访问时再次校验令牌所属用户当前仍持有 ai:req:list（权限被收回后立即失效）。
+	if pc, ok := s.openAuthenticator().(openPermChecker); ok {
+		allowed, perr := pc.UserHasPerm(r.Context(), openBearerUserID(r), store.OpenReqExportPerm)
+		if perr != nil {
+			response.Error(w, "权限校验失败")
+			return
+		}
+		if !allowed {
+			response.Forbidden(w, "没有导出需求看板的权限")
+			return
+		}
+	}
 	status := r.URL.Query().Get("status")
 	data, err := store.ExportReqItems(r.Context(), s.Store, status)
 	if err != nil {
@@ -551,6 +633,26 @@ func (s *Server) OpenRequirements(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.Success(w, data)
+}
+
+// openBearerUserID 读取已通过 verifyOpenBearer 校验的令牌中的 user_id（此处不再重复验签）。
+func openBearerUserID(r *http.Request) int64 {
+	parts := strings.SplitN(strings.TrimSpace(r.Header.Get("Authorization")), " ", 2)
+	if len(parts) != 2 {
+		return 0
+	}
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(strings.TrimSpace(parts[1]), claims); err != nil {
+		return 0
+	}
+	var uid int64
+	switch v := claims["user_id"].(type) {
+	case string:
+		_, _ = fmt.Sscan(v, &uid)
+	case float64:
+		uid = int64(v)
+	}
+	return uid
 }
 
 func (s *Server) verifyOpenBearer(r *http.Request) error {

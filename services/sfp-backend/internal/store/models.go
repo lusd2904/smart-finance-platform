@@ -27,25 +27,25 @@ func Open(cfg *config.Config) (*DB, error) {
 }
 
 type SysUser struct {
-	UserID         int64
-	DeptID         sql.NullInt64
-	UserName       string
-	NickName       string
-	UserType       string
-	Email          string
-	Phonenumber    string
-	Sex            string
-	Avatar         string
-	Password       string
-	Status         string
-	DelFlag        string
-	LoginIP        string
-	PwdUpdateDate  sql.NullTime
-	CreateBy       string
-	CreateTime     sql.NullTime
-	UpdateBy       string
-	UpdateTime     sql.NullTime
-	Remark         string
+	UserID        int64
+	DeptID        sql.NullInt64
+	UserName      string
+	NickName      string
+	UserType      string
+	Email         string
+	Phonenumber   string
+	Sex           string
+	Avatar        string
+	Password      string
+	Status        string
+	DelFlag       string
+	LoginIP       string
+	PwdUpdateDate sql.NullTime
+	CreateBy      string
+	CreateTime    sql.NullTime
+	UpdateBy      string
+	UpdateTime    sql.NullTime
+	Remark        string
 }
 
 type SysDept struct {
@@ -107,9 +107,9 @@ type UserBundle struct {
 }
 
 type CurrentUserPayload struct {
-	Permissions         []string               `json:"permissions"`
-	Roles               []string               `json:"roles"`
-	User                map[string]interface{} `json:"user"`
-	IsDefaultModifyPwd  bool                   `json:"isDefaultModifyPwd"`
-	IsPasswordExpired   bool                   `json:"isPasswordExpired"`
+	Permissions        []string               `json:"permissions"`
+	Roles              []string               `json:"roles"`
+	User               map[string]interface{} `json:"user"`
+	IsDefaultModifyPwd bool                   `json:"isDefaultModifyPwd"`
+	IsPasswordExpired  bool                   `json:"isPasswordExpired"`
 }

@@ -45,6 +45,9 @@ func (db *DB) ListRoles(ctx context.Context, q RoleListQuery) ([]map[string]inte
 	if pageSize <= 0 {
 		pageSize = 10
 	}
+	if pageSize > maxListPageSize {
+		pageSize = maxListPageSize
+	}
 	offset := (pageNum - 1) * pageSize
 	queryArgs := append(args, pageSize, offset)
 	rows, err := db.QueryContext(ctx, `
@@ -182,10 +185,15 @@ func (db *DB) UpdateRoleDataScope(ctx context.Context, roleID int64, dataScope s
 }
 
 func (db *DB) DeleteRoles(ctx context.Context, ids []int64) error {
-	for _, id := range ids {
-		if id == 1 {
-			return fmt.Errorf("不允许操作超级管理员角色")
-		}
+	if len(ids) == 0 {
+		return nil
+	}
+	hasAdmin, err := db.RoleIDsContainAdmin(ctx, ids)
+	if err != nil {
+		return err
+	}
+	if hasAdmin {
+		return fmt.Errorf("不允许操作超级管理员角色")
 	}
 	placeholders := strings.Repeat("?,", len(ids))
 	placeholders = placeholders[:len(placeholders)-1]
@@ -193,8 +201,56 @@ func (db *DB) DeleteRoles(ctx context.Context, ids []int64) error {
 	for i, id := range ids {
 		args[i] = id
 	}
-	_, err := db.ExecContext(ctx, `UPDATE sys_role SET del_flag='2' WHERE role_id IN (`+placeholders+`)`, args...)
+	_, err = db.ExecContext(ctx, `UPDATE sys_role SET del_flag='2' WHERE role_id IN (`+placeholders+`)`, args...)
 	return err
+}
+
+// RoleIDsContainAdmin 检查目标角色 ID 列表中是否包含管理员角色（role_id=1 或 role_key='admin'）。
+func (db *DB) RoleIDsContainAdmin(ctx context.Context, roleIDs []int64) (bool, error) {
+	if len(roleIDs) == 0 {
+		return false, nil
+	}
+	for _, id := range roleIDs {
+		if id == 1 {
+			return true, nil
+		}
+	}
+	placeholders := strings.Repeat("?,", len(roleIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]interface{}, len(roleIDs))
+	for i, id := range roleIDs {
+		args[i] = id
+	}
+	var n int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sys_role WHERE del_flag='0' AND (role_id=1 OR LOWER(TRIM(role_key))='admin') AND role_id IN (`+placeholders+`)`,
+		args...).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// OperatorMenuIDs 返回操作者当前持有且启用的角色关联的菜单权限集合（用于防越权授权）。
+func (db *DB) OperatorMenuIDs(ctx context.Context, operatorID int64) (map[int64]bool, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT DISTINCT rm.menu_id
+		FROM sys_user_role ur
+		JOIN sys_role r ON ur.role_id = r.role_id AND r.status='0' AND r.del_flag='0'
+		JOIN sys_role_menu rm ON rm.role_id = r.role_id
+		WHERE ur.user_id = ?`, operatorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]bool{}
+	for rows.Next() {
+		var mid int64
+		if err := rows.Scan(&mid); err != nil {
+			return nil, err
+		}
+		out[mid] = true
+	}
+	return out, rows.Err()
 }
 
 func (db *DB) GetRoleDeptIDs(ctx context.Context, roleID int64) ([]int64, error) {
@@ -241,6 +297,9 @@ func (db *DB) ListRoleUsers(ctx context.Context, roleID int64, allocated bool, p
 	}
 	if pageSize <= 0 {
 		pageSize = 10
+	}
+	if pageSize > maxListPageSize {
+		pageSize = maxListPageSize
 	}
 	offset := (pageNum - 1) * pageSize
 	queryArgs := append(args, pageSize, offset)

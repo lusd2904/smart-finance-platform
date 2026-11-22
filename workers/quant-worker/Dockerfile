@@ -17,5 +17,8 @@ WORKDIR /app
 COPY --from=build /quant-worker /app/quant-worker
 ENV WORKER_PORT=9097
 EXPOSE 9097
+# E4f: 镜像自带健康检查（compose 中亦有 readyz 检查）
+HEALTHCHECK --interval=15s --timeout=5s --retries=12 --start-period=20s \
+  CMD wget -q -O- http://127.0.0.1:9097/health >/dev/null || exit 1
 USER 65532:65532
 CMD ["/app/quant-worker"]

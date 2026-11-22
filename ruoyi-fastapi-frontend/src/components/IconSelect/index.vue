@@ -28,7 +28,8 @@ import icons from './requireIcons'
 
 defineProps({
   activeIcon: {
-    type: String
+    type: String,
+    default: ""
   }
 });
 

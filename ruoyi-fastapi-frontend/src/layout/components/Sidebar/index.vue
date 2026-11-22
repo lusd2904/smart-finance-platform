@@ -14,10 +14,10 @@
         :class="sideTheme"
       >
         <sidebar-item
-          v-for="(route, index) in sidebarRouters"
-          :key="route.path + index"
-          :item="route"
-          :base-path="route.path"
+          v-for="(itemRoute, index) in sidebarRouters"
+          :key="itemRoute.path + index"
+          :item="itemRoute"
+          :base-path="itemRoute.path"
         />
       </el-menu>
     </el-scrollbar>

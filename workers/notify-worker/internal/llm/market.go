@@ -375,16 +375,16 @@ func RuleBasedMarketReview(contextData map[string]interface{}) map[string]interf
 		sentCount = len(sent)
 	}
 	return map[string]interface{}{
-		"title":             fmt.Sprintf("%s%s收盘复盘", label, tradeDate),
-		"stance":            stance,
-		"score":             score,
-		"summary":           fmt.Sprintf("%s %s 收盘：代表组合均涨跌 %+.2f%%，样本上涨 %d / 下跌 %d。立场%s。资讯与舆情见下方，模型未配置时为指标兜底。", label, tradeDate, avg, up, down, stance),
-		"index_review":      names,
-		"news_review":       ifElse(newsCount == 0, "暂无有效资讯", fmt.Sprintf("收录 %d 条资讯", newsCount)),
-		"sentiment_review":  ifElse(sentCount == 0, "暂无相关舆情", fmt.Sprintf("匹配 %d 条舆情", sentCount)),
-		"outlook":           "关注量能能否持续以及隔夜外盘指引。",
-		"risk_warning":      "规则兜底仅供参考，不构成投资建议。",
-		"key_points":        []string{fmt.Sprintf("均涨跌%+.2f%%", avg), fmt.Sprintf("涨%d/跌%d", up, down), stance},
+		"title":            fmt.Sprintf("%s%s收盘复盘", label, tradeDate),
+		"stance":           stance,
+		"score":            score,
+		"summary":          fmt.Sprintf("%s %s 收盘：代表组合均涨跌 %+.2f%%，样本上涨 %d / 下跌 %d。立场%s。资讯与舆情见下方，模型未配置时为指标兜底。", label, tradeDate, avg, up, down, stance),
+		"index_review":     names,
+		"news_review":      ifElse(newsCount == 0, "暂无有效资讯", fmt.Sprintf("收录 %d 条资讯", newsCount)),
+		"sentiment_review": ifElse(sentCount == 0, "暂无相关舆情", fmt.Sprintf("匹配 %d 条舆情", sentCount)),
+		"outlook":          "关注量能能否持续以及隔夜外盘指引。",
+		"risk_warning":     "规则兜底仅供参考，不构成投资建议。",
+		"key_points":       []string{fmt.Sprintf("均涨跌%+.2f%%", avg), fmt.Sprintf("涨%d/跌%d", up, down), stance},
 	}
 }
 

@@ -7,7 +7,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/lusd2904/smart-finance-platform/services/quantfactor v0.0.0
 	github.com/lusd2904/smart-finance-platform/services/sfpshared v0.0.0
-	github.com/redis/go-redis/v9 v9.7.0
+	github.com/redis/go-redis/v9 v9.7.3
 )
 
 require (

@@ -3,12 +3,12 @@ package heat
 import "strings"
 
 type MarketInfo struct {
-	Label        string
-	Currency     string
-	IndexSymbol  string
-	IndexName    string
-	CapRule      string
-	Timezone     string
+	Label       string
+	Currency    string
+	IndexSymbol string
+	IndexName   string
+	CapRule     string
+	Timezone    string
 }
 
 var MarketMeta = map[string]MarketInfo{
@@ -18,9 +18,9 @@ var MarketMeta = map[string]MarketInfo{
 }
 
 var WeightConfigKeys = map[string]string{
-	"market.heat.weight.index":            "index",
-	"market.heat.weight.turnover":         "turnover",
-	"market.heat.weight.advance_decline":  "advance_decline",
+	"market.heat.weight.index":           "index",
+	"market.heat.weight.turnover":        "turnover",
+	"market.heat.weight.advance_decline": "advance_decline",
 }
 
 var DefaultWeights = map[string]float64{
@@ -41,4 +41,4 @@ func NormalizeMarket(market string) (string, error) {
 type unsupportedMarketError string
 
 func (e unsupportedMarketError) Error() string { return "不支持的市场: " + string(e) }
-func errUnsupportedMarket(m string) error { return unsupportedMarketError(m) }
+func errUnsupportedMarket(m string) error      { return unsupportedMarketError(m) }

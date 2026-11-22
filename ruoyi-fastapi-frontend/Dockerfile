@@ -2,8 +2,10 @@
 FROM node:20-alpine AS builder
 WORKDIR /app
 
-# 设置npm镜像源
-RUN npm config set registry https://registry.npmmirror.com
+# 设置npm镜像源（E7b：可通过 --build-arg NPM_REGISTRY=https://registry.npmjs.org 切回官方源；
+# npm ci 会按 package-lock.json 中的 integrity 校验每个包，第三方镜像无法替换包内容）
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+RUN npm config set registry ${NPM_REGISTRY}
 
 # 先复制依赖清单并安装（利用层缓存）
 COPY package.json package-lock.json ./

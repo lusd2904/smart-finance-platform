@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/redis/go-redis/v9"
 )
@@ -59,20 +60,26 @@ func jsonBytes(v interface{}) ([]byte, error) {
 	return json.Marshal(v)
 }
 
-// readHaltFailClosed checks sfp:trade:halt with Fail-Closed semantics:
-// missing Redis client or Redis errors are treated as halted so orders are blocked.
-func readHaltFailClosed(ctx context.Context, kv kvStore) (tradeexec.HaltState, error) {
+// readHaltFailClosed checks sfp:trade:halt (and, when userIDs are given, the per-user
+// sfp:trade:halt:user:<id> keys written by trade-api PUT /trade/halt scope=user) with
+// Fail-Closed semantics: missing Redis client or Redis errors are treated as halted.
+// FIX 2026-11-22 (T1): 之前只检查全局键，用户级"紧急停机"对自动交易无效。
+func readHaltFailClosed(ctx context.Context, kv kvStore, userIDs ...int) (tradeexec.HaltState, error) {
 	if kv == nil {
 		return tradeexec.HaltState{Halted: true, Reason: "停机状态校验服务未就绪(Fail-Closed)"}, errors.New("redis client is nil")
 	}
-	raw, err := kv.Get(ctx, tradeexec.HaltRedisKey).Result()
-	if errors.Is(err, redis.Nil) {
-		return tradeexec.HaltState{}, nil
+	ids := make([]int64, 0, len(userIDs))
+	for _, uid := range userIDs {
+		if uid > 0 {
+			ids = append(ids, int64(uid))
+		}
 	}
-	if err != nil {
-		return tradeexec.HaltState{Halted: true, Reason: "停机状态校验异常(Fail-Closed)"}, err
-	}
-	return tradeexec.ParseHalt(raw), nil
+	st, err := sharedhalt.ReadFailClosed(ctx, func(c context.Context, k string) (string, error) {
+		return kv.Get(c, k).Result()
+	}, func(err error) bool {
+		return errors.Is(err, redis.Nil)
+	}, ids...)
+	return tradeexec.HaltState{Halted: st.Halted, Reason: st.Reason, By: st.By, At: st.At}, err
 }
 
 func readHalt(ctx context.Context, rdb *redis.Client) tradeexec.HaltState {

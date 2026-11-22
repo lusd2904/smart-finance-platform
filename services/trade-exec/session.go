@@ -1,8 +1,11 @@
 package tradeexec
 
 import (
+	"fmt"
+	"log"
 	"strings"
 	"time"
+	_ "time/tzdata" // T5: 把 IANA 时区库编入二进制，镜像缺 tzdata 时不再静默回退 UTC
 )
 
 var cnLocation = mustLoad("Asia/Shanghai")
@@ -12,7 +15,8 @@ var usLocation = mustLoad("America/New_York")
 func mustLoad(name string) *time.Location {
 	loc, err := time.LoadLocation(name)
 	if err != nil {
-		return time.UTC
+		// T5: 交易时区缺失必须启动失败，而不是以 UTC 带病运行（美股时段 / 交易日历 / 北京日期全部错位）。
+		panic(fmt.Sprintf("tradeexec: load timezone %s: %v", name, err))
 	}
 	return loc
 }
@@ -67,6 +71,32 @@ var hkHolidays = map[string]struct{}{
 }
 
 func dateKey(d time.Time) string { return d.Format("2006-01-02") }
+
+// HolidayCalendarMaxYear 返回节假日表覆盖到的最后年份（三个市场取最小值）。
+// FIX 2026-11-22 (T13): 节假日表为硬编码，超出覆盖年份后节假日会被误判为交易日；启动时打印告警，
+// 运维需在每年年底前补充下一年的交易所日历（或改为从 DB / 券商接口加载）。
+func HolidayCalendarMaxYear() int {
+	maxYear := 0
+	for i, tbl := range []map[string]struct{}{cnHolidays, usHolidays, hkHolidays} {
+		y := 0
+		for k := range tbl {
+			var ky int
+			if _, err := fmt.Sscanf(k, "%d-", &ky); err == nil && ky > y {
+				y = ky
+			}
+		}
+		if i == 0 || y < maxYear {
+			maxYear = y
+		}
+	}
+	return maxYear
+}
+
+func init() {
+	if maxYear := HolidayCalendarMaxYear(); time.Now().Year() >= maxYear {
+		log.Printf("tradeexec: WARNING exchange holiday calendar only covers up to %d; please add next year's holidays (T13)", maxYear)
+	}
+}
 
 func TodayCN(now time.Time) time.Time {
 	if now.IsZero() {
@@ -223,4 +253,19 @@ func BeijingNow() string {
 
 func BeijingDate() string {
 	return time.Now().In(cnLocation).Format("2006-01-02")
+}
+
+// BeijingDayStartTimeUTC 返回指定时刻所属北京时间自然日 00:00:00 对应的 UTC 时间。
+func BeijingDayStartTimeUTC(now time.Time) time.Time {
+	bj := now.In(cnLocation)
+	return time.Date(bj.Year(), bj.Month(), bj.Day(), 0, 0, 0, 0, cnLocation).UTC()
+}
+
+// BeijingDayStartUTC 返回北京时间今日 00:00:00 的 UTC DATETIME 字符串（匹配库内 UTC NOW()）。
+func BeijingDayStartUTC(now ...time.Time) string {
+	ref := time.Now()
+	if len(now) > 0 && !now[0].IsZero() {
+		ref = now[0]
+	}
+	return BeijingDayStartTimeUTC(ref).Format("2006-01-02 15:04:05")
 }

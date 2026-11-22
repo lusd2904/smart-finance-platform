@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/auth"
@@ -15,7 +16,7 @@ func (m *Middleware) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, err := m.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
 		if err != nil {
-			response.Unauthorized(w, err.Error())
+			writeAuthError(w, err)
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(auth.WithUser(r.Context(), user)))
@@ -27,7 +28,7 @@ func (m *Middleware) RequirePerms(perms ...string) func(http.Handler) http.Handl
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			user, err := m.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
 			if err != nil {
-				response.Unauthorized(w, err.Error())
+				writeAuthError(w, err)
 				return
 			}
 			if !user.HasPerm(perms...) {
@@ -37,4 +38,13 @@ func (m *Middleware) RequirePerms(perms ...string) func(http.Handler) http.Handl
 			next.ServeHTTP(w, r.WithContext(auth.WithUser(r.Context(), user)))
 		})
 	}
+}
+
+// writeAuthError: R7——权限加载时的 DB 故障返回 500（前端不会因此被登出），其余鉴权失败仍为 401。
+func writeAuthError(w http.ResponseWriter, err error) {
+	if errors.Is(err, auth.ErrUserLoadFailed) {
+		response.Error(w, auth.ErrUserLoadFailed.Error())
+		return
+	}
+	response.Unauthorized(w, err.Error())
 }

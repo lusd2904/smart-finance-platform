@@ -67,16 +67,77 @@ func TestCheckCaptchaOneTimeAndRetry(t *testing.T) {
 	if err := svc.StoreCaptcha(ctx, "u-retry", "AB12"); err != nil {
 		t.Fatal(err)
 	}
-	// Wrong code must NOT consume the captcha.
+	// FIX 2026-11-22 (S8): a wrong code now consumes the captcha as well (GETDEL).
 	if err := svc.CheckCaptcha(ctx, "u-retry", "WRONG"); err == nil || err.Error() != "验证码错误" {
 		t.Fatalf("expected wrong code error, got %v", err)
 	}
+	if err := svc.CheckCaptcha(ctx, "u-retry", "AB12"); err == nil || err.Error() != "验证码已失效" {
+		t.Fatalf("expected captcha consumed after a failed attempt, got %v", err)
+	}
 	// Correct code passes once and consumes the Redis key immediately.
+	if err := svc.StoreCaptcha(ctx, "u-retry", "AB12"); err != nil {
+		t.Fatal(err)
+	}
 	if err := svc.CheckCaptcha(ctx, "u-retry", "AB12"); err != nil {
 		t.Fatalf("correct code failed: %v", err)
 	}
 	// Replaying the same captcha code fails.
 	if err := svc.CheckCaptcha(ctx, "u-retry", "AB12"); err == nil || err.Error() != "验证码已失效" {
 		t.Fatalf("expected replay failure, got %v", err)
+	}
+}
+
+func TestLogoutIgnoresStaleOrForgedToken(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mr.Close)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	cfg := &config.Config{
+		JWTSecret:      "unit-test-secret-key-at-least-32-bytes",
+		JWTAlgorithm:   "HS256",
+		JWTRedisExpire: time.Hour,
+	}
+	svc := auth.New(cfg, rdb, nil)
+	ctx := context.Background()
+
+	// Seed an active session for uid=7 ("current-token") and an invalidated old token ("old-token").
+	signTok := func(sid string) string {
+		tok, serr := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+			"user_id":    "7",
+			"user_name":  "alice",
+			"session_id": sid,
+			"exp":        time.Now().Add(time.Hour).Unix(),
+		}).SignedString([]byte(cfg.JWTSecret))
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		return tok
+	}
+	oldTok := signTok("s-old")
+	curTok := signTok("s-cur")
+	_ = rdb.Set(ctx, "access_token:7", curTok, time.Hour).Err()
+	_ = rdb.Set(ctx, "current_user:7", `{"user":{"userId":7}}`, time.Hour).Err()
+
+	// Calling Logout with oldTok must NOT delete curTok or current_user:7.
+	if err := svc.Logout(ctx, oldTok); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := rdb.Get(ctx, "access_token:7").Result(); got != curTok {
+		t.Fatalf("stale token logout must not evict active session, got %q", got)
+	}
+	if n, _ := rdb.Exists(ctx, "current_user:7").Result(); n != 1 {
+		t.Fatal("stale token logout must not delete current_user cache")
+	}
+
+	// Calling Logout with the actual current token deletes the session and cache cleanly.
+	if err := svc.Logout(ctx, curTok); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := rdb.Exists(ctx, "access_token:7", "current_user:7").Result(); n != 0 {
+		t.Fatalf("expected active logout to clear session and cache, remaining=%d", n)
 	}
 }

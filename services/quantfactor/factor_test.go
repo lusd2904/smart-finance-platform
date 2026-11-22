@@ -187,3 +187,22 @@ func TestCrossSectionPerMarketAndIndicators(t *testing.T) {
 		t.Fatal("KDJ should be populated")
 	}
 }
+
+func TestMetricWarmupStrict(t *testing.T) {
+	// Q3/Q4: GetStrict and WarmupValid enforce minimum history length while distinguishing real 0 from unready.
+	bars := makeTrendBars(130, 50, 0.5)
+	m := quantfactor.ComputeCoreMetrics(bars)
+	shortM := quantfactor.ComputeCoreMetrics(bars[:25])
+	if !shortM.OK {
+		t.Fatalf("expected 25 bars to compute base metrics, got reason=%s", shortM.Reason)
+	}
+	if _, ok := shortM.GetStrict("ma60"); ok {
+		t.Fatal("ma60 must report unready on 25 bars")
+	}
+	if !shortM.WarmupValid()["ma20"] || shortM.WarmupValid()["ma120"] {
+		t.Fatalf("unexpected WarmupValid on 25 bars: %+v", shortM.WarmupValid())
+	}
+	if v, ok := m.GetStrict("ma120"); !ok || v <= 0 {
+		t.Fatalf("ma120 should be valid on full bar slice, got v=%v ok=%v", v, ok)
+	}
+}

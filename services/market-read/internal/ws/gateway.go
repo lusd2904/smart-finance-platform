@@ -22,6 +22,11 @@ const (
 	wsReadLimitBytes = 64 << 10
 	wsWriteTimeout   = 10 * time.Second
 	closeAuthCode    = 4401
+	// R11b: 读超时 + 协议层 ping/pong，及时回收半开连接。
+	wsPongWait     = 75 * time.Second
+	wsPingInterval = 30 * time.Second
+	// S13f: 连接期间定期复核会话，登出 / 停用 / 改密后连接会被关闭。
+	wsReauthInterval = 60 * time.Second
 )
 
 type Gateway struct {
@@ -123,7 +128,8 @@ func (g *Gateway) ServeMarketQuotes(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(wsReadLimitBytes)
 
 	writer := &connWriter{conn: conn}
-	if !g.authorize(r.Context(), writer, r) {
+	token, ok := g.authorizeToken(r.Context(), writer, r)
+	if !ok {
 		writer.closeAuth()
 		return
 	}
@@ -131,6 +137,10 @@ func (g *Gateway) ServeMarketQuotes(w http.ResponseWriter, r *http.Request) {
 	interval := NormalizeInterval(r.URL.Query().Get("interval"))
 	incoming := make(chan clientFrame, 8)
 	go readLoop(conn, incoming)
+	done := make(chan struct{})
+	defer close(done)
+	go pingLoop(conn, done)
+	lastVerify := time.Now()
 
 	subscribed := []quotes.Pair{}
 	reason := "interval"
@@ -138,6 +148,13 @@ func (g *Gateway) ServeMarketQuotes(w http.ResponseWriter, r *http.Request) {
 	for {
 		if reason == "closed" {
 			return
+		}
+		if time.Since(lastVerify) >= wsReauthInterval {
+			if _, err := g.Auth.VerifySession(r.Context(), token); err != nil {
+				writer.closeAuth()
+				return
+			}
+			lastVerify = time.Now()
 		}
 		if reason == "interval" {
 			if err := writer.writeJSON(g.indexPayload(r.Context())); err != nil {
@@ -156,32 +173,55 @@ func (g *Gateway) ServeMarketQuotes(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (g *Gateway) authorize(ctx context.Context, writer *connWriter, r *http.Request) bool {
+// authorizeToken 完成握手鉴权并返回会话令牌，供连接期间定期复核（S13f）。
+func (g *Gateway) authorizeToken(ctx context.Context, writer *connWriter, r *http.Request) (string, bool) {
 	if cookie, err := r.Cookie("Admin-Token"); err == nil && cookie.Value != "" {
 		_, err := g.Auth.VerifySession(ctx, cookie.Value)
-		return err == nil
+		return cookie.Value, err == nil
 	}
 	_ = writer.conn.SetReadDeadline(time.Now().Add(authFrameTimeout))
 	_, raw, err := writer.conn.ReadMessage()
 	_ = writer.conn.SetReadDeadline(time.Time{})
 	if err != nil {
-		return false
+		return "", false
 	}
 	token := tokenFromAuthFrame(string(raw))
 	if token == "" {
-		return false
+		return "", false
 	}
 	_, err = g.Auth.VerifySession(ctx, token)
-	return err == nil
+	return token, err == nil
+}
+
+// pingLoop 定期发送协议层 ping（R11b）；WriteControl 可与其他写方法并发调用。
+func pingLoop(conn *websocket.Conn, done <-chan struct{}) {
+	t := time.NewTicker(wsPingInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-t.C:
+			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(wsWriteTimeout)); err != nil {
+				return
+			}
+		}
+	}
 }
 
 func readLoop(conn *websocket.Conn, out chan<- clientFrame) {
 	defer close(out)
+	// R11b: 读超时 + Pong 续期，半开连接在 wsPongWait 内被回收。
+	_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	})
 	for {
 		_, raw, err := conn.ReadMessage()
 		if err != nil {
 			return
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
 		frame := parseClientFrame(string(raw))
 		select {
 		case out <- frame:

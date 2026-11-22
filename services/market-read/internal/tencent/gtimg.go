@@ -18,6 +18,9 @@ import (
 	"golang.org/x/text/transform"
 )
 
+// gtimgDefaultClient 是未注入 Client 时使用的带总超时客户端（R5c）。
+var gtimgDefaultClient = &http.Client{Timeout: 10 * time.Second}
+
 const (
 	idxLast   = 3
 	idxPrev   = 4
@@ -165,7 +168,7 @@ func (f *HTTPFetcher) FetchBatch(ctx context.Context, codes []string) (map[strin
 	req.Header = defaultUA.Clone()
 	client := f.Client
 	if client == nil {
-		client = http.DefaultClient
+		client = gtimgDefaultClient // R5c: 不再使用无超时的 http.DefaultClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {

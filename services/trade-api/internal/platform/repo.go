@@ -26,19 +26,19 @@ type Notification struct {
 }
 
 type BacktestRun struct {
-	ID           int
-	Symbol       string
-	Market       string
-	Days         int
-	Strategy     string
-	Trades       int
-	ReturnPct    float64
-	FinalEquity  float64
-	MaxDrawdown  float64
-	WinRate      float64
-	EquityCurve  string
-	Message      string
-	CreateTime   string
+	ID          int
+	Symbol      string
+	Market      string
+	Days        int
+	Strategy    string
+	Trades      int
+	ReturnPct   float64
+	FinalEquity float64
+	MaxDrawdown float64
+	WinRate     float64
+	EquityCurve string
+	Message     string
+	CreateTime  string
 }
 
 type RiskRule struct {
@@ -96,23 +96,23 @@ type AiBatchItem struct {
 }
 
 type AiTradeRunLog struct {
-	RunID                int
-	CycleID              string
-	UserID               int
-	Source               string
-	StrategyProfile      string
-	TargetCount          int
-	EvaluatedCount       int
-	OpportunityCount     int
-	SubmittedOrdersCount int
-	Status               string
-	GuardrailSnapshot    string
-	CandidatesSnapshot   string
+	RunID                 int
+	CycleID               string
+	UserID                int
+	Source                string
+	StrategyProfile       string
+	TargetCount           int
+	EvaluatedCount        int
+	OpportunityCount      int
+	SubmittedOrdersCount  int
+	Status                string
+	GuardrailSnapshot     string
+	CandidatesSnapshot    string
 	OpportunitiesSnapshot string
-	SkippedReasons       string
-	Message              string
-	StartedAt            sql.NullTime
-	FinishedAt           sql.NullTime
+	SkippedReasons        string
+	Message               string
+	StartedAt             sql.NullTime
+	FinishedAt            sql.NullTime
 }
 
 type AutoDecision struct {
@@ -133,17 +133,17 @@ type AutoDecision struct {
 }
 
 type FeishuSub struct {
-	SubID             int
-	UserID            int
-	PersonalEnabled   string
-	GroupEnabled      string
-	PersonalWebhook   sql.NullString
-	GroupWebhook      sql.NullString
-	PushTime          string
-	Timezone          string
-	LastPersonalKey   sql.NullString
-	LastGroupKey      sql.NullString
-	LastError         sql.NullString
+	SubID           int
+	UserID          int
+	PersonalEnabled string
+	GroupEnabled    string
+	PersonalWebhook sql.NullString
+	GroupWebhook    sql.NullString
+	PushTime        string
+	Timezone        string
+	LastPersonalKey sql.NullString
+	LastGroupKey    sql.NullString
+	LastError       sql.NullString
 }
 
 type Target struct {
@@ -160,10 +160,10 @@ type CoverageInstrument struct {
 }
 
 type StrategySignal struct {
-	UserID     int
-	Symbol     string
-	Score      float64
-	Signal     string
+	UserID int
+	Symbol string
+	Score  float64
+	Signal string
 }
 
 func (r *Repo) ListNotifications(ctx context.Context, userID, limit int) ([]Notification, error) {
@@ -599,13 +599,17 @@ FROM plat_ai_trade_run_log WHERE user_id = ? ORDER BY run_id DESC LIMIT ?`, user
 	return out, rows.Err()
 }
 
-func (r *Repo) ListAutoDecisions(ctx context.Context, limit int, cycleID string) ([]AutoDecision, error) {
+// FIX 2026-11-22 (S2): 固定按 user_id 隔离，limit 限制在 1~200。
+func (r *Repo) ListAutoDecisions(ctx context.Context, userID, limit int, cycleID string) ([]AutoDecision, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
 	q := `
 SELECT decision_id, cycle_id, symbol, market, side, quantity, price, confidence, status, reason, source, order_id, error, create_time
-FROM plat_auto_trade_decision`
-	args := []interface{}{}
+FROM plat_auto_trade_decision WHERE user_id = ?`
+	args := []interface{}{userID}
 	if cycleID != "" {
-		q += ` WHERE cycle_id = ?`
+		q += ` AND cycle_id = ?`
 		args = append(args, cycleID)
 	}
 	q += ` ORDER BY decision_id DESC LIMIT ?`
@@ -747,11 +751,11 @@ SELECT symbol FROM market_top50_snapshot WHERE market = ? AND trade_date = ? ORD
 }
 
 func (r *Repo) TodayStats(ctx context.Context, userID int) (int, float64, error) {
-	today := tradeexec.BeijingDate()
+	today := tradeexec.BeijingDayStartUTC()
 	rows, err := r.DB.QueryContext(ctx, `
 SELECT market, side, quantity, COALESCE(price, 0)
 FROM plat_auto_trade_decision
-WHERE user_id = ? AND create_time >= ? AND status IN ('submitted','filled')`, userID, today)
+WHERE user_id = ? AND create_time >= ? AND UPPER(side) = 'BUY' AND status IN ('submitted','filled','pending','unknown')`, userID, today)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -774,10 +778,12 @@ WHERE user_id = ? AND create_time >= ? AND status IN ('submitted','filled')`, us
 }
 
 func (r *Repo) TodayBought(ctx context.Context, userID int) (map[string]struct{}, error) {
-	today := time.Now().Format("2006-01-02")
+	// FIX 2026-11-22 (T3/T6): 使用北京时间自然日对应的 UTC 起点（避免美股 00:00-08:00 CST 窗口错位），
+	// 并把结果未知（unknown）与 pending 买单计入去重，阻止重复建仓。
+	today := tradeexec.BeijingDayStartUTC()
 	rows, err := r.DB.QueryContext(ctx, `
 SELECT symbol FROM plat_auto_trade_decision
-WHERE user_id = ? AND create_time >= ? AND side = 'BUY' AND status IN ('submitted','filled','pending')`, userID, today)
+WHERE user_id = ? AND create_time >= ? AND UPPER(side) = 'BUY' AND status IN ('submitted','filled','pending','unknown')`, userID, today)
 	if err != nil {
 		return nil, err
 	}
@@ -794,6 +800,40 @@ WHERE user_id = ? AND create_time >= ? AND side = 'BUY' AND status IN ('submitte
 		}
 	}
 	return out, rows.Err()
+}
+
+// InsertPendingDecision 下单前先写 status=pending 的意图行，崩溃时留痕供后续对账（T4）。
+func (r *Repo) InsertPendingDecision(ctx context.Context, userID int, cycleID, symbol, market, side string, qty int, price float64, confidence int, reason, source, errText string) (int64, error) {
+	if r == nil || r.DB == nil {
+		return 0, nil
+	}
+	res, err := r.DB.ExecContext(ctx, `
+INSERT INTO plat_auto_trade_decision
+(cycle_id, user_id, symbol, market, side, quantity, price, confidence, status, reason, source, order_id, error, create_time)
+VALUES (?,?,?,?,?,?,?,?,'pending',?,?,NULL,?,NOW())`,
+		cycleID, userID, symbol, market, side, qty, nullFloat(price), nullInt(confidence),
+		nullStr(reason), source, nullStr(errText))
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// FinalizeDecision 更新已写入的 pending 决策；若未预写入（decisionID <= 0）则退化为 InsertDecision。
+func (r *Repo) FinalizeDecision(ctx context.Context, decisionID int64, userID int, cycleID, symbol, market, side string, qty int, price float64, confidence int, status, reason, source, orderID, errText string) error {
+	if decisionID <= 0 {
+		return r.InsertDecision(ctx, userID, cycleID, symbol, market, side, qty, price, confidence, status, reason, source, orderID, errText)
+	}
+	_, err := r.DB.ExecContext(ctx, `
+UPDATE plat_auto_trade_decision
+SET status=?, quantity=?, price=?, order_id=?, error=?
+WHERE decision_id=? AND user_id=?`,
+		status, qty, nullFloat(price), nullStr(orderID), nullStr(errText), decisionID, userID)
+	return err
 }
 
 func (r *Repo) InsertDecision(ctx context.Context, userID int, cycleID, symbol, market, side string, qty int, price float64, confidence int, status, reason, source, orderID, errText string) error {

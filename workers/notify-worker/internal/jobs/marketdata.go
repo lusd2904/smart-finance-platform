@@ -343,7 +343,6 @@ func (s *Service) buildAnalyzerContext(mood moodPayload) map[string]interface{} 
 	return map[string]interface{}{"markets": marketsCtx, "sentiment": mood.Sentiment}
 }
 
-
 // loadSymbolSentiment returns latest algo_symbol_sentiment score (-100..100) per symbol for market.
 // asOf empty → CURDATE(); only rows with as_of >= asOf-2 days (≈72h window).
 func (s *Service) loadSymbolSentiment(ctx context.Context, mkt string, symbols []string, asOf string) (map[string]float64, error) {

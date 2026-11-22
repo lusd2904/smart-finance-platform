@@ -3,15 +3,16 @@ package tradeexec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/longbridge/openapi-go/config"
-	lbhttp "github.com/longbridge/openapi-go/http"
 	"github.com/longbridge/openapi-go/trade"
 	"github.com/shopspring/decimal"
 )
@@ -78,14 +79,6 @@ func applyRegion(cfg *config.Config, region string) {
 	cfg.TradeUrl = "wss://openapi-trade.longbridge.com"
 }
 
-func tradeCtx(creds Creds) (*trade.TradeContext, error) {
-	cfg, err := buildConfig(creds)
-	if err != nil {
-		return nil, ClassifyBrokerError(err)
-	}
-	return trade.NewHTTPFromCfg(cfg)
-}
-
 func decFloat(d *decimal.Decimal) float64 {
 	if d == nil {
 		return 0
@@ -110,11 +103,10 @@ func (s *SDKBroker) AccountBalance(ctx context.Context, creds Creds) (Account, e
 	if !creds.Configured() {
 		return Account{Configured: false, Message: "长桥凭据未配置"}, nil
 	}
-	tctx, err := tradeCtx(creds)
+	tctx, err := acquireTradeCtx(creds)
 	if err != nil {
 		return Account{Configured: true, Reason: "unavailable", Message: err.Error()}, err
 	}
-	defer tctx.Close()
 	rows, err := tctx.AccountBalance(ctx, &trade.GetAccountBalance{})
 	if err != nil {
 		return Account{Configured: true, Message: "获取账户资金失败: " + err.Error()}, err
@@ -148,11 +140,10 @@ func (s *SDKBroker) Positions(ctx context.Context, creds Creds) ([]Position, err
 	if !creds.Configured() {
 		return nil, nil
 	}
-	tctx, err := tradeCtx(creds)
+	tctx, err := acquireTradeCtx(creds)
 	if err != nil {
 		return nil, err
 	}
-	defer tctx.Close()
 	channels, err := tctx.StockPositions(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -211,11 +202,10 @@ func (s *SDKBroker) TodayOrders(ctx context.Context, creds Creds) ([]Order, erro
 	if !creds.Configured() {
 		return nil, nil
 	}
-	tctx, err := tradeCtx(creds)
+	tctx, err := acquireTradeCtx(creds)
 	if err != nil {
 		return nil, err
 	}
-	defer tctx.Close()
 	rows, err := tctx.TodayOrders(ctx, &trade.GetTodayOrders{})
 	if err != nil {
 		return nil, err
@@ -237,11 +227,10 @@ func (s *SDKBroker) HistoryOrders(ctx context.Context, creds Creds, limit int) (
 	if limit <= 0 {
 		limit = 50
 	}
-	tctx, err := tradeCtx(creds)
+	tctx, err := acquireTradeCtx(creds)
 	if err != nil {
 		return nil, err
 	}
-	defer tctx.Close()
 	rows, hasMore, err := tctx.HistoryOrders(ctx, &trade.GetHistoryOrders{})
 	if err != nil {
 		return nil, err
@@ -294,11 +283,10 @@ func (s *SDKBroker) CancelOrder(ctx context.Context, creds Creds, orderID string
 	if oid == "" {
 		return false, "订单号为空"
 	}
-	tctx, err := tradeCtx(creds)
+	tctx, err := acquireTradeCtx(creds)
 	if err != nil {
 		return false, "撤单失败: " + err.Error()
 	}
-	defer tctx.Close()
 	if err := tctx.CancelOrder(ctx, oid); err != nil {
 		return false, "撤单失败: " + err.Error()
 	}
@@ -317,11 +305,7 @@ func (s *SDKBroker) RealtimeQuotes(ctx context.Context, creds Creds, symbols []s
 	if !creds.Configured() || len(symbols) == 0 {
 		return nil, nil
 	}
-	cfg, err := buildConfig(creds)
-	if err != nil {
-		return nil, err
-	}
-	client, err := lbhttp.NewFromCfg(cfg)
+	client, err := acquireTradeHTTP(creds)
 	if err != nil {
 		return nil, err
 	}
@@ -395,11 +379,14 @@ func (s *SDKBroker) SubmitOrder(ctx context.Context, creds Creds, req SubmitReq)
 	if msg := ValidateOrderInput(req.Symbol, req.Side, req.Quantity, ot, price, hasPrice); msg != "" {
 		return SubmitResult{Configured: true, OK: false, Message: msg}
 	}
-	tctx, err := tradeCtx(creds)
+	// FIX 2026-11-22 (T7): 数量必须为不小于 1 的整数，不再静默截断取整（0.5 股曾被提交为 1 股）。
+	if req.Quantity < 1 || req.Quantity != math.Trunc(req.Quantity) {
+		return SubmitResult{Configured: true, OK: false, Message: "下单数量必须为不小于 1 的整数"}
+	}
+	tctx, err := acquireTradeCtx(creds)
 	if err != nil {
 		return SubmitResult{Configured: true, OK: false, Message: "下单失败: " + err.Error()}
 	}
-	defer tctx.Close()
 
 	side := trade.OrderSideBuy
 	if NormalizeSide(req.Side) == "sell" {
@@ -439,13 +426,32 @@ func (s *SDKBroker) SubmitOrder(ctx context.Context, creds Creds, req SubmitReq)
 	}
 }
 
+// isAmbiguousTransportErr 判断下单错误是否属于"结果未知"（券商侧可能已受理）。
+// FIX 2026-11-22 (T3): 覆盖 ctx 取消 / 超时、net.Error、连接中断与网关 5xx；
+// 宁可误判为 unknown（调用方据此阻止重复下单并等待对账），也不要把已受理的委托当作 rejected。
 func isAmbiguousTransportErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
 	low := strings.ToLower(err.Error())
-	return strings.Contains(low, "timeout") || strings.Contains(low, "deadline exceeded") ||
-		strings.Contains(low, "eof") || strings.Contains(low, "connection reset")
+	for _, kw := range []string{
+		"timeout", "deadline exceeded", "context canceled", "eof", "connection reset", "broken pipe",
+		"connection closed", "server closed", "bad gateway", "service unavailable", "gateway timeout",
+		"status code: 500", "status code: 502", "status code: 503", "status code: 504",
+		"http 500", "http 502", "http 503", "http 504",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func orderStatusLabel(status string) string {

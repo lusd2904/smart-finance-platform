@@ -33,6 +33,7 @@ import "@vueup/vue-quill/dist/vue-quill.snow.css";
 import { getToken } from "@/utils/auth";
 
 const { proxy } = getCurrentInstance();
+defineEmits(['update:modelValue']);
 
 const quillEditorRef = ref();
 const uploadUrl = ref(import.meta.env.VITE_APP_BASE_API + "/common/upload"); // 上传的图片服务器地址
@@ -44,6 +45,7 @@ const props = defineProps({
   /* 编辑器的内容 */
   modelValue: {
     type: String,
+    default: ""
   },
   /* 高度 */
   height: {

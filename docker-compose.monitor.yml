@@ -19,6 +19,21 @@ services:
     networks:
       - sentiment-network
 
+  # FIX 2026-11-22 (E3a): 告警投递
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: smart-finance-alertmanager
+    restart: unless-stopped
+    mem_limit: 128m
+    ports:
+      - "127.0.0.1:19093:9093"
+    volumes:
+      - ./monitoring/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+    networks:
+      - sentiment-network
+
   grafana:
     image: grafana/grafana:11.3.0
     container_name: smart-finance-grafana

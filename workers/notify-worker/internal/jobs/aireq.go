@@ -14,8 +14,8 @@ import (
 
 const (
 	maxReqRounds       = 3
-	peerNoteLimit        = 8
-	validReqPriorities   = "P0,P1,P2,P3"
+	peerNoteLimit      = 8
+	validReqPriorities = "P0,P1,P2,P3"
 )
 
 var (

@@ -84,6 +84,7 @@ func main() {
 		defer probeCancel()
 		reg.SetGauge("sfp_scheduler_queue_depth", float64(engine.QueueDepth(probeCtx)))
 		reg.SetGauge("sfp_scheduler_jobs_loaded", float64(engine.JobCount()))
+		reg.SetGauge("sfp_scheduler_misfire_total", float64(engine.MisfireSkipped()))
 		leaderVal := 0.0
 		if engine.IsLeader() {
 			leaderVal = 1.0
@@ -101,6 +102,10 @@ func main() {
 		Addr:              fmt.Sprintf(":%d", cfg.ListenPort),
 		Handler:           reg.Middleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
+		// FIX 2026-11-22 (R5a): 增加整体读超时与空闲超时。注意 net/http 的 ReadTimeout 从请求开始计时，
+		// 超时后会取消仍在执行的 handler 的 ctx，因此取值需大于该服务最长的请求处理时间（SSE / 回测等）。
+		ReadTimeout: 30 * time.Second,
+		IdleTimeout: 120 * time.Second,
 	}
 	go func() {
 		logger.Info("health server listening", "port", cfg.ListenPort, "tz", loc.String(), "redisDB", cfg.RedisDB)

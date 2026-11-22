@@ -67,6 +67,10 @@ func EvaluateManualOrder(
 		}
 		return ManualEvalResult{OK: true, Blocked: false, Message: ""}
 	}
+	// FIX 2026-11-22 (T8): 买单取不到实时参考价时无法做乌龙指校验，名义金额也会按用户报价低估，直接拒绝。
+	if lastPrice <= 0 {
+		return RejectManual("未能获取实时参考价，为保护资金安全拒绝买入委托")
+	}
 	px := in.Price
 	if px <= 0 {
 		// Market buy order: reserve 5% slippage buffer on top of live reference price.

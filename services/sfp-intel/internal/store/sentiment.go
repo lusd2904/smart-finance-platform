@@ -1,11 +1,11 @@
 package store
 
 import (
-	"sync"
 	"context"
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/config"
@@ -62,13 +62,16 @@ type NewsRow struct {
 }
 
 type NewsQuery struct {
-	Source    string
-	Title     string
-	Analyzed  string
-	BeginTime string
-	EndTime   string
-	PageNum   int
-	PageSize  int
+	NewsID      int64
+	BeforeID    int64
+	SummaryOnly bool
+	Source      string
+	Title       string
+	Analyzed    string
+	BeginTime   string
+	EndTime     string
+	PageNum     int
+	PageSize    int
 }
 
 func (s *Store) ListNews(ctx context.Context, q NewsQuery) ([]NewsRow, int64, error) {
@@ -78,7 +81,18 @@ func (s *Store) ListNews(ctx context.Context, q NewsQuery) ([]NewsRow, int64, er
 	if q.PageSize < 1 {
 		q.PageSize = 10
 	}
+	if q.PageSize > 200 {
+		q.PageSize = 200
+	}
 	where, args := []string{"skip_analysis = 0"}, []interface{}{}
+	if q.NewsID > 0 {
+		where = append(where, "news_id = ?")
+		args = append(args, q.NewsID)
+	}
+	if q.BeforeID > 0 {
+		where = append(where, "news_id < ?")
+		args = append(args, q.BeforeID)
+	}
 	if q.Source != "" {
 		where = append(where, "source = ?")
 		args = append(args, q.Source)
@@ -98,17 +112,40 @@ func (s *Store) ListNews(ctx context.Context, q NewsQuery) ([]NewsRow, int64, er
 		}
 	}
 	clause := strings.Join(where, " AND ")
+
+	// P4a/P4b: COUNT(*) 与列表 SELECT 并发执行；列表摘要模式仅返回前 240 字，避免传输大段正文。
 	var total int64
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news WHERE "+clause, args...).Scan(&total); err != nil {
-		return nil, 0, err
+	var countErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		countArgs := append([]interface{}{}, args...)
+		countErr = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news WHERE "+clause, countArgs...).Scan(&total)
+	}()
+
+	contentCol := "content"
+	if q.SummaryOnly {
+		contentCol = "LEFT(IFNULL(content,''), 240)"
 	}
-	offset := (q.PageNum - 1) * q.PageSize
-	rows, err := s.db.QueryContext(ctx, `
-SELECT news_id, source, title, content, url, pub_time, uniq_hash, analyzed, create_time
-FROM sentiment_news WHERE `+clause+` ORDER BY pub_time DESC LIMIT ? OFFSET ?`,
-		append(args, q.PageSize, offset)...,
-	)
+	var rows *sql.Rows
+	var err error
+	if q.BeforeID > 0 {
+		rows, err = s.db.QueryContext(ctx, fmt.Sprintf(`
+SELECT news_id, source, title, %s, url, pub_time, uniq_hash, analyzed, create_time
+FROM sentiment_news WHERE `+clause+` ORDER BY news_id DESC LIMIT ?`, contentCol),
+			append(args, q.PageSize)...,
+		)
+	} else {
+		offset := (q.PageNum - 1) * q.PageSize
+		rows, err = s.db.QueryContext(ctx, fmt.Sprintf(`
+SELECT news_id, source, title, %s, url, pub_time, uniq_hash, analyzed, create_time
+FROM sentiment_news WHERE `+clause+` ORDER BY pub_time DESC LIMIT ? OFFSET ?`, contentCol),
+			append(args, q.PageSize, offset)...,
+		)
+	}
 	if err != nil {
+		wg.Wait()
 		return nil, 0, err
 	}
 	defer rows.Close()
@@ -116,6 +153,7 @@ FROM sentiment_news WHERE `+clause+` ORDER BY pub_time DESC LIMIT ? OFFSET ?`,
 	for rows.Next() {
 		var r NewsRow
 		if err := rows.Scan(&r.NewsID, &r.Source, &r.Title, &r.Content, &r.URL, &r.PubTime, &r.UniqHash, &r.Analyzed, &r.CreateTime); err != nil {
+			wg.Wait()
 			return nil, 0, err
 		}
 		if r.PubTime != nil {
@@ -123,6 +161,10 @@ FROM sentiment_news WHERE `+clause+` ORDER BY pub_time DESC LIMIT ? OFFSET ?`,
 			*r.PubTime = t
 		}
 		out = append(out, r)
+	}
+	wg.Wait()
+	if countErr != nil {
+		return nil, 0, countErr
 	}
 	return out, total, rows.Err()
 }
@@ -432,18 +474,18 @@ FROM sentiment_analysis WHERE status = '0' ORDER BY create_time DESC LIMIT ?`, l
 }
 
 type AiConfig struct {
-	ConfigID         *int64   `json:"configId"`
-	BaseURL          string   `json:"baseUrl"`
-	APIKey           string   `json:"apiKey"`
-	ModelName        string   `json:"modelName"`
-	Temperature      float64  `json:"temperature"`
-	MaxNewsPerRound  int      `json:"maxNewsPerRound"`
-	AutoAnalyze      string   `json:"autoAnalyze"`
-	EnabledSources   string   `json:"enabledSources"`
-	UpdateBy         *string  `json:"updateBy"`
-	UpdateTime       *string  `json:"updateTime"`
-	ModelScope       *string  `json:"modelScope"`
-	ModelID          *int64   `json:"modelId"`
+	ConfigID        *int64  `json:"configId"`
+	BaseURL         string  `json:"baseUrl"`
+	APIKey          string  `json:"apiKey"`
+	ModelName       string  `json:"modelName"`
+	Temperature     float64 `json:"temperature"`
+	MaxNewsPerRound int     `json:"maxNewsPerRound"`
+	AutoAnalyze     string  `json:"autoAnalyze"`
+	EnabledSources  string  `json:"enabledSources"`
+	UpdateBy        *string `json:"updateBy"`
+	UpdateTime      *string `json:"updateTime"`
+	ModelScope      *string `json:"modelScope"`
+	ModelID         *int64  `json:"modelId"`
 	// 只读说明字段，供「舆情配置」页展示实际运行参数（不再前端写死）。
 	AnalyzeWindowMinutes int    `json:"analyzeWindowMinutes"`
 	ScheduleCron         string `json:"scheduleCron"`

@@ -2,17 +2,17 @@ package handlers
 
 import (
 	"encoding/json"
-	"sync"
-	"time"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/kline"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/response"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/timeutil"
-	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 )
 
 func (s *Server) InstrumentList(w http.ResponseWriter, r *http.Request) {
@@ -300,12 +300,12 @@ func (s *Server) symbolOverviewData(r *http.Request) map[string]interface{} {
 	quote := quoteFromBars(bars)
 	core := map[string]interface{}{
 		"symbol": symbol, "market": market, "name": name,
-		"fundamentals": map[string]interface{}{"symbol": symbol, "name": name, "market": market},
-		"quote":        quote,
-		"techSnapshot": map[string]interface{}{},
+		"fundamentals":     map[string]interface{}{"symbol": symbol, "name": name, "market": market},
+		"quote":            quote,
+		"techSnapshot":     map[string]interface{}{},
 		"latestAiAnalysis": latestAI,
 		"latestTrendScan":  nil,
-		"meta": map[string]interface{}{"include": "core", "priceSource": "history"},
+		"meta":             map[string]interface{}{"include": "core", "priceSource": "history"},
 	}
 	s.enrichSymbolDetail(r.Context(), symbol, market, core)
 	if include != "all" {

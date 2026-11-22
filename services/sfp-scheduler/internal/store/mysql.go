@@ -44,7 +44,7 @@ func Open(dsn string) (*Store, error) {
 }
 
 func DSN(host string, port int, user, password, database string) string {
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=Local&charset=utf8mb4",
+	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=Local&charset=utf8mb4&timeout=5s&readTimeout=120s&writeTimeout=60s",
 		user, password, host, port, database)
 }
 

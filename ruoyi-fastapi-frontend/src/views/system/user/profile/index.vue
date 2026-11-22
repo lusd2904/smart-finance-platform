@@ -3,7 +3,7 @@
       <el-row :gutter="20">
          <el-col :span="6" :xs="24">
             <el-card class="box-card">
-               <template v-slot:header>
+               <template #header>
                  <div class="clearfix">
                    <span>个人信息</span>
                  </div>
@@ -43,14 +43,14 @@
          </el-col>
          <el-col :span="18" :xs="24">
             <el-card>
-               <template v-slot:header>
+               <template #header>
                  <div class="clearfix">
                    <span>基本资料</span>
                  </div>
                </template>
                <el-tabs v-model="selectedTab">
                   <el-tab-pane label="基本资料" name="userinfo">
-                     <userInfo :user="state.user" />
+                     <userInfo :user="state.user" @updated="onUserUpdated" />
                   </el-tab-pane>
                   <el-tab-pane label="修改密码" name="resetPwd">
                      <resetPwd />
@@ -75,6 +75,14 @@ const state = reactive({
   roleGroup: {},
   postGroup: {}
 });
+
+function onUserUpdated(payload) {
+  if (!payload) return;
+  if (payload.nickName !== undefined) state.user.nickName = payload.nickName;
+  if (payload.phonenumber !== undefined) state.user.phonenumber = payload.phonenumber;
+  if (payload.email !== undefined) state.user.email = payload.email;
+  if (payload.sex !== undefined) state.user.sex = payload.sex;
+}
 
 function getUser() {
   getUserProfile().then(response => {

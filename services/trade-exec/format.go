@@ -91,10 +91,10 @@ func MergePositionQuotes(positions []Position, quotes []Quote) []map[string]inte
 			row["prevClose"] = prev
 		}
 		if last > 0 && prev > 0 {
-			row["changePct"] = round2((last-prev)/prev*100)
+			row["changePct"] = round2((last - prev) / prev * 100)
 		}
 		if last > 0 && p.CostPrice > 0 {
-			row["pnlPct"] = round2((last-p.CostPrice)/p.CostPrice*100)
+			row["pnlPct"] = round2((last - p.CostPrice) / p.CostPrice * 100)
 		}
 		out = append(out, row)
 	}
@@ -123,6 +123,11 @@ func strOr(v interface{}, fallback string) string {
 	return fallback
 }
 
+// round2 四舍五入到 2 位小数（T9/T11：shopspring/decimal 对称舍入，-1.236 → -1.24，避免浮点舍入误差）。
 func round2(v float64) float64 {
-	return float64(int(v*100+0.5)) / 100
+	d, ok := decFromFloatSafe(v)
+	if !ok {
+		return 0
+	}
+	return decRoundFloat(d, 2)
 }

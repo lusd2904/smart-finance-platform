@@ -281,8 +281,8 @@ var analysisGoInvokeTargets = map[string]string{
 	"watchlist_analyze": "market", "stock_pick_run": "market", "market_review": "market",
 	"factor_scan": "quant", "factor_qc": "quant", "indicator_refresh": "quant",
 	"strategy_run": "quant", "position_monitor": "quant", "daily_list_scan": "quant", "learner_run": "quant",
-	"daily_list_open": "trade", "auto_trade_scan": "trade",
-	"feishu_push": "trade",
+	"reconcile_unknown_orders": "trade", "daily_list_open": "trade", "auto_trade_scan": "trade",
+	"feishu_push":  "trade",
 	"daily_review": "sentiment", "req_send": "sentiment", "req_summarize": "sentiment",
 	"ai_analyze": "sentiment", "ai_batch": "sentiment", "user_notice": "sentiment",
 	"research_reanalyze": "sentiment", "symbol_ai_digest": "sentiment",
@@ -447,8 +447,8 @@ func (db *DB) LatestSentimentAnalysis(ctx context.Context) (map[string]interface
 
 type WatchlistSignal struct {
 	Symbol, Market, Name, Stance, Recommendation, Summary, AnalysisTime string
-	Confidence                                                         *int
-	Last, ChangeRate                                                   *float64
+	Confidence                                                          *int
+	Last, ChangeRate                                                    *float64
 }
 
 func (db *DB) WatchlistOverview(ctx context.Context, userID int64) (count, bullish, bearish, neutral int, signals []WatchlistSignal, err error) {

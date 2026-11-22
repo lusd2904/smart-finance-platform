@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 	"time"
 
@@ -117,7 +119,45 @@ FROM ai_models WHERE model_id = ?`, modelID)
 	return scanAiModelRow(row)
 }
 
+// ValidateModelBaseURL 校验模型接口 Base URL 安全性：
+// 必须为 http/https、不得携带 userinfo，并阻断云元数据网段（169.254.0.0/16 / metadata.google.internal / ::），
+// 同时允许内网 Docker / 本地 Ollama/vLLM 实例（参见 .env.dockersentiment.example）。
+func ValidateModelBaseURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	u, err := url.ParseRequestURI(trimmed)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("Base URL 格式无效")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("Base URL 仅支持 http 或 https 协议")
+	}
+	if u.User != nil {
+		return fmt.Errorf("Base URL 不允许包含用户名或密码")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "metadata.google.internal" || host == "metadata.goog" {
+		return fmt.Errorf("禁止使用受限元数据地址作为 Base URL")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("禁止使用链路本地或未指定 IP 作为 Base URL")
+		}
+		if ip4 := ip.To4(); ip4 != nil && ip4[0] == 169 && ip4[1] == 254 {
+			return fmt.Errorf("禁止使用云元数据地址作为 Base URL")
+		}
+	}
+	return nil
+}
+
 func (s *Store) InsertAiModel(ctx context.Context, m map[string]interface{}, operator string, userID, deptID int64) error {
+	baseURL := strings.TrimSpace(strField(m, "baseUrl", ""))
+	if err := ValidateModelBaseURL(baseURL); err != nil {
+		return err
+	}
 	now := timeutil.NowBeijing()
 	apiKey := strField(m, "apiKey", "")
 	if apiKey != "" && apiKey != maskedAPIKey {
@@ -134,7 +174,7 @@ INSERT INTO ai_models (model_code, model_name, provider, model_sort, scope, api_
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		strField(m, "modelCode", ""), strField(m, "modelName", ""), strField(m, "provider", "OpenAI"),
 		intField(m, "modelSort", 0), strField(m, "scope", "chat"), nullStr(apiKey),
-		strField(m, "baseUrl", ""), strField(m, "modelType", ""), intField(m, "maxTokens", 0),
+		baseURL, strField(m, "modelType", ""), intField(m, "maxTokens", 0),
 		floatField(m, "temperature", 0.7), strField(m, "supportReasoning", "N"),
 		strField(m, "supportImages", "N"), strField(m, "status", "0"),
 		userID, deptID, operator, now, operator, now, strField(m, "remark", ""))
@@ -153,8 +193,20 @@ func (s *Store) UpdateAiModel(ctx context.Context, m map[string]interface{}, ope
 	if existing == nil || existing.ModelID == 0 {
 		return fmt.Errorf("AI模型不存在")
 	}
+	baseURL := strings.TrimSpace(strField(m, "baseUrl", existing.BaseURL))
+	if err := ValidateModelBaseURL(baseURL); err != nil {
+		return err
+	}
 	apiKey := existing.APIKeyEnc
-	if v := strField(m, "apiKey", ""); v != "" && v != maskedAPIKey {
+	// FIX 2026-11-22 (S14): 修改 base_url 时必须同时重新提供 API Key，防止把已保存的密钥发往攻击者控制的地址。
+	newKey := strField(m, "apiKey", "")
+	keepsOldKey := newKey == "" || newKey == maskedAPIKey
+	if keepsOldKey && strings.TrimSpace(existing.APIKeyEnc) != "" &&
+		!strings.EqualFold(strings.TrimRight(baseURL, "/"),
+			strings.TrimRight(strings.TrimSpace(existing.BaseURL), "/")) {
+		return fmt.Errorf("修改 Base URL 时必须重新填写 API Key")
+	}
+	if v := newKey; !keepsOldKey {
 		var err error
 		apiKey, err = crypto.EncryptCredential(v, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret)
 		if err != nil {
@@ -170,7 +222,7 @@ WHERE model_id=?`,
 		strField(m, "modelCode", existing.ModelCode), strField(m, "modelName", existing.ModelName),
 		strField(m, "provider", existing.Provider), intField(m, "modelSort", existing.ModelSort),
 		strField(m, "scope", existing.Scope), nullStr(apiKey),
-		strField(m, "baseUrl", existing.BaseURL), strField(m, "modelType", existing.ModelType),
+		baseURL, strField(m, "modelType", existing.ModelType),
 		intField(m, "maxTokens", existing.MaxTokens), floatField(m, "temperature", existing.Temperature),
 		strField(m, "supportReasoning", existing.SupportReasoning),
 		strField(m, "supportImages", existing.SupportImages), strField(m, "status", existing.Status),

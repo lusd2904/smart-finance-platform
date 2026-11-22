@@ -279,7 +279,7 @@ func FormatReqItem(item ReqItem) map[string]interface{} {
 		"id": item.ItemID, "title": item.Title, "detail": item.Detail,
 		"priority": item.Priority, "status": item.Status,
 		"statusLabel": reqStatusLabels[item.Status],
-		"createdBy": item.CreatedByName, "remark": item.Remark,
+		"createdBy":   item.CreatedByName, "remark": item.Remark,
 	}
 	if item.CreateTime != nil {
 		out["createTime"] = timeutil.FormatBeijing(*item.CreateTime)

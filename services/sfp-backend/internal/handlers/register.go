@@ -45,13 +45,18 @@ func (s *Server) Register(w http.ResponseWriter, r *http.Request) {
 		response.Warn(w, "注册用户"+userName+"失败，登录账号已存在")
 		return
 	}
+	if err := validatePassword(userName, body.Password); err != nil { // S9a
+		response.Warn(w, err.Error())
+		return
+	}
 	hash, err := auth.HashPassword(body.Password)
 	if err != nil {
 		response.Error(w, "密码加密失败")
 		return
 	}
+	// S9b/S9c: 显式写入 status='0'，且不再把明文密码放进通用 map。
 	payload := map[string]interface{}{
-		"userName": userName, "nickName": userName, "password": body.Password,
+		"userName": userName, "nickName": userName, "status": "0",
 	}
 	if _, err := s.DB.InsertUser(ctx, payload, nil, nil, hash, userName); err != nil {
 		response.Warn(w, err.Error())

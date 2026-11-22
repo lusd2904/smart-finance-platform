@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -84,6 +85,7 @@ func (f fakeStrategy) Evaluate(context.Context, string, int, []Target) ([]Strate
 
 // memKV implements kvStore in memory without requiring a TCP connection.
 type memKV struct {
+	mu    sync.Mutex
 	vals  map[string]string
 	ttls  map[string]time.Duration
 	errOn map[string]error
@@ -94,6 +96,8 @@ func newMemKV() *memKV {
 }
 
 func (m *memKV) Get(_ context.Context, key string) *redis.StringCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := m.errOn[key]; err != nil {
 		return redis.NewStringResult("", err)
 	}
@@ -105,6 +109,8 @@ func (m *memKV) Get(_ context.Context, key string) *redis.StringCmd {
 }
 
 func (m *memKV) SetNX(_ context.Context, key string, value interface{}, expiration time.Duration) *redis.BoolCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := m.errOn[key]; err != nil {
 		return redis.NewBoolResult(false, err)
 	}
@@ -117,6 +123,8 @@ func (m *memKV) SetNX(_ context.Context, key string, value interface{}, expirati
 }
 
 func (m *memKV) Set(_ context.Context, key string, value interface{}, expiration time.Duration) *redis.StatusCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := m.errOn[key]; err != nil {
 		return redis.NewStatusResult("", err)
 	}
@@ -126,6 +134,8 @@ func (m *memKV) Set(_ context.Context, key string, value interface{}, expiration
 }
 
 func (m *memKV) Exists(_ context.Context, keys ...string) *redis.IntCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var n int64
 	for _, k := range keys {
 		if _, ok := m.vals[k]; ok {
@@ -135,43 +145,46 @@ func (m *memKV) Exists(_ context.Context, keys ...string) *redis.IntCmd {
 	return redis.NewIntResult(n, nil)
 }
 
-func (m *memKV) Eval(_ context.Context, _ string, keys []string, args ...interface{}) *redis.Cmd {
-	if len(keys) > 0 && len(args) > 0 {
-		if m.vals[keys[0]] == fmt.Sprint(args[0]) {
-			delete(m.vals, keys[0])
-			delete(m.ttls, keys[0])
+func (m *memKV) Eval(_ context.Context, script string, keys []string, args ...interface{}) *redis.Cmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(keys) > 0 && len(args) > 0 && m.vals[keys[0]] == fmt.Sprint(args[0]) {
+		if strings.Contains(script, "PEXPIRE") {
 			return redis.NewCmdResult(int64(1), nil)
 		}
+		delete(m.vals, keys[0])
+		delete(m.ttls, keys[0])
+		return redis.NewCmdResult(int64(1), nil)
 	}
 	return redis.NewCmdResult(int64(0), nil)
 }
 
 type recordedRisk struct {
-	userID                                  int
+	userID                                         int
 	level, title, content, symbol, review, handled string
 }
 
 type memRepo struct {
-	users          []int
-	creds          tradeexec.Creds
-	settings       tradeexec.UserSettings
-	profile        string
-	watch          []Target
-	heat           []Target
-	todayOrders    int
-	todayNotional  float64
-	todayBought    map[string]struct{}
-	queuedItems    []DailyItem
-	claimOK        map[int64]bool
-	updatedItems   []DailyItem
-	decisions      []DecisionRow
-	risks          []recordedRisk
-	pendingRisk    map[string]bool
-	runLogs        []RunLog
-	readmodels     []string
+	users         []int
+	creds         tradeexec.Creds
+	settings      tradeexec.UserSettings
+	profile       string
+	watch         []Target
+	heat          []Target
+	todayOrders   int
+	todayNotional float64
+	todayBought   map[string]struct{}
+	queuedItems   []DailyItem
+	claimOK       map[int64]bool
+	updatedItems  []DailyItem
+	decisions     []DecisionRow
+	risks         []recordedRisk
+	pendingRisk   map[string]bool
+	runLogs       []RunLog
+	readmodels    []string
 }
 
-func (m *memRepo) ListConfiguredUserIDs(context.Context) ([]int, error) { return m.users, nil }
+func (m *memRepo) ListConfiguredUserIDs(context.Context) ([]int, error)  { return m.users, nil }
 func (m *memRepo) DistinctWatchlistUsers(context.Context) ([]int, error) { return m.users, nil }
 func (m *memRepo) LoadCreds(context.Context, int, string, string, string) (tradeexec.Creds, error) {
 	return m.creds, nil
@@ -247,10 +260,21 @@ func TestPlaceOrQueueIdempotentAndHalt(t *testing.T) {
 		t.Fatal("idempotent must not submit")
 	}
 
+	nyLoc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("load NY tz: %v", err)
+	}
+	openMon := time.Date(2026, 11, 23, 10, 0, 0, 0, nyLoc)
 	row = DailyItem{ItemID: 10, Status: "listed", Symbol: "AAPL", Market: "US", Price: 100}
-	out = placeOrQueue(ctx, repo, broker, testCreds(), row, true, "紧急停机中，禁止新委托")
+	out = placeOrQueueWithRisk(ctx, repo, broker, testCreds(), row, true, "紧急停机中，禁止新委托", openMon, nil)
 	if out["ok"] != false || !strings.Contains(fmtString(out["message"]), "停机") {
 		t.Fatalf("%v", out)
+	}
+	// unknown 状态同样触发幂等拦截，禁止重复下单
+	rowUnknown := DailyItem{ItemID: 11, Status: "unknown", OrderID: ""}
+	out = placeOrQueueWithRisk(ctx, repo, broker, testCreds(), rowUnknown, true, "", openMon, nil)
+	if out["ok"] != true || !strings.Contains(fmtString(out["message"]), "已提交") {
+		t.Fatalf("unknown idempotent expected ok=true, got %v", out)
 	}
 	if len(broker.submits) != 0 {
 		t.Fatal("halt must not submit")
@@ -622,7 +646,7 @@ func (r *memDriverRows) Next(dest []driver.Value) error {
 func TestTodayStatsBuyOnlyAndUSDConversion(t *testing.T) {
 	conn := &memDriverConn{
 		rows: [][]driver.Value{
-			{"US", "AAPL", float64(10), float64(100)},     // 1000 USD
+			{"US", "AAPL", float64(10), float64(100)},    // 1000 USD
 			{"HK", "0700.HK", float64(100), float64(78)}, // 7800 HKD = 1000 USD
 		},
 	}
@@ -686,4 +710,100 @@ func fmtString(v interface{}) string {
 		return ""
 	}
 	return v.(string)
+}
+
+func TestDailyListOpenRespectsUserTradeLockAndRecordsClientOrderIDOnUnknown(t *testing.T) {
+	ctx := context.Background()
+	et, _ := time.LoadLocation("America/New_York")
+	openET := time.Date(2026, 11, 23, 10, 0, 0, 0, et)
+
+	kv := newMemKV()
+	kv.vals[userTradeLockKey(1)] = "other-cycle"
+	mr := &memRepo{
+		creds:    testCreds(),
+		settings: tradeexec.UserSettings{UserID: 1, AutoTradeEnabled: true, DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.2},
+	}
+	// Daily list open skips locked user while still leaving item queued
+	broker := &fakeBroker{
+		submitOK: true,
+		account:  tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 20000, AvailableCash: 20000}}},
+		quotes:   []tradeexec.Quote{{Symbol: "AAPL.US", LastDone: 100}},
+	}
+	mrLock := &memRepo{
+		creds:       testCreds(),
+		settings:    tradeexec.UserSettings{UserID: 1, AutoTradeEnabled: true, DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.2},
+		queuedItems: []DailyItem{{ItemID: 54, UserID: 1, Symbol: "AAPL", Market: "US", Status: "queued", Price: 100}},
+		claimOK:     map[int64]bool{54: true},
+	}
+	lockRes, err := runDailyListOpenWithStore(ctx, &Repo{mock: mrLock}, broker, kv, EncKeys{}, openET)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(broker.submits) != 0 || lockRes["count"] != 0 {
+		t.Fatalf("expected locked user daily list skipped, got res=%+v submits=%+v", lockRes, broker.submits)
+	}
+
+	// Unknown submit stores cid=dl_<itemId>_<unix> in Error and returns unknown=true
+	item := DailyItem{ItemID: 55, UserID: 1, Symbol: "AAPL", Market: "US", Status: "queued", Price: 100}
+	res := placeOrQueueWithRisk(ctx, &Repo{mock: mr}, &fakeBroker{submitUnknown: true, quotes: broker.quotes}, testCreds(), item, true, "", openET, &dailyListRiskState{
+		loaded: true, account: broker.account, netAssets: 20000, availableCash: 20000, fx: tradeexec.NewFxRates(),
+		settings: mr.settings, todayBought: map[string]struct{}{},
+	})
+	if res["unknown"] != true {
+		t.Fatalf("expected unknown=true in return, got %+v", res)
+	}
+	if len(mr.updatedItems) == 0 || !strings.Contains(mr.updatedItems[len(mr.updatedItems)-1].Error, fmt.Sprintf("cid=dl_55_%d", openET.Unix())) {
+		t.Fatalf("expected clientOrderID stored in error on unknown, got %+v", mr.updatedItems)
+	}
+}
+
+func TestPositionMonitorLockAndClientOrderIDIncludesSymbol(t *testing.T) {
+	ctx := context.Background()
+	et, _ := time.LoadLocation("America/New_York")
+	openET := time.Date(2026, 11, 23, 10, 0, 0, 0, et)
+
+	// 1) User lock held -> stop-loss submit skipped while alert is still recorded
+	kv := newMemKV()
+	kv.vals[userTradeLockKey(1)] = "other-cycle"
+	mr := &memRepo{
+		users:    []int{1},
+		creds:    testCreds(),
+		settings: tradeexec.UserSettings{UserID: 1, AutoTradeEnabled: true},
+	}
+	broker := &fakeBroker{
+		submitOK: true,
+		positions: []tradeexec.Position{
+			{Symbol: "AAPL.US", Quantity: 10, AvailableQuantity: 10, CostPrice: 100, LastPrice: 80},
+		},
+	}
+	out, err := runPositionMonitorWithStore(ctx, &Repo{mock: mr}, broker, kv, EncKeys{}, nil, openET)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["soldCount"] != 0 || len(broker.submits) != 0 {
+		t.Fatalf("expected lock to defer stop-loss sell, got %+v submits=%+v", out, broker.submits)
+	}
+	if len(mr.risks) != 1 || !strings.Contains(mr.risks[0].content, "并发自动交易任务") {
+		t.Fatalf("expected alert still recorded with lock notice, got %+v", mr.risks)
+	}
+
+	// 2) Lock released + unknown submit -> ClientOrderID contains symbol and decision keeps cid=
+	delete(kv.vals, userTradeLockKey(1))
+	mr2 := &memRepo{users: []int{1}, creds: testCreds(), settings: tradeexec.UserSettings{UserID: 1, AutoTradeEnabled: true}}
+	broker2 := &fakeBroker{
+		submitUnknown: true,
+		positions:     []tradeexec.Position{{Symbol: "AAPL.US", Quantity: 10, AvailableQuantity: 10, CostPrice: 100, LastPrice: 80}},
+	}
+	if _, err := runPositionMonitorWithStore(ctx, &Repo{mock: mr2}, broker2, kv, EncKeys{}, nil, openET); err != nil {
+		t.Fatal(err)
+	}
+	if len(broker2.submits) != 1 || !strings.Contains(broker2.submits[0].ClientOrderID, "AAPL") {
+		t.Fatalf("expected ClientOrderID to include symbol AAPL, got %+v", broker2.submits)
+	}
+	if len(mr2.decisions) != 1 || mr2.decisions[0].Status != "unknown" || !strings.Contains(mr2.decisions[0].Error, "cid=sl_1_AAPL_") {
+		t.Fatalf("expected unknown stop-loss decision with cid, got %+v", mr2.decisions)
+	}
+	if _, stillLocked := kv.vals[userTradeLockKey(1)]; stillLocked {
+		t.Fatal("user trade lock must be released after position monitor finishes")
+	}
 }

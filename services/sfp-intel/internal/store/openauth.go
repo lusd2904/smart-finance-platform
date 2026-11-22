@@ -56,6 +56,29 @@ FROM sys_user WHERE user_name = ? LIMIT 1`, userName)
 	return &u, nil
 }
 
+// OpenReqExportPerm 是开放接口导出需求看板所需的权限（与站内 /ai/req/items/export 一致，S6）。
+const OpenReqExportPerm = "ai:req:list"
+
+// UserHasPerm 判断用户是否持有指定菜单权限（管理员角色 role_id=1 视为拥有全部权限）。
+// FIX 2026-11-22 (S6): Open Token 签发与 /open/requirements 访问都需要校验权限，而不仅是"能登录"。
+func (s *Store) UserHasPerm(ctx context.Context, userID int64, perm string) (bool, error) {
+	if s == nil || s.db == nil || userID <= 0 || strings.TrimSpace(perm) == "" {
+		return false, nil
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM sys_user u
+JOIN sys_user_role ur ON ur.user_id = u.user_id
+JOIN sys_role r ON r.role_id = ur.role_id AND r.status = '0' AND r.del_flag = '0'
+LEFT JOIN sys_role_menu rm ON rm.role_id = r.role_id
+LEFT JOIN sys_menu m ON m.menu_id = rm.menu_id AND m.status = '0'
+WHERE u.user_id = ? AND u.status = '0' AND u.del_flag = '0' AND (r.role_id = 1 OR m.perms = ?)`, userID, perm).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 func ExportReqItems(ctx context.Context, st *Store, status string) (map[string]interface{}, error) {
 	items, err := st.ListReqItems(ctx, status)
 	if err != nil {
@@ -66,9 +89,9 @@ func ExportReqItems(ctx context.Context, st *Store, status string) (map[string]i
 		rows = append(rows, FormatReqItem(item))
 	}
 	return map[string]interface{}{
-		"exportedAt": timeutil.NowBeijingRFC(),
+		"exportedAt":   timeutil.NowBeijingRFC(),
 		"statusFilter": status,
-		"items": rows,
+		"items":        rows,
 	}, nil
 }
 

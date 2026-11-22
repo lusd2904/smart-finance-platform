@@ -13,6 +13,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 
 	"github.com/lusd2904/smart-finance-platform/services/klineread"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/logx"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/autoscan"
@@ -29,6 +30,7 @@ import (
 )
 
 func main() {
+	logx.SetupDefault("trade-api")
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("config: %v", err)
@@ -45,12 +47,14 @@ func main() {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(10)
+	db.SetConnMaxLifetime(30 * time.Minute) // P6: 统一连接生命周期，避免被 MySQL wait_timeout / 代理断开的陈旧连接
+	db.SetConnMaxIdleTime(5 * time.Minute)
 	db.SetMaxIdleConns(5)
 	if err := db.PingContext(context.Background()); err != nil {
 		log.Fatalf("mysql ping: %v", err)
 	}
 
-	authn := auth.New(cfg, cacheClient.Client())
+	authn := auth.NewWithDB(cfg, cacheClient.Client(), db)
 	mw := &middleware.Middleware{Auth: authn}
 
 	tradeRepo := &repo.Repo{
@@ -66,6 +70,7 @@ func main() {
 	broker := tradeexec.NewSDKBrokerWithHalt(tradeSvc.BrokerHaltCheck)
 	tradeSvc.Broker = broker
 	defer tradeexec.CloseQuoteSessions()
+	defer tradeexec.CloseTradeSessions()
 	platformRepo := &platform.Repo{DB: db}
 
 	srv := &handlers.Server{
@@ -150,10 +155,21 @@ func main() {
 
 	reg := metrics.New("trade-api")
 	reg.AttachDB(db)
+	tradeSvc.Metrics = reg
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", srv.Health)
-	mux.Handle("/metrics", reg.Handler())
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		mCtx, mCancel := context.WithTimeout(r.Context(), time.Second)
+		st := tradeSvc.ReadHalt(mCtx)
+		mCancel()
+		if st.Halted {
+			reg.SetGauge("sfp_trade_halt", 1)
+		} else {
+			reg.SetGauge("sfp_trade_halt", 0)
+		}
+		reg.Handler()(w, r)
+	})
 	mux.Handle("/readyz", metrics.ReadyzHandler(
 		"trade-api",
 		metrics.Check{Name: "mysql", Fn: func(ctx context.Context) error { return db.PingContext(ctx) }},
@@ -166,6 +182,10 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           reg.Middleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
+		// FIX 2026-11-22 (R5a): 增加整体读超时与空闲超时。注意 net/http 的 ReadTimeout 从请求开始计时，
+		// 超时后会取消仍在执行的 handler 的 ctx，因此取值需大于该服务最长的请求处理时间（SSE / 回测等）。
+		ReadTimeout: 120 * time.Second,
+		IdleTimeout: 120 * time.Second,
 	}
 
 	go func() {

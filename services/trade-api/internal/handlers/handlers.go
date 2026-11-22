@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/autoscan"
@@ -45,6 +48,35 @@ func writeTradeErr(w http.ResponseWriter, err error) {
 	response.Error(w, err.Error())
 }
 
+// writeSafeErr 返回给前端的错误信息去除内部细节（S13a）：
+// 含中文的业务提示保留冒号前的业务描述，纯英文的底层错误（SQL / 网络 / 驱动）统一替换为通用提示，完整错误写日志。
+func writeSafeErr(w http.ResponseWriter, err error) {
+	response.Error(w, publicErrMsg(err))
+}
+
+func publicErrMsg(err error) string {
+	if err == nil {
+		return "操作失败"
+	}
+	msg := err.Error()
+	hasCJK := false
+	for _, r := range msg {
+		if unicode.Is(unicode.Han, r) {
+			hasCJK = true
+			break
+		}
+	}
+	if !hasCJK {
+		log.Printf("trade-api: internal error: %v", err)
+		return "服务内部错误，请稍后重试"
+	}
+	if i := strings.Index(msg, ": "); i > 0 {
+		log.Printf("trade-api: error detail: %v", err)
+		return msg[:i]
+	}
+	return msg
+}
+
 func (s *Server) Account(w http.ResponseWriter, r *http.Request) {
 	data, err := s.Trade.Account(r.Context(), userID(r))
 	if err != nil {
@@ -66,7 +98,7 @@ func (s *Server) Positions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) Orders(w http.ResponseWriter, r *http.Request) {
 	data, err := s.Trade.Orders(r.Context(), userID(r), r.URL.Query().Get("scope"))
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -76,7 +108,7 @@ func (s *Server) OrderDetail(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/trade/order/")
 	data, err := s.Trade.OrderDetail(r.Context(), userID(r), id)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -88,12 +120,22 @@ func (s *Server) SubmitOrder(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "请求体无效")
 		return
 	}
-	qty, _ := strconv.ParseFloat(str(body["quantity"]), 64)
+	// FIX 2026-11-22 (T9): 数量 / 价格解析失败或非有限正数时直接拒绝，不再吞掉错误按 0 继续。
+	qty, qerr := strconv.ParseFloat(strings.TrimSpace(str(body["quantity"])), 64)
+	if qerr != nil || math.IsNaN(qty) || math.IsInf(qty, 0) || qty <= 0 {
+		response.Error(w, "委托数量无效")
+		return
+	}
 	priceRaw := body["price"]
-	hasPrice := priceRaw != nil && str(priceRaw) != ""
+	hasPrice := priceRaw != nil && strings.TrimSpace(str(priceRaw)) != ""
 	price := 0.0
 	if hasPrice {
-		price, _ = strconv.ParseFloat(str(priceRaw), 64)
+		p, perr := strconv.ParseFloat(strings.TrimSpace(str(priceRaw)), 64)
+		if perr != nil || math.IsNaN(p) || math.IsInf(p, 0) || p < 0 {
+			response.Error(w, "委托价格无效")
+			return
+		}
+		price = p
 	}
 	clientOrderID := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if clientOrderID == "" {
@@ -110,7 +152,7 @@ func (s *Server) SubmitOrder(w http.ResponseWriter, r *http.Request) {
 		ClientOrderID: clientOrderID,
 	})
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -121,7 +163,7 @@ func (s *Server) CancelOrder(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSuffix(path, "/cancel")
 	data, err := s.Trade.CancelOrder(r.Context(), userID(r), id)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -137,7 +179,7 @@ func (s *Server) QuoteRealtime(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.Trade.RealtimeQuotes(r.Context(), userID(r), parts, r.URL.Query().Get("market"))
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -185,6 +227,10 @@ func (s *Server) PutHalt(w http.ResponseWriter, r *http.Request) {
 		wantGlobal = true
 	} else if scope == "user" || (body["global"] != nil && !truthy(body["global"])) {
 		wantGlobal = false
+	} else if !halted {
+		// FIX 2026-11-22 (T12): 解除停机且未显式指定 scope=global 时只作用于本账户，
+		// 避免管理员误操作把全局停机一并解除（停机方向仍保持向后兼容：管理员默认全局）。
+		wantGlobal = false
 	}
 	h, werr := s.Trade.WriteHalt(r.Context(), halted, str(body["reason"]), userID(r), wantGlobal)
 	if werr != nil {
@@ -207,7 +253,7 @@ func (s *Server) PutHalt(w http.ResponseWriter, r *http.Request) {
 func (s *Server) AutoStatus(w http.ResponseWriter, r *http.Request) {
 	data, err := s.Trade.AutoStatus(r.Context(), userID(r))
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -230,7 +276,7 @@ func (s *Server) AutoSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.Trade.SaveAutoSettings(r.Context(), userID(r), enabled, ratio, pct)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -256,7 +302,7 @@ func (s *Server) QuoteKline(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	data, err := s.Quotes.QuoteKline(r.Context(), userID(r), r.URL.Query().Get("symbol"), r.URL.Query().Get("market"), r.URL.Query().Get("period"), limit)
 	if err != nil {
-		response.Error(w, err.Error())
+		writeSafeErr(w, err)
 		return
 	}
 	response.Success(w, data)

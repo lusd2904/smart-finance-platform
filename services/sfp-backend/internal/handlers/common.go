@@ -211,17 +211,24 @@ func serveAttachment(w http.ResponseWriter, r *http.Request, realPath string) {
 	http.ServeFile(w, r, realPath)
 }
 
+// joinURL 生成上传文件的访问地址。
+// FIX 2026-11-22 (S13c): 优先使用配置的 PUBLIC_BASE_URL（如 https://sfp.example.com），不再信任客户端可伪造的 Host；
+// 未配置时退回原行为，但 X-Forwarded-Proto 仅接受 http/https，Host 做基本字符校验。
 func joinURL(r *http.Request, path string) string {
+	rel := strings.TrimPrefix(path, "/")
+	if base := strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/"); base != "" {
+		return base + "/" + rel
+	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	if fwd := r.Header.Get("X-Forwarded-Proto"); fwd != "" {
+	if fwd := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); fwd == "http" || fwd == "https" {
 		scheme = fwd
 	}
 	host := r.Host
-	if host == "" {
+	if host == "" || strings.ContainsAny(host, "/\\@?#<>\"' ") {
 		host = "localhost"
 	}
-	return fmt.Sprintf("%s://%s/%s", scheme, host, strings.TrimPrefix(path, "/"))
+	return fmt.Sprintf("%s://%s/%s", scheme, host, rel)
 }

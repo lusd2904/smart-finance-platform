@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/longbridge"
+	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
 var boardInstruments = []struct {

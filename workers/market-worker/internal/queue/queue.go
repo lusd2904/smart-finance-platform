@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
@@ -152,16 +154,8 @@ func Encode(jobType string, payload map[string]interface{}) (string, error) {
 func (c *Consumer) Run(ctx context.Context) error {
 	c.logger.Info("market worker consumer started", "queue", queueKey(), "slowLane", true)
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		c.slowLane(ctx)
-	}()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		c.heartbeat(ctx)
-	}()
+	c.goSafe(&wg, "slowLane", func() { c.slowLane(ctx) })
+	c.goSafe(&wg, "heartbeat", func() { c.heartbeat(ctx) })
 	defer wg.Wait()
 
 	nextReclaim := time.Now()
@@ -255,6 +249,18 @@ func (c *Consumer) heartbeat(ctx context.Context) {
 	}
 }
 
+// safeHandle 捕获任务 panic（R3），转为任务失败，避免整个 worker 进程退出。
+func (c *Consumer) safeHandle(ctx context.Context, job Job) (result interface{}, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.logger.Error("job panicked", "type", job.Type, "jobId", job.JobID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			result = nil
+			err = fmt.Errorf("job panic: %v", r)
+		}
+	}()
+	return c.handler(ctx, job)
+}
+
 func processingKey() string {
 	return fmt.Sprintf(ProcessingKeyFmt, group)
 }
@@ -303,7 +309,7 @@ func (c *Consumer) runOne(ctx context.Context, raw string, manageInflight bool) 
 	_ = c.redis.HSet(ctx, RunningKey, job.Type, time.Now().Format("2006-01-02 15:04:05")).Err()
 	c.writeTicket(ctx, job, "running", "", nil)
 
-	result, runErr := c.handler(ctx, *job)
+	result, runErr := c.safeHandle(ctx, *job)
 
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -315,6 +321,9 @@ func (c *Consumer) runOne(ctx context.Context, raw string, manageInflight bool) 
 	_ = c.redis.HDel(cleanCtx, RunningKey, job.Type).Err()
 
 	if runErr == nil {
+		if job.JobID != "" {
+			_ = c.redis.HDel(cleanCtx, jobspec.ActiveIndexKey(jobspec.QueueMarket), job.JobID).Err()
+		}
 		c.writeTicket(cleanCtx, job, "done", "", result)
 		c.logger.Info("job completed", "type", job.Type, "jobId", job.JobID)
 		return
@@ -331,9 +340,15 @@ func (c *Consumer) runOne(ctx context.Context, raw string, manageInflight bool) 
 		c.writeTicket(cleanCtx, job, "retrying", runErr.Error(), nil)
 		retryRaw, _ := json.Marshal(job)
 		waitBackoff(ctx, retryBackoff(retries))
-		_ = c.redis.LPush(cleanCtx, queueKey(), retryRaw).Err()
+		// waitBackoff 期间 cleanCtx（5s 超时）已消耗或过期，重入队必须新建有界 context。
+		pushCtx, pushCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = c.redis.LPush(pushCtx, queueKey(), retryRaw).Err()
+		pushCancel()
 		c.logger.Warn("job will retry", "type", job.Type, "jobId", job.JobID, "retries", retries, "err", runErr)
 	} else {
+		if job.JobID != "" {
+			_ = c.redis.HDel(cleanCtx, jobspec.ActiveIndexKey(jobspec.QueueMarket), job.JobID).Err()
+		}
 		c.writeTicket(cleanCtx, job, "failed", runErr.Error(), nil)
 		c.pushDeadLetter(cleanCtx, job, runErr.Error())
 		c.logger.Error("job dead-lettered", "type", job.Type, "jobId", job.JobID, "err", runErr)
@@ -451,9 +466,40 @@ func (c *Consumer) QueueDepth(ctx context.Context) int64 {
 	return n
 }
 
+func (c *Consumer) DeadLetterDepth(ctx context.Context) int64 {
+	n, err := c.redis.LLen(ctx, deadKey()).Result()
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func (c *Consumer) goSafe(wg *sync.WaitGroup, name string, fn func()) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				c.logger.Error("worker goroutine panic recovered", "name", name, "panic", r, "stack", string(debug.Stack()))
+			}
+		}()
+		fn()
+	}()
+}
+
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	if n <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= n {
 		return s
 	}
-	return s[:n]
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }

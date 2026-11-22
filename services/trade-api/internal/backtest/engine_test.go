@@ -187,3 +187,39 @@ func TestFactorSignalsUsesQuantfactorAndWeights(t *testing.T) {
 		t.Fatalf("expected quantfactor signals on downtrend to produce SELL, got %v", downSignals[Lookback:])
 	}
 }
+
+func TestSimulateLongOnlyOptionsLotLimitAndShortSample(t *testing.T) {
+	// Q5b board lot=100 + Q5d short sample warning & risk-free deduction
+	klines := make([]Kline, 10)
+	signals := make([]string, 10)
+	for i := range klines {
+		px := 50.0 + float64(i)
+		klines[i] = Kline{Date: fmt.Sprintf("2026-11-%02d", i+1), Open: px, High: px + 0.5, Low: px - 0.5, Close: px, Volume: 10000}
+		signals[i] = "HOLD"
+	}
+	signals[0] = "BUY"
+	res := SimulateLongOnlyWithOptions(klines, signals, 12000, 0, 0, SimOptions{
+		LotSize: 100, ShortSampleMinDays: 60, RiskFreeRate: 0.03,
+	})
+	if res.SampleWarning == "" {
+		t.Fatal("expected SampleWarning for short sample < 60 bars")
+	}
+	if res.AnnualReturnPct != res.ReturnPct {
+		t.Fatalf("short sample must not extrapolate CAGR: annual=%v return=%v", res.AnnualReturnPct, res.ReturnPct)
+	}
+	// With capital 12000 and open=51 at bar 1, max 100-share lots = 200 shares (cost 10200), remaining cash 1800 -> final equity at close=59 is 1800+200*59 = 13600.
+	if res.FinalEquity != 13600 {
+		t.Fatalf("expected board-lot=100 equity 13600, got %.2f", res.FinalEquity)
+	}
+
+	// Q5c: limit-up one-tick locked bar blocks BUY fill.
+	limitBars := []Kline{
+		{Date: "2026-11-01", Open: 10, High: 10, Low: 10, Close: 10, Volume: 1000},
+		{Date: "2026-11-02", Open: 11, High: 11, Low: 11, Close: 11, Volume: 1000}, // +10% one-tick locked limit up
+		{Date: "2026-11-03", Open: 11, High: 12, Low: 10, Close: 12, Volume: 1000},
+	}
+	resLimit := SimulateLongOnlyWithOptions(limitBars, []string{"BUY", "HOLD", "HOLD"}, 10000, 0, 0, SimOptions{LimitMovePct: 0.095})
+	if resLimit.Trades != 0 {
+		t.Fatalf("expected limit-up locked bar to block buy fill, got trades=%d", resLimit.Trades)
+	}
+}

@@ -31,7 +31,7 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 		return map[string]interface{}{
 			"ok": false, "available": true,
 			"message": fmt.Sprintf("标的 %s 暂无K线数据，请先同步", symbol),
-			"symbol": symbol, "market": marketName, "name": name,
+			"symbol":  symbol, "market": marketName, "name": name,
 		}, nil
 	}
 	mood, err := s.loadMood(ctx)
@@ -43,7 +43,7 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 		return map[string]interface{}{
 			"ok": false, "available": true,
 			"message": fmt.Sprintf("标的 %s K线不足以计算指标", symbol),
-			"symbol": symbol, "market": marketName, "name": name, "klineCount": len(bars),
+			"symbol":  symbol, "market": marketName, "name": name, "klineCount": len(bars),
 		}, nil
 	}
 	aiAvailable := false

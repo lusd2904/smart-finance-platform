@@ -101,10 +101,10 @@ func Load() Config {
 		WorkerPort:        envInt("WORKER_PORT", 9098),
 
 		InternalJobsURL:  internalJobsURL(),
-		InternalJobToken:  env("INTERNAL_JOB_TOKEN", ""),
-		JWTSecret:         env("JWT_SECRET_KEY", env("JWT_SECRET", "")),
-		CredentialKey:     env("CREDENTIAL_ENCRYPTION_KEY", ""),
-		AppEnv:            env("APP_ENV", "dev"),
+		InternalJobToken: env("INTERNAL_JOB_TOKEN", ""),
+		JWTSecret:        env("JWT_SECRET_KEY", env("JWT_SECRET", "")),
+		CredentialKey:    env("CREDENTIAL_ENCRYPTION_KEY", ""),
+		AppEnv:           env("APP_ENV", "dev"),
 
 		ConsumerPollInterval: 200 * time.Millisecond,
 		ReclaimInterval:      30 * time.Second,

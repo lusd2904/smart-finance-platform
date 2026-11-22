@@ -9,7 +9,7 @@ require (
 	github.com/lusd2904/smart-finance-platform/services/quantfactor v0.0.0
 	github.com/lusd2904/smart-finance-platform/services/sfpshared v0.0.0
 	github.com/lusd2904/smart-finance-platform/services/trade-exec v0.0.0
-	github.com/redis/go-redis/v9 v9.6.1
+	github.com/redis/go-redis/v9 v9.7.3
 )
 
 replace github.com/lusd2904/smart-finance-platform/services/market-read => ../market-read
@@ -29,7 +29,7 @@ require (
 	github.com/Netflix/go-env v0.0.0-20220526054621-78278af1949d // indirect
 	github.com/cespare/xxhash/v2 v2.2.0 // indirect
 	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
-	github.com/golang-jwt/jwt/v5 v5.2.1 // indirect
+	github.com/golang-jwt/jwt/v5 v5.2.2 // indirect
 	github.com/golang/protobuf v1.5.2 // indirect
 	github.com/google/go-querystring v1.1.0 // indirect
 	github.com/gorilla/websocket v1.5.3 // indirect

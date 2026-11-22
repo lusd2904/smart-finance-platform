@@ -34,13 +34,13 @@ type Item struct {
 }
 
 type MappedNews struct {
-	Source    string
-	Title     string
-	Content   string
-	URL       *string
-	PubTime   time.Time
-	UniqHash  string
-	Analyzed  string
+	Source     string
+	Title      string
+	Content    string
+	URL        *string
+	PubTime    time.Time
+	UniqHash   string
+	Analyzed   string
 	CreateTime time.Time
 }
 

@@ -27,19 +27,30 @@ import (
 	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/store"
 )
 
+// newRedisHaltChecker 在 SDKBroker.SubmitOrder 内部做最后一道停机校验。
+// FIX 2026-11-22 (T1): 除全局键外，同时检查 ctx 中绑定用户（tradeexec.WithHaltUserID）的用户级停机键。
 func newRedisHaltChecker(rdb *redis.Client) func(ctx context.Context) (tradeexec.HaltState, error) {
 	return func(ctx context.Context) (tradeexec.HaltState, error) {
 		if rdb == nil {
 			return tradeexec.HaltState{Halted: true, Reason: "Redis停机检查客户端未初始化(Fail-Closed)"}, errors.New("redis client is nil")
 		}
-		raw, err := rdb.Get(ctx, tradeexec.HaltRedisKey).Result()
-		if errors.Is(err, redis.Nil) {
-			return tradeexec.HaltState{}, nil
+		keys := []string{tradeexec.HaltRedisKey}
+		if uid := tradeexec.HaltUserIDFromContext(ctx); uid > 0 {
+			keys = append(keys, tradeexec.UserHaltRedisKey(uid))
 		}
-		if err != nil {
-			return tradeexec.HaltState{Halted: true, Reason: "Redis停机检查异常(Fail-Closed)"}, err
+		for _, key := range keys {
+			raw, err := rdb.Get(ctx, key).Result()
+			if errors.Is(err, redis.Nil) {
+				continue
+			}
+			if err != nil {
+				return tradeexec.HaltState{Halted: true, Reason: "Redis停机检查异常(Fail-Closed)"}, err
+			}
+			if st := tradeexec.ParseHalt(raw); st.Halted {
+				return st, nil
+			}
 		}
-		return tradeexec.ParseHalt(raw), nil
+		return tradeexec.HaltState{}, nil
 	}
 }
 
@@ -93,6 +104,7 @@ func main() {
 
 	reg := metrics.New("quant-worker")
 	reg.AttachDB(svc.DB())
+	h.Metrics = reg
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -113,6 +125,7 @@ func main() {
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		qCtx, qCancel := context.WithTimeout(r.Context(), 2*time.Second)
 		reg.SetGauge("sfp_quant_queue_depth", float64(consumer.QueueDepth(qCtx)))
+		reg.SetGauge("sfp_job_dead_letters", float64(consumer.DeadLetterDepth(qCtx)))
 		qCancel()
 		reg.Handler()(w, r)
 	})
@@ -125,6 +138,10 @@ func main() {
 		Addr:              fmt.Sprintf(":%d", cfg.WorkerPort),
 		Handler:           reg.Middleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
+		// FIX 2026-11-22 (R5a): 增加整体读超时与空闲超时。注意 net/http 的 ReadTimeout 从请求开始计时，
+		// 超时后会取消仍在执行的 handler 的 ctx，因此取值需大于该服务最长的请求处理时间（SSE / 回测等）。
+		ReadTimeout: 30 * time.Second,
+		IdleTimeout: 120 * time.Second,
 	}
 
 	var wg sync.WaitGroup
@@ -154,5 +171,7 @@ func main() {
 		logger.Warn("http server shutdown error", "err", err)
 	}
 	wg.Wait()
+	tradeexec.CloseQuoteSessions()
+	tradeexec.CloseTradeSessions()
 	logger.Info("quant-worker exited cleanly")
 }

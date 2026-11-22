@@ -127,7 +127,7 @@ func (s *Service) SplitAdjust(ctx context.Context, payload map[string]any) (map[
 	out["refixSymbols"] = len(affected)
 
 	// ---- ② 候选 ----
-	known := map[string]string{}     // sym|ex -> status
+	known := map[string]string{}       // sym|ex -> status
 	cliffCooldown := map[string]bool{} // rejected within 15 days
 	if rows, err := s.db.QueryContext(ctx, `SELECT symbol,ex_date,status,updated_at FROM market_split_event WHERE market=?`, market); err == nil {
 		cutoff := time.Now().Add(-15 * 24 * time.Hour)

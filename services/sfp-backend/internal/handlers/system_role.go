@@ -9,9 +9,10 @@ import (
 )
 
 func (s *Server) RoleList(w http.ResponseWriter, r *http.Request) {
+	pageNum, pageSize := queryPage(r)
 	q := store.RoleListQuery{
-		PageNum:  queryInt(r, "pageNum", 1),
-		PageSize: queryInt(r, "pageSize", 10),
+		PageNum:  pageNum,
+		PageSize: pageSize,
 		RoleName: r.URL.Query().Get("roleName"),
 		RoleKey:  r.URL.Query().Get("roleKey"),
 		Status:   r.URL.Query().Get("status"),
@@ -42,6 +43,9 @@ func (s *Server) RoleAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	menuIDs := intSliceFromJSON(body["menuIds"])
+	if !s.guardRoleManage(w, r, nil, strField(body, "roleKey"), strField(body, "dataScope"), menuIDs) {
+		return
+	}
 	if err := s.DB.InsertRole(r.Context(), body, menuIDs, operatorName(r)); err != nil {
 		response.Error(w, err.Error())
 		return
@@ -58,6 +62,9 @@ func (s *Server) RoleEdit(w http.ResponseWriter, r *http.Request) {
 	}
 	roleID := intField(body, "roleId")
 	menuIDs := intSliceFromJSON(body["menuIds"])
+	if !s.guardRoleManage(w, r, []int64{roleID}, strField(body, "roleKey"), strField(body, "dataScope"), menuIDs) {
+		return
+	}
 	if err := s.DB.UpdateRole(r.Context(), roleID, body, menuIDs, operatorName(r), false); err != nil {
 		response.Error(w, err.Error())
 		return
@@ -73,6 +80,9 @@ func (s *Server) RoleChangeStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	roleID := intField(body, "roleId")
+	if !s.guardRoleManage(w, r, []int64{roleID}, "", "", nil) {
+		return
+	}
 	if err := s.DB.UpdateRole(r.Context(), roleID, body, nil, operatorName(r), true); err != nil {
 		response.Error(w, err.Error())
 		return
@@ -87,8 +97,12 @@ func (s *Server) RoleDataScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	roleID := intField(body, "roleId")
+	dataScope := strField(body, "dataScope")
+	if !s.guardRoleManage(w, r, []int64{roleID}, "", dataScope, nil) {
+		return
+	}
 	deptIDs := intSliceFromJSON(body["deptIds"])
-	if err := s.DB.UpdateRoleDataScope(r.Context(), roleID, strField(body, "dataScope"), deptIDs, operatorName(r)); err != nil {
+	if err := s.DB.UpdateRoleDataScope(r.Context(), roleID, dataScope, deptIDs, operatorName(r)); err != nil {
 		response.Error(w, err.Error())
 		return
 	}
@@ -99,6 +113,9 @@ func (s *Server) RoleDataScope(w http.ResponseWriter, r *http.Request) {
 func (s *Server) RoleDelete(w http.ResponseWriter, r *http.Request) {
 	raw := strings.TrimPrefix(r.URL.Path, "/system/role/")
 	ids := parseIDList(raw)
+	if !s.guardRoleManage(w, r, ids, "", "", nil) {
+		return
+	}
 	if err := s.DB.DeleteRoles(r.Context(), ids); err != nil {
 		response.Warn(w, err.Error())
 		return
@@ -130,8 +147,7 @@ func (s *Server) RoleAuthUserUnallocated(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) roleAuthUserList(w http.ResponseWriter, r *http.Request, allocated bool) {
 	roleID := queryInt64(r, "roleId")
-	pageNum := queryInt(r, "pageNum", 1)
-	pageSize := queryInt(r, "pageSize", 10)
+	pageNum, pageSize := queryPage(r)
 	rows, total, err := s.DB.ListRoleUsers(r.Context(), roleID, allocated, pageNum, pageSize,
 		r.URL.Query().Get("userName"), r.URL.Query().Get("phonenumber"))
 	if err != nil {
@@ -150,6 +166,9 @@ func (s *Server) RoleAuthUserCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	roleID := intField(body, "roleId")
 	userID := intField(body, "userId")
+	if !s.guardTargetUsers(w, r, []int64{userID}, []int64{roleID}) { // S1
+		return
+	}
 	if err := s.DB.CancelRoleUsers(r.Context(), roleID, []int64{userID}); err != nil {
 		response.Error(w, err.Error())
 		return
@@ -161,6 +180,9 @@ func (s *Server) RoleAuthUserCancel(w http.ResponseWriter, r *http.Request) {
 func (s *Server) RoleAuthUserCancelAll(w http.ResponseWriter, r *http.Request) {
 	roleID := queryInt64(r, "roleId")
 	userIDs := parseIDList(r.URL.Query().Get("userIds"))
+	if !s.guardTargetUsers(w, r, userIDs, []int64{roleID}) { // S1
+		return
+	}
 	if err := s.DB.CancelRoleUsers(r.Context(), roleID, userIDs); err != nil {
 		response.Error(w, err.Error())
 		return
@@ -174,6 +196,9 @@ func (s *Server) RoleAuthUserCancelAll(w http.ResponseWriter, r *http.Request) {
 func (s *Server) RoleAuthUserSelectAll(w http.ResponseWriter, r *http.Request) {
 	roleID := queryInt64(r, "roleId")
 	userIDs := parseIDList(r.URL.Query().Get("userIds"))
+	if !s.guardTargetUsers(w, r, userIDs, []int64{roleID}) { // S1: 禁止非管理员把用户（含自己）加入管理员角色
+		return
+	}
 	if err := s.DB.AssignRoleUsers(r.Context(), roleID, userIDs); err != nil {
 		response.Error(w, err.Error())
 		return

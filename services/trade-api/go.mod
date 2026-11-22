@@ -4,13 +4,13 @@ go 1.24.0
 
 require (
 	github.com/go-sql-driver/mysql v1.8.1
-	github.com/golang-jwt/jwt/v5 v5.2.1
+	github.com/golang-jwt/jwt/v5 v5.2.2
 	github.com/google/uuid v1.6.0
 	github.com/lusd2904/smart-finance-platform/services/klineread v0.0.0
 	github.com/lusd2904/smart-finance-platform/services/quantfactor v0.0.0
 	github.com/lusd2904/smart-finance-platform/services/sfpshared v0.0.0
 	github.com/lusd2904/smart-finance-platform/services/trade-exec v0.0.0
-	github.com/redis/go-redis/v9 v9.6.1
+	github.com/redis/go-redis/v9 v9.7.3
 )
 
 replace github.com/lusd2904/smart-finance-platform/services/trade-exec => ../trade-exec
@@ -31,7 +31,7 @@ require (
 	github.com/fernet/fernet-go v0.0.0-20240119011108-303da6aec611 // indirect
 	github.com/golang/protobuf v1.5.2 // indirect
 	github.com/google/go-querystring v1.1.0 // indirect
-	github.com/gorilla/websocket v1.5.0 // indirect
+	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/jinzhu/copier v0.3.5 // indirect
 	github.com/joho/godotenv v1.4.0 // indirect
 	github.com/longbridge/openapi-go v0.27.0 // indirect

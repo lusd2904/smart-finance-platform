@@ -1051,6 +1051,9 @@ async function submitBrokerOrder() {
     return
   }
   orderSubmitting.value = true
+  const idempotencyKey = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+    ? crypto.randomUUID()
+    : `term-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
   try {
     const res = await submitTradeOrder({
       symbol: activeStock.value.symbol,
@@ -1059,7 +1062,7 @@ async function submitBrokerOrder() {
       orderType: tradeForm.value.type === 'MARKET' ? 'MO' : 'LO',
       quantity: tradeForm.value.quantity,
       price: tradeForm.value.type === 'LIMIT' ? tradeForm.value.price : undefined
-    })
+    }, idempotencyKey)
     const payload = res.data || {}
     ElNotification({
       title: payload.ok === false ? '下单未成功' : (res.msg || '委托已提交'),

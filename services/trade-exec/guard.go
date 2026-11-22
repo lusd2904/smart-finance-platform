@@ -28,13 +28,12 @@ func NormalizeSide(side string) string {
 func IsBuySide(side string) bool { return NormalizeSide(side) == "buy" }
 
 func OrderNotional(quantity, price float64) float64 {
-	if math.IsNaN(quantity) || math.IsInf(quantity, 0) || math.IsNaN(price) || math.IsInf(price, 0) {
+	qD, qok := decFromFloatSafe(quantity)
+	pD, pok := decFromFloatSafe(price)
+	if !qok || !pok || qD.Sign() <= 0 || pD.Sign() <= 0 {
 		return 0
 	}
-	if quantity <= 0 || price <= 0 {
-		return 0
-	}
-	return math.Round(quantity*price*100) / 100
+	return decRoundFloat(qD.Mul(pD), 2)
 }
 
 // NormalizeOrderStatus strips spaces/underscores/trailing "status" so Longbridge
@@ -136,8 +135,12 @@ func OpenSellQuantity(orders []Order, symbol, market string) float64 {
 }
 
 func DailyBuyCap(netAssets, ratio float64) float64 {
-	assets := math.Max(0, netAssets)
-	return math.Round(assets*ratio*100) / 100
+	aD, aok := decFromFloatSafe(math.Max(0, netAssets))
+	rD, rok := decFromFloatSafe(ratio)
+	if !aok || !rok {
+		return 0
+	}
+	return decRoundFloat(aD.Mul(rD), 2)
 }
 
 const DefaultMaxSymbolPositionPct = 0.10
@@ -156,16 +159,22 @@ func ClampMaxSymbolPositionPct(pct float64) float64 {
 }
 
 func SymbolPositionCap(netAssets, pct float64) float64 {
-	assets := math.Max(0, netAssets)
-	return math.Round(assets*ClampMaxSymbolPositionPct(pct)*100) / 100
+	aD, aok := decFromFloatSafe(math.Max(0, netAssets))
+	pD, pok := decFromFloatSafe(ClampMaxSymbolPositionPct(pct))
+	if !aok || !pok {
+		return 0
+	}
+	return decRoundFloat(aD.Mul(pD), 2)
 }
 
 func SymbolBuyRoom(netAssets, pct, existingMV float64) float64 {
 	held := existingMV
-	if math.IsNaN(held) || held < 0 {
+	if math.IsNaN(held) || math.IsInf(held, 0) || held < 0 {
 		held = 0
 	}
-	return math.Round((SymbolPositionCap(netAssets, pct)-held)*100) / 100
+	capD, _ := decFromFloatSafe(SymbolPositionCap(netAssets, pct))
+	heldD, _ := decFromFloatSafe(held)
+	return decRoundFloat(capD.Sub(heldD), 2)
 }
 
 const MaxGrossExposurePct = 1.0
@@ -174,9 +183,10 @@ func RemainingGrossRoom(netAssets, totalMV, maxPct float64) float64 {
 	if maxPct <= 0 {
 		maxPct = 0
 	}
-	cap := math.Max(0, netAssets) * maxPct
-	held := math.Max(0, totalMV)
-	return math.Round((cap-held)*100) / 100
+	aD, _ := decFromFloatSafe(math.Max(0, netAssets))
+	mD, _ := decFromFloatSafe(maxPct)
+	hD, _ := decFromFloatSafe(math.Max(0, totalMV))
+	return decRoundFloat(aD.Mul(mD).Sub(hD), 2)
 }
 
 func BuyBlockedReason(notional, netAssets, availableCash, totalMV, existingMV, todayNotional, dailyBuyRatio, maxSymbolPct float64) string {

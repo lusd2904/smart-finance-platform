@@ -117,11 +117,11 @@ func TestComputeMetricsSharpeAndSortinoDenominators(t *testing.T) {
 }
 
 func TestEvaluateRiskRulesByRealRuleType(t *testing.T) {
-	rules := []map[string]interface{}{
-		{"ruleId": 1, "ruleName": "单票仓位上限", "ruleType": "max_position", "threshold": 20.0, "enabled": "1"},
-		{"ruleId": 2, "ruleName": "集中度限制", "ruleType": "concentration", "threshold": 40.0, "enabled": "1"},
-		{"ruleId": 3, "ruleName": "单日亏损熔断", "ruleType": "daily_loss", "threshold": 5.0, "enabled": "1"},
-		{"ruleId": 4, "ruleName": "回撤告警", "ruleType": "drawdown", "threshold": 8.0, "enabled": "1"},
+	rules := []RiskRuleView{
+		{RuleID: 1, RuleName: "单票仓位上限", RuleType: "max_position", Threshold: 20.0, Enabled: "1"},
+		{RuleID: 2, RuleName: "集中度限制", RuleType: "concentration", Threshold: 40.0, Enabled: "1"},
+		{RuleID: 3, RuleName: "单日亏损熔断", RuleType: "daily_loss", Threshold: 5.0, Enabled: "1"},
+		{RuleID: 4, RuleName: "回撤告警", RuleType: "drawdown", Threshold: 8.0, Enabled: "1"},
 	}
 	fx := tradeexec.FxRates{USDHKD: 7.80, USDCNY: 7.20}
 	account := tradeexec.Account{

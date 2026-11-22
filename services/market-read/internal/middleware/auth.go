@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -17,6 +18,10 @@ func (m *Middleware) RequirePerms(perms ...string) func(http.Handler) http.Handl
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			user, err := m.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
 			if err != nil {
+				if errors.Is(err, auth.ErrUserLoadFailed) {
+					response.Error(w, auth.ErrUserLoadFailed.Error())
+					return
+				}
 				response.Unauthorized(w, err.Error())
 				return
 			}

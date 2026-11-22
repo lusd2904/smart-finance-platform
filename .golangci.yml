@@ -1,0 +1,36 @@
+# FIX 2026-11-22 (E1a): golangci-lint v1 配置（CI 固定 v1.64.8；升级到 v2 时需用 `golangci-lint migrate` 转换格式）。
+# 先启用误报低、收益高的检查器；存量问题由 CI 的 only-new-issues 放行，逐步清理后再收紧。
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  disable-all: true
+  enable:
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - bodyclose
+    - errorlint
+    - nilerr
+    - copyloopvar
+
+linters-settings:
+  govet:
+    enable:
+      - copylocks
+      - lostcancel
+      - nilness
+      - unusedresult
+  errorlint:
+    errorf: true
+    asserts: false
+    comparison: false
+
+issues:
+  exclude-dirs:
+    - vendor
+    - node_modules
+  max-issues-per-linter: 0
+  max-same-issues: 0

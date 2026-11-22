@@ -216,22 +216,24 @@ func (f *fakeStore) InsertRunLog(ctx context.Context, userID int, row map[string
 }
 
 type fakeBroker struct {
-	account      tradeexec.Account
-	positions    []tradeexec.Position
-	todayOrders  []tradeexec.Order
-	quotesByMkt  map[string][]tradeexec.Quote
-	quoteCalls   []string
-	submitted    []tradeexec.SubmitReq
+	account     tradeexec.Account
+	positions   []tradeexec.Position
+	posErr      error
+	todayOrders []tradeexec.Order
+	ordersErr   error
+	quotesByMkt map[string][]tradeexec.Quote
+	quoteCalls  []string
+	submitted   []tradeexec.SubmitReq
 }
 
 func (b *fakeBroker) AccountBalance(context.Context, tradeexec.Creds) (tradeexec.Account, error) {
 	return b.account, nil
 }
 func (b *fakeBroker) Positions(context.Context, tradeexec.Creds) ([]tradeexec.Position, error) {
-	return b.positions, nil
+	return b.positions, b.posErr
 }
 func (b *fakeBroker) TodayOrders(context.Context, tradeexec.Creds) ([]tradeexec.Order, error) {
-	return b.todayOrders, nil
+	return b.todayOrders, b.ordersErr
 }
 func (b *fakeBroker) HistoryOrders(context.Context, tradeexec.Creds, int) ([]tradeexec.Order, error) {
 	return nil, nil
@@ -460,5 +462,50 @@ func TestRunWatchlistCycleUserLockBlocksConcurrentSubmit(t *testing.T) {
 	}
 	if !errors.Is(nil, nil) {
 		t.Fatal("unreachable")
+	}
+}
+
+func TestRunWatchlistCycleLowConfSellAllowedAndPositionsErrFailClosed(t *testing.T) {
+	rdb, _ := newMemRedisClient(t)
+	store := &fakeStore{
+		settings: tradeexec.UserSettings{UserID: 6, AutoTradeEnabled: true, DailyBuyRatio: 0.20, MaxSymbolPositionPct: 0.10},
+		creds:    tradeexec.Creds{UserID: 6, AppKey: "ak", AppSecret: "sk", AccessToken: "tok"},
+	}
+
+	// 1) Low confidence SELL must NOT be gated out by min_confidence (risk reduction exit)
+	brokerSell := &fakeBroker{
+		account:     tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 50000, AvailableCash: 50000}}},
+		positions:   []tradeexec.Position{{Symbol: "AAPL.US", Quantity: 10, AvailableQuantity: 10, CostPrice: 100, LastPrice: 95}},
+		quotesByMkt: map[string][]tradeexec.Quote{"US": {{Symbol: "AAPL.US", LastDone: 95}}},
+	}
+	stratSell := &fakeStrategyRunner{
+		signals: []StrategySignal{{Symbol: "AAPL", Market: "US", Signal: "SELL", Score: 30, Confidence: 10, Price: 95}},
+	}
+	out, err := runWatchlistCycle(context.Background(), store, brokerSell, stratSell, rdb, Keys{}, RunInput{
+		UserID: 6, CustomSymbols: []platform.Target{{Symbol: "AAPL", Market: "US"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["submittedOrdersCount"] != 1 || len(brokerSell.submitted) != 1 || brokerSell.submitted[0].Side != "SELL" {
+		t.Fatalf("expected low-conf SELL to execute, got out=%+v submitted=%+v", out, brokerSell.submitted)
+	}
+
+	// 2) Positions broker error must fail-closed (no buys or sells)
+	brokerErr := &fakeBroker{
+		account: tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 50000, AvailableCash: 50000}}},
+		posErr:  errors.New("positions rpc error"),
+	}
+	stratBuy := &fakeStrategyRunner{
+		signals: []StrategySignal{{Symbol: "MSFT", Market: "US", Signal: "BUY", Score: 90, Confidence: 90, Price: 100}},
+	}
+	out2, err := runWatchlistCycle(context.Background(), store, brokerErr, stratBuy, rdb, Keys{}, RunInput{
+		UserID: 6, CustomSymbols: []platform.Target{{Symbol: "MSFT", Market: "US"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out2["submitAllowed"] != false || len(brokerErr.submitted) != 0 {
+		t.Fatalf("expected Positions error to fail-closed, got out=%+v submitted=%+v", out2, brokerErr.submitted)
 	}
 }

@@ -58,23 +58,17 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 	started := time.Now()
 	cycleID := fmt.Sprintf("cycle_%s_%s", started.Format("20060102_150405"), uuid.NewString()[:6])
 
-	if kv != nil {
-		lockKey := userTradeLockKey(userID)
-		acquired, lerr := kv.SetNX(ctx, lockKey, cycleID, userTradeLockTTL).Result()
-		if lerr != nil {
-			return nil, fmt.Errorf("acquire user trade lock: %w", lerr)
-		}
-		if !acquired {
-			return map[string]interface{}{
-				"ok": true, "skipped": true, "userId": userID, "strategyProfile": profile,
-				"message": "该用户存在并发自动交易任务执行中，本次跳过",
-			}, nil
-		}
-		defer func() {
-			const delIfMatch = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end`
-			_ = kv.Eval(context.Background(), delIfMatch, []string{lockKey}, cycleID).Err()
-		}()
+	acquired, releaseLock, lockErr := acquireUserTradeLock(ctx, kv, userID, cycleID)
+	if lockErr != nil {
+		return nil, lockErr
 	}
+	if !acquired {
+		return map[string]interface{}{
+			"ok": true, "skipped": true, "userId": userID, "strategyProfile": profile,
+			"message": "该用户存在并发自动交易任务执行中，本次跳过",
+		}, nil
+	}
+	defer releaseLock()
 
 	settings := repo.LoadSettings(ctx, userID)
 	cfg := tradeexec.MergeRuntimeConfig(nil)
@@ -114,7 +108,7 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 	shouldExecute := settings.AutoTradeEnabled
 	configured := creds.Configured()
 	canSubmit, submitBlock := tradeexec.ResolveSubmitPermission(shouldExecute, configured, settings.AutoTradeEnabled)
-	halt, haltErr := readHaltFailClosed(ctx, kv)
+	halt, haltErr := readHaltFailClosed(ctx, kv, userID) // T1: 全局 + 用户级停机
 	var skipped []map[string]string
 	if haltErr != nil || tradeexec.HaltBlockReason(halt) != "" {
 		haltMsg := tradeexec.HaltBlockReason(halt)
@@ -131,18 +125,36 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 	var positions []tradeexec.Position
 	var todayOrdersList []tradeexec.Order
 	var posErr, ordErr error
+	// FIX 2026-11-22 (T4): 风控输入读取失败一律 Fail-Closed（阻断本轮下单），不再按 0 / 空集合继续。
+	failClosed := func(reason string) {
+		if canSubmit {
+			canSubmit = false
+			submitBlock = reason
+			skipped = append(skipped, map[string]string{"symbol": "*", "reason": reason})
+		}
+	}
 	if configured {
 		// Do not query invalid "USDHKD.US"/"USDCNH.US" equities; use FxRates fallback directly.
-		if acct, aerr := broker.AccountBalance(ctx, creds); aerr == nil {
+		acct, aerr := broker.AccountBalance(ctx, creds)
+		if aerr == nil {
 			account = acct
+		} else {
+			failClosed("账户资金查询失败(Fail-Closed)，已阻断本轮自动交易")
 		}
 	}
 	netAssets := tradeexec.PickNetAssets(account, fx)
 	availableCash := tradeexec.PickAvailableCash(account, fx)
 	maxDaily := tradeexec.DailyBuyCap(netAssets, settings.DailyBuyRatio)
 	maxPerSymbol := tradeexec.SymbolPositionCap(netAssets, settings.MaxSymbolPositionPct)
-	todayOrders, todayNotional, _ := repo.TodayStats(ctx, userID, fx)
-	todayBought, _ := repo.TodayBought(ctx, userID)
+	maxDailyOrders := tradeexec.MaxDailyOrdersFromConfig(cfg) // T14
+	todayOrders, todayNotional, statsErr := repo.TodayStats(ctx, userID, fx)
+	if statsErr != nil {
+		failClosed("日内风控统计读取失败(Fail-Closed)，已阻断本轮自动交易")
+	}
+	todayBought, boughtErr := repo.TodayBought(ctx, userID)
+	if boughtErr != nil {
+		failClosed("当日已买标的读取失败(Fail-Closed)，已阻断本轮自动交易")
+	}
 
 	if canSubmit && len(opportunities) > 0 {
 		positions, posErr = broker.Positions(ctx, creds)
@@ -196,7 +208,7 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": fmt.Sprintf("账户净资产为 0，无法按仓位 %d%% 计算日内买入额度", int(settings.DailyBuyRatio*100))})
 				continue
 			}
-			if reason := tradeexec.CheckDailyLimits(todayOrders, 10, todayNotional, maxDaily); reason != "" {
+			if reason := tradeexec.CheckDailyLimits(todayOrders, maxDailyOrders, todayNotional, maxDaily); reason != "" {
 				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": reason})
 				continue
 			}
@@ -256,7 +268,7 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 					continue
 				}
 			} else {
-				if reason := tradeexec.CheckDailyLimits(todayOrders, 10, todayNotional, maxDaily); reason != "" {
+				if reason := tradeexec.CheckDailyLimits(todayOrders, maxDailyOrders, todayNotional, maxDaily); reason != "" {
 					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": reason})
 					continue
 				}
@@ -287,7 +299,8 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": fmt.Sprintf("剩余额度不足 ($%.2f)：日内/单票/总仓位/现金", target)})
 					continue
 				}
-				quantity = tradeexec.BuyQuantityFromUSD(target, rt, market, fx)
+				lot := tradeexec.ResolveLotSize(ctx, broker, creds, symbol, market)
+				quantity = tradeexec.BuyQuantityWithLot(target, rt, market, lot, fx)
 				if quantity <= 0 {
 					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "可用额度不足以买入 1 手，跳过下单"})
 					continue
@@ -302,18 +315,38 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "委托价无效，跳过下单"})
 				continue
 			}
-			res := broker.SubmitOrder(ctx, creds, tradeexec.SubmitReq{
+			conf, _ := opp["confidence"].(int)
+			clientOrderID := fmt.Sprintf("as_%d_%s", userID, uuid.NewString()[:8])
+			decision := DecisionRow{
+				CycleID: cycleID, UserID: userID, Symbol: symbol, Market: market, Side: side,
+				Quantity: quantity, Price: orderPrice, Confidence: conf, Status: "pending",
+				Reason: fmt.Sprint(opp["reason"]), Source: "scheduler", Error: clientOrderID,
+			}
+			// FIX 2026-11-22 (T4): 先落 pending 决策（TodayBought 会把 pending 计入去重），写入失败则不下单。
+			decisionID, derr := repo.InsertPendingDecision(ctx, decision)
+			if derr != nil {
+				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "决策落库失败(Fail-Closed)，跳过下单"})
+				continue
+			}
+			res := broker.SubmitOrder(tradeexec.WithHaltUserID(ctx, int64(userID)), creds, tradeexec.SubmitReq{
 				Symbol: symbol, Side: side, Quantity: float64(quantity), OrderType: "LO", Price: orderPrice, Market: market,
-				ClientOrderID: fmt.Sprintf("as_%d_%s", userID, uuid.NewString()[:8]),
+				ClientOrderID: clientOrderID,
 			})
 			status := "rejected"
 			orderID := ""
 			errText := res.Message
-			if res.OK {
-				status = "submitted"
-				orderID = res.OrderID
-				errText = ""
-				submitted++
+			// FIX 2026-11-22 (T3): 结果未知（超时 / 连接中断）不视为 rejected：记为 unknown，
+			// 与成功一样计入当日已买与名义金额（宁可少买），等待按 Remark=ClientOrderID 对账。
+			if res.OK || res.Unknown {
+				if res.OK {
+					status = "submitted"
+					orderID = res.OrderID
+					errText = ""
+					submitted++
+				} else {
+					status = "unknown"
+					errText = "下单结果未知，待对账(clientOrderId=" + clientOrderID + "): " + res.Message
+				}
 				notionalUSD := fx.OrderNotionalUSD(float64(quantity), orderPrice, market)
 				if side == "BUY" {
 					todayOrders++
@@ -325,26 +358,30 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 					todayBought[code] = struct{}{}
 					totalMV += notionalUSD
 					availableCash -= notionalUSD
-				} else if side == "SELL" {
+				} else if side == "SELL" && res.OK {
+					// 结果未知的卖单不释放现金 / 仓位额度（宁可少买）
 					totalMV = math.Max(0, totalMV-notionalUSD)
 					availableCash += notionalUSD
 				}
 			}
-			conf, _ := opp["confidence"].(int)
-			_ = repo.InsertDecision(ctx, DecisionRow{
-				CycleID: cycleID, UserID: userID, Symbol: symbol, Market: market, Side: side,
-				Quantity: quantity, Price: orderPrice, Confidence: conf, Status: status,
-				Reason: fmt.Sprint(opp["reason"]), Source: "scheduler", OrderID: orderID, Error: errText,
-			})
+			decision.Status = status
+			decision.OrderID = orderID
+			decision.Error = errText
+			// 结果写回使用独立 context，避免任务 ctx 取消导致决策停留在 pending / 丢失。
+			finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			if ferr := repo.FinalizeDecision(finCtx, decisionID, decision); ferr != nil {
+				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "决策结果写回失败，请人工核对: " + ferr.Error()})
+			}
+			finCancel()
 			decisions = append(decisions, map[string]interface{}{
-				"symbol": symbol, "side": side, "ok": res.OK, "orderId": orderID, "message": res.Message,
+				"symbol": symbol, "side": side, "ok": res.OK, "unknown": res.Unknown, "orderId": orderID, "message": res.Message,
 			})
 		}
 	}
 
 	finished := time.Now()
 	guard := map[string]interface{}{
-		"todayOrdersCount": todayOrders, "maxDailyOrders": 10,
+		"todayOrdersCount": todayOrders, "maxDailyOrders": maxDailyOrders,
 		"todayNotionalAmount": todayNotional, "maxDailyNotionalAmount": maxDaily,
 		"maxSymbols": maxSymbols, "maxAmountPerSymbol": maxPerSymbol,
 		"netAssets": netAssets, "availableCash": availableCash,

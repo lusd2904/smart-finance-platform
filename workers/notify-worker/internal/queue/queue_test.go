@@ -351,3 +351,26 @@ func TestDeadLetterTrimmedTo1000AndRunOneTickets(t *testing.T) {
 		t.Fatalf("unexpected failed ticket: %+v", mFail)
 	}
 }
+
+func TestPromoteOnceUsesSlowIndexFirst(t *testing.T) {
+	c, rdb, cleanup := newTestConsumer(t, 30*time.Second, 1)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Seed 5 normal jobs into QueueKeyLLM and 1 slow stock_pick_run indexed via SlowIndexKey.
+	for i := 0; i < 5; i++ {
+		_ = rdb.LPush(ctx, QueueKeyLLM, mustJobRaw(t, "sentiment_collect", fmt.Sprintf("norm-%d", i), 0)).Err()
+	}
+	slowRaw := mustJobRaw(t, "stock_pick_run", "slow-idx-1", 0)
+	_ = rdb.LPush(ctx, QueueKeyLLM, slowRaw).Err()
+	_ = rdb.HSet(ctx, "sfp:job:slow_idx:llm", "slow-idx-1", slowRaw).Err()
+
+	promoted := c.promoteOnce(ctx)
+	if promoted != 1 || len(c.slow) != 1 {
+		t.Fatalf("expected 1 promoted via slow index, got promoted=%d len=%d", promoted, len(c.slow))
+	}
+	// Slow index entry should be cleaned up after promotion.
+	if exists, _ := rdb.HExists(ctx, "sfp:job:slow_idx:llm", "slow-idx-1").Result(); exists {
+		t.Fatal("expected slow_idx entry to be deleted after promotion")
+	}
+}

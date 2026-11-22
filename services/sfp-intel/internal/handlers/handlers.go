@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -51,7 +50,7 @@ func (s *Server) IngestXMonitor(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Items []map[string]interface{} `json:"items"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(r, &body); err != nil {
 		response.Error(w, "invalid json")
 		return
 	}
@@ -64,14 +63,21 @@ func (s *Server) IngestXMonitor(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) NewsList(w http.ResponseWriter, r *http.Request) {
+	newsID, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("newsId")), 10, 64)
+	beforeID, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("beforeId")), 10, 64)
+	summaryFlag := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("summaryOnly")))
+	summaryOnly := summaryFlag == "1" || summaryFlag == "true" || strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("withContent")), "0")
 	q := store.NewsQuery{
-		Source: r.URL.Query().Get("source"),
-		Title:  r.URL.Query().Get("title"),
-		Analyzed: r.URL.Query().Get("analyzed"),
-		BeginTime: r.URL.Query().Get("beginTime"),
-		EndTime: r.URL.Query().Get("endTime"),
-		PageNum: queryInt(r, "pageNum", 1),
-		PageSize: queryInt(r, "pageSize", 10),
+		NewsID:      newsID,
+		BeforeID:    beforeID,
+		SummaryOnly: summaryOnly,
+		Source:      r.URL.Query().Get("source"),
+		Title:       r.URL.Query().Get("title"),
+		Analyzed:    r.URL.Query().Get("analyzed"),
+		BeginTime:   r.URL.Query().Get("beginTime"),
+		EndTime:     r.URL.Query().Get("endTime"),
+		PageNum:     queryPageNum(r),
+		PageSize:    queryPageSize(r),
 	}
 	rows, total, err := s.Store.ListNews(r.Context(), q)
 	if err != nil {
@@ -130,8 +136,8 @@ func (s *Server) Stats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string]interface{}{
-		"total": stats["total"],
-		"today": stats["today"],
+		"total":      stats["total"],
+		"today":      stats["today"],
 		"unanalyzed": stats["unanalyzed"],
 	}
 	if latest != nil {
@@ -144,11 +150,11 @@ func (s *Server) Stats(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) AnalysisList(w http.ResponseWriter, r *http.Request) {
 	q := store.AnalysisQuery{
-		Status: r.URL.Query().Get("status"),
+		Status:    r.URL.Query().Get("status"),
 		BeginTime: r.URL.Query().Get("beginTime"),
-		EndTime: r.URL.Query().Get("endTime"),
-		PageNum: queryInt(r, "pageNum", 1),
-		PageSize: queryInt(r, "pageSize", 10),
+		EndTime:   r.URL.Query().Get("endTime"),
+		PageNum:   queryPageNum(r),
+		PageSize:  queryPageSize(r),
 	}
 	rows, total, err := s.Store.ListAnalysis(r.Context(), q)
 	if err != nil {
@@ -215,7 +221,7 @@ func (s *Server) SaveConfig(w http.ResponseWriter, r *http.Request) {
 		AutoAnalyze     string `json:"autoAnalyze"`
 		EnabledSources  string `json:"enabledSources"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(r, &body); err != nil {
 		response.Error(w, "invalid json")
 		return
 	}
