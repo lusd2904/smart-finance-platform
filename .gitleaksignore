@@ -1,3 +1,5 @@
 # reviewed false positives (test fixtures / localStorage key)
 ruoyi-fastapi-frontend/src/views/market/heat/index.vue:generic-api-key:353
 services/sfp-backend/internal/auth/auth_test.go:generic-api-key:17
+4b8c72972591bb9c8a9b5eadb64916b469c7ec75:services/sfp-intel/internal/middleware/auth_test.go:generic-api-key:103
+4b8c72972591bb9c8a9b5eadb64916b469c7ec75:services/trade-api/internal/middleware/auth_test.go:generic-api-key:101

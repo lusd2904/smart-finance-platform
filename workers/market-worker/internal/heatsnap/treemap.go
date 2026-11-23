@@ -142,9 +142,7 @@ func buildTreemap(market, currency, tradeDate string, snap time.Time, rows []*Ro
 				keep = append([]tmStock(nil), st[:tmStocksPerSub]...)
 				rest := append([]tmStock(nil), st[tmStocksPerSub:]...)
 				sort.Slice(rest, func(i, j int) bool { return rest[i].T > rest[j].T })
-				for _, x := range rest[:min(10, len(rest))] {
-					keep = append(keep, x)
-				}
+				keep = append(keep, rest[:min(10, len(rest))]...)
 				bn.More = len(st) - len(keep)
 			}
 			bn.Stocks = keep

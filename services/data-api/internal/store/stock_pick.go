@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -445,6 +444,6 @@ func pickSessionState(m string, local time.Time) (bool, string) {
 	case cur >= last:
 		return false, "已收盘"
 	default:
-		return false, fmt.Sprintf("午间休市")
+		return false, "午间休市"
 	}
 }

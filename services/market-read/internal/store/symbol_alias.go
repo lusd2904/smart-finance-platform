@@ -18,11 +18,12 @@ func priceSymbolAliases(symbol, market string) []string {
 		case "US", "HK", "SH", "SZ", "SS":
 			base = raw[:i]
 			if mkt == "" {
-				if suffix == "US" {
+				switch suffix {
+				case "US":
 					mkt = "US"
-				} else if suffix == "HK" {
+				case "HK":
 					mkt = "HK"
-				} else {
+				default:
 					mkt = "CN"
 				}
 			}

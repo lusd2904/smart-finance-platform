@@ -137,17 +137,15 @@ func MergeWeights(profile string, custom map[string]float64) map[string]float64 
 	for k, v := range profileWeights[key] {
 		out[k] = v
 	}
-	if custom != nil {
-		for name, value := range custom {
-			mapped := name
-			if a, ok := weightAliases[name]; ok {
-				mapped = a
-			}
-			if _, ok := out[mapped]; !ok {
-				continue
-			}
-			out[mapped] = value
+	for name, value := range custom {
+		mapped := name
+		if a, ok := weightAliases[name]; ok {
+			mapped = a
 		}
+		if _, ok := out[mapped]; !ok {
+			continue
+		}
+		out[mapped] = value
 	}
 	return NormalizeWeights(out)
 }

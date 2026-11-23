@@ -25,7 +25,7 @@ type stubConn struct{ rec *stubTxRecorder }
 type stubTx struct{ rec *stubTxRecorder }
 
 func (c stubConnector) Connect(context.Context) (driver.Conn, error) {
-	return stubConn{rec: c.rec}, nil
+	return stubConn(c), nil
 }
 func (c stubConnector) Driver() driver.Driver { return nil }
 
@@ -36,7 +36,7 @@ func (c stubConn) Begin() (driver.Tx, error) {
 }
 func (c stubConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	c.rec.begins++
-	return stubTx{rec: c.rec}, nil
+	return stubTx(c), nil
 }
 
 type stubResult struct {

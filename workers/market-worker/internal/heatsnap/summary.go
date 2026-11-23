@@ -210,9 +210,10 @@ func buildSummary(ctx context.Context, db *sql.DB, market string, mc marketConf,
 		default:
 			b.Flat++
 		}
-		if r.Limit == 1 {
+		switch r.Limit {
+		case 1:
 			b.LimitUp++
-		} else if r.Limit == -1 {
+		case -1:
 			b.LimitDown++
 		}
 		if r.ChangePct >= 5 {

@@ -45,9 +45,10 @@ func NormalizeFxPairRate(symbol string, last float64) float64 {
 func PickRateFromQuotes(quotes []Quote, pair string, fallback float64) (float64, string) {
 	target := strings.ToUpper(pair)
 	alt := ""
-	if target == "USDCNH" {
+	switch target {
+	case "USDCNH":
 		alt = "USDCNY"
-	} else if target == "USDCNY" {
+	case "USDCNY":
 		alt = "USDCNH"
 	}
 	for _, q := range quotes {

@@ -98,7 +98,7 @@ func newTMWPipeRedis(t *testing.T, kv map[string]string) *redis.Client {
 }
 
 func TestTradeMiddlewarePermsAndR7(t *testing.T) {
-	cfg := &config.Config{JWTSecret: "trade-mw-secret-0123456789abcdef", JWTAlgorithm: "HS256", JWTRedisExpire: time.Hour}
+	cfg := &config.Config{JWTSecret: "test-jwt-secret-key-for-unit-tests", JWTAlgorithm: "HS256", JWTRedisExpire: time.Hour}
 	tok, _ := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"user_id": "8",
 		"exp":     time.Now().Add(time.Hour).Unix(),

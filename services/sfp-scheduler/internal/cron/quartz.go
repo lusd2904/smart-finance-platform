@@ -162,10 +162,10 @@ func addPart(dst map[int]struct{}, part string, minV, maxV int) error {
 		step = n
 	}
 	start, end := minV, maxV
-	switch {
-	case rangePart == "*" || rangePart == "?":
+	switch rangePart {
+	case "*", "?":
 		// full range with step
-	case rangePart == "":
+	case "":
 		return fmt.Errorf("invalid field %q", part)
 	default:
 		if j := strings.IndexByte(rangePart, '-'); j >= 0 {

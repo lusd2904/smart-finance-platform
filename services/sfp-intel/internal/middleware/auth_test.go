@@ -100,7 +100,7 @@ func newMWPipeRedis(t *testing.T, kv map[string]string) *redis.Client {
 }
 
 func TestRequireAuthAndPerms(t *testing.T) {
-	cfg := &config.Config{JWTSecret: "intel-mw-secret-0123456789abcdef", JWTAlgorithm: "HS256", JWTRedisExpire: time.Hour}
+	cfg := &config.Config{JWTSecret: "test-jwt-secret-key-for-unit-tests", JWTAlgorithm: "HS256", JWTRedisExpire: time.Hour}
 	tok, _ := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"user_id": "5",
 		"exp":     time.Now().Add(time.Hour).Unix(),

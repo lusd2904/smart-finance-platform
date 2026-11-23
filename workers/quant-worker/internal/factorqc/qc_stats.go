@@ -326,7 +326,7 @@ func factorTurnover(factor [][]float64, q int) *float64 {
 			prevTop = nil
 			continue
 		}
-		if prevTop != nil && len(prevTop) > 0 {
+		if len(prevTop) > 0 {
 			overlap := 0
 			for sym := range curTop {
 				if _, ok := prevTop[sym]; ok {

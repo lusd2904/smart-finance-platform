@@ -42,7 +42,7 @@ func TestBackendMiddlewareAuthPermsAndR7(t *testing.T) {
 	defer func() { _ = rdb.Close() }()
 
 	cfg := &config.Config{
-		JWTSecret:      "backend-mw-secret-0123456789abcdef",
+		JWTSecret:      "test-jwt-secret-key-for-unit-tests",
 		JWTAlgorithm:   "HS256",
 		JWTRedisExpire: time.Hour,
 	}

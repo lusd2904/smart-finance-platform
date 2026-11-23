@@ -196,7 +196,7 @@ func rrExhibitText(ctx context.Context, cik, acc string, maxChars int) (string, 
 	cs := []cand{}
 	for _, it := range idx.Directory.Item {
 		n := strings.ToLower(it.Name)
-		if !(strings.HasSuffix(n, ".htm") || strings.HasSuffix(n, ".html") || strings.HasSuffix(n, ".txt")) || strings.Contains(n, "index") {
+		if (!strings.HasSuffix(n, ".htm") && !strings.HasSuffix(n, ".html") && !strings.HasSuffix(n, ".txt")) || strings.Contains(n, "index") {
 			continue
 		}
 		sz, _ := strconv.Atoi(it.Size)

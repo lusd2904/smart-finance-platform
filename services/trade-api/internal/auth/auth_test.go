@@ -78,7 +78,7 @@ func newTradeAuthPipeRedis(t *testing.T, kv map[string]string) *redis.Client {
 
 func TestTradeAuthenticator(t *testing.T) {
 	cfg := &config.Config{
-		JWTSecret:      "trade-auth-secret-0123456789abcdef",
+		JWTSecret:      "test-jwt-secret-key-for-unit-tests",
 		JWTAlgorithm:   "HS256",
 		JWTRedisExpire: time.Hour,
 	}

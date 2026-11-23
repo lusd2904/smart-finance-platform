@@ -88,7 +88,7 @@ func newAuthPipeRedis(t *testing.T, init map[string]string) *redis.Client {
 
 func TestAuthenticatorAndHasPerm(t *testing.T) {
 	cfg := &config.Config{
-		JWTSecret:      "intel-auth-secret-0123456789abcdef",
+		JWTSecret:      "test-jwt-secret-key-for-unit-tests",
 		JWTAlgorithm:   "HS256",
 		JWTRedisExpire: 30 * time.Minute,
 	}

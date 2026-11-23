@@ -129,14 +129,14 @@ func ValidateModelBaseURL(raw string) error {
 	}
 	u, err := url.ParseRequestURI(trimmed)
 	if err != nil || u.Host == "" {
-		return fmt.Errorf("Base URL 格式无效")
+		return fmt.Errorf("模型 Base URL 格式无效")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("Base URL 仅支持 http 或 https 协议")
+		return fmt.Errorf("模型 Base URL 仅支持 http 或 https 协议")
 	}
 	if u.User != nil {
-		return fmt.Errorf("Base URL 不允许包含用户名或密码")
+		return fmt.Errorf("模型 Base URL 不允许包含用户名或密码")
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	if host == "" || host == "metadata.google.internal" || host == "metadata.goog" {

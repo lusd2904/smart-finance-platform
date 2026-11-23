@@ -469,7 +469,7 @@ docker run --rm prom/alertmanager:v0.27.0 amtool check-config /dev/stdin < monit
 
 ### 9.2 第二阶段（静态门禁、安全加固与工具链升级）
 
-1. **T2.1 存量 Lint 46 项清零与 CI 阻断**：清零 8 个 Go 模块中的全部 46 条 `golangci-lint v1.64.8` 存量告警（未用变量、错误包装 `%w`、`copyloopvar`、`SA1006`/`SA1012`/`SA4004`、`nilerr`），并移除 `.github/workflows/ci.yml` 的 `only-new-issues: true`。
+1. **T2.1 存量 Lint 46 项 + v2 18 项清零与 CI 全阻断**：清零 8 个 Go 模块中的全部 46 条 `golangci-lint v1.64.8` 存量告警；配合 Go 1.26 将 `.golangci.yml` 升级至 v2 格式、CI 升级为 `golangci-lint-action@v9` + `v2.9.0`，清零 18 条 `staticcheck` 规则告警，并移除 `.github/workflows/ci.yml` 的 `only-new-issues: true`。
 2. **T2.2 统一脱敏错误返回与高频高成本接口限流**：新增 [services/sfpshared/httpx/httpx.go](file:///Users/lusd/工程/smart/smart-finance-platform/services/sfpshared/httpx/httpx.go)（`PublicErrorMsg`、`AllowFixedWindow`、`FixedWindowLuaScript`、`MemoryWindowCounter`）；覆盖 `trade-api`、`market-read`、`data-api`、`sfp-backend`、`sfp-intel` 消除原始 `err.Error()` 透传；为 `BacktestRun`/`SubmitAiBatch`（10 次/分钟/用户）与 `data-api` 任务投递/`StockPickMoodRefresh`（20 次/分钟/用户或 IP）接入原子固定窗口限流（含 `ratelimit_test.go` 单测）。
 3. **T2.3 严格凭据加密收口**：`sfpshared/crypto` 新增 `EncryptCredentialStrictForEnv` 并与 `sfp-intel/internal/crypto`（`AppEnv` 默认 `"prod"`）、`market-worker/internal/heatsnap` 统一收口到 `KeyRing.DecryptOrRaw`。
 4. **T2.4 基础镜像 Go 1.26、Node 22 与 Action SHA 锁定**：全部 10 份 Go `Dockerfile*` 升级至 `golang:1.26-alpine`，前端 `Dockerfile` 升级至 `node:22-alpine`；`.github/workflows/ci.yml` 升级 `go-version: "1.26"` / `node-version: "22"`、将全部 Actions `uses:` 固定至 40 位 verified commit SHA，并移除 `govulncheck` 的 `continue-on-error: true`（13 模块全量 `govulncheck` 零漏洞通过）。

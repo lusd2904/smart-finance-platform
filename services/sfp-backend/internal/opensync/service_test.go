@@ -98,7 +98,7 @@ func (f *fakeKlineStore) QueryDailyPageKeyset(_ context.Context, market, since, 
 		if since != "" && r.Date < since {
 			continue
 		}
-		if afterDate != "" && !(r.Date > afterDate || (r.Date == afterDate && r.Symbol > afterSymbol)) {
+		if afterDate != "" && (r.Date < afterDate || (r.Date == afterDate && r.Symbol <= afterSymbol)) {
 			continue
 		}
 		out = append(out, r)
@@ -231,7 +231,7 @@ func TestIssueTokenRateLimitUniformErrorsAndRandomSession(t *testing.T) {
 		t.Fatalf("expected 32-char hex session_id, got %q", sid)
 	}
 	for _, r := range sid {
-		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
 			t.Fatalf("session_id not hex: %q", sid)
 		}
 	}
