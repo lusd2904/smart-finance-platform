@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/timeutil"
 )
@@ -62,10 +63,7 @@ func (s *Service) analyzeSentimentNews(ctx context.Context, candidates []aiModel
 				break
 			}
 			slog.Warn("sentiment analyze retry", "model", usedModel, "code", aiResult.Code, "error", truncateStr(aiResult.Error, 200))
-			select {
-			case <-ctx.Done():
-			case <-time.After(3 * time.Second):
-			}
+			_ = ctxutil.Sleep(ctx, 3*time.Second)
 		}
 		if aiResult.OK {
 			break
@@ -154,29 +152,25 @@ func (s *Service) StartSentimentBackfillLane(ctx context.Context, logger *slog.L
 	}
 	go b.statsLoop(ctx)
 	// small delay so a fresh deploy does not stampede together with queued jobs
-	select {
-	case <-ctx.Done():
-		return
-	case <-time.After(20 * time.Second):
-	}
+	_ = ctxutil.Sleep(ctx, 20*time.Second)
 	for ctx.Err() == nil {
 		if until := b.pauseUntil.Load(); until > time.Now().UnixNano() {
-			sleepCtx(ctx, time.Duration(until-time.Now().UnixNano()))
+			_ = ctxutil.Sleep(ctx, time.Duration(until-time.Now().UnixNano()))
 			continue
 		}
 		if auto, err := s.sentimentAutoAnalyze(ctx); err != nil || auto != "1" {
-			sleepCtx(ctx, 2*time.Minute)
+			_ = ctxutil.Sleep(ctx, 2*time.Minute)
 			continue
 		}
 		b.dropStale(ctx)
 		batches, err := b.plan(ctx)
 		if err != nil {
 			logger.Warn("sentiment backfill plan failed", "err", err)
-			sleepCtx(ctx, time.Minute)
+			_ = ctxutil.Sleep(ctx, time.Minute)
 			continue
 		}
 		if len(batches) == 0 {
-			sleepCtx(ctx, 3*time.Minute)
+			_ = ctxutil.Sleep(ctx, 3*time.Minute)
 			continue
 		}
 		for _, bt := range batches {
@@ -190,16 +184,6 @@ func (s *Service) StartSentimentBackfillLane(ctx context.Context, logger *slog.L
 			case ch <- bt:
 			}
 		}
-	}
-}
-
-func sleepCtx(ctx context.Context, d time.Duration) {
-	if d <= 0 {
-		return
-	}
-	select {
-	case <-ctx.Done():
-	case <-time.After(d):
 	}
 }
 

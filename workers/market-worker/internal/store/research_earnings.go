@@ -588,6 +588,10 @@ WHERE status='scheduled' AND expected_date BETWEEN ? AND ?`, today.AddDate(0, 0,
 			}
 			cands = append(cands, c)
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
 		rows.Close()
 	}
 	checked, found, queued, errs := 0, 0, 0, 0

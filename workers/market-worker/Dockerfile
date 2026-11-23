@@ -10,7 +10,7 @@ RUN go mod download
 COPY workers/market-worker .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/market-worker ./cmd/market-worker
 
-FROM alpine:3.20
+FROM alpine:3.24
 RUN apk add --no-cache ca-certificates tzdata wget
 WORKDIR /app
 COPY --from=build /out/market-worker /app/market-worker

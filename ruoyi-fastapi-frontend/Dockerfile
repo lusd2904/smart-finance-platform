@@ -16,7 +16,7 @@ COPY . .
 RUN npm run build:docker
 
 # 运行阶段：非root nginx，统一监听8080
-FROM nginxinc/nginx-unprivileged:1.27-alpine
+FROM nginxinc/nginx-unprivileged:1.30-alpine
 WORKDIR /usr/share/nginx/html
 
 # 复制构建产物

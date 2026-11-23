@@ -372,7 +372,7 @@ WHERE i.enabled='1' AND i.market IN (%s)`, placeholders)
 		}
 		out = append(out, inst)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func (s *Service) minuteTargets(ctx context.Context, market string, cap int) ([]string, error) {

@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/redis/go-redis/v9"
 )
@@ -171,10 +172,8 @@ func (c *Consumer) Run(ctx context.Context) error {
 		}
 		raw, err := c.redis.RPopLPush(ctx, queueKey(), processingKey()).Result()
 		if err == redis.Nil {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(c.pollInterval):
+			if err := ctxutil.Sleep(ctx, c.pollInterval); err != nil {
+				return err
 			}
 			continue
 		}
@@ -183,10 +182,8 @@ func (c *Consumer) Run(ctx context.Context) error {
 				return ctx.Err()
 			}
 			c.logger.Warn("rpoplpush failed", "err", err)
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Second):
+			if err := ctxutil.Sleep(ctx, time.Second); err != nil {
+				return err
 			}
 			continue
 		}

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 const (
@@ -78,7 +80,7 @@ type Client struct {
 }
 
 func NewClient() *Client {
-	return &Client{http: &http.Client{Timeout: 300 * time.Second}}
+	return &Client{http: httpx.NewLLMHTTPClient(300 * time.Second)}
 }
 
 func (c *Client) Analyze(ctx context.Context, baseURL, apiKey, model string, news []NewsItem, temperature float64) AnalyzeResponse {

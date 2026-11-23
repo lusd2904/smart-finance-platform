@@ -11,7 +11,7 @@ RUN go mod download
 COPY services/sfp-scheduler /src/services/sfp-scheduler
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/sfp-scheduler ./cmd/sfp-scheduler
 
-FROM alpine:3.20
+FROM alpine:3.24
 RUN apk add --no-cache ca-certificates tzdata wget
 WORKDIR /app
 COPY --from=build /out/sfp-scheduler /app/sfp-scheduler

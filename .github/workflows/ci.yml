@@ -89,6 +89,9 @@ jobs:
       # package-lock.json 已入库；CI 与 Docker 前端镜像均依赖可复现安装
       - name: Install dependencies
         run: npm ci --no-audit --no-fund --ignore-scripts
+      # 阻断生产运行时依赖的高危/严重已知漏洞（--omit=dev）
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org
       # 棘轮式 lint：存量历史错误已从 137 收敛至 129，记录在 LINT_ERROR_BUDGET，本次及后续改动不允许新增。
       - name: Lint (error budget ratchet)
         run: |

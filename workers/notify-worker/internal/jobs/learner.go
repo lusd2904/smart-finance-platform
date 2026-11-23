@@ -139,6 +139,9 @@ ORDER BY p.symbol, p.trade_date`, mkt, mkt)
 		})
 		ds[dt] = true
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	for dt := range ds {
 		d.dates = append(d.dates, dt)
 	}

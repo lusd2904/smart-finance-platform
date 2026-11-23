@@ -9,8 +9,8 @@
 
 - **可靠性与性能收敛**：前端 `KlineChart.vue` 切换按需 `echarts`（chunk `917.55 kB` / gzip `291.17 kB`）；`sfpshared/jobspec` 新增 `Permanent` 不可重试错误防止配置缺失任务刷爆退避与死信；`sfp-scheduler` `fireDue` 新增续租 staleness 栅栏防长期阻塞脑裂；`quant-worker` QC 持久化升级为 50 行批量 `INSERT ... ON DUPLICATE KEY UPDATE`；`sfp-intel` 新增 `sentiment_news(title)` `ngram` 全文索引（1191 自动降级 `LIKE`）且 `BeforeID > 0` 跳过冗余 `COUNT(*)`。
 - **交易日历与风控统计准确性**：`trade-exec` 新增 `ExchangeTradingDayStartUTC` / `TodayDecisionWindowUTCArgs`，`TodayStats` 与 `TodayBought` 按 US/HK/CN 交易所当地时间自然日统计；新增 [sql/fix-20261123-market-holiday.sql](sql/fix-20261123-market-holiday.sql) 建表 `market_holiday` 并预置 2025–2027 日历，`trade-api` / `quant-worker` 启动同步合并。
-- **安全与静态门禁收严**：新增 `sfpshared/httpx` 统一脱敏错误提示与原子固定窗口限流，覆盖 5 个 Go HTTP 服务并限流回测/批量 AI/后台任务投递端点；统一严格凭据加解密与 KeyRing；清零 13 模块全部 46 条 `golangci-lint` 存量告警并取消 `only-new-issues`；全部 Dockerfile 与 CI 升级至 Go `1.26` / Node `22`，CI Actions 固定至 40 位 commit SHA 且 `govulncheck` 13 模块零漏洞全阻断。
-- **代码架构、运维与测试覆盖**：拆分全部 8 个 >800 行 Go 文件（全仓非测试文件 ≤598 行），补齐 12 个无测试包与限流/全文检索单测；归档 5 个历史 compose overlay 至 `deploy/legacy-compose/`；删除 `algo/sfp-algo/sq.py` 并收窄 `algo.py` 9 处异常捕获；`ruoyi-redis` 改以 `umask 077` 临时配置文件与 `REDISCLI_AUTH` 注入密码避免 CLI 参数泄露。
+- **安全与静态门禁收严**：新增 `sfpshared/httpx` 统一脱敏错误提示、原子固定窗口限流、全局请求体上限中间件 `LimitRequestBody`（普通路由 `2 MiB`，上传 `20 MiB`、加密同步 `4 MiB`、自动绕过 WebSocket 握手）与专用 LLM HTTP 客户端 `NewLLMHTTPClient`，覆盖 5 个 Go HTTP 服务及全部 LLM 调用；升级前端生产依赖消除全部高危/中危 CVE 并在 CI 新增 `npm audit --omit=dev --audit-level=high` 阻断；全仓 Go 运行镜像升级至 `alpine:3.24`、前端运行镜像升级至 `nginx-unprivileged:1.30-alpine`、`sfp-algo` `tzdata` 升级至 `2026.6`；清零 13 模块全部 `golangci-lint v2.9.0` 告警及 `govulncheck` Go 1.26 漏洞，CI Actions 固定至 40 位 commit SHA。
+- **代码架构、运维与测试覆盖**：拆分全部 8 个 >800 行 Go 文件（核心拆分文件均 ≤615 行），补齐 12 个无测试包、限流/请求体上限/上下文定时器与全文检索单测；新增 `sfpshared/ctxutil.Sleep` 收敛全仓非测试轮询 `time.After`；补齐关键 SQL 迭代 `rows.Err()` 校验并修正 Watchlist / Feishu 推送持游标做慢外呼问题；归档 5 个历史 compose overlay 至 `deploy/legacy-compose/`；删除 `algo/sfp-algo/sq.py` 并收窄 `algo.py` 9 处异常捕获；`ruoyi-redis` 改以 `umask 077` 临时配置文件与 `REDISCLI_AUTH` 注入密码避免 CLI 参数泄露。
 
 
 ## 2026-11-22 全栈安全加固、核心链路大重构与 CI 全链路完善

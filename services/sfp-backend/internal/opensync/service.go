@@ -470,7 +470,7 @@ func (s *Service) fetchTablePage(ctx context.Context, spec TableSpec, lastPK, pa
 		}
 		out = append(out, row)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // pullDailyKlines serves the legacy "influx.daily" dataset directly from MySQL

@@ -111,7 +111,11 @@ WHERE status='running' AND started_at < UTC_TIMESTAMP() - INTERVAL 30 MINUTE`)
 			ids = append(ids, id)
 		}
 	}
+	rErr := rows.Err()
 	rows.Close()
+	if rErr != nil {
+		return nil, rErr
+	}
 	deadline := time.Now().Add(8 * time.Minute)
 	conc := rrInt(payload["concurrency"], 3)
 	sem := make(chan struct{}, conc)

@@ -64,19 +64,32 @@ FROM plat_feishu_subscription`)
 		return nil, err
 	}
 	defer rows.Close()
-	sent, silent := 0, 0
+	type feishuSub struct {
+		subID, userID                 int64
+		personalEnabled, groupEnabled string
+		personalWebhook, groupWebhook sql.NullString
+		pushTime, timezone            sql.NullString
+		lastPersonalKey, lastGroupKey sql.NullString
+	}
+	var subs []feishuSub
 	for rows.Next() {
-		var subID, userID int64
-		var personalEnabled, groupEnabled string
-		var personalWebhook, groupWebhook, pushTime, timezone sql.NullString
-		var lastPersonalKey, lastGroupKey sql.NullString
-		if err := rows.Scan(&subID, &userID, &personalEnabled, &groupEnabled, &personalWebhook, &groupWebhook, &pushTime, &timezone, &lastPersonalKey, &lastGroupKey); err != nil {
+		var sub feishuSub
+		if err := rows.Scan(&sub.subID, &sub.userID, &sub.personalEnabled, &sub.groupEnabled, &sub.personalWebhook, &sub.groupWebhook, &sub.pushTime, &sub.timezone, &sub.lastPersonalKey, &sub.lastGroupKey); err != nil {
 			continue
 		}
-		if !dueNow(pushTime.String, timezone.String, time.Now()) {
+		subs = append(subs, sub)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+
+	sent, silent := 0, 0
+	for _, sub := range subs {
+		if !dueNow(sub.pushTime.String, sub.timezone.String, time.Now()) {
 			continue
 		}
-		list, items, tradeDate, err := s.latestOpenList(ctx, userID)
+		list, items, tradeDate, err := s.latestOpenList(ctx, sub.userID)
 		if err != nil || list == nil {
 			silent++
 			continue
@@ -84,24 +97,24 @@ FROM plat_feishu_subscription`)
 		card := buildCard(list, items, tradeDate)
 		var lastErr string
 		dayKey := tradeDate
-		if personalEnabled == "1" && personalWebhook.Valid && personalWebhook.String != "" {
-			key := fmt.Sprintf("%d:personal:%s", userID, dayKey)
-			if lastPersonalKey.String != key {
-				ok, msg := postWebhook(ctx, personalWebhook.String, card)
+		if sub.personalEnabled == "1" && sub.personalWebhook.Valid && sub.personalWebhook.String != "" {
+			key := fmt.Sprintf("%d:personal:%s", sub.userID, dayKey)
+			if sub.lastPersonalKey.String != key {
+				ok, msg := postWebhook(ctx, sub.personalWebhook.String, card)
 				if ok {
-					_, _ = s.db.ExecContext(ctx, `UPDATE plat_feishu_subscription SET last_personal_key=?, update_time=NOW() WHERE sub_id=?`, key, subID)
+					_, _ = s.db.ExecContext(ctx, `UPDATE plat_feishu_subscription SET last_personal_key=?, update_time=NOW() WHERE sub_id=?`, key, sub.subID)
 					sent++
 				} else {
 					lastErr = msg
 				}
 			}
 		}
-		if groupEnabled == "1" && groupWebhook.Valid && groupWebhook.String != "" {
-			key := fmt.Sprintf("%d:group:%s", userID, dayKey)
-			if lastGroupKey.String != key {
-				ok, msg := postWebhook(ctx, groupWebhook.String, card)
+		if sub.groupEnabled == "1" && sub.groupWebhook.Valid && sub.groupWebhook.String != "" {
+			key := fmt.Sprintf("%d:group:%s", sub.userID, dayKey)
+			if sub.lastGroupKey.String != key {
+				ok, msg := postWebhook(ctx, sub.groupWebhook.String, card)
 				if ok {
-					_, _ = s.db.ExecContext(ctx, `UPDATE plat_feishu_subscription SET last_group_key=?, update_time=NOW() WHERE sub_id=?`, key, subID)
+					_, _ = s.db.ExecContext(ctx, `UPDATE plat_feishu_subscription SET last_group_key=?, update_time=NOW() WHERE sub_id=?`, key, sub.subID)
 					sent++
 				} else if lastErr == "" {
 					lastErr = msg
@@ -109,7 +122,7 @@ FROM plat_feishu_subscription`)
 			}
 		}
 		if lastErr != "" {
-			_, _ = s.db.ExecContext(ctx, `UPDATE plat_feishu_subscription SET last_error=?, update_time=NOW() WHERE sub_id=?`, lastErr, subID)
+			_, _ = s.db.ExecContext(ctx, `UPDATE plat_feishu_subscription SET last_error=?, update_time=NOW() WHERE sub_id=?`, lastErr, sub.subID)
 		}
 	}
 	return map[string]interface{}{"skipped": false, "sent": sent, "silent": silent}, nil
@@ -147,6 +160,9 @@ SELECT symbol, market, signal, score, reason FROM quant_daily_list_item WHERE li
 		items = append(items, map[string]interface{}{
 			"symbol": symbol, "market": market, "signal": signal, "score": score.Float64, "reason": reason,
 		})
+	}
+	if err := itemRows.Err(); err != nil {
+		return nil, nil, "", err
 	}
 	list := map[string]interface{}{"tradeDate": tradeDate.Format("2006-01-02"), "itemCount": itemCount}
 	return list, items, tradeDate.Format("2006-01-02"), nil

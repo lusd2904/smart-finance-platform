@@ -655,6 +655,9 @@ FROM ai_models WHERE status = '0' ORDER BY model_sort, model_id`)
 			complete = append(complete, r)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	if len(complete) == 0 {
 		return nil, nil
 	}

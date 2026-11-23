@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 type ChatMessage struct {
@@ -222,5 +224,5 @@ func NewStreamClient(timeout time.Duration) *Client {
 	if timeout <= 0 {
 		timeout = 300 * time.Second
 	}
-	return &Client{http: &http.Client{Timeout: timeout}}
+	return &Client{http: httpx.NewLLMHTTPClient(timeout)}
 }

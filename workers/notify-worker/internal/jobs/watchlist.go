@@ -45,18 +45,26 @@ SELECT DISTINCT user_id FROM market_watchlist WHERE enabled = '1' AND user_id IS
 		return nil, err
 	}
 	defer rows.Close()
-	userCount := 0
-	allItems := []map[string]interface{}{}
-	allFailed := []map[string]interface{}{}
+	var userIDs []int64
 	for rows.Next() {
 		var uid sql.NullInt64
 		if err := rows.Scan(&uid); err != nil {
 			return nil, err
 		}
-		if !uid.Valid || uid.Int64 <= 0 {
-			continue
+		if uid.Valid && uid.Int64 > 0 {
+			userIDs = append(userIDs, uid.Int64)
 		}
-		targets, err := s.listEnabledWatchlist(ctx, uid.Int64, maxWatchlistBatch)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+
+	userCount := 0
+	allItems := []map[string]interface{}{}
+	allFailed := []map[string]interface{}{}
+	for _, uid := range userIDs {
+		targets, err := s.listEnabledWatchlist(ctx, uid, maxWatchlistBatch)
 		if err != nil {
 			return nil, err
 		}

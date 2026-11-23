@@ -454,6 +454,9 @@ FROM ai_models WHERE status='0' ORDER BY model_sort, model_id`)
 			complete = append(complete, *d)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	if len(complete) == 0 {
 		return nil, fmt.Errorf("未配置大模型连接")
 	}

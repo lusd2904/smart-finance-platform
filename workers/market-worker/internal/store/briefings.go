@@ -210,7 +210,7 @@ LIMIT 3`, runID)
 			GeneratedAt: now, ExpiresAt: expires,
 		})
 	}
-	return items, nil
+	return items, rows.Err()
 }
 
 var newsHTTPClient = &http.Client{Timeout: 20 * time.Second}
@@ -331,7 +331,7 @@ LIMIT 40`)
 			break
 		}
 	}
-	return items, nil
+	return items, rows.Err()
 }
 
 const insertBriefingsSQL = `

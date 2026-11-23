@@ -194,7 +194,7 @@ ORDER BY FIELD(market, 'US','HK','CN'), symbol`)
 		}
 		out = append(out, inst)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func buildQuoteFromKlines(bars []dailyBar) map[string]interface{} {

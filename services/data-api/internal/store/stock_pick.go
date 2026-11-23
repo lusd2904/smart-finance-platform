@@ -212,6 +212,10 @@ ORDER BY IFNULL(run_time, update_time) DESC`, m, r.TradeDate)
 				delete(vm, "message")
 				versions = append(versions, vm)
 			}
+			if err := vrows.Err(); err != nil {
+				vrows.Close()
+				return nil, err
+			}
 			vrows.Close()
 		}
 	}

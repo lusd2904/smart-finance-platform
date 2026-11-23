@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/jobs"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 )
 
 func (e *Engine) RunOnce(ctx context.Context, jobID int64) error {
@@ -53,10 +54,8 @@ func (e *Engine) listenCommands(ctx context.Context) {
 			}
 		}
 		_ = closeFn()
-		select {
-		case <-ctx.Done():
+		if err := ctxutil.Sleep(ctx, 5*time.Second); err != nil {
 			return
-		case <-time.After(5 * time.Second):
 		}
 	}
 }

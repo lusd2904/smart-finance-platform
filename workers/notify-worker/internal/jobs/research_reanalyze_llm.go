@@ -15,7 +15,11 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
+
+var rrLLMHTTP = httpx.NewLLMHTTPClient(430 * time.Second)
 
 type rrChatResp struct {
 	Choices []struct {
@@ -72,7 +76,7 @@ func rrChatStream(ctx context.Context, url, apiKey string, body []byte) (string,
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := rrLLMHTTP.Do(req)
 	if err != nil {
 		return "", rrUsage{}, true, err
 	}

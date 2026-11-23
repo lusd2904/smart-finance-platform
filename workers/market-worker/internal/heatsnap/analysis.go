@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 var ccyName = map[string]string{"CNY": "元", "HKD": "港元", "USD": "美元"}
@@ -345,6 +347,8 @@ const llmMaxTokens = 2000
 // Intraday callers pass a shorter ctx (90s) which still wins.
 const llmTimeout = 300 * time.Second
 
+var llmHTTPClient = httpx.NewLLMHTTPClient(llmTimeout)
+
 // llmExtra is merged into every request body. Thinking is switched off: with
 // it on, deepseek-v4-flash spent the whole 2000-token budget on reasoning
 // (finish=length, empty content). Off: ~800 tokens, 40-60s (probe 2026-10-29).
@@ -379,7 +383,7 @@ func callLLMWith(ctx context.Context, m *llmModel, system, user string, extra ma
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+m.Key)
 	t0 := time.Now()
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := llmHTTPClient.Do(req)
 	if err != nil {
 		return "", err
 	}

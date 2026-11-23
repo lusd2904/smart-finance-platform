@@ -11,7 +11,7 @@ RUN go mod download
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /trade-api ./cmd/trade-api
 
 # Runtime
-FROM alpine:3.20
+FROM alpine:3.24
 # T5: 安装 tzdata（trade-exec 亦已内嵌 time/tzdata，双保险），避免时区静默回退 UTC
 RUN apk add --no-cache ca-certificates tzdata wget
 WORKDIR /app

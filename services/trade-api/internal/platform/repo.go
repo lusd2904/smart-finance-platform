@@ -344,6 +344,10 @@ SELECT symbol FROM market_top50_snapshot WHERE market = ? AND trade_date = ? ORD
 			seen[key] = struct{}{}
 			out = append(out, Target{Symbol: code, Market: mkt})
 		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
 		_ = rows.Close()
 	}
 	return out, nil

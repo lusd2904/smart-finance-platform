@@ -230,7 +230,11 @@ func (s *Service) syncAdjFactorBestEffort(ctx context.Context, market, sym strin
 			evs = append(evs, e)
 		}
 	}
+	evErr := evRows.Err()
 	evRows.Close()
+	if evErr != nil {
+		return 0, evErr
+	}
 	if len(evs) == 0 {
 		return 0, nil
 	}
@@ -245,7 +249,11 @@ func (s *Service) syncAdjFactorBestEffort(ctx context.Context, market, sym strin
 			dates = append(dates, d)
 		}
 	}
+	dErr := dRows.Err()
 	dRows.Close()
+	if dErr != nil {
+		return 0, dErr
+	}
 	if len(dates) == 0 {
 		return 0, nil
 	}

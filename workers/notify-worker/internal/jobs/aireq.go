@@ -429,6 +429,9 @@ FROM ai_models WHERE status='0'`)
 			best = r
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return aiModelRow{}, err
+	}
 	return best, nil
 }
 

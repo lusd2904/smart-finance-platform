@@ -11,7 +11,7 @@ RUN go mod download
 COPY workers/quant-worker .
 RUN CGO_ENABLED=0 go build -o /quant-worker ./cmd/quant-worker
 
-FROM alpine:3.20
+FROM alpine:3.24
 RUN apk add --no-cache ca-certificates tzdata wget
 WORKDIR /app
 COPY --from=build /quant-worker /app/quant-worker

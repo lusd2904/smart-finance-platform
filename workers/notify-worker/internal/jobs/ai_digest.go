@@ -157,6 +157,10 @@ WHERE d.market=? AND d.calc_session=? AND d.trade_date=? AND d.bars>=60 AND d.cl
 			rot = append(rot, cand{sym, last, 3, "rotation", 0})
 		}
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	rows.Close()
 	// earnings / major filing (US research calendar)
 	earn := map[string]bool{}
@@ -363,11 +367,14 @@ func (s *Service) StartDigestLane(ctx context.Context, logger *slog.Logger) {
 			for ctx.Err() == nil {
 				id, ok := s.claimDigestTask(ctx)
 				if !ok {
+					t := time.NewTimer(30 * time.Second)
 					select {
 					case <-ctx.Done():
+						t.Stop()
 						return
 					case <-digestWakeCh:
-					case <-time.After(30 * time.Second):
+						t.Stop()
+					case <-t.C:
 					}
 					continue
 				}
@@ -393,7 +400,11 @@ ORDER BY t.priority, t.id LIMIT 5`)
 			ids = append(ids, id)
 		}
 	}
+	rErr := rows.Err()
 	rows.Close()
+	if rErr != nil {
+		return 0, false
+	}
 	for _, id := range ids {
 		r, err := s.db.ExecContext(ctx, `UPDATE symbol_ai_digest_task SET status='running', attempts=attempts+1, started_at=NOW() WHERE id=? AND status='pending'`, id)
 		if err != nil {
