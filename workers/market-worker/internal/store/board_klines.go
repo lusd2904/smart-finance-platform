@@ -8,16 +8,7 @@ import (
 	"time"
 )
 
-// latestDailySQL reads the last N daily bars from the same MySQL table
-// klineread uses (market_price_history_daily). board_warmup must not Flux-query Influx.
-const latestDailySQL = `SELECT trade_date, open_price, high_price, low_price, close_price, volume
-FROM (
-SELECT trade_date, open_price, high_price, low_price, close_price, volume
-FROM market_price_history_daily
-WHERE symbol=? AND market=? AND trade_date>=? AND trade_date<=?
-ORDER BY trade_date DESC
-LIMIT ?
-) t ORDER BY trade_date`
+// board_klines.go queries batched latest daily bars from MySQL (market_price_history_daily).
 
 type dailyBar struct {
 	Date   string
@@ -99,31 +90,6 @@ func queryLatestDailyMySQL(ctx context.Context, db *sql.DB, market string, symbo
 		}
 	}
 	return out, nil
-}
-
-func scanLatestDaily(ctx context.Context, db *sql.DB, symbol, market, from, to string, limit int) ([]dailyBar, error) {
-	rows, err := db.QueryContext(ctx, latestDailySQL, symbol, market, from, to, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []dailyBar
-	for rows.Next() {
-		var raw interface{}
-		var open, high, low, close, volume sql.NullFloat64
-		if err := rows.Scan(&raw, &open, &high, &low, &close, &volume); err != nil {
-			return nil, err
-		}
-		out = append(out, dailyBar{
-			Date:   coerceTradeDate(raw),
-			Open:   sqlNullFloat(open),
-			High:   sqlNullFloat(high),
-			Low:    sqlNullFloat(low),
-			Close:  sqlNullFloat(close),
-			Volume: sqlNullFloat(volume),
-		})
-	}
-	return out, rows.Err()
 }
 
 func dailyWindow(start string) (from, to string) {

@@ -505,3 +505,61 @@ func TestEngineConcurrent1DedupPreventsDuplicateEnqueue(t *testing.T) {
 		t.Fatalf("expected active_idx lookup to report active=true, got active=%v err=%v", activeIdx, qErr)
 	}
 }
+
+func TestEngineLeaseFenceBlocksStaleDispatchAndDemotes(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ops := newMemRedisOps()
+	enq := &fakeEnqueuer{ops: ops}
+	locker := &fakeLocker{renewSeq: []bool{false}}
+
+	sched, err := cron.Parse("* * * * * ?", time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := jobs.Resolve("sentiment_collect", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	eng := &Engine{
+		cfg:      config.Config{LockTTL: 2 * time.Second},
+		enqueuer: enq,
+		ops:      ops,
+		locker:   locker,
+		loc:      time.UTC,
+		logger:   logger,
+		workerID: "w-stale",
+		jobs: map[int64]*scheduledJob{
+			100: {
+				row:      store.JobRow{JobID: 100, JobName: "stale-fence", Concurrent: "0", MisfirePolicy: "3"},
+				schedule: sched,
+				next:     now.Add(-time.Second),
+				spec:     spec,
+			},
+		},
+	}
+	eng.setLeader(true)
+	eng.setRunning(true)
+	// Simulate sleep/pause longer than LockTTL/2 (1s) so fireDue must synchronously check lease.
+	eng.markRenewed(now.Add(-3 * time.Second))
+
+	eng.fireDue(context.Background(), now)
+
+	if enq.count() != 0 {
+		t.Fatalf("stale lease must block dispatch, got enqueued=%d", enq.count())
+	}
+	if eng.IsLeader() || eng.Running() {
+		t.Fatal("failed synchronous lease check must demote leader & running flags")
+	}
+
+	// When renewal succeeds after a stale gap, fireDue refreshes lastRenewNano and dispatches.
+	lockerOK := &fakeLocker{renewSeq: []bool{true}}
+	eng.locker = lockerOK
+	eng.setLeader(true)
+	eng.setRunning(true)
+	eng.markRenewed(now.Add(-3 * time.Second))
+	eng.fireDue(context.Background(), now)
+	if enq.count() != 1 || !eng.IsLeader() {
+		t.Fatalf("expected valid lease renewal to dispatch job=1 and stay leader, got count=%d leader=%v", enq.count(), eng.IsLeader())
+	}
+}

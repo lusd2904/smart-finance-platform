@@ -522,14 +522,3 @@ func truncateNote(s string) string {
 	}
 	return s
 }
-
-func clipNote(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	cut := strings.LastIndex(s[:n], ",")
-	if cut <= 0 {
-		cut = n
-	}
-	return s[:cut] + ",…"
-}

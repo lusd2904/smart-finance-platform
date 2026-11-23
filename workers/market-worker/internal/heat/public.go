@@ -256,7 +256,10 @@ func FetchSinaCNRank(pages int) ([]Candidate, error) {
 			return out, err
 		}
 		var rows []map[string]any
-		if err := json.Unmarshal([]byte(text), &rows); err != nil || len(rows) == 0 {
+		if uerr := json.Unmarshal([]byte(text), &rows); uerr != nil || len(rows) == 0 {
+			if len(out) == 0 && uerr != nil {
+				return nil, uerr
+			}
 			break
 		}
 		for _, row := range rows {
@@ -292,7 +295,10 @@ func FetchSinaHKRank(pages int) ([]Candidate, error) {
 			return out, err
 		}
 		var rows []map[string]any
-		if err := json.Unmarshal([]byte(text), &rows); err != nil || len(rows) == 0 {
+		if uerr := json.Unmarshal([]byte(text), &rows); uerr != nil || len(rows) == 0 {
+			if len(out) == 0 && uerr != nil {
+				return nil, uerr
+			}
 			break
 		}
 		for _, row := range rows {
@@ -325,14 +331,20 @@ func FetchSinaUSRank(pages int, sortField string) ([]Candidate, error) {
 		if err != nil {
 			return out, err
 		}
-		raw, err := extractJSONP(text)
-		if err != nil {
+		raw, perr := extractJSONP(text)
+		if perr != nil {
+			if len(out) == 0 {
+				return nil, perr
+			}
 			break
 		}
 		var payload map[string]any
-		if err := json.Unmarshal(raw, &payload); err != nil {
+		if uerr := json.Unmarshal(raw, &payload); uerr != nil {
 			var rows []map[string]any
-			if err := json.Unmarshal(raw, &rows); err != nil {
+			if rerr := json.Unmarshal(raw, &rows); rerr != nil {
+				if len(out) == 0 {
+					return nil, rerr
+				}
 				break
 			}
 			for _, row := range rows {

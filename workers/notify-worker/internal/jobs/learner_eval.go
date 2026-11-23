@@ -1,0 +1,307 @@
+package jobs
+
+// Learner walk-forward feature caching, evaluation, and paired Newey-West statistics.
+
+import (
+	"math"
+	"sort"
+	"time"
+
+	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
+	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
+)
+
+func shiftDate(d string, n int) string {
+	t, err := time.Parse("2006-01-02", d)
+	if err != nil {
+		return d
+	}
+	return t.AddDate(0, 0, n).Format("2006-01-02")
+}
+
+type lrnRowPrecomp struct {
+	Sym         string
+	Comp        factor.FamilyScore
+	Ret5        float64 // T+1 Open -> T+5 Close holding return
+	DollarVol20 float64 // trailing 20d avg dollar volume as of decision date
+}
+
+type lrnDayPrecomp struct {
+	Date string
+	Rows []lrnRowPrecomp
+}
+
+type lrnCache struct {
+	days []lrnDayPrecomp
+}
+
+func barDollarVol(b factor.Bar) float64 {
+	if b.Turnover > 0 {
+		return b.Turnover
+	}
+	if b.Close > 0 && b.Volume > 0 {
+		return b.Close * b.Volume
+	}
+	return 0
+}
+
+func trailingDollarVol(b []factor.Bar, idx, window int) float64 {
+	start := idx + 1 - window
+	if start < 0 {
+		start = 0
+	}
+	cnt := idx - start + 1
+	if cnt <= 0 {
+		return 0
+	}
+	sum := 0.0
+	for k := start; k <= idx; k++ {
+		sum += barDollarVol(b[k])
+	}
+	return sum / float64(cnt)
+}
+
+func holdingReturn5d(b []factor.Bar, i int) (float64, bool) {
+	if i+lrnHoldDays >= len(b) {
+		return 0, false
+	}
+	entry := b[i+1].Open
+	if entry <= 0 {
+		entry = b[i+1].Close
+	}
+	exit := b[i+lrnHoldDays].Close
+	if entry <= 0 || exit <= 0 {
+		return 0, false
+	}
+	r := exit/entry - 1
+	if math.IsNaN(r) || math.IsInf(r, 0) || r > 1.5 || r < -0.7 {
+		return 0, false
+	}
+	return r, true
+}
+
+// buildLrnCache precomputes per-day trailing-20d top-80 pool, T+1 Open -> T+5 Close returns,
+// and weight-independent factor family components once per (sym, dt).
+func buildLrnCache(d *lrnData, mkt string, win int, from string) *lrnCache {
+	cache := &lrnCache{}
+	n := len(d.dates)
+	end := n - lrnHoldDays
+	if end <= 0 {
+		return cache
+	}
+	start := end - win
+	if start < 0 {
+		start = 0
+	}
+	type poolEntry struct {
+		sym  string
+		bars []factor.Bar
+		idx  int
+		dv20 float64
+	}
+	for t := start; t < end; t++ {
+		dt := d.dates[t]
+		if from != "" && dt < from {
+			continue
+		}
+		var pool []poolEntry
+		for sym, b := range d.bars {
+			if market.IsIndexSymbol(sym, "") {
+				continue
+			}
+			i, ok := d.idx[sym][dt]
+			if !ok || i < 60 {
+				continue
+			}
+			dv20 := trailingDollarVol(b, i, 20)
+			pool = append(pool, poolEntry{sym: sym, bars: b, idx: i, dv20: dv20})
+		}
+		sort.Slice(pool, func(a, b int) bool {
+			if pool[a].dv20 != pool[b].dv20 {
+				return pool[a].dv20 > pool[b].dv20
+			}
+			return pool[a].sym < pool[b].sym
+		})
+		if len(pool) > lrnPoolCap {
+			pool = pool[:lrnPoolCap]
+		}
+		var rows []lrnRowPrecomp
+		for _, pe := range pool {
+			r5, ok := holdingReturn5d(pe.bars, pe.idx)
+			if !ok {
+				continue
+			}
+			m := factor.ComputeCoreMetrics(pe.bars[:pe.idx+1])
+			if !m.OK {
+				continue
+			}
+			comp := factor.ExtractFamilyComponents(m, "balanced", mkt)
+			rows = append(rows, lrnRowPrecomp{
+				Sym: pe.sym, Comp: comp, Ret5: r5, DollarVol20: pe.dv20,
+			})
+		}
+		if len(rows) < 30 {
+			continue
+		}
+		cache.days = append(cache.days, lrnDayPrecomp{Date: dt, Rows: rows})
+	}
+	return cache
+}
+
+func lrnEvalCached(d *lrnData, cache *lrnCache, mkt string, c *lrnCand, allowed map[string]bool) {
+	c.series = map[string]float64{}
+	var ex, hits, tos []float64
+	var cohorts []map[string]bool
+	for _, day := range cache.days {
+		if allowed != nil && !allowed[day.Date] {
+			continue
+		}
+		type sc struct {
+			s    string
+			buy  bool
+			v, r float64
+		}
+		all := make([]sc, 0, len(day.Rows))
+		mean := 0.0
+		sentDay := d.sent[day.Date]
+		for _, row := range day.Rows {
+			score := factor.CombineFamilies(row.Comp, c.Weights)
+			dec := factor.DecideSignal(score, "balanced", nil)
+			v := score.Total
+			if c.Rule == "item2" {
+				sent100 := resolveSymbolSentiment100(sentDay, row.Sym)
+				v = 0.75*v + 0.25*sent100
+			}
+			all = append(all, sc{s: row.Sym, buy: dec.Signal == "BUY", v: v, r: row.Ret5})
+			mean += row.Ret5
+		}
+		if len(all) < 30 {
+			continue
+		}
+		mean /= float64(len(all))
+		// Match live stock_pick / SelectTopPicks ordering: BUY priority then pickScore desc
+		sort.Slice(all, func(a, b int) bool {
+			if all[a].buy != all[b].buy {
+				return all[a].buy
+			}
+			if all[a].v != all[b].v {
+				return all[a].v > all[b].v
+			}
+			return all[a].s < all[b].s
+		})
+		cur := map[string]bool{}
+		pr, h := 0.0, 0.0
+		for _, x := range all[:lrnTopN] {
+			cur[x.s] = true
+			pr += x.r / lrnTopN
+			if x.r > mean {
+				h++
+			}
+		}
+		to := 1.0
+		if len(cohorts) > 0 {
+			refIdx := len(cohorts) - lrnHoldDays
+			if refIdx < 0 {
+				refIdx = len(cohorts) - 1
+			}
+			prev := cohorts[refIdx]
+			k := 0
+			for s2 := range cur {
+				if prev[s2] {
+					k++
+				}
+			}
+			to = 1 - float64(k)/lrnTopN
+		}
+		cohorts = append(cohorts, cur)
+		// Daily-equivalent excess return & turnover for 5-day overlapping cohorts
+		e := (pr - mean - 2*lrnCost[mkt]*to) / float64(lrnHoldDays)
+		ex = append(ex, e)
+		hits = append(hits, h/lrnTopN)
+		tos = append(tos, to/float64(lrnHoldDays))
+		c.series[day.Date] = e
+	}
+	k := len(ex)
+	c.All = lrnStats(ex, hits, tos)
+	c.H1 = lrnStats(ex[:k/2], hits[:k/2], tos[:k/2])
+	c.H2 = lrnStats(ex[k/2:], hits[k/2:], tos[k/2:])
+}
+
+// pairedNeweyWestTStat computes the paired HAC t-statistic (Bartlett kernel up to `lag`)
+// of daily excess return differences (cand - ref) across shared decision dates.
+func pairedNeweyWestTStat(candSeries, refSeries map[string]float64, lag int) float64 {
+	var dates []string
+	for dt := range candSeries {
+		if _, ok := refSeries[dt]; ok {
+			dates = append(dates, dt)
+		}
+	}
+	n := len(dates)
+	if n < 2 {
+		return 0
+	}
+	sort.Strings(dates)
+	diffs := make([]float64, n)
+	mean := 0.0
+	for i, dt := range dates {
+		diffs[i] = candSeries[dt] - refSeries[dt]
+		mean += diffs[i]
+	}
+	mean /= float64(n)
+	gamma0 := 0.0
+	for _, x := range diffs {
+		u := x - mean
+		gamma0 += u * u
+	}
+	gamma0 /= float64(n)
+	omega := gamma0
+	for k := 1; k <= lag && k < n; k++ {
+		w := 1.0 - float64(k)/float64(lag+1)
+		gk := 0.0
+		for i := k; i < n; i++ {
+			gk += (diffs[i] - mean) * (diffs[i-k] - mean)
+		}
+		gk /= float64(n)
+		omega += 2.0 * w * gk
+	}
+	if omega <= 0 {
+		omega = gamma0
+	}
+	se := math.Sqrt(math.Max(omega, 0) / float64(n))
+	if se <= 1e-12 {
+		if mean > 1e-12 {
+			return 99.0
+		}
+		if mean < -1e-12 {
+			return -99.0
+		}
+		return 0
+	}
+	return r4(mean / se)
+}
+
+func lrnStats(ex, hits, tos []float64) lrnStat {
+	if len(ex) == 0 {
+		return lrnStat{}
+	}
+	m, sd := lrnMeanSD(ex)
+	hm, _ := lrnMeanSD(hits)
+	tm, _ := lrnMeanSD(tos)
+	return lrnStat{Days: len(ex), Ex: r4(m * 100), IR: r4(m / sd * math.Sqrt(252)), Hit: r4(hm * 100), TO: r4(tm * 100)}
+}
+func lrnMeanSD(x []float64) (float64, float64) {
+	if len(x) == 0 {
+		return 0, 1
+	}
+	m := 0.0
+	for _, v := range x {
+		m += v
+	}
+	m /= float64(len(x))
+	s := 0.0
+	for _, v := range x {
+		s += (v - m) * (v - m)
+	}
+	return m, math.Sqrt(s/float64(len(x))) + 1e-12
+}
+func r4(v float64) float64 { return math.Round(v*10000) / 10000 }

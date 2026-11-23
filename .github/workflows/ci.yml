@@ -7,9 +7,7 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# FIX 2026-11-22 (E1c): 最小权限；同一分支新提交自动取消旧的运行。
-# TODO(E1c): 将 uses: 中的 actions 固定到 commit SHA（例如 actions/checkout@<40 位 SHA> # v4.x），
-#            可用 `pinact run` 或 Dependabot / Renovate 自动维护。
+# FIX 2026-11-23 (E1c): 最小权限，所有 actions 固定到 verified commit SHA；同一分支新提交自动取消旧的运行。
 permissions:
   contents: read
 
@@ -43,24 +41,21 @@ jobs:
       run:
         working-directory: ${{ matrix.module }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: ${{ matrix.module }}/go.sum
       - name: go vet
         run: go vet ./...
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@55c2c1448f86e01eaae002a5a3a9624417608d84 # v6
         with:
           version: v1.64.8
           working-directory: ${{ matrix.module }}
           args: --config=${{ github.workspace }}/.golangci.yml --timeout=5m
-          # 存量问题不阻塞，新增代码必须通过
-          only-new-issues: true
       - name: govulncheck
-        # 第三方依赖 CVE 已清零（S12）；保留 continue-on-error 仅因 go-version "1.24" 尚存在标准库通报（需升级 runner Go 版本）
-        continue-on-error: true
+        # FIX 2026-11-23 (S12/E1a): runner 与容器均已升级 Go 1.26，13 模块全量阻断漏洞。
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest
           "$(go env GOPATH)/bin/govulncheck" ./...
@@ -72,10 +67,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@v2
+      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
@@ -87,10 +82,10 @@ jobs:
       run:
         working-directory: ruoyi-fastapi-frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
-          node-version: "20"
+          node-version: "22"
       # package-lock.json 已入库；CI 与 Docker 前端镜像均依赖可复现安装
       - name: Install dependencies
         run: npm ci --no-audit --no-fund --ignore-scripts
@@ -121,10 +116,10 @@ jobs:
       run:
         working-directory: services/sfpshared
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
       - name: Test
         run: go test -race ./...
 
@@ -135,10 +130,10 @@ jobs:
       run:
         working-directory: services/quantfactor
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
       - name: Test
         run: go test -race ./...
 
@@ -146,8 +141,8 @@ jobs:
     name: Python sfp-algo unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
       - name: Install dependencies
@@ -162,10 +157,10 @@ jobs:
       run:
         working-directory: services/klineread
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: services/klineread/go.sum
       - name: Test
         run: go test -race ./...
@@ -177,10 +172,10 @@ jobs:
       run:
         working-directory: services/market-read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: services/market-read/go.sum
       - name: Test and build
         run: |
@@ -194,10 +189,10 @@ jobs:
       run:
         working-directory: services/sfp-intel
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: services/sfp-intel/go.sum
       - name: Test and build
         run: |
@@ -211,10 +206,10 @@ jobs:
       run:
         working-directory: services/data-api
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: services/data-api/go.sum
       - name: Test and build
         run: |
@@ -228,10 +223,10 @@ jobs:
       run:
         working-directory: workers/market-worker
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: workers/market-worker/go.sum
       - name: Test and build
         run: |
@@ -245,10 +240,10 @@ jobs:
       run:
         working-directory: workers/quant-worker
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: workers/quant-worker/go.sum
       - name: Test and build
         run: |
@@ -262,10 +257,10 @@ jobs:
       run:
         working-directory: services/trade-exec
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: services/trade-exec/go.sum
       - name: Test
         run: go test -race ./...
@@ -277,10 +272,10 @@ jobs:
       run:
         working-directory: services/trade-api
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: services/trade-api/go.sum
       - name: Test and build
         run: |
@@ -294,10 +289,10 @@ jobs:
       run:
         working-directory: workers/notify-worker
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: workers/notify-worker/go.sum
       - name: Test and build
         run: |
@@ -311,10 +306,10 @@ jobs:
       run:
         working-directory: services/sfp-scheduler
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: services/sfp-scheduler/go.sum
       - name: Test and build
         run: |
@@ -328,10 +323,10 @@ jobs:
       run:
         working-directory: services/sfp-backend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: services/sfp-backend/go.sum
       - name: Test and build
         run: |
@@ -342,7 +337,7 @@ jobs:
     name: Docker image build & smoke
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Verify frontend lockfile is committed
         run: |
           if [ ! -f ruoyi-fastapi-frontend/package-lock.json ]; then
@@ -395,9 +390,9 @@ jobs:
               raise SystemExit("\n".join(failed))
           print("ok: repo-root Dockerfiles copy replace siblings")
           PY
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build market-worker image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: workers/market-worker/Dockerfile
@@ -406,7 +401,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Build quant-worker image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: workers/quant-worker/Dockerfile
@@ -415,7 +410,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Build sfp-scheduler image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: services/sfp-scheduler/Dockerfile
@@ -425,7 +420,7 @@ jobs:
           cache-to: type=gha,mode=max
       # E1b: 补齐此前未在 CI 中构建的服务镜像
       - name: Build sfp-backend image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: services/sfp-backend/Dockerfile
@@ -435,7 +430,7 @@ jobs:
           cache-to: type=gha,mode=max
       # E1b: 补齐此前未在 CI 中构建的服务镜像
       - name: Build sfp-intel image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: services/sfp-intel/Dockerfile
@@ -445,7 +440,7 @@ jobs:
           cache-to: type=gha,mode=max
       # E1b: 补齐此前未在 CI 中构建的服务镜像
       - name: Build sentiment-market-read image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: services/market-read/Dockerfile
@@ -455,7 +450,7 @@ jobs:
           cache-to: type=gha,mode=max
       # E1b: 补齐此前未在 CI 中构建的服务镜像
       - name: Build sentiment-trade-api image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: services/trade-api/Dockerfile
@@ -465,7 +460,7 @@ jobs:
           cache-to: type=gha,mode=max
       # E1b: 补齐此前未在 CI 中构建的服务镜像
       - name: Build sentiment-data-api image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: services/data-api/Dockerfile
@@ -475,7 +470,7 @@ jobs:
           cache-to: type=gha,mode=max
       # E1b: 补齐此前未在 CI 中构建的服务镜像
       - name: Build sfp-notify-worker image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: workers/notify-worker/Dockerfile
@@ -490,7 +485,7 @@ jobs:
               || { echo "::error::$img 缺少 tzdata"; exit 1; }
           done
       - name: Build frontend image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ruoyi-fastapi-frontend
           file: ruoyi-fastapi-frontend/Dockerfile

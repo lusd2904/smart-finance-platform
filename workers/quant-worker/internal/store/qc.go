@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 
 	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
@@ -28,10 +29,7 @@ func (s *Service) RunFactorQC(ctx context.Context, market string) (map[string]an
 	}
 	fetched, err := s.reader.QueryDailyManyValues(ctx, market, symbols, "-280d", 260)
 	if err != nil {
-		return map[string]any{
-			"ok": false, "engine": factorqc.EngineVersion, "market": market,
-			"message": err.Error(), "items": []any{}, "saved": 0,
-		}, nil
+		return nil, fmt.Errorf("query daily klines (%s): %w", market, err)
 	}
 	raw := make(map[string][]factorqc.OHLCVBar, len(fetched))
 	for sym, bars := range fetched {
@@ -86,9 +84,30 @@ func (s *Service) persistQC(ctx context.Context, report factorqc.Report) (int, e
 	return n, nil
 }
 
+const qcUpsertBatchSize = 50
+
 func persistQCWithDB(ctx context.Context, db dbExecQuerier, report factorqc.Report) (int, error) {
+	if len(report.Items) == 0 {
+		return 0, nil
+	}
 	saved := 0
-	for _, item := range report.Items {
+	for start := 0; start < len(report.Items); start += qcUpsertBatchSize {
+		end := start + qcUpsertBatchSize
+		if end > len(report.Items) {
+			end = len(report.Items)
+		}
+		if err := upsertQCBatch(ctx, db, report, report.Items[start:end]); err != nil {
+			return saved, err
+		}
+		saved += end - start
+	}
+	return saved, nil
+}
+
+func upsertQCBatch(ctx context.Context, db dbExecQuerier, report factorqc.Report, items []factorqc.Item) error {
+	placeholders := make([]string, len(items))
+	args := make([]any, 0, len(items)*13)
+	for i, item := range items {
 		payload := map[string]any{
 			"engine":          report.Engine,
 			"family":          item.Family,
@@ -99,40 +118,25 @@ func persistQCWithDB(ctx context.Context, db dbExecQuerier, report factorqc.Repo
 			"turnover":        item.Turnover,
 			"ok":              item.OK,
 		}
-		var qcID int64
-		err := db.QueryRowContext(ctx, `
-SELECT qc_id FROM quant_factor_qc WHERE factor_key=? AND market=? AND horizon=? AND as_of=?`,
-			item.FactorKey, report.Market, item.Horizon, report.AsOf).Scan(&qcID)
-		if err == nil && qcID > 0 {
-			_, err = db.ExecContext(ctx, `
-UPDATE quant_factor_qc
-SET factor_label=?, ic_mean=?, ic_std=?, ir=?, spread=?, sample_dates=?, symbol_count=?,
-    as_of=?, quantile_json=?, payload_json=?, create_time=NOW()
-WHERE qc_id=?`,
-				item.FactorLabel, item.ICMean, item.ICStd, item.IR, item.Spread,
-				item.SampleDates, item.SymbolCount, report.AsOf,
-				mustJSON(item.Quantiles), mustJSON(payload), qcID)
-		} else if err == sql.ErrNoRows {
-			_, err = db.ExecContext(ctx, `
+		placeholders[i] = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())"
+		args = append(args,
+			item.FactorKey, item.FactorLabel, report.Market, item.Horizon,
+			item.ICMean, item.ICStd, item.IR, item.Spread,
+			item.SampleDates, item.SymbolCount, report.AsOf,
+			mustJSON(item.Quantiles), mustJSON(payload),
+		)
+	}
+	query := `
 INSERT INTO quant_factor_qc
 (factor_key, factor_label, market, horizon, ic_mean, ic_std, ir, spread,
  sample_dates, symbol_count, as_of, quantile_json, payload_json, create_time)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+VALUES ` + strings.Join(placeholders, ",") + `
 ON DUPLICATE KEY UPDATE
  factor_label=VALUES(factor_label), ic_mean=VALUES(ic_mean), ic_std=VALUES(ic_std),
  ir=VALUES(ir), spread=VALUES(spread), sample_dates=VALUES(sample_dates),
  symbol_count=VALUES(symbol_count), as_of=VALUES(as_of),
  quantile_json=VALUES(quantile_json), payload_json=VALUES(payload_json),
- create_time=NOW()`,
-				item.FactorKey, item.FactorLabel, report.Market, item.Horizon,
-				item.ICMean, item.ICStd, item.IR, item.Spread,
-				item.SampleDates, item.SymbolCount, report.AsOf,
-				mustJSON(item.Quantiles), mustJSON(payload))
-		}
-		if err != nil {
-			return saved, err
-		}
-		saved++
-	}
-	return saved, nil
+ create_time=NOW()`
+	_, err := db.ExecContext(ctx, query, args...)
+	return err
 }

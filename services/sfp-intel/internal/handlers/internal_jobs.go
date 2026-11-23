@@ -8,6 +8,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/jobs"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/response"
 	sharedcrypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 type InternalJobs struct {
@@ -47,7 +48,7 @@ func (h *InternalJobs) Run(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := h.Runner.Run(r.Context(), jobType, body.Payload)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.Success(w, map[string]interface{}{"ok": true, "type": jobType, "result": result})

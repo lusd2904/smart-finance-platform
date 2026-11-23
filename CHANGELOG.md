@@ -3,6 +3,16 @@
 所有项目的重要更改都将记录在此文件中。
 
 
+## 2026-11-23 三阶段全量优化、安全/CI 全门禁与结构治理
+
+> 详细变更对照与实机验证见 [FIX_CHANGES_20261122.md](FIX_CHANGES_20261122.md) 第九节。
+
+- **可靠性与性能收敛**：前端 `KlineChart.vue` 切换按需 `echarts`（chunk `917.55 kB` / gzip `291.17 kB`）；`sfpshared/jobspec` 新增 `Permanent` 不可重试错误防止配置缺失任务刷爆退避与死信；`sfp-scheduler` `fireDue` 新增续租 staleness 栅栏防长期阻塞脑裂；`quant-worker` QC 持久化升级为 50 行批量 `INSERT ... ON DUPLICATE KEY UPDATE`；`sfp-intel` 新增 `sentiment_news(title)` `ngram` 全文索引（1191 自动降级 `LIKE`）且 `BeforeID > 0` 跳过冗余 `COUNT(*)`。
+- **交易日历与风控统计准确性**：`trade-exec` 新增 `ExchangeTradingDayStartUTC` / `TodayDecisionWindowUTCArgs`，`TodayStats` 与 `TodayBought` 按 US/HK/CN 交易所当地时间自然日统计；新增 [sql/fix-20261123-market-holiday.sql](sql/fix-20261123-market-holiday.sql) 建表 `market_holiday` 并预置 2025–2027 日历，`trade-api` / `quant-worker` 启动同步合并。
+- **安全与静态门禁收严**：新增 `sfpshared/httpx` 统一脱敏错误提示与原子固定窗口限流，覆盖 5 个 Go HTTP 服务并限流回测/批量 AI/后台任务投递端点；统一严格凭据加解密与 KeyRing；清零 13 模块全部 46 条 `golangci-lint` 存量告警并取消 `only-new-issues`；全部 Dockerfile 与 CI 升级至 Go `1.26` / Node `22`，CI Actions 固定至 40 位 commit SHA 且 `govulncheck` 13 模块零漏洞全阻断。
+- **代码架构、运维与测试覆盖**：拆分全部 8 个 >800 行 Go 文件（全仓非测试文件 ≤598 行），补齐 12 个无测试包与限流/全文检索单测；归档 5 个历史 compose overlay 至 `deploy/legacy-compose/`；删除 `algo/sfp-algo/sq.py` 并收窄 `algo.py` 9 处异常捕获；`ruoyi-redis` 改以 `umask 077` 临时配置文件与 `REDISCLI_AUTH` 注入密码避免 CLI 参数泄露。
+
+
 ## 2026-11-22 全栈安全加固、核心链路大重构与 CI 全链路完善
 
 > 逐条审计、大重构细节及本机 Docker 全栈验证记录见 [FIX_CHANGES_20261122.md](FIX_CHANGES_20261122.md)。

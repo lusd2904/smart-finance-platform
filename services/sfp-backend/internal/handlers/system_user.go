@@ -7,6 +7,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/response"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 func (s *Server) UserList(w http.ResponseWriter, r *http.Request) {
@@ -25,7 +26,7 @@ func (s *Server) UserList(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, total, err := s.DB.ListUsers(r.Context(), q)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	hasNext := q.PageNum*q.PageSize < total
@@ -43,7 +44,7 @@ func (s *Server) UserGet(w http.ResponseWriter, r *http.Request) {
 	}
 	user, postIDs, posts, roleIDs, roles, err := s.DB.GetUserDetail(r.Context(), id)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.SuccessModel(w, "操作成功", map[string]interface{}{
@@ -70,7 +71,7 @@ func (s *Server) UserAdd(w http.ResponseWriter, r *http.Request) {
 	password := strField(body, "password")
 	delete(body, "password") // S9c: 明文密码不再随通用 map 传入存储层
 	if err := validatePassword(userName, password); err != nil {
-		response.Warn(w, err.Error())
+		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	hash, err := auth.HashPassword(password)
@@ -80,7 +81,7 @@ func (s *Server) UserAdd(w http.ResponseWriter, r *http.Request) {
 	}
 	op := operatorName(r)
 	if _, err := s.DB.InsertUser(r.Context(), body, roleIDs, postIDs, hash, op); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	// R6: 新增用户不影响其他用户的权限缓存，不再全局 epoch+1（避免所有在线用户在下游服务被 401）。
@@ -105,7 +106,7 @@ func (s *Server) UserEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.UpdateUser(r.Context(), userID, body, roleIDs, postIDs, op); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	if strField(body, "status") == "1" {
@@ -128,7 +129,7 @@ func (s *Server) UserDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.DeleteUsers(r.Context(), ids); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	for _, id := range ids {
@@ -149,7 +150,7 @@ func (s *Server) UserResetPwd(w http.ResponseWriter, r *http.Request) {
 	}
 	password := strField(body, "password")
 	if err := validatePassword("", password); err != nil {
-		response.Warn(w, err.Error())
+		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	hash, err := auth.HashPassword(password)
@@ -158,7 +159,7 @@ func (s *Server) UserResetPwd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.ResetUserPassword(r.Context(), userID, hash, operatorName(r)); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	// S10: 重置密码后吊销该用户全部已登录会话，并清理权限缓存。
@@ -178,7 +179,7 @@ func (s *Server) UserChangeStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	status := strField(body, "status")
 	if err := s.DB.ChangeUserStatus(r.Context(), userID, status, operatorName(r)); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	if status == "1" {
@@ -192,7 +193,7 @@ func (s *Server) UserChangeStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) UserDeptTree(w http.ResponseWriter, r *http.Request) {
 	tree, err := s.DB.ListDeptTree(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.Success(w, tree)
@@ -202,12 +203,12 @@ func (s *Server) UserAuthRoleGet(w http.ResponseWriter, r *http.Request) {
 	userID := pathInt64(r.URL.Path, "/system/user/authRole/", "")
 	user, _, _, roleIDs, _, err := s.DB.GetUserDetail(r.Context(), userID)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	roles, err := s.DB.ListAllRoles(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.SuccessModel(w, "操作成功", map[string]interface{}{
@@ -222,7 +223,7 @@ func (s *Server) UserAuthRolePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.UpdateUserRoles(r.Context(), userID, roleIDs); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	s.Auth.InvalidateUser(r.Context(), userID) // R6: 仅失效被授权用户的缓存

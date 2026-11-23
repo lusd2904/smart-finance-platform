@@ -87,7 +87,8 @@ var compOrder = []string{"breadth", "activity", "momentum", "strength"}
 func watchFacts(s *Summary) []string {
 	out := []string{}
 	ccy := s.Turnover.Currency
-	for _, ix := range s.Indices {
+	if len(s.Indices) > 0 {
+		ix := s.Indices[0]
 		if ix.VsMA20 != nil && ix.MA20 != nil {
 			side := "上方"
 			if *ix.VsMA20 < 0 {
@@ -98,7 +99,6 @@ func watchFacts(s *Summary) []string {
 		if ix.Pos60 != nil && ix.High60 != nil && ix.Low60 != nil {
 			out = append(out, fmt.Sprintf("%s处于60日区间%.2f-%.2f的%s位置", ix.Name, *ix.Low60, *ix.High60, p1(*ix.Pos60)))
 		}
-		break
 	}
 	if s.Turnover.Pace != nil && !s.Final {
 		out = append(out, fmt.Sprintf("按交易进度折算成交额较5日均%s", pc(*s.Turnover.Pace)))

@@ -1,9 +1,12 @@
 package tradeexec
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata" // T5: 把 IANA 时区库编入二进制，镜像缺 tzdata 时不再静默回退 UTC
 )
@@ -70,12 +73,102 @@ var hkHolidays = map[string]struct{}{
 	"2027-10-01": {}, "2027-12-27": {},
 }
 
+var holidaysMu sync.RWMutex
+
+func cloneHolidayMap(src map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{}, len(src))
+	for k := range src {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
 func dateKey(d time.Time) string { return d.Format("2006-01-02") }
 
+func holidayMapLocked(market string) map[string]struct{} {
+	switch strings.ToUpper(strings.TrimSpace(market)) {
+	case "US":
+		return usHolidays
+	case "HK":
+		return hkHolidays
+	case "CN":
+		return cnHolidays
+	default:
+		return nil
+	}
+}
+
+// ResetDefaultHolidays restores the in-memory holiday calendar to built-in seed data.
+func ResetDefaultHolidays() {
+	holidaysMu.Lock()
+	cnHolidays = cloneHolidayMap(defaultCNHolidays)
+	usHolidays = cloneHolidayMap(defaultUSHolidays)
+	hkHolidays = cloneHolidayMap(defaultHKHolidays)
+	holidaysMu.Unlock()
+}
+
+// MergeMarketHolidays adds YYYY-MM-DD exchange holidays into the in-memory calendar (T13).
+func MergeMarketHolidays(market string, dates []string) int {
+	holidaysMu.Lock()
+	defer holidaysMu.Unlock()
+	tbl := holidayMapLocked(market)
+	if tbl == nil {
+		return 0
+	}
+	added := 0
+	for _, raw := range dates {
+		d := strings.TrimSpace(raw)
+		if len(d) != 10 {
+			continue
+		}
+		if _, err := time.Parse("2006-01-02", d); err != nil {
+			continue
+		}
+		if _, exists := tbl[d]; !exists {
+			tbl[d] = struct{}{}
+			added++
+		}
+	}
+	return added
+}
+
+// SyncHolidaysFromDB loads rows from market_holiday and merges them into the in-memory calendar.
+// Missing table errors (MySQL 1146) are ignored so pre-migration environments still start cleanly.
+func SyncHolidaysFromDB(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return nil
+	}
+	rows, err := db.QueryContext(ctx, `SELECT market, DATE_FORMAT(holiday_date, '%Y-%m-%d') FROM market_holiday`)
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "1146") || strings.Contains(msg, "doesn't exist") {
+			return nil
+		}
+		return err
+	}
+	defer rows.Close()
+	perMarket := map[string][]string{}
+	for rows.Next() {
+		var mkt, d string
+		if err := rows.Scan(&mkt, &d); err != nil {
+			return err
+		}
+		mkt = strings.ToUpper(strings.TrimSpace(mkt))
+		perMarket[mkt] = append(perMarket[mkt], d)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for mkt, dates := range perMarket {
+		MergeMarketHolidays(mkt, dates)
+	}
+	return nil
+}
+
 // HolidayCalendarMaxYear 返回节假日表覆盖到的最后年份（三个市场取最小值）。
-// FIX 2026-11-22 (T13): 节假日表为硬编码，超出覆盖年份后节假日会被误判为交易日；启动时打印告警，
-// 运维需在每年年底前补充下一年的交易所日历（或改为从 DB / 券商接口加载）。
 func HolidayCalendarMaxYear() int {
+	holidaysMu.RLock()
+	defer holidaysMu.RUnlock()
 	maxYear := 0
 	for i, tbl := range []map[string]struct{}{cnHolidays, usHolidays, hkHolidays} {
 		y := 0
@@ -92,9 +185,15 @@ func HolidayCalendarMaxYear() int {
 	return maxYear
 }
 
+var (
+	defaultCNHolidays = cloneHolidayMap(cnHolidays)
+	defaultUSHolidays = cloneHolidayMap(usHolidays)
+	defaultHKHolidays = cloneHolidayMap(hkHolidays)
+)
+
 func init() {
 	if maxYear := HolidayCalendarMaxYear(); time.Now().Year() >= maxYear {
-		log.Printf("tradeexec: WARNING exchange holiday calendar only covers up to %d; please add next year's holidays (T13)", maxYear)
+		log.Printf("tradeexec: WARNING exchange holiday calendar only covers up to %d; populate market_holiday or extend seed calendar (T13)", maxYear)
 	}
 }
 
@@ -114,7 +213,9 @@ func IsCNTradingDay(d time.Time) bool {
 	if !IsWeekday(d) {
 		return false
 	}
+	holidaysMu.RLock()
 	_, closed := cnHolidays[dateKey(d)]
+	holidaysMu.RUnlock()
 	return !closed
 }
 
@@ -122,7 +223,9 @@ func IsHKTradingDay(d time.Time) bool {
 	if !IsWeekday(d) {
 		return false
 	}
+	holidaysMu.RLock()
 	_, closed := hkHolidays[dateKey(d)]
+	holidaysMu.RUnlock()
 	return !closed
 }
 
@@ -130,7 +233,9 @@ func IsUSTradingDay(d time.Time) bool {
 	if !IsWeekday(d) {
 		return false
 	}
+	holidaysMu.RLock()
 	_, closed := usHolidays[dateKey(d)]
+	holidaysMu.RUnlock()
 	return !closed
 }
 
@@ -268,4 +373,56 @@ func BeijingDayStartUTC(now ...time.Time) string {
 		ref = now[0]
 	}
 	return BeijingDayStartTimeUTC(ref).Format("2006-01-02 15:04:05")
+}
+
+// ExchangeLocation returns the IANA timezone for CN/HK/US (defaulting to CN).
+func ExchangeLocation(market string) *time.Location {
+	switch strings.ToUpper(strings.TrimSpace(market)) {
+	case "US":
+		return usLocation
+	case "HK":
+		return hkLocation
+	default:
+		return cnLocation
+	}
+}
+
+// ExchangeDayStartTimeUTC 返回指定市场当前交易自然日 00:00:00（交易所当地时间）对应的 UTC 时间（T6）。
+func ExchangeDayStartTimeUTC(market string, now time.Time) time.Time {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	loc := ExchangeLocation(market)
+	local := now.In(loc)
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc).UTC()
+}
+
+// ExchangeTradingDayStartUTC 返回指定市场交易所自然日 00:00:00 的 UTC DATETIME 字符串（匹配库内 UTC NOW()）。
+func ExchangeTradingDayStartUTC(market string, now ...time.Time) string {
+	ref := time.Now()
+	if len(now) > 0 && !now[0].IsZero() {
+		ref = now[0]
+	}
+	return ExchangeDayStartTimeUTC(market, ref).Format("2006-01-02 15:04:05")
+}
+
+// TodayDecisionWindowUTCArgs 返回按市场切分的当日窗口 UTC 起点：
+// minStart 取三市场最早时刻用于索引范围扫描，后三项依次为 US / HK / CN 各自交易所当日 UTC 起点。
+func TodayDecisionWindowUTCArgs(now ...time.Time) (minStart, usStart, hkStart, cnStart string) {
+	ref := time.Now()
+	if len(now) > 0 && !now[0].IsZero() {
+		ref = now[0]
+	}
+	usT := ExchangeDayStartTimeUTC("US", ref)
+	hkT := ExchangeDayStartTimeUTC("HK", ref)
+	cnT := ExchangeDayStartTimeUTC("CN", ref)
+	minT := cnT
+	if usT.Before(minT) {
+		minT = usT
+	}
+	if hkT.Before(minT) {
+		minT = hkT
+	}
+	const layout = "2006-01-02 15:04:05"
+	return minT.Format(layout), usT.Format(layout), hkT.Format(layout), cnT.Format(layout)
 }

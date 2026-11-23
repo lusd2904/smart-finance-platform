@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -124,21 +125,31 @@ func TestPersistQCHistoryByAsOfAndPropagatesDBErrors(t *testing.T) {
 	defer db.Close()
 
 	ic := 0.12
+	items := make([]factorqc.Item, 65)
+	for i := range items {
+		items[i] = factorqc.Item{
+			FactorKey: fmt.Sprintf("f%02d", i), FactorLabel: "因子", Family: "momentum",
+			HorizonRow: factorqc.HorizonRow{Horizon: 5, ICMean: &ic, SampleDates: 30, SymbolCount: 20, OK: true},
+		}
+	}
 	rep := factorqc.Report{
 		Engine: factorqc.EngineVersion,
 		Market: "US",
 		AsOf:   "2026-06-01",
-		Items: []factorqc.Item{{
-			FactorKey: "mom20", FactorLabel: "20日动量", Family: "momentum",
-			HorizonRow: factorqc.HorizonRow{Horizon: 5, ICMean: &ic, SampleDates: 30, SymbolCount: 20, OK: true},
-		}},
+		Items:  items,
 	}
 	saved, err := persistQCWithDB(context.Background(), db, rep)
-	if err != nil || saved != 1 {
+	if err != nil || saved != 65 {
 		t.Fatalf("saved=%d err=%v", saved, err)
 	}
-	if len(conn.queries) != 1 || !strings.Contains(conn.queries[0], "as_of=?") {
-		t.Fatalf("expected query keyed by (factor_key, market, horizon, as_of), got %v", conn.queries)
+	if len(conn.queries) != 0 {
+		t.Fatalf("batch upsert must avoid N+1 SELECTs, got %d queries", len(conn.queries))
+	}
+	if len(conn.execs) != 2 {
+		t.Fatalf("expected 2 batched INSERT statements (50+15), got %d", len(conn.execs))
+	}
+	if !strings.Contains(conn.execs[0], "ON DUPLICATE KEY UPDATE") || !strings.Contains(conn.execs[0], "as_of=VALUES(as_of)") {
+		t.Fatalf("unexpected upsert SQL: %s", conn.execs[0])
 	}
 
 	// Must propagate DB error instead of swallowing it

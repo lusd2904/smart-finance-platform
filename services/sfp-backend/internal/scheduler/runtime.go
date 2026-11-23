@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/redis/go-redis/v9"
@@ -32,12 +33,15 @@ func (r *Runtime) ReadHeartbeat(ctx context.Context) (map[string]interface{}, er
 		return nil, nil
 	}
 	raw, err := r.redis.Get(ctx, HeartbeatKey).Result()
-	if err != nil || raw == "" {
+	if errors.Is(err, redis.Nil) || (err == nil && raw == "") {
 		return nil, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	var data map[string]interface{}
 	if err := json.Unmarshal([]byte(raw), &data); err != nil {
-		return nil, nil
+		return nil, err
 	}
 	return data, nil
 }

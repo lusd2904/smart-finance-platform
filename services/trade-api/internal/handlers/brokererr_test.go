@@ -49,7 +49,7 @@ func TestWriteTradeErr401003ExpiredDistinct(t *testing.T) {
 	}
 }
 
-func TestWriteTradeErrGenericStays500(t *testing.T) {
+func TestWriteTradeErrGenericSanitizedAt500(t *testing.T) {
 	rec := httptest.NewRecorder()
 	writeTradeErr(rec, errors.New("network timeout"))
 	var body struct {
@@ -59,7 +59,7 @@ func TestWriteTradeErrGenericStays500(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body.Code != 500 || body.Msg != "network timeout" {
-		t.Fatalf("body=%+v", body)
+	if body.Code != 500 || body.Msg != "服务内部错误，请稍后重试" {
+		t.Fatalf("expected sanitized 500 error, body=%+v", body)
 	}
 }

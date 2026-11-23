@@ -70,7 +70,7 @@ def table_columns(c, table_name):
     try:
         rows = q(c, f"SHOW COLUMNS FROM `{table_name}`")
         return {str(r[0]).lower() for r in rows if r}
-    except Exception:
+    except (pymysql.MySQLError, RuntimeError):
         return set()
 
 
@@ -86,7 +86,7 @@ def atomic_replace(c, delete_sql, insert_sql, rows, delete_args=None):
     except Exception:
         try:
             c.rollback()
-        except Exception:
+        except (pymysql.MySQLError, RuntimeError):
             pass
         raise
 
@@ -99,7 +99,7 @@ def acquire_lock(c, lock_name, timeout=0):
     """
     try:
         res = q(c, "SELECT GET_LOCK(%s, %s)", (lock_name, int(timeout)))
-    except Exception as e:
+    except (pymysql.MySQLError, RuntimeError) as e:
         print(time.strftime("%F %T"), "LOCK_ERROR", repr(e)[:300], file=sys.stderr, flush=True)
         return False
     if not res or res[0][0] is None:
@@ -111,7 +111,7 @@ def acquire_lock(c, lock_name, timeout=0):
 def release_lock(c, lock_name):
     try:
         q(c, "SELECT RELEASE_LOCK(%s)", (lock_name,))
-    except Exception:
+    except (pymysql.MySQLError, RuntimeError):
         pass
 
 
@@ -215,7 +215,7 @@ def load_adj_factors_batch(c, market, symbols, min_td):
             args = [min_td, *batch]
         try:
             rows = q(c, sql, args)
-        except Exception:
+        except (pymysql.MySQLError, RuntimeError):
             return {}
         for sym, d, f in rows:
             adj.setdefault(sym, []).append((str(d), float(f)))
@@ -298,7 +298,7 @@ def parse_pick_version(trade_date, context_json):
     try:
         raw = context_json.decode("utf-8") if isinstance(context_json, (bytes, bytearray)) else str(context_json)
         obj = json.loads(raw)
-    except Exception:
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError):
         return "v2"
     if not isinstance(obj, dict):
         return "v2"
@@ -920,7 +920,7 @@ def build_entity_dict(c):
             inst_rows = q(c, f"SELECT symbol, name, market FROM market_instrument WHERE {' AND '.join(where)}")
             for sym, name, mkt in inst_rows:
                 register(sym, name, mkt)
-        except Exception:
+        except (pymysql.MySQLError, RuntimeError, ValueError):
             pass
 
     # 3. 可选来源：market_symbol_alias（若表存在则加载自定义别名）
@@ -946,7 +946,7 @@ def build_entity_dict(c):
                     en = clean_en_company_name(al_s)
                     if en:
                         en_name_map.setdefault(en.lower(), info)
-        except Exception:
+        except (pymysql.MySQLError, RuntimeError, ValueError):
             pass
 
     # 4. 为已加载的美股补充内置常见中英文别名（如 AAPL -> 苹果，NVDA -> 英伟达）
@@ -1210,7 +1210,7 @@ def _to_utc_naive(ts):
         if parsed.tzinfo is not None:
             return parsed.astimezone(TZ_UTC).replace(tzinfo=None)
         return parsed
-    except Exception:
+    except (ValueError, TypeError):
         return None
 
 

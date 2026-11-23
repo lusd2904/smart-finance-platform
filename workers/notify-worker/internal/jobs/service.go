@@ -8,6 +8,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	mwcfg "github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/config"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/influx"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
@@ -56,7 +57,7 @@ func (s *Service) Close() error {
 func (s *Service) Handle(ctx context.Context, jobType string, payload map[string]interface{}) (map[string]interface{}, error) {
 	switch jobType {
 	case "feishu_push":
-		return nil, fmt.Errorf("feishu_push handled by store service")
+		return nil, jobspec.Permanent(fmt.Errorf("feishu_push handled by store service"))
 	case "user_notice":
 		return s.RunUserNotice(ctx, payload)
 	case "sentiment_analyze":
@@ -90,7 +91,7 @@ func (s *Service) Handle(ctx context.Context, jobType string, payload map[string
 	case "research_reanalyze":
 		return s.RunResearchReanalyze(ctx, payload)
 	default:
-		return nil, fmt.Errorf("unsupported llm job type: %s", jobType)
+		return nil, jobspec.Permanent(fmt.Errorf("unsupported llm job type: %s", jobType))
 	}
 }
 

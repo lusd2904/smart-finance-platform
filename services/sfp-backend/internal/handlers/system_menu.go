@@ -6,13 +6,14 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/response"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 func (s *Server) MenuList(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFrom(r.Context())
 	rows, err := s.DB.ListMenus(r.Context(), r.URL.Query().Get("menuName"), r.URL.Query().Get("status"), user.Admin, user.UserID)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.Success(w, rows)
@@ -22,7 +23,7 @@ func (s *Server) MenuGet(w http.ResponseWriter, r *http.Request) {
 	id := pathInt64(r.URL.Path, "/system/menu/", "")
 	m, err := s.DB.GetMenuByID(r.Context(), id)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.Success(w, m)
@@ -32,7 +33,7 @@ func (s *Server) MenuTreeSelect(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFrom(r.Context())
 	rows, err := s.DB.ListMenus(r.Context(), "", "", user.Admin, user.UserID)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.Success(w, storeBuildMenuTree(rows, 0))
@@ -43,7 +44,7 @@ func (s *Server) MenuRoleTreeSelect(w http.ResponseWriter, r *http.Request) {
 	roleID := pathInt64(r.URL.Path, "/system/menu/roleMenuTreeselect/", "")
 	rows, err := s.DB.ListMenus(r.Context(), "", "", user.Admin, user.UserID)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	checked, _ := s.DB.GetRoleMenuIDs(r.Context(), roleID)
@@ -59,7 +60,7 @@ func (s *Server) MenuAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.InsertMenu(r.Context(), body, operatorName(r)); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	s.Auth.InvalidateAllUsers(r.Context())
@@ -74,7 +75,7 @@ func (s *Server) MenuEdit(w http.ResponseWriter, r *http.Request) {
 	}
 	menuID := intField(body, "menuId")
 	if err := s.DB.UpdateMenu(r.Context(), menuID, body, operatorName(r)); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	s.Auth.InvalidateAllUsers(r.Context())
@@ -85,7 +86,7 @@ func (s *Server) MenuDelete(w http.ResponseWriter, r *http.Request) {
 	raw := strings.TrimPrefix(r.URL.Path, "/system/menu/")
 	ids := parseIDList(raw)
 	if err := s.DB.DeleteMenus(r.Context(), ids); err != nil {
-		response.Warn(w, err.Error())
+		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	s.Auth.InvalidateAllUsers(r.Context())

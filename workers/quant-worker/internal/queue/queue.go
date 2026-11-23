@@ -264,6 +264,15 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 		return
 	}
 
+	if jobspec.IsPermanent(runErr) {
+		if job.JobID != "" {
+			_ = c.redis.HDel(cleanCtx, jobspec.ActiveIndexKey(jobspec.QueueQuant), job.JobID).Err()
+		}
+		c.writeTicket(cleanCtx, job, "failed", runErr.Error(), nil)
+		c.logger.Warn("job skipped due to permanent error", "type", job.Type, "jobId", job.JobID, "err", runErr)
+		return
+	}
+
 	retries := job.Retries + 1
 	if retries <= c.maxRetries && isRetryableJob(job.Type) {
 		job.Retries = retries

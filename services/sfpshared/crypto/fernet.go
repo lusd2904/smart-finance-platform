@@ -290,12 +290,26 @@ func DecryptFernet(token, source string) (string, error) {
 	return string(pt), nil
 }
 
+// AllowJWTDerivedFallback reports whether JWT_SECRET_KEY may be used as a fallback
+// when CREDENTIAL_ENCRYPTION_KEY and CREDENTIAL_ENCRYPTION_KEYRING are both unset.
+func AllowJWTDerivedFallback(appEnv string) bool {
+	switch strings.ToLower(strings.TrimSpace(appEnv)) {
+	case "dev", "development", "local", "test", "ci":
+		return true
+	default:
+		return false
+	}
+}
+
 // EncryptCredentialStrict encrypts a credential and refuses to silently fall
 // back to plaintext on error or missing keys. Prefer dedicated credentialKey;
 // jwtSecret is only used as legacy fallback when non-empty.
 func EncryptCredentialStrict(plain, credentialKey, jwtSecret string) (string, error) {
 	if plain == "" {
 		return "", nil
+	}
+	if kr := NewKeyRingFromEnv(); kr.ActiveKID != "" && kr.Keys[kr.ActiveKID] != "" {
+		return kr.Encrypt(plain)
 	}
 	source := strings.TrimSpace(credentialKey)
 	if source == "" {
@@ -311,26 +325,28 @@ func EncryptCredentialStrict(plain, credentialKey, jwtSecret string) (string, er
 	return versionPrefixV1 + tok, nil
 }
 
-// DecryptCredential decrypts a stored credential. It tries credentialKey first,
-// then jwtSecret (for seamless key rotation away from JWT secret), and also supports KeyRing v2 tokens.
+// EncryptCredentialStrictForEnv enforces CREDENTIAL_ENCRYPTION_KEY (or active KeyRing)
+// when running in production (non-dev/local/test/ci environments) before delegating
+// to EncryptCredentialStrict.
+func EncryptCredentialStrictForEnv(plain, credentialKey, jwtSecret, appEnv string) (string, error) {
+	if plain == "" {
+		return "", nil
+	}
+	kr := NewKeyRingFromEnv()
+	hasRing := kr.ActiveKID != "" && kr.Keys[kr.ActiveKID] != ""
+	if !hasRing && strings.TrimSpace(credentialKey) == "" && !AllowJWTDerivedFallback(appEnv) {
+		return "", errors.New("CREDENTIAL_ENCRYPTION_KEY required in prod")
+	}
+	return EncryptCredentialStrict(plain, credentialKey, jwtSecret)
+}
+
+// DecryptCredential decrypts a stored credential via KeyRing (v2:<kid>: and
+// CREDENTIAL_ENCRYPTION_KEYRING), credentialKey, and jwtSecret fallbacks.
 func DecryptCredential(token, credentialKey, jwtSecret string) string {
 	if token == "" {
 		return token
 	}
-	if strings.HasPrefix(token, versionPrefixV2) {
-		return NewKeyRingFromEnv(credentialKey, jwtSecret).DecryptOrRaw(token)
-	}
-	if ck := strings.TrimSpace(credentialKey); ck != "" {
-		if plain, err := DecryptFernet(token, ck); err == nil {
-			return plain
-		}
-	}
-	if js := strings.TrimSpace(jwtSecret); js != "" && js != strings.TrimSpace(credentialKey) {
-		if plain, err := DecryptFernet(token, js); err == nil {
-			return plain
-		}
-	}
-	return token
+	return NewKeyRingFromEnv(credentialKey, jwtSecret).DecryptOrRaw(token)
 }
 
 func padB64(s string) string {

@@ -2,7 +2,38 @@
 // job-type-to-queue routing shared by sfp-scheduler, API gateways, and workers.
 package jobspec
 
-import "sort"
+import (
+	"errors"
+	"sort"
+)
+
+type permanentError struct {
+	err error
+}
+
+func (e *permanentError) Error() string {
+	return e.err.Error()
+}
+
+func (e *permanentError) Unwrap() error {
+	return e.err
+}
+
+// Permanent marks err as non-retryable so queue consumers dead-letter/fail fast
+// instead of burning retry budgets on permanent configuration or input errors.
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentError{err: err}
+}
+
+// IsPermanent reports whether err (or any wrapped error in its chain) was
+// marked non-retryable via Permanent.
+func IsPermanent(err error) bool {
+	var p *permanentError
+	return errors.As(err, &p)
+}
 
 type QueueName string
 

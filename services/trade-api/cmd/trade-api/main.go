@@ -53,6 +53,11 @@ func main() {
 	if err := db.PingContext(context.Background()); err != nil {
 		log.Fatalf("mysql ping: %v", err)
 	}
+	syncCtx, syncCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := tradeexec.SyncHolidaysFromDB(syncCtx, db); err != nil {
+		log.Printf("tradeexec: sync holidays from db warning: %v", err)
+	}
+	syncCancel()
 
 	authn := auth.NewWithDB(cfg, cacheClient.Client(), db)
 	mw := &middleware.Middleware{Auth: authn}

@@ -1,5 +1,5 @@
 # 构建阶段
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 WORKDIR /app
 
 # 设置npm镜像源（E7b：可通过 --build-arg NPM_REGISTRY=https://registry.npmjs.org 切回官方源；

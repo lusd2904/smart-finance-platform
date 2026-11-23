@@ -288,10 +288,7 @@ func (s *Service) LoginFromIP(ctx context.Context, userName, password, code, uui
 	return token, nil
 }
 
-func (s *Service) Logout(ctx context.Context, token string) error {
-	if strings.TrimSpace(token) == "" {
-		return nil
-	}
+func (s *Service) parseLogoutClaims(token string) (jwt.MapClaims, bool) {
 	alg := s.cfg.JWTAlgorithm
 	if alg == "" {
 		alg = "HS256"
@@ -304,6 +301,17 @@ func (s *Service) Logout(ctx context.Context, token string) error {
 		return []byte(s.cfg.JWTSecret), nil
 	}, jwt.WithoutClaimsValidation())
 	if err != nil || !parsed.Valid {
+		return nil, false
+	}
+	return claims, true
+}
+
+func (s *Service) Logout(ctx context.Context, token string) error {
+	if strings.TrimSpace(token) == "" {
+		return nil
+	}
+	claims, ok := s.parseLogoutClaims(token)
+	if !ok {
 		return nil
 	}
 	var tokenKey string

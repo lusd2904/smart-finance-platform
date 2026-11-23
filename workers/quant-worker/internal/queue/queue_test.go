@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -248,5 +249,24 @@ func TestRecoverStaleDeadLetterAndTrim1000AndCleanClaims(t *testing.T) {
 func TestRetryBackoffExponential(t *testing.T) {
 	if retryBackoff(1) != time.Second || retryBackoff(2) != 2*time.Second || retryBackoff(3) != 4*time.Second || retryBackoff(10) != 30*time.Second {
 		t.Fatalf("unexpected backoff progression: %v %v %v %v", retryBackoff(1), retryBackoff(2), retryBackoff(3), retryBackoff(10))
+	}
+}
+
+func TestRunOneSkipsRetryAndDLQOnPermanentError(t *testing.T) {
+	rc := newMemRedisQueue()
+	raw, _ := json.Marshal(Job{Type: "factor_qc", JobID: "q-perm", Queue: "quant", Retries: 0})
+	rc.lists[processingKey()] = []string{string(raw)}
+	rc.hashes[jobspec.ActiveIndexKey(jobspec.QueueQuant)] = map[string]string{"q-perm": "1"}
+
+	c := newConsumerWithClient(rc, func(ctx context.Context, job Job) (interface{}, error) {
+		return nil, jobspec.Permanent(errors.New("permanent quant config error"))
+	}, 60*time.Second, 3, time.Second, time.Second, slog.Default())
+
+	c.runOne(context.Background(), string(raw))
+	if len(rc.lists[queueKey()]) != 0 || len(rc.lists[deadKey()]) != 0 {
+		t.Fatalf("expected no retry/dead push on permanent error, queue=%v dead=%v", rc.lists[queueKey()], rc.lists[deadKey()])
+	}
+	if _, ok := rc.hashes[jobspec.ActiveIndexKey(jobspec.QueueQuant)]["q-perm"]; ok {
+		t.Fatal("expected active index entry cleared on permanent error")
 	}
 }

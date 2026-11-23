@@ -10,6 +10,7 @@ import (
 
 type Config struct {
 	ListenAddr string
+	AppEnv     string
 
 	JWTSecret        string
 	JWTAlgorithm     string
@@ -35,6 +36,7 @@ type Config struct {
 func Load() (*Config, error) {
 	cfg := &Config{
 		ListenAddr:       env("LISTEN_ADDR", ":8080"),
+		AppEnv:           env("APP_ENV", "prod"),
 		JWTSecret:        strings.TrimSpace(os.Getenv("JWT_SECRET_KEY")),
 		JWTAlgorithm:     env("JWT_ALGORITHM", "HS256"),
 		AppSameTimeLogin: envBool("APP_SAME_TIME_LOGIN", true),

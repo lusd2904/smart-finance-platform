@@ -1,14 +1,39 @@
 package handlers
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/redis/go-redis/v9"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/autoscan"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/platform"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/response"
 )
+
+var tradeRateScript = redis.NewScript(httpx.FixedWindowLuaScript)
+
+type tradeRedisCounter struct {
+	rdb *redis.Client
+}
+
+func (c tradeRedisCounter) IncrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error) {
+	return tradeRateScript.Run(ctx, c.rdb, []string{key}, ttl.Milliseconds()).Int64()
+}
+
+func (s *Server) allowUserRateLimit(ctx context.Context, action string, uid int, limit int64, window time.Duration) bool {
+	if s == nil || s.Trade == nil || s.Trade.Redis == nil || uid <= 0 {
+		return true
+	}
+	key := httpx.FixedWindowKey("sfp:trade:rl:"+action, uid, window, time.Now())
+	allowed, _, _ := httpx.AllowFixedWindow(ctx, tradeRedisCounter{rdb: s.Trade.Redis}, key, limit, window)
+	return allowed
+}
 
 func (s *Server) Notifications(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -45,6 +70,11 @@ func (s *Server) NotificationsRead(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) BacktestRun(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	if !s.allowUserRateLimit(r.Context(), "backtest", uid, 10, time.Minute) {
+		response.Error(w, "回测请求过于频繁，请稍后再试")
+		return
+	}
 	body, err := readJSON(r)
 	if err != nil {
 		response.Error(w, "请求体无效")
@@ -56,9 +86,9 @@ func (s *Server) BacktestRun(w http.ResponseWriter, r *http.Request) {
 		profile = str(body["profile"])
 	}
 	if profile == "" {
-		profile = s.Platform.ResolveProfile(r.Context(), userID(r), "")
+		profile = s.Platform.ResolveProfile(r.Context(), uid, "")
 	}
-	data, err := s.Platform.RunBacktest(r.Context(), userID(r), strOr(body["symbol"], "AAPL"), strOr(body["market"], "US"), days, profile)
+	data, err := s.Platform.RunBacktest(r.Context(), uid, strOr(body["symbol"], "AAPL"), strOr(body["market"], "US"), days, profile)
 	if err != nil {
 		writeSafeErr(w, err)
 		return
@@ -128,7 +158,7 @@ func (s *Server) AutoRun(w http.ResponseWriter, r *http.Request) {
 		CustomSymbols: custom, CustomConfig: cfg,
 	})
 	if err != nil {
-		response.Error(w, "自动交易扫描失败: "+err.Error())
+		writeSafeErr(w, fmt.Errorf("自动交易扫描失败: %w", err))
 		return
 	}
 	response.SuccessMsg(w, data, strOr(data["message"], "扫描完成"))
@@ -341,6 +371,10 @@ func (s *Server) NoticesRead(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) SubmitAiBatch(w http.ResponseWriter, r *http.Request) {
+	if !s.allowUserRateLimit(r.Context(), "ai_batch", userID(r), 10, time.Minute) {
+		response.Error(w, "批量AI分析请求过于频繁，请稍后再试")
+		return
+	}
 	body, err := readJSON(r)
 	if err != nil {
 		response.Error(w, "请求体无效")

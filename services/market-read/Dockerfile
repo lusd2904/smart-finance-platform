@@ -1,5 +1,5 @@
 # Build stage (repo-root build context)
-FROM golang:1.24-alpine AS builder
+FROM golang:1.26-alpine AS builder
 WORKDIR /src/services/market-read
 COPY services/market-read/go.mod services/market-read/go.sum ./
 COPY services/klineread /src/services/klineread

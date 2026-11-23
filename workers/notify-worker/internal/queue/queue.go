@@ -368,6 +368,15 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 		c.logger.Warn("skipping retry/dead-letter because job already removed from processing", "jobId", job.JobID, "type", job.Type)
 		return
 	}
+	if jobspec.IsPermanent(runErr) {
+		if job.JobID != "" {
+			_ = c.redis.HDel(ctx, jobspec.ActiveIndexKey(jobspec.QueueLLM), job.JobID).Err()
+			_ = c.redis.HDel(ctx, jobspec.SlowIndexKey(jobspec.QueueLLM), job.JobID).Err()
+		}
+		c.writeTicket(ctx, job, "failed", runErr.Error(), nil)
+		c.logger.Warn("job skipped due to permanent error", "jobId", job.JobID, "type", job.Type, "error", runErr)
+		return
+	}
 	if job.Retries < c.maxRetries {
 		job.Retries++
 		job.NotBefore = time.Now().Add(c.retryBackoff(job.Retries)).UnixMilli()

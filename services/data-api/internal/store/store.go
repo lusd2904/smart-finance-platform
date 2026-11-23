@@ -59,13 +59,6 @@ func fmtTime(t sql.NullTime) interface{} {
 	return nil
 }
 
-func fmtDate(t sql.NullTime) interface{} {
-	if t.Valid {
-		return t.Time.Format("2006-01-02")
-	}
-	return nil
-}
-
 func nullFloat(v sql.NullFloat64) interface{} {
 	if v.Valid {
 		return v.Float64

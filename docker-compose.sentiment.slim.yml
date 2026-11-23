@@ -79,19 +79,13 @@ services:
       - ./sql/plat-feishu-push.sql:/docker-entrypoint-initdb.d/19-plat-feishu-push.sql:ro
 
   ruoyi-redis:
-    # 修复原 mem_limit: 128m < --maxmemory 256mb 倒挂导致的 OOM Killer 风险
+    # 修复原 mem_limit: 128m < --maxmemory 256mb 倒挂导致的 OOM Killer 风险；密码经 conf 写入不走 CLI（E4d）
     mem_limit: 384m
     command:
       [
-        "redis-server",
-        "--requirepass",
-        "${REDIS_PASSWORD:-}",
-        "--appendonly",
-        "yes",
-        "--maxmemory",
-        "256mb",
-        "--maxmemory-policy",
-        "noeviction",
+        "sh",
+        "-ec",
+        "umask 077; printf 'appendonly yes\nmaxmemory 256mb\nmaxmemory-policy noeviction\n' > /tmp/redis.conf; if [ -n \"$$REDIS_PASSWORD\" ]; then printf 'requirepass %s\n' \"$$REDIS_PASSWORD\" >> /tmp/redis.conf; fi; exec redis-server /tmp/redis.conf",
       ]
     volumes: !override
       - ${SFP_DATA_ROOT:-/workspace/sfp-data}/redis:/data

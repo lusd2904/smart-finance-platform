@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/response"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 func (s *Server) DictDataByType(w http.ResponseWriter, r *http.Request) {
@@ -16,7 +17,7 @@ func (s *Server) DictDataByType(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.DB.ListDictDataByType(r.Context(), dictType)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.Success(w, rows)
@@ -31,7 +32,7 @@ func (s *Server) ConfigByKey(w http.ResponseWriter, r *http.Request) {
 	}
 	value, err := s.DB.GetConfigValue(r.Context(), configKey)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	if value == "" {

@@ -17,10 +17,10 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/auth"
-	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/crypto"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/llm"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/response"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 const (
@@ -63,13 +63,10 @@ func (r redisOpenKV) GetInt64(ctx context.Context, key string) (int64, error) {
 	return r.rdb.Get(ctx, key).Int64()
 }
 
+var intelRateScript = redis.NewScript(httpx.FixedWindowLuaScript)
+
 func (r redisOpenKV) IncrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error) {
-	n, err := r.rdb.Incr(ctx, key).Result()
-	if err != nil {
-		return 0, err
-	}
-	_ = r.rdb.Expire(ctx, key, ttl).Err()
-	return n, nil
+	return intelRateScript.Run(ctx, r.rdb, []string{key}, ttl.Milliseconds()).Int64()
 }
 
 func (r redisOpenKV) Set(ctx context.Context, key, val string, ttl time.Duration) error {
@@ -127,17 +124,17 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	if err := checkUserLLMRateLimit(ctx, s.openKVStore(), user.UserID); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	model, err := s.Store.ResolveChatModel(ctx, req.ModelID)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	userCfg, err := s.Store.GetChatConfig(ctx, user.UserID)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	sessionID := strings.TrimSpace(req.SessionID)
@@ -150,7 +147,7 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.Store.EnsureChatSession(ctx, sessionID, user.UserID, title); err != nil {
 		if errors.Is(err, store.ErrChatSessionForbidden) {
-			response.Error(w, err.Error())
+			response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 			return
 		}
 		response.Error(w, "会话创建失败")
@@ -216,7 +213,7 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 		Temperature: temperature, MaxTokens: model.MaxTokens, Messages: messages, Reasoning: reasoning,
 	}, runID, writeEvent)
 	if err != nil {
-		_ = writeEvent(llm.StreamEvent{Type: "error", Error: err.Error()})
+		_ = writeEvent(llm.StreamEvent{Type: "error", Error: httpx.PublicErrorMsg("sfp-intel", err)})
 		return
 	}
 	agentData := map[string]interface{}{
@@ -241,7 +238,7 @@ func (s *Server) ChatConfigGet(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg, err := s.Store.GetChatConfig(r.Context(), user.UserID)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.Success(w, store.FormatChatConfig(cfg))
@@ -267,7 +264,7 @@ func (s *Server) ChatConfigSave(w http.ResponseWriter, r *http.Request) {
 	}
 	body["userId"] = user.UserID
 	if err := s.Store.SaveChatConfig(r.Context(), user.UserID, body); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.SuccessMsg(w, "保存成功", nil)
@@ -281,7 +278,7 @@ func (s *Server) ChatSessionList(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.Store.ListChatSessions(r.Context(), user.UserID)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	out := make([]map[string]interface{}, 0, len(rows))
@@ -301,7 +298,7 @@ func (s *Server) ChatSessionDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	detail, err := s.Store.GetChatSession(r.Context(), sessionID, user.UserID)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.Success(w, store.FormatChatSessionDetail(detail))
@@ -320,7 +317,7 @@ func (s *Server) ChatSessionDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Store.DeleteChatSession(r.Context(), sessionID, user.UserID); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.SuccessMsg(w, "删除成功", nil)
@@ -374,12 +371,12 @@ func (s *Server) ChatConsultant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := checkUserLLMRateLimit(r.Context(), s.openKVStore(), user.UserID); err != nil {
-		response.Success(w, map[string]interface{}{"ok": false, "message": err.Error()})
+		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", err)})
 		return
 	}
 	model, err := s.Store.ResolveChatModelByScope(r.Context(), "chat")
 	if err != nil {
-		response.Success(w, map[string]interface{}{"ok": false, "message": err.Error()})
+		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", err)})
 		return
 	}
 	msgs := []llm.ChatMessage{
@@ -401,7 +398,7 @@ func (s *Server) ChatConsultant(w http.ResponseWriter, r *http.Request) {
 		Temperature: model.Temperature, Messages: msgs,
 	})
 	if err != nil {
-		response.Success(w, map[string]interface{}{"ok": false, "message": err.Error()})
+		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", err)})
 		return
 	}
 	response.Success(w, map[string]interface{}{"ok": true, "reply": reply})
@@ -431,12 +428,12 @@ func (s *Server) ChatOneshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := checkUserLLMRateLimit(r.Context(), s.openKVStore(), user.UserID); err != nil {
-		response.Success(w, map[string]interface{}{"ok": false, "message": err.Error()})
+		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", err)})
 		return
 	}
 	model, err := s.Store.ResolveChatModelByScope(r.Context(), "sentiment")
 	if err != nil {
-		response.Success(w, map[string]interface{}{"ok": false, "message": err.Error()})
+		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", err)})
 		return
 	}
 	prompt := fmt.Sprintf("请对标的 %s (%s) 给出简洁的 One-Shot 技术研判，包含 score(0-100)、decision、confidence、risk_level、operation_advice 字段，输出 JSON。", symbol, market)
@@ -450,7 +447,7 @@ func (s *Server) ChatOneshot(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 	if err != nil {
-		response.Success(w, map[string]interface{}{"ok": false, "message": err.Error()})
+		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", err)})
 		return
 	}
 	var parsed map[string]interface{}
@@ -493,7 +490,7 @@ func (s *Server) OpenToken(w http.ResponseWriter, r *http.Request) {
 	kv := s.openKVStore()
 	clientIP := loginClientIP(r)
 	if err := checkOpenRateLimit(r.Context(), kv, userName, clientIP); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	authn := s.openAuthenticator()
@@ -507,7 +504,7 @@ func (s *Server) OpenToken(w http.ResponseWriter, r *http.Request) {
 			response.Error(w, recordOpenAuthFailure(r.Context(), kv, userName, clientIP).Error())
 			return
 		}
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	if kv != nil {
@@ -553,14 +550,14 @@ func checkOpenRateLimit(ctx context.Context, kv openKV, userName, clientIP strin
 	}
 	if clientIP != "" {
 		if n, err := kv.GetInt64(ctx, fmt.Sprintf("%s:%s", openIPFailKey, clientIP)); err == nil && n >= openMaxFail {
-			return fmt.Errorf(openLockedMsg)
+			return errors.New(openLockedMsg)
 		}
 	}
 	if lock, err := kv.Get(ctx, fmt.Sprintf("%s:%s", openUserLockKey, userName)); err == nil && lock != "" {
-		return fmt.Errorf(openLockedMsg)
+		return errors.New(openLockedMsg)
 	}
 	if n, err := kv.GetInt64(ctx, fmt.Sprintf("%s:%s", openUserFailKey, userName)); err == nil && n >= openMaxFail {
-		return fmt.Errorf(openLockedMsg)
+		return errors.New(openLockedMsg)
 	}
 	return nil
 }
@@ -574,10 +571,10 @@ func recordOpenAuthFailure(ctx context.Context, kv openKV, userName, clientIP st
 		if n, err := kv.IncrWithTTL(ctx, failKey, openLockTTL); err == nil && n >= openMaxFail {
 			_ = kv.Set(ctx, fmt.Sprintf("%s:%s", openUserLockKey, userName), userName, openLockTTL)
 			_ = kv.Del(ctx, failKey)
-			return fmt.Errorf(openLockedMsg)
+			return errors.New(openLockedMsg)
 		}
 	}
-	return fmt.Errorf(openLoginFail)
+	return errors.New(openLoginFail)
 }
 
 func generateOpenSessionID() (string, error) {
@@ -629,7 +626,7 @@ func (s *Server) OpenRequirements(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
 	data, err := store.ExportReqItems(r.Context(), s.Store, status)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.Success(w, data)
@@ -692,8 +689,4 @@ func (s *Server) verifyOpenBearer(r *http.Request) error {
 		return fmt.Errorf("令牌已失效，请重新登录")
 	}
 	return nil
-}
-
-func (s *Server) decryptKey(enc string) string {
-	return crypto.DecryptCredential(enc, s.Cfg.CredentialEncryptionKey, s.Cfg.JWTSecret)
 }

@@ -83,6 +83,12 @@ func main() {
 	}
 	defer svc.Close()
 
+	syncCtx, syncCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := tradeexec.SyncHolidaysFromDB(syncCtx, svc.DB()); err != nil {
+		logger.Warn("sync market holidays from db failed", "err", err)
+	}
+	syncCancel()
+
 	broker := tradeexec.NewSDKBrokerWithHalt(newRedisHaltChecker(rdb))
 	strategy := &jobspkg.LocalFactorStrategy{
 		DB:     svc.DB(),

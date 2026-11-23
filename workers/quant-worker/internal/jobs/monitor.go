@@ -243,10 +243,6 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 	}, nil
 }
 
-func putScheduled(ctx context.Context, rdb *redis.Client, kind string, payload interface{}) error {
-	return putScheduledKV(ctx, wrapRedis(rdb), kind, payload)
-}
-
 func putScheduledKV(ctx context.Context, kv kvStore, kind string, payload interface{}) error {
 	if kv == nil {
 		return nil

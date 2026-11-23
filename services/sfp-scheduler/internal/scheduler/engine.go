@@ -12,7 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -197,6 +196,9 @@ type Engine struct {
 	// enqueued 记录本进程为 concurrent=1 任务写入的 running marker（sysJobID -> 队列 jobId），
 	// 用于 ticket 缺失时判断 marker 是否由本调度器写入（R8b）。
 	enqueued sync.Map
+	// lastRenewNano 记录最近一次成功获取/续租调度器分布式锁的时间戳（UnixNano），
+	// 用于 fireDue 在进程休眠/长 STW 恢复时先同步校验租约再派发任务（T1.3）。
+	lastRenewNano atomic.Int64
 	// misfireSkipped 统计因超过宽限被跳过的触发次数（R8a），可暴露为 sfp_scheduler_misfire_total。
 	misfireSkipped atomic.Int64
 }
@@ -310,263 +312,6 @@ func (e *Engine) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (e *Engine) waitForLeadership(ctx context.Context) error {
-	poll := e.acquireInterval
-	if poll <= 0 {
-		poll = 5 * time.Second
-	}
-	ticker := time.NewTicker(poll)
-	defer ticker.Stop()
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		ok, err := e.tryAcquire(ctx)
-		if err != nil {
-			e.logger.Warn("scheduler lock acquire failed", "err", err)
-		} else if ok {
-			return nil
-		} else {
-			e.setLeader(false)
-			e.logger.Info("waiting for scheduler lock (another instance holds it)")
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
-func (e *Engine) tryAcquire(ctx context.Context) (bool, error) {
-	if e.locker != nil {
-		lease, err := e.locker.TryAcquire(ctx)
-		if err != nil {
-			return false, err
-		}
-		if !lease.Held {
-			return false, nil
-		}
-		if e.ops != nil {
-			if err := e.ops.Set(ctx, LockKey, e.workerID, e.lockTTL()); err != nil {
-				_ = e.locker.Release(context.Background())
-				return false, err
-			}
-		}
-		return true, nil
-	}
-	if e.ops == nil {
-		return false, fmt.Errorf("neither mysql leader locker nor redis is configured")
-	}
-	ok, err := e.ops.SetNX(ctx, LockKey, e.workerID, e.lockTTL())
-	if err != nil {
-		return false, err
-	}
-	if ok {
-		return true, nil
-	}
-	cur, exists, err := e.ops.Get(ctx, LockKey)
-	if err != nil {
-		return false, err
-	}
-	if !exists {
-		return false, nil
-	}
-	return cur == e.workerID, nil
-}
-
-func (e *Engine) runLeaderSession(ctx context.Context) {
-	leadCtx, leadCancel := context.WithCancel(ctx)
-	defer leadCancel()
-
-	e.setLeader(true)
-	e.logger.Info("acquired scheduler lock", "worker", e.workerID, "tz", e.loc.String())
-	if err := e.Sync(leadCtx); err != nil && leadCtx.Err() == nil {
-		e.logger.Error("initial job sync failed", "err", err)
-	}
-	e.setRunning(true)
-
-	// High-priority dedicated lock renewal goroutine: immediately cancels leadCtx on
-	// lease loss so fireDue / enqueue / Sync abort immediately without waiting on slow I/O.
-	renewDone := make(chan struct{})
-	go func() {
-		defer close(renewDone)
-		defer func() {
-			if r := recover(); r != nil {
-				leadCancel()
-				e.setLeader(false)
-				e.setRunning(false)
-				e.logger.Error("lock renew goroutine panic recovered", "panic", r, "stack", string(debug.Stack()))
-			}
-		}()
-		renewInterval := e.cfg.LockRenewInterval
-		if renewInterval <= 0 {
-			renewInterval = 20 * time.Second
-		}
-		renewTick := time.NewTicker(renewInterval)
-		defer renewTick.Stop()
-		for {
-			select {
-			case <-leadCtx.Done():
-				return
-			case <-renewTick.C:
-				rCtx, rCancel := context.WithTimeout(leadCtx, e.renewTimeout())
-				err := e.renewLock(rCtx)
-				rCancel()
-				if err != nil {
-					leadCancel()
-					e.setLeader(false)
-					e.setRunning(false)
-					e.logger.Warn("lost scheduler lock", "err", err)
-					return
-				}
-			}
-		}
-	}()
-
-	cmdDone := make(chan struct{})
-	go func() {
-		defer close(cmdDone)
-		defer func() {
-			if r := recover(); r != nil {
-				e.logger.Error("command listener panic recovered", "panic", r, "stack", string(debug.Stack()))
-			}
-		}()
-		e.listenCommands(leadCtx)
-	}()
-
-	_ = e.WriteHeartbeat(leadCtx)
-
-	syncInterval := e.cfg.SyncInterval
-	if syncInterval <= 0 {
-		syncInterval = 30 * time.Second
-	}
-	beatInterval := e.cfg.HeartbeatInterval
-	if beatInterval <= 0 {
-		beatInterval = 8 * time.Second
-	}
-	fireInterval := e.fireInterval
-	if fireInterval <= 0 {
-		fireInterval = time.Second
-	}
-
-	syncTick := time.NewTicker(syncInterval)
-	beatTick := time.NewTicker(beatInterval)
-	fireTick := time.NewTicker(fireInterval)
-	defer syncTick.Stop()
-	defer beatTick.Stop()
-	defer fireTick.Stop()
-
-	var syncBusy atomic.Bool
-	var syncWG sync.WaitGroup
-
-loop:
-	for {
-		select {
-		case <-leadCtx.Done():
-			break loop
-		case <-syncTick.C:
-			// 非阻塞单飞触发 Sync，避免慢 MySQL 查询阻塞 fireDue / WriteHeartbeat。
-			if syncBusy.CompareAndSwap(false, true) {
-				syncWG.Add(1)
-				go func() {
-					defer syncWG.Done()
-					defer syncBusy.Store(false)
-					defer func() {
-						if r := recover(); r != nil {
-							e.logger.Error("job sync panic recovered", "panic", r, "stack", string(debug.Stack()))
-						}
-					}()
-					sCtx, sCancel := context.WithTimeout(leadCtx, 15*time.Second)
-					err := e.Sync(sCtx)
-					sCancel()
-					if err != nil && leadCtx.Err() == nil {
-						e.logger.Warn("job sync failed", "err", err)
-					}
-				}()
-			}
-		case <-beatTick.C:
-			if err := e.WriteHeartbeat(leadCtx); err != nil && leadCtx.Err() == nil {
-				e.logger.Warn("heartbeat failed", "err", err)
-			}
-		case <-fireTick.C:
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						e.logger.Error("fireDue panic recovered", "panic", r, "stack", string(debug.Stack()))
-					}
-				}()
-				e.fireDue(leadCtx, time.Now().In(e.loc))
-			}()
-		}
-	}
-
-	leadCancel()
-	<-renewDone
-	<-cmdDone
-	syncWG.Wait()
-	e.release(context.Background())
-}
-
-func (e *Engine) renewTimeout() time.Duration {
-	t := 5 * time.Second
-	if e.cfg.LockTTL > 0 && e.cfg.LockTTL/2 < t {
-		t = e.cfg.LockTTL / 2
-	}
-	if t < 100*time.Millisecond {
-		t = 100 * time.Millisecond
-	}
-	return t
-}
-
-func (e *Engine) lockTTL() time.Duration {
-	if e.cfg.LockTTL <= 0 {
-		return 60 * time.Second
-	}
-	return e.cfg.LockTTL
-}
-
-func (e *Engine) renewLock(ctx context.Context) error {
-	if e.locker != nil {
-		ok, err := e.locker.Renew(ctx)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return fmt.Errorf("mysql leader lease not owned")
-		}
-		if e.ops != nil {
-			if err := e.ops.Set(ctx, LockKey, e.workerID, e.lockTTL()); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if e.ops == nil {
-		return fmt.Errorf("no lock backend configured")
-	}
-	return e.ops.RenewLock(ctx, LockKey, e.workerID, e.lockTTL())
-}
-
-func (e *Engine) release(ctx context.Context) {
-	if e.ops != nil {
-		_ = e.ops.ReleaseLock(ctx, LockKey, e.workerID)
-	}
-	if e.locker != nil {
-		_ = e.locker.Release(ctx)
-	}
-	e.setLeader(false)
-	e.setRunning(false)
-}
-
-func (e *Engine) setLeader(v bool) {
-	e.leader.Store(v)
-}
-
-func (e *Engine) setRunning(v bool) {
-	e.running.Store(v)
-}
-
 func (e *Engine) Sync(ctx context.Context) error {
 	if e.store == nil {
 		return nil
@@ -647,7 +392,38 @@ func misfireGrace(policy string) time.Duration {
 	}
 }
 
+func (e *Engine) markRenewed(t time.Time) {
+	e.lastRenewNano.Store(t.UnixNano())
+}
+
+func (e *Engine) ensureLeaseFresh(ctx context.Context) bool {
+	if !e.IsLeader() {
+		return false
+	}
+	last := e.lastRenewNano.Load()
+	if last <= 0 {
+		return true
+	}
+	if time.Since(time.Unix(0, last)) < e.lockTTL()/2 {
+		return true
+	}
+	rCtx, cancel := context.WithTimeout(ctx, e.renewTimeout())
+	err := e.renewLock(rCtx)
+	cancel()
+	if err != nil {
+		e.logger.Warn("scheduler lease fence blocked stale dispatch", "err", err, "staleFor", time.Since(time.Unix(0, last)).String())
+		e.setLeader(false)
+		e.setRunning(false)
+		return false
+	}
+	e.markRenewed(time.Now())
+	return true
+}
+
 func (e *Engine) fireDue(ctx context.Context, now time.Time) {
+	if !e.ensureLeaseFresh(ctx) {
+		return
+	}
 	var due []scheduledJob
 	e.mu.Lock()
 	for _, job := range e.jobs {
@@ -813,151 +589,4 @@ func (e *Engine) isJobIDActiveInQueues(ctx context.Context, jobID, qKey, procKey
 		}
 	}
 	return false, nil
-}
-
-func (e *Engine) RunOnce(ctx context.Context, jobID int64) error {
-	row, err := e.store.GetJob(ctx, jobID)
-	if err != nil {
-		return err
-	}
-	spec, err := jobs.Resolve(row.InvokeTarget, row.JobArgs, row.JobKwargs)
-	if err != nil {
-		return err
-	}
-	tmp := &scheduledJob{row: *row, spec: spec}
-	e.mu.Lock()
-	if cur, ok := e.jobs[jobID]; ok {
-		tmp.schedule = cur.schedule
-	}
-	e.mu.Unlock()
-	e.enqueueJob(ctx, tmp, "run")
-	return nil
-}
-
-func (e *Engine) listenCommands(ctx context.Context) {
-	if e.ops == nil {
-		return
-	}
-	for ctx.Err() == nil {
-		ch, closeFn := e.ops.Subscribe(ctx, CommandChannel, SyncChannel)
-		e.logger.Info("listening for scheduler commands", "channels", []string{CommandChannel, SyncChannel})
-	loop:
-		for {
-			select {
-			case <-ctx.Done():
-				_ = closeFn()
-				return
-			case msg, ok := <-ch:
-				if !ok {
-					break loop
-				}
-				e.handleCommand(ctx, msg.Channel, msg.Payload)
-			}
-		}
-		_ = closeFn()
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(5 * time.Second):
-		}
-	}
-}
-
-func (e *Engine) handleCommand(ctx context.Context, channel, raw string) {
-	if channel == SyncChannel {
-		if err := e.Sync(ctx); err != nil && ctx.Err() == nil {
-			e.logger.Warn("sync command failed", "err", err)
-		}
-		return
-	}
-	var payload map[string]any
-	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
-		e.logger.Warn("ignore bad command", "raw", truncate(raw, 200))
-		return
-	}
-	action, _ := payload["action"].(string)
-	switch action {
-	case "sync":
-		if err := e.Sync(ctx); err != nil && ctx.Err() == nil {
-			e.logger.Warn("sync command failed", "err", err)
-		}
-	case "run":
-		id, err := asInt64(payload["jobId"])
-		if err != nil {
-			e.logger.Warn("run command missing jobId")
-			return
-		}
-		e.logger.Info("immediate run command", "jobId", id)
-		if err := e.RunOnce(ctx, id); err != nil {
-			e.logger.Warn("immediate run failed", "jobId", id, "err", err)
-		}
-	}
-}
-
-func (e *Engine) WriteHeartbeat(ctx context.Context) error {
-	if e.ops == nil {
-		return nil
-	}
-	now := time.Now().In(e.loc).Format(TimeLayout)
-	body := map[string]any{
-		"alive":      true,
-		"role":       "scheduler",
-		"engine":     "sfp-scheduler",
-		"workerId":   e.workerID,
-		"pid":        os.Getpid(),
-		"hostname":   hostname(),
-		"queueDepth": e.QueueDepth(ctx),
-		"running":    []any{},
-		"jobs":       e.SnapshotJobs(),
-		"ts":         now,
-	}
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return err
-	}
-	return e.ops.Set(ctx, HeartbeatKey, string(raw), HeartbeatTTL)
-}
-
-func hostname() string {
-	h, err := os.Hostname()
-	if err != nil {
-		return "sfp-scheduler"
-	}
-	return h
-}
-
-func asInt64(v any) (int64, error) {
-	switch n := v.(type) {
-	case float64:
-		return int64(n), nil
-	case int64:
-		return n, nil
-	case int:
-		return int64(n), nil
-	case json.Number:
-		return n.Int64()
-	case string:
-		var out int64
-		_, err := fmt.Sscan(n, &out)
-		return out, err
-	default:
-		return 0, fmt.Errorf("not an id")
-	}
-}
-
-func truncate(s string, n int) string {
-	if n <= 0 {
-		return ""
-	}
-	if utf8.RuneCountInString(s) <= n {
-		return s
-	}
-	count := 0
-	for i := range s {
-		if count == n {
-			return s[:i]
-		}
-		count++
-	}
-	return s
 }

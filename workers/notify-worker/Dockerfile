@@ -1,6 +1,6 @@
 # Build with compose context: . (repo root). go.mod replace points at
 # ../../services/{quantfactor,sfpshared,klineread}.
-FROM golang:1.24-alpine AS build
+FROM golang:1.26-alpine AS build
 WORKDIR /src/workers/notify-worker
 COPY workers/notify-worker/go.mod workers/notify-worker/go.sum ./
 COPY services/quantfactor /src/services/quantfactor

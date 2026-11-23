@@ -271,9 +271,14 @@ func (s *Service) syncNasdaqCalendar(ctx context.Context, uni []researchSym, day
 		}
 		ds := d.Format("2006-01-02")
 		b, code, err := earnGet(ctx, "https://api.nasdaq.com/api/calendar/earnings?date="+ds, hdr)
-		if err != nil || code != 200 {
+		if err != nil {
 			fails++
-			lastErr = fmt.Errorf("nasdaq %s: code=%d err=%v", ds, code, err)
+			lastErr = fmt.Errorf("nasdaq %s: code=%d: %w", ds, code, err)
+			continue
+		}
+		if code != 200 {
+			fails++
+			lastErr = fmt.Errorf("nasdaq %s: code=%d", ds, code)
 			continue
 		}
 		var resp struct {
@@ -335,13 +340,19 @@ func (s *Service) syncAVCalendar(ctx context.Context, uni []researchSym) (int, i
 		key = "demo"
 	}
 	b, code, err := earnGet(ctx, "https://www.alphavantage.co/query?function=EARNINGS_CALENDAR&horizon=3month&apikey="+key, map[string]string{"User-Agent": nasdaqUA})
-	if err != nil || code != 200 {
-		return 0, 0, fmt.Errorf("av code=%d err=%v", code, err)
+	if err != nil {
+		return 0, 0, fmt.Errorf("av code=%d: %w", code, err)
+	}
+	if code != 200 {
+		return 0, 0, fmt.Errorf("av code=%d", code)
 	}
 	rd := csv.NewReader(strings.NewReader(string(b)))
 	recs, err := rd.ReadAll()
-	if err != nil || len(recs) < 2 {
-		return 0, 0, fmt.Errorf("av csv parse: %v (%d rows) %.120s", err, len(recs), string(b))
+	if err != nil {
+		return 0, 0, fmt.Errorf("av csv parse (%d rows) %.120s: %w", len(recs), string(b), err)
+	}
+	if len(recs) < 2 {
+		return 0, 0, fmt.Errorf("av csv parse: %d rows %.120s", len(recs), string(b))
 	}
 	want := map[string]bool{}
 	for _, u := range uni {

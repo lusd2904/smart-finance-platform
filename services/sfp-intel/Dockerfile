@@ -1,5 +1,5 @@
 # Build stage (repo-root build context)
-FROM golang:1.24-alpine AS builder
+FROM golang:1.26-alpine AS builder
 WORKDIR /src
 COPY services/sfpshared /src/services/sfpshared
 COPY services/sfp-intel/go.mod services/sfp-intel/go.sum /src/services/sfp-intel/

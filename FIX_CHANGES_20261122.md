@@ -454,3 +454,37 @@ docker run --rm prom/alertmanager:v0.27.0 amtool check-config /dev/stdin < monit
    - Nginx (`127.0.0.1:12580`) 安全响应头（`CSP`、`Permissions-Policy`、`X-Content-Type-Options`、`Cache-Control`）、`/docker-api/internal/*` 封禁（403）与 `captchaImage`（200）正常；各服务 `/health`、`/readyz`、`/metrics` 均正常暴露指标与 `X-Request-Id` 回传。
    - **R6 DB 回退实测**：删除 Redis DB 2 的 `current_user:1` 后，经 Nginx 调用 `trade-api`、 `market-read`、`sfp-intel`、`data-api` 均返回 HTTP 200 / `code=200` 并自动在 Redis 回填 `current_user:1`；非法 JWT 在全部 4 个下游服务均返回 `code=401`。
    - **A5 / P10 / WebSocket / 调度闭环**：`strategy-profiles`、`feishu/config`、`halt`、`backtest/list`、`dashboard/summary`、`news/list?summaryOnly=1` 均返回 200；`/docker-api/ws/jobs` 与 `/docker-api/ws/market/quotes` 均完成 `HTTP/1.1 101 Switching Protocols`；`sfp-scheduler` 于 `13:50:00Z` 准点入队包含 `jobId=124` (`reconcile_unknown_orders`) 在内的 4 个任务并由 `sfp-quant-worker` 消费完成，`sfp:job:active_idx:{market,quant,llm}` 与 `sfp:job:slow_idx:llm` 长度均已清洁归 `0`。
+
+---
+
+## 九、2026-11-23 三阶段全量收敛优化与结构治理实录
+
+> 本节记录按一、二、三阶段推进完成的前端按需引入、Worker/调度高可用、全量 Lint 清零、统一错误脱敏与限流、Go 1.26/Node 22/Action SHA 安全基线、超大文件拆分与无测试包补测、Compose/Redis/算法收敛以及数据库/交易日历升级。
+
+### 9.1 第一阶段（立即止血与高可用）
+
+1. **T1.1 前端 ECharts 按需引入**：将 `ruoyi-fastapi-frontend/src/app/components/KlineChart.vue` 的全量 `import * as echarts from 'echarts'` 收敛为 `@/utils/echarts` 按需注册导出，`echarts` 产物体积由 `1,244.46 kB` 降至 `917.55 kB`（gzip `291.17 kB`）。
+2. **T1.2 永久性任务错误不重试不进死信**：[services/sfpshared/jobspec/jobspec.go](file:///Users/lusd/工程/smart/smart-finance-platform/services/sfpshared/jobspec/jobspec.go) 新增 `Permanent` / `IsPermanent`，`market-worker`、`quant-worker`、`notify-worker` 在遇到缺失 AI 配置或未知任务类型时直接终结而不再无意义重试或污染 DLQ（附 3 类队列回归单测）。
+3. **T1.3 调度器租约防脑裂栅栏**：[services/sfp-scheduler/internal/scheduler/engine.go](file:///Users/lusd/工程/smart/smart-finance-platform/services/sfp-scheduler/internal/scheduler/engine.go) 记录 `lastRenewNano`，在触发扫描 `fireDue` 发现距上次续租超过 `LockTTL/2` 时同步复核 `renewLock` 并在失锁时立即降级放弃入队（附 `TestEngineLeaseFenceBlocksStaleDispatchAndDemotes`）。
+
+### 9.2 第二阶段（静态门禁、安全加固与工具链升级）
+
+1. **T2.1 存量 Lint 46 项清零与 CI 阻断**：清零 8 个 Go 模块中的全部 46 条 `golangci-lint v1.64.8` 存量告警（未用变量、错误包装 `%w`、`copyloopvar`、`SA1006`/`SA1012`/`SA4004`、`nilerr`），并移除 `.github/workflows/ci.yml` 的 `only-new-issues: true`。
+2. **T2.2 统一脱敏错误返回与高频高成本接口限流**：新增 [services/sfpshared/httpx/httpx.go](file:///Users/lusd/工程/smart/smart-finance-platform/services/sfpshared/httpx/httpx.go)（`PublicErrorMsg`、`AllowFixedWindow`、`FixedWindowLuaScript`、`MemoryWindowCounter`）；覆盖 `trade-api`、`market-read`、`data-api`、`sfp-backend`、`sfp-intel` 消除原始 `err.Error()` 透传；为 `BacktestRun`/`SubmitAiBatch`（10 次/分钟/用户）与 `data-api` 任务投递/`StockPickMoodRefresh`（20 次/分钟/用户或 IP）接入原子固定窗口限流（含 `ratelimit_test.go` 单测）。
+3. **T2.3 严格凭据加密收口**：`sfpshared/crypto` 新增 `EncryptCredentialStrictForEnv` 并与 `sfp-intel/internal/crypto`（`AppEnv` 默认 `"prod"`）、`market-worker/internal/heatsnap` 统一收口到 `KeyRing.DecryptOrRaw`。
+4. **T2.4 基础镜像 Go 1.26、Node 22 与 Action SHA 锁定**：全部 10 份 Go `Dockerfile*` 升级至 `golang:1.26-alpine`，前端 `Dockerfile` 升级至 `node:22-alpine`；`.github/workflows/ci.yml` 升级 `go-version: "1.26"` / `node-version: "22"`、将全部 Actions `uses:` 固定至 40 位 verified commit SHA，并移除 `govulncheck` 的 `continue-on-error: true`（13 模块全量 `govulncheck` 零漏洞通过）。
+
+### 9.3 第三阶段（架构拆分、测试覆盖、运维与核心算法/SQL 优化）
+
+1. **T3.1 超大 Go 文件拆分与无测试包补测**：
+   - 将全部 8 个 >800 行 Go 源码按内聚职责拆分为同包多文件（[research_reanalyze.go](file:///Users/lusd/工程/smart/smart-finance-platform/workers/notify-worker/internal/jobs/research_reanalyze.go)、[repo.go](file:///Users/lusd/工程/smart/smart-finance-platform/services/trade-api/internal/platform/repo.go)、[engine.go](file:///Users/lusd/工程/smart/smart-finance-platform/services/sfp-scheduler/internal/scheduler/engine.go)、[split_adjust.go](file:///Users/lusd/工程/smart/smart-finance-platform/workers/market-worker/internal/store/split_adjust.go)、[native_routes.go](file:///Users/lusd/工程/smart/smart-finance-platform/services/data-api/internal/handlers/native_routes.go)、[qc.go](file:///Users/lusd/工程/smart/smart-finance-platform/workers/quant-worker/internal/factorqc/qc.go)、[opensync/service.go](file:///Users/lusd/工程/smart/smart-finance-platform/services/sfp-backend/internal/opensync/service.go)、[learner.go](file:///Users/lusd/工程/smart/smart-finance-platform/workers/notify-worker/internal/jobs/learner.go)），拆分后全仓非测试 Go 文件最大仅 598 行。
+   - 补齐 `sfpshared/{leader,metrics}`、`sfp-backend/internal/{middleware,jobqueue}`、`sfp-intel/internal/{auth,middleware,queue,store}`、`market-read/internal/{auth,middleware}`、`trade-api/internal/{auth,middleware,repo}` 单元测试。
+2. **T3.2 Compose 归档、危险脚本清理、`algo.py` 收窄与 Redis 密钥注入加固**：
+   - 5 个主机/历史 compose overlay 归档至 `deploy/legacy-compose/`；删除危险任意 SQL 脚本 `algo/sfp-algo/sq.py` 并更新 `fix-20261122-db-least-privilege.sql` 注释；收窄 `algo/sfp-algo/algo.py` 9 处宽泛 `except Exception`（保留事务回滚再抛出与顶层任务隔离）。
+   - `docker-compose.sentiment.yml` 与 `docker-compose.sentiment.slim.yml` 的 `ruoyi-redis` 改用 `umask 077` 运行时生成 `/tmp/redis.conf` + 健康检查 `REDISCLI_AUTH` 环境变量，消除 CLI `--requirepass` 暴露；默认拓扑保持单实例 `noeviction` + TTL 有界缓存键设计以优先保障队列/锁/会话零驱逐。
+3. **T3.3 批量 QC Upsert、按交易所交易日统计、数据库节假日与 ngram 全文检索**：
+   - **P7**：`workers/quant-worker/internal/store/qc.go` `persistQCWithDB` 改为每 50 条批量的 `INSERT ... ON DUPLICATE KEY UPDATE`，消除 N+1 往返查询。
+   - **T6**：`services/trade-exec/session.go` 新增 `ExchangeLocation`、`ExchangeDayStartTimeUTC`、`ExchangeTradingDayStartUTC`、`TodayDecisionWindowUTCArgs`，`trade-api` 与 `quant-worker` 的 `TodayStats` / `TodayBought` 按 US（美东）/ HK（香港）/ CN（上海）各自交易所自然日 UTC 起点过滤，保留索引范围前缀扫描并兼容既有测试。
+   - **T13**：新增 [sql/fix-20261123-market-holiday.sql](file:///Users/lusd/工程/smart/smart-finance-platform/sql/fix-20261123-market-holiday.sql) 创建 `market_holiday` 表并预置 2025–2027 年 130 条休市日历，`trade-exec` 新增并发安全的 `SyncHolidaysFromDB` / `MergeMarketHolidays` 并在 `trade-api`、`quant-worker` 启动时同步加载。
+   - **P4a/P4b**：新增 [sql/fix-20261123-sentiment-fulltext.sql](file:///Users/lusd/工程/smart/smart-finance-platform/sql/fix-20261123-sentiment-fulltext.sql) 创建 `idx_sentiment_news_ft_title (title) WITH PARSER ngram`；`sfp-intel` `ListNews` 在 `>= 2` 字符查询启用 `MATCH(title) AGAINST(... IN BOOLEAN MODE)`（缺索引 1191 自动降级 `LIKE`），`BeforeID > 0` 游标分页跳过冗余 `COUNT(*)`。
+

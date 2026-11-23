@@ -20,6 +20,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/scheduler"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/store"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/transportcrypto"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 type Server struct {
@@ -67,7 +68,7 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 	token, err := s.Auth.LoginFromIP(ctx, r.FormValue("username"), r.FormValue("password"),
 		r.FormValue("code"), r.FormValue("uuid"), captchaEnabled, loginClientIP(r))
 	if err != nil {
-		response.Warn(w, err.Error())
+		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.SuccessFlat(w, "登录成功", map[string]interface{}{"token": token})

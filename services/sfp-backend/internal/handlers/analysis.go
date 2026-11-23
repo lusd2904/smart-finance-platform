@@ -5,12 +5,13 @@ import (
 	"strings"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/response"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 func (s *Server) AnalysisSchedulerOverview(w http.ResponseWriter, r *http.Request) {
 	data, err := s.Analysis.Overview(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.Success(w, data)
@@ -30,7 +31,7 @@ func (s *Server) AnalysisJobStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Analysis.ChangeStatus(r.Context(), jobID, strings.TrimSpace(body.Status)); err != nil {
-		response.Warn(w, err.Error())
+		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.SuccessMsg(w, "状态已更新，调度微服务将在数秒内同步")
@@ -44,7 +45,7 @@ func (s *Server) AnalysisJobRun(w http.ResponseWriter, r *http.Request) {
 	}
 	msg, err := s.Analysis.RunOnce(r.Context(), jobID)
 	if err != nil {
-		response.Warn(w, err.Error())
+		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.SuccessMsg(w, msg)
@@ -60,7 +61,7 @@ func (s *Server) AnalysisJobLogs(w http.ResponseWriter, r *http.Request) {
 	pageSize := queryInt(r, "pageSize", 20)
 	model, err := s.Analysis.Logs(r.Context(), jobID, pageNum, pageSize)
 	if err != nil {
-		response.Warn(w, err.Error())
+		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.SuccessModel(w, "操作成功", model)

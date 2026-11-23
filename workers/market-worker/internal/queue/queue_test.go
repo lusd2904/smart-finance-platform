@@ -258,3 +258,22 @@ func TestRetryBackoffExponential(t *testing.T) {
 		t.Fatalf("unexpected retryBackoff curve: %v %v %v %v", retryBackoff(1), retryBackoff(2), retryBackoff(3), retryBackoff(10))
 	}
 }
+
+func TestRunOneSkipsRetryAndDLQOnPermanentError(t *testing.T) {
+	rc := newMemQueueRedis()
+	raw, _ := json.Marshal(Job{Type: "market_sync", JobID: "m-perm", Queue: "market", Retries: 0})
+	rc.lists[processingKey()] = []string{string(raw)}
+	rc.hashes[jobspec.ActiveIndexKey(jobspec.QueueMarket)] = map[string]string{"m-perm": "1"}
+
+	c := newConsumerWithClient(rc, func(ctx context.Context, job Job) (interface{}, error) {
+		return nil, jobspec.Permanent(errors.New("permanent market config error"))
+	}, 60*time.Second, 3, time.Second, time.Second, slog.Default())
+
+	c.runOne(context.Background(), string(raw), true)
+	if len(rc.lists[queueKey()]) != 0 || len(rc.lists[deadKey()]) != 0 {
+		t.Fatalf("expected no retry/dead push on permanent error, queue=%v dead=%v", rc.lists[queueKey()], rc.lists[deadKey()])
+	}
+	if _, ok := rc.hashes[jobspec.ActiveIndexKey(jobspec.QueueMarket)]["m-perm"]; ok {
+		t.Fatal("expected active index entry cleared on permanent error")
+	}
+}

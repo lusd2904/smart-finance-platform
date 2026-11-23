@@ -3,14 +3,14 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
-	"log"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
-	"unicode"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/autoscan"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/platform"
@@ -45,36 +45,16 @@ func writeTradeErr(w http.ResponseWriter, err error) {
 		response.Fail(w, br.Code, br.Message)
 		return
 	}
-	response.Error(w, err.Error())
+	response.Error(w, publicErrMsg(err))
 }
 
-// writeSafeErr 返回给前端的错误信息去除内部细节（S13a）：
-// 含中文的业务提示保留冒号前的业务描述，纯英文的底层错误（SQL / 网络 / 驱动）统一替换为通用提示，完整错误写日志。
+// writeSafeErr 返回给前端的错误信息统一走共享 httpx.PublicErrorMsg（S13a）。
 func writeSafeErr(w http.ResponseWriter, err error) {
 	response.Error(w, publicErrMsg(err))
 }
 
 func publicErrMsg(err error) string {
-	if err == nil {
-		return "操作失败"
-	}
-	msg := err.Error()
-	hasCJK := false
-	for _, r := range msg {
-		if unicode.Is(unicode.Han, r) {
-			hasCJK = true
-			break
-		}
-	}
-	if !hasCJK {
-		log.Printf("trade-api: internal error: %v", err)
-		return "服务内部错误，请稍后重试"
-	}
-	if i := strings.Index(msg, ": "); i > 0 {
-		log.Printf("trade-api: error detail: %v", err)
-		return msg[:i]
-	}
-	return msg
+	return httpx.PublicErrorMsg("trade-api", err)
 }
 
 func (s *Server) Account(w http.ResponseWriter, r *http.Request) {
@@ -234,7 +214,7 @@ func (s *Server) PutHalt(w http.ResponseWriter, r *http.Request) {
 	}
 	h, werr := s.Trade.WriteHalt(r.Context(), halted, str(body["reason"]), userID(r), wantGlobal)
 	if werr != nil {
-		response.Error(w, "写入停机状态失败: "+werr.Error())
+		writeSafeErr(w, fmt.Errorf("写入停机状态失败: %w", werr))
 		return
 	}
 	actualScope := "user"

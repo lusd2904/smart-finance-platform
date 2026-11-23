@@ -192,11 +192,3 @@ func scanMenus(rows *sql.Rows) ([]SysMenu, error) {
 	}
 	return out, rows.Err()
 }
-
-func joinIDs(ids []int64) string {
-	parts := make([]string, len(ids))
-	for i, id := range ids {
-		parts[i] = fmt.Sprintf("%d", id)
-	}
-	return strings.Join(parts, ",")
-}

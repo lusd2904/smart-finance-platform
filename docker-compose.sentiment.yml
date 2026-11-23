@@ -475,17 +475,12 @@ services:
     restart: unless-stopped
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    # FIX 2026-11-23 (E4d): 通过权限受限（umask 077）临时配置文件传入密码，避免命令行参数暴露在 ps/inspect 中。
     command:
       [
-        "redis-server",
-        "--requirepass",
-        "${REDIS_PASSWORD:-}",
-        "--appendonly",
-        "yes",
-        "--maxmemory",
-        "512mb",
-        "--maxmemory-policy",
-        "noeviction",
+        "sh",
+        "-ec",
+        "umask 077; printf 'appendonly yes\nmaxmemory 512mb\nmaxmemory-policy noeviction\n' > /tmp/redis.conf; if [ -n \"$$REDIS_PASSWORD\" ]; then printf 'requirepass %s\n' \"$$REDIS_PASSWORD\" >> /tmp/redis.conf; fi; exec redis-server /tmp/redis.conf",
       ]
     mem_limit: 768m
     volumes:
@@ -496,7 +491,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "if [ -n \"$$REDIS_PASSWORD\" ]; then redis-cli -a \"$$REDIS_PASSWORD\" ping; else redis-cli ping; fi | grep PONG",
+          "if [ -n \"$$REDIS_PASSWORD\" ]; then REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping; else redis-cli ping; fi | grep PONG",
         ]
       interval: 5s
       timeout: 10s

@@ -82,11 +82,6 @@ func readHaltFailClosed(ctx context.Context, kv kvStore, userIDs ...int) (tradee
 	return tradeexec.HaltState{Halted: st.Halted, Reason: st.Reason, By: st.By, At: st.At}, err
 }
 
-func readHalt(ctx context.Context, rdb *redis.Client) tradeexec.HaltState {
-	st, _ := readHaltFailClosed(ctx, wrapRedis(rdb))
-	return st
-}
-
 func payloadInt(payload map[string]interface{}, key string) int {
 	if payload == nil {
 		return 0

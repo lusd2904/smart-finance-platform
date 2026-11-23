@@ -197,18 +197,6 @@ func payloadTargets(payload map[string]any) []symbolMarket {
 	return out
 }
 
-func payloadSymbols(payload map[string]any) []string {
-	targets := payloadTargets(payload)
-	if len(targets) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(targets))
-	for _, t := range targets {
-		out = append(out, t.symbol)
-	}
-	return out
-}
-
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s

@@ -177,7 +177,7 @@ func (q *Queue) GetTicket(ctx context.Context, jobID string) (map[string]interfa
 	}
 	var ticket map[string]interface{}
 	if err := json.Unmarshal([]byte(raw), &ticket); err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("decode job ticket %s: %w", jobID, err)
 	}
 	return ticket, nil
 }

@@ -26,6 +26,11 @@ func EncryptCredential(plain, credentialKey, jwtSecret string) (string, error) {
 	return sharedcrypto.EncryptCredentialStrict(plain, credentialKey, jwtSecret)
 }
 
+// EncryptCredentialForEnv enforces CREDENTIAL_ENCRYPTION_KEY in non-dev environments (S7b).
+func EncryptCredentialForEnv(plain, credentialKey, jwtSecret, appEnv string) (string, error) {
+	return sharedcrypto.EncryptCredentialStrictForEnv(plain, credentialKey, jwtSecret, appEnv)
+}
+
 func ConstantTimeEqual(a, b string) bool {
 	return sharedcrypto.ConstantTimeEqual(a, b)
 }

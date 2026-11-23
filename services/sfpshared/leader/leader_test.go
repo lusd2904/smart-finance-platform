@@ -1,0 +1,183 @@
+package leader
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type leaderState struct {
+	mu         sync.Mutex
+	holder     string
+	epoch      int64
+	leaseUntil time.Time
+	failExec   bool
+}
+
+type leaderConnector struct{ st *leaderState }
+
+func (c *leaderConnector) Connect(context.Context) (driver.Conn, error) {
+	return &leaderConn{st: c.st}, nil
+}
+func (c *leaderConnector) Driver() driver.Driver { return nil }
+
+type leaderConn struct{ st *leaderState }
+
+func (c *leaderConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *leaderConn) Close() error                        { return nil }
+func (c *leaderConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
+
+func (c *leaderConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
+	if c.st.failExec {
+		return nil, errors.New("simulated db error")
+	}
+	q := strings.ToUpper(strings.TrimSpace(query))
+	switch {
+	case strings.HasPrefix(q, "CREATE TABLE"):
+		return driver.RowsAffected(0), nil
+	case strings.Contains(q, "INSERT IGNORE INTO SFP_CLUSTER_LEADER"):
+		if c.st.holder != "" {
+			return driver.RowsAffected(0), nil
+		}
+		holder, _ := args[1].Value.(string)
+		ttlSec, _ := args[2].Value.(int64)
+		c.st.holder = holder
+		c.st.epoch = 1
+		c.st.leaseUntil = time.Now().Add(time.Duration(ttlSec) * time.Second)
+		return driver.RowsAffected(1), nil
+	case strings.Contains(q, "SET EPOCH = EPOCH + 1"):
+		holder, _ := args[0].Value.(string)
+		ttlSec, _ := args[1].Value.(int64)
+		reqOther, _ := args[3].Value.(string)
+		if c.st.holder != "" && c.st.holder != reqOther && !c.st.leaseUntil.After(time.Now()) {
+			c.st.epoch++
+			c.st.holder = holder
+			c.st.leaseUntil = time.Now().Add(time.Duration(ttlSec) * time.Second)
+			return driver.RowsAffected(1), nil
+		}
+		return driver.RowsAffected(0), nil
+	case strings.Contains(q, "UPDATE SFP_CLUSTER_LEADER") && strings.Contains(q, "LEASE_UNTIL > UTC_TIMESTAMP()"):
+		ttlSec, _ := args[0].Value.(int64)
+		holder, _ := args[2].Value.(string)
+		if c.st.holder == holder && c.st.leaseUntil.After(time.Now()) {
+			c.st.leaseUntil = time.Now().Add(time.Duration(ttlSec) * time.Second)
+			return driver.RowsAffected(1), nil
+		}
+		return driver.RowsAffected(0), nil
+	case strings.Contains(q, "UPDATE SFP_CLUSTER_LEADER"):
+		ttlSec, _ := args[0].Value.(int64)
+		holder, _ := args[2].Value.(string)
+		if c.st.holder == holder {
+			c.st.leaseUntil = time.Now().Add(time.Duration(ttlSec) * time.Second)
+			return driver.RowsAffected(1), nil
+		}
+		return driver.RowsAffected(0), nil
+	case strings.Contains(q, "DELETE FROM SFP_CLUSTER_LEADER"):
+		holder, _ := args[1].Value.(string)
+		if c.st.holder == holder {
+			c.st.holder = ""
+			c.st.leaseUntil = time.Time{}
+			return driver.RowsAffected(1), nil
+		}
+		return driver.RowsAffected(0), nil
+	}
+	return driver.RowsAffected(0), nil
+}
+
+func (c *leaderConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
+	if c.st.holder == "" {
+		return &leaderRows{}, nil
+	}
+	valid := int64(0)
+	if c.st.leaseUntil.After(time.Now()) {
+		valid = 1
+	}
+	return &leaderRows{
+		rows: [][]driver.Value{{c.st.holder, c.st.epoch, valid}},
+	}, nil
+}
+
+type leaderRows struct {
+	rows [][]driver.Value
+	idx  int
+}
+
+func (r *leaderRows) Columns() []string { return []string{"holder_id", "epoch", "valid"} }
+func (r *leaderRows) Close() error      { return nil }
+func (r *leaderRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestLockerAcquireRenewTakeoverRelease(t *testing.T) {
+	st := &leaderState{}
+	db := sql.OpenDB(&leaderConnector{st: st})
+	defer db.Close()
+
+	ctx := context.Background()
+	a := New(db, "scheduler", "node-a", 2*time.Second)
+	if a.ttlSec != 15 {
+		t.Fatalf("short ttl must clamp to 15s, got %d", a.ttlSec)
+	}
+	b := New(db, "scheduler", "node-b", 20*time.Second)
+
+	if err := a.EnsureTable(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.Inspect(ctx)
+	if err != nil || lease.Held || lease.HolderID != "" {
+		t.Fatalf("empty inspect got %+v err=%v", lease, err)
+	}
+
+	leaseA, err := a.TryAcquire(ctx)
+	if err != nil || !leaseA.Held || leaseA.HolderID != "node-a" || leaseA.Epoch != 1 {
+		t.Fatalf("node-a acquire failed: %+v err=%v", leaseA, err)
+	}
+
+	leaseB, err := b.TryAcquire(ctx)
+	if err != nil || leaseB.Held || leaseB.HolderID != "node-a" {
+		t.Fatalf("node-b must not steal active lease: %+v err=%v", leaseB, err)
+	}
+	if ok, rerr := b.Renew(ctx); rerr != nil || ok {
+		t.Fatalf("non-owner renew must return false, ok=%v err=%v", ok, rerr)
+	}
+	if ok, rerr := a.Renew(ctx); rerr != nil || !ok {
+		t.Fatalf("owner renew failed, ok=%v err=%v", ok, rerr)
+	}
+
+	// Simulate lease expiry so node-b takes over with epoch increment
+	st.mu.Lock()
+	st.leaseUntil = time.Now().Add(-time.Second)
+	st.mu.Unlock()
+
+	leaseB, err = b.TryAcquire(ctx)
+	if err != nil || !leaseB.Held || leaseB.HolderID != "node-b" || leaseB.Epoch != 2 {
+		t.Fatalf("expired takeover failed: %+v err=%v", leaseB, err)
+	}
+	if err := a.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err := b.Inspect(ctx); err != nil || !cur.Held || cur.HolderID != "node-b" {
+		t.Fatalf("non-owner Release must not evict current holder: %+v err=%v", cur, err)
+	}
+	if err := b.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err := b.Inspect(ctx); err != nil || cur.HolderID != "" {
+		t.Fatalf("owner Release should clear row: %+v err=%v", cur, err)
+	}
+}

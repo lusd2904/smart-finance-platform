@@ -251,10 +251,6 @@ func SimulateLongOnlyWithOptions(klines []Kline, signals []string, initialCapita
 	}
 }
 
-func riskAdjustedRatios(equityVals []float64) (sharpe, sortino float64) {
-	return riskAdjustedRatiosWithRF(equityVals, 0)
-}
-
 func riskAdjustedRatiosWithRF(equityVals []float64, riskFreeAnnual float64) (sharpe, sortino float64) {
 	if len(equityVals) < 3 {
 		return 0, 0

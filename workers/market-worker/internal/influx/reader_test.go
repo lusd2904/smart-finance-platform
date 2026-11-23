@@ -1,6 +1,7 @@
 package influx
 
 import (
+	"context"
 	"os"
 	"strings"
 	"testing"
@@ -22,11 +23,12 @@ func TestParseStartDate(t *testing.T) {
 
 func TestReaderNilSafe(t *testing.T) {
 	var r *Reader
-	bars, err := r.QueryKlines(nil, "US", "AAPL", "-30d", 8)
+	ctx := context.Background()
+	bars, err := r.QueryKlines(ctx, "US", "AAPL", "-30d", 8)
 	if err != nil || len(bars) != 0 {
 		t.Fatalf("nil reader QueryKlines=%v err=%v", bars, err)
 	}
-	syms, err := NewReader(nil).ListSymbols(nil, "US")
+	syms, err := NewReader(nil).ListSymbols(ctx, "US")
 	if err != nil || len(syms) != 0 {
 		t.Fatalf("nil db ListSymbols=%v err=%v", syms, err)
 	}

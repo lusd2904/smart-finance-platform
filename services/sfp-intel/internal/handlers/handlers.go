@@ -14,6 +14,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/queue"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/response"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 type Server struct {
@@ -56,7 +57,7 @@ func (s *Server) IngestXMonitor(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.Store.IngestXMonitor(r.Context(), body.Items)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.Success(w, data)
@@ -81,7 +82,7 @@ func (s *Server) NewsList(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, total, err := s.Store.ListNews(r.Context(), q)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.Page(w, store.FormatNewsRows(rows), q.PageNum, q.PageSize, total)
@@ -104,7 +105,7 @@ func (s *Server) DeleteNews(w http.ResponseWriter, r *http.Request) {
 		ids = append(ids, id)
 	}
 	if err := s.Store.DeleteNews(r.Context(), ids); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.SuccessMsg(w, "删除成功", nil)
@@ -128,11 +129,11 @@ func (s *Server) Stats(w http.ResponseWriter, r *http.Request) {
 	stats, err := s.Store.CountNews(r.Context())
 	<-done
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	if err := lerr; err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	out := map[string]interface{}{
@@ -158,7 +159,7 @@ func (s *Server) AnalysisList(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, total, err := s.Store.ListAnalysis(r.Context(), q)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.Page(w, store.FormatAnalysisRows(rows), q.PageNum, q.PageSize, total)
@@ -168,7 +169,7 @@ func (s *Server) AnalysisTrend(w http.ResponseWriter, r *http.Request) {
 	limit := queryInt(r, "limit", 24)
 	trend, err := s.Store.RecentAnalysisTrend(r.Context(), limit)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.Success(w, trend)
@@ -192,7 +193,7 @@ func (s *Server) AnalysisDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	row, err := s.Store.GetAnalysis(r.Context(), id)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	if row == nil {
@@ -205,7 +206,7 @@ func (s *Server) AnalysisDetail(w http.ResponseWriter, r *http.Request) {
 func (s *Server) GetConfig(w http.ResponseWriter, r *http.Request) {
 	cfg, err := s.Store.GetAiConfig(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	// 页面不需要明文 API Key（只读展示，保存也不提交），返回掩码避免解密后的密钥下发到浏览器。
@@ -240,7 +241,7 @@ func (s *Server) SaveConfig(w http.ResponseWriter, r *http.Request) {
 		body.EnabledSources = "eastmoney,sina,ths,wallstreetcn,google_news"
 	}
 	if err := s.Store.SaveAiConfig(r.Context(), body.MaxNewsPerRound, body.AutoAnalyze, body.EnabledSources, userName); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.SuccessMsg(w, "保存成功", nil)

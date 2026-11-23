@@ -42,6 +42,6 @@ cd /workspace/sfp-slim-64
 export SFP_DATA_ROOT=/workspace/sfp-data
 docker compose -f docker-compose.sentiment.yml \
   -f docker-compose.sentiment.slim.yml \
-  -f docker-compose.sentiment.slim.bindfix.yml \
+  -f deploy/legacy-compose/docker-compose.sentiment.slim.bindfix.yml \
   up -d --no-deps sentiment-market-read
 ```

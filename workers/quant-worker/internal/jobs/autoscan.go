@@ -50,10 +50,6 @@ func runAutoTradeScanWithStore(ctx context.Context, repo *Repo, broker tradeexec
 	return last, nil
 }
 
-func runWatchlistCycle(ctx context.Context, repo *Repo, broker tradeexec.Broker, strategy StrategyClient, rdb *redis.Client, keys EncKeys, userID int, profile string) (map[string]interface{}, error) {
-	return runWatchlistCycleWithStore(ctx, repo, broker, strategy, wrapRedis(rdb), keys, userID, profile)
-}
-
 func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexec.Broker, strategy StrategyClient, kv kvStore, keys EncKeys, userID int, profile string) (map[string]interface{}, error) {
 	started := time.Now()
 	cycleID := fmt.Sprintf("cycle_%s_%s", started.Format("20060102_150405"), uuid.NewString()[:6])

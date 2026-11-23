@@ -477,40 +477,6 @@ func (s *Service) scoreSymbolRow(ctx context.Context, symbol, name, marketName s
 	}
 }
 
-func (s *Service) enrichWithAI(ctx context.Context, rows []map[string]interface{}, contextData map[string]interface{}) (int, string) {
-	models, err := s.listMarketModels(ctx)
-	if err != nil || len(models) == 0 {
-		return 0, "未配置可用 AI 模型"
-	}
-	aiCount := 0
-	lastErr := ""
-	for _, row := range rows {
-		var used bool
-		for _, model := range models {
-			temp := model.Temperature
-			if temp <= 0 {
-				temp = 0.2
-			}
-			result := s.llm.AnalyzeStockPick(ctx, model.BaseURL, model.APIKey, model.ModelCode, row, contextData, temp)
-			if result.OK {
-				market.ApplyAIResult(row, result.Result)
-				row["modelName"] = model.ModelCode
-				aiCount++
-				used = true
-				break
-			}
-			lastErr = result.Error
-			if result.Code == 429 || !llmGatewayFailover(result.Code) {
-				break
-			}
-		}
-		if !used && lastErr == "" {
-			lastErr = "模型未返回有效 JSON"
-		}
-	}
-	return aiCount, lastErr
-}
-
 func llmGatewayFailover(code int) bool {
 	return llm.ShouldFailover(code)
 }

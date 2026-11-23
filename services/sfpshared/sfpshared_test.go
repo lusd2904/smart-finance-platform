@@ -79,6 +79,12 @@ func TestFernetStrictAndRotation(t *testing.T) {
 	if got := crypto.ParseKeyRing("k3", "k3=wrong-key").DecryptOrRaw(encV2); got != "" {
 		t.Fatalf("failed v2 decrypt must return empty string, got %q", got)
 	}
+	if _, err := crypto.EncryptCredentialStrictForEnv("secret", "", "jwt-only", "prod"); err == nil {
+		t.Fatal("prod must reject JWT fallback when CREDENTIAL_ENCRYPTION_KEY is empty")
+	}
+	if encDev, err := crypto.EncryptCredentialStrictForEnv("secret", "", "jwt-only", "dev"); err != nil || encDev == "" {
+		t.Fatalf("dev should allow JWT fallback, got enc=%q err=%v", encDev, err)
+	}
 }
 
 func TestMetricsAndReadyz(t *testing.T) {

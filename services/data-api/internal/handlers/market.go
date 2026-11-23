@@ -13,6 +13,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/kline"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/response"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/timeutil"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 func (s *Server) InstrumentList(w http.ResponseWriter, r *http.Request) {
@@ -109,7 +110,7 @@ func (s *Server) StockPickLatest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) WatchlistOverview(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	enabled, err := s.DB.WatchlistEnabled(r.Context(), userID)
@@ -158,7 +159,7 @@ func (s *Server) WatchlistOverview(w http.ResponseWriter, r *http.Request) {
 func (s *Server) WatchlistList(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	q := r.URL.Query()
@@ -174,7 +175,7 @@ func (s *Server) WatchlistList(w http.ResponseWriter, r *http.Request) {
 func (s *Server) WatchlistAdd(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	body, err := readJSONBody(r)
@@ -193,7 +194,7 @@ func (s *Server) WatchlistAdd(w http.ResponseWriter, r *http.Request) {
 func (s *Server) WatchlistDelete(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	idsRaw := strings.TrimPrefix(r.URL.Path, "/market/watchlist/")
@@ -208,7 +209,7 @@ func (s *Server) WatchlistDelete(w http.ResponseWriter, r *http.Request) {
 func (s *Server) WatchlistAnalysis(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	q := r.URL.Query()

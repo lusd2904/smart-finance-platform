@@ -14,6 +14,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -24,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	mktscore "github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
 
@@ -91,7 +93,11 @@ func (s *Service) RunAIDigestPlan(ctx context.Context, payload map[string]interf
 	}
 	// 只认「指标全量跑完(done)」的交易日，避免对算到一半的快照排任务
 	var session sql.NullString
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(session_date) FROM market_symbol_detail_run WHERE job_type='symbol_detail_snapshot' AND market=? AND status='done'`, market).Scan(&session); err != nil || !session.Valid {
+	qerr := s.db.QueryRowContext(ctx, `SELECT MAX(session_date) FROM market_symbol_detail_run WHERE job_type='symbol_detail_snapshot' AND market=? AND status='done'`, market).Scan(&session)
+	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		return nil, qerr
+	}
+	if !session.Valid {
 		return map[string]interface{}{"market": market, "planned": 0, "message": "no finished indicator run yet"}, nil
 	}
 	sess := session.String
@@ -499,8 +505,11 @@ func (s *Service) digestOne(ctx context.Context, market, symbol, sess, reason st
 	extra := s.digestExtra(ctx, market, symbol)
 	row["extraContext"] = extra
 	models, err := s.digestModels(ctx)
-	if err != nil || len(models) == 0 {
-		return nil, 0, "", fmt.Errorf("no ai model: %v", err)
+	if err != nil {
+		return nil, 0, "", fmt.Errorf("load ai models: %w", err)
+	}
+	if len(models) == 0 {
+		return nil, 0, "", jobspec.Permanent(errors.New("no ai model configured"))
 	}
 	contextData := s.buildAnalyzerContext(mood)
 	modelName, aiErr := "", ""

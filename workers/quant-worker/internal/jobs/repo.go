@@ -252,11 +252,17 @@ func todayStatsWithQuerier(ctx context.Context, q sqlQuerier, userID int, fxOpt 
 	if len(fxOpt) > 0 && fxOpt[0].USDHKD > 0 && fxOpt[0].USDCNY > 0 {
 		fx = fxOpt[0]
 	}
-	today := tradeexec.BeijingDayStartUTC()
+	minStart, usStart, hkStart, cnStart := tradeexec.TodayDecisionWindowUTCArgs()
 	rows, err := q.QueryContext(ctx, `
 SELECT IFNULL(market,'US'), IFNULL(symbol,''), IFNULL(quantity,0), IFNULL(price,0)
 FROM plat_auto_trade_decision
-WHERE user_id = ? AND create_time >= ? AND UPPER(side) = 'BUY' AND status IN ('submitted','filled','pending','unknown')`, userID, today)
+WHERE user_id = ? AND create_time >= ?
+  AND UPPER(side) = 'BUY' AND status IN ('submitted','filled','pending','unknown')
+  AND (
+    (UPPER(IFNULL(market,'US')) = 'US' AND create_time >= ?)
+    OR (UPPER(IFNULL(market,'')) = 'HK' AND create_time >= ?)
+    OR (UPPER(IFNULL(market,'')) NOT IN ('US','HK') AND create_time >= ?)
+  )`, userID, minStart, usStart, hkStart, cnStart)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -285,10 +291,16 @@ func (r *Repo) TodayBought(ctx context.Context, userID int) (map[string]struct{}
 	if r == nil || r.DB == nil {
 		return map[string]struct{}{}, nil
 	}
-	today := tradeexec.BeijingDayStartUTC()
+	minStart, usStart, hkStart, cnStart := tradeexec.TodayDecisionWindowUTCArgs()
 	rows, err := r.DB.QueryContext(ctx, `
 SELECT symbol FROM plat_auto_trade_decision
-WHERE user_id = ? AND create_time >= ? AND UPPER(side) = 'BUY' AND status IN ('submitted','filled','pending','unknown')`, userID, today)
+WHERE user_id = ? AND create_time >= ?
+  AND UPPER(side) = 'BUY' AND status IN ('submitted','filled','pending','unknown')
+  AND (
+    (UPPER(IFNULL(market,'US')) = 'US' AND create_time >= ?)
+    OR (UPPER(IFNULL(market,'')) = 'HK' AND create_time >= ?)
+    OR (UPPER(IFNULL(market,'')) NOT IN ('US','HK') AND create_time >= ?)
+  )`, userID, minStart, usStart, hkStart, cnStart)
 	if err != nil {
 		return nil, err
 	}

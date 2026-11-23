@@ -6,7 +6,7 @@
 CREATE USER IF NOT EXISTS 'sfp_app'@'%' IDENTIFIED BY '<CHANGE_ME_APP_PASSWORD>';
 GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE ON `sentiment-ai`.* TO 'sfp_app'@'%';
 
--- 2) 只读账号：market-read 等只读服务、报表、sq.py 等排障脚本
+-- 2) 只读账号：market-read 等只读服务、报表与只读排障查询
 CREATE USER IF NOT EXISTS 'sfp_ro'@'%' IDENTIFIED BY '<CHANGE_ME_RO_PASSWORD>';
 GRANT SELECT ON `sentiment-ai`.* TO 'sfp_ro'@'%';
 

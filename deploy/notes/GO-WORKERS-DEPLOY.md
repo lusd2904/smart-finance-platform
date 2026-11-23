@@ -11,10 +11,10 @@
 1. Backed up `.env` + `.env.dockersentiment` → `/workspace/sfp-deploy-bak/`.
 2. Checked out GitHub **main** (`4f73243`, includes #66/#67/#68) into `/workspace/sfp-slim-64`.
 3. Applied slim overlay from branch **`cursor/slim-go-workers-deploy-f9d1`** (`1f9e8d6` / PR #70 intent): Go workers enabled on slim; `sentiment-market-read` profiled `full-split`.
-4. Kept local **`docker-compose.sentiment.slim.bindfix.yml`** (vfs); compose files used:
+4. Kept local **`deploy/legacy-compose/docker-compose.sentiment.slim.bindfix.yml`** (vfs; archived in `deploy/legacy-compose/` under A6a); compose files used:
    - `docker-compose.sentiment.yml`
    - `docker-compose.sentiment.slim.yml`
-   - `docker-compose.sentiment.slim.bindfix.yml`
+   - `deploy/legacy-compose/docker-compose.sentiment.slim.bindfix.yml`
 5. Generated **`INTERNAL_JOB_TOKEN`** into `.env` + `.env.dockersentiment` (required for compose `${INTERNAL_JOB_TOKEN}` / Python delegate). Matches CI gap noted on PR #70.
 6. Rebuilt/recreated: APIs + jobs, then Go workers; rebuilt frontend for #68.
 7. **tzdata hotfix** (host-local): add `tzdata` to `workers/quant-worker/Dockerfile` and `workers/notify-worker/Dockerfile` (market-worker already had it). Without it, `Asia/Shanghai` panics on `indicator_refresh` / `feishu_push`.

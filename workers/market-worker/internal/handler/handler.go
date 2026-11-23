@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/queue"
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/store"
 )
@@ -37,7 +38,7 @@ func (h *Handler) Handle(ctx context.Context, job queue.Job) (interface{}, error
 	if nativeJobs[job.Type] {
 		return h.handleNative(ctx, job)
 	}
-	return nil, fmt.Errorf("unsupported market job type: %s", job.Type)
+	return nil, jobspec.Permanent(fmt.Errorf("unsupported market job type: %s", job.Type))
 }
 
 func (h *Handler) handleNative(ctx context.Context, job queue.Job) (interface{}, error) {
@@ -112,7 +113,7 @@ func (h *Handler) handleNative(ctx context.Context, job queue.Job) (interface{},
 	case "earnings_calendar_sync":
 		return h.store.RunEarningsCalendarSync(ctx, job.Payload)
 	default:
-		return nil, fmt.Errorf("unhandled native job: %s", job.Type)
+		return nil, jobspec.Permanent(fmt.Errorf("unhandled native job: %s", job.Type))
 	}
 }
 

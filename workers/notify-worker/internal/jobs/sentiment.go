@@ -9,6 +9,7 @@ import (
 	"time"
 
 	crypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/newscollect"
 )
@@ -211,7 +212,7 @@ func (s *Service) RunSentimentAnalyze(ctx context.Context) (map[string]interface
 		return nil, err
 	}
 	if len(candidates) == 0 {
-		return nil, fmt.Errorf("请先在AI配置中填写Base URL、API Key与模型名称")
+		return nil, jobspec.Permanent(fmt.Errorf("请先在AI配置中填写Base URL、API Key与模型名称"))
 	}
 	maxNews, err := s.sentimentMaxNews(ctx)
 	if err != nil {
@@ -245,7 +246,7 @@ func (s *Service) RunSentimentAnalyze(ctx context.Context) (map[string]interface
 	}
 	aiResult, usedModel := s.analyzeSentimentNews(ctx, candidates, llmNews)
 	if usedModel == "" {
-		return nil, fmt.Errorf("未找到可用的 AI 模型配置")
+		return nil, jobspec.Permanent(fmt.Errorf("未找到可用的 AI 模型配置"))
 	}
 	if aiResult.Code == 429 {
 		return map[string]interface{}{

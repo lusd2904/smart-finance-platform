@@ -8,6 +8,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/internaljobs"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/opensync"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/response"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 type PlatformServer struct {
@@ -96,7 +97,7 @@ func (s *PlatformServer) InternalJobsRun(w http.ResponseWriter, r *http.Request)
 	}
 	out, err := s.Jobs.Run(r.Context(), jobType, body.Payload)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, httpx.PublicErrorMsg("sfp-backend", err), http.StatusBadGateway)
 		return
 	}
 	result := out["result"]
@@ -107,13 +108,14 @@ func (s *PlatformServer) InternalJobsRun(w http.ResponseWriter, r *http.Request)
 }
 
 func writeOpenSyncError(w http.ResponseWriter, err error) {
+	msg := httpx.PublicErrorMsg("sfp-backend", err)
 	switch {
 	case opensync.IsAuthError(err):
-		response.Unauthorized(w, err.Error())
+		response.Unauthorized(w, msg)
 	case opensync.IsForbiddenError(err):
-		response.Forbidden(w, err.Error())
+		response.Forbidden(w, msg)
 	default:
-		response.Error(w, err.Error())
+		response.Error(w, msg)
 	}
 }
 

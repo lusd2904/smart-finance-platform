@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/response"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 func (s *Server) GetJobTicket(w http.ResponseWriter, r *http.Request) {
@@ -27,6 +29,10 @@ func (s *Server) GetJobTicket(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) submitJob(w http.ResponseWriter, r *http.Request, jobType string, payload map[string]interface{}, okMsg string) {
+	if !s.allowJobRateLimit(r.Context(), r, jobType, 20, time.Minute) {
+		response.Error(w, "任务提交过于频繁，请稍后再试")
+		return
+	}
 	ticket, err := s.Queue.Submit(r.Context(), jobType, payload)
 	if err != nil || ticket == nil {
 		response.Error(w, "后台任务队列暂不可用，请稍后重试")
@@ -66,6 +72,10 @@ func (s *Server) StockPickRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) StockPickMoodRefresh(w http.ResponseWriter, r *http.Request) {
+	if !s.allowJobRateLimit(r.Context(), r, "sentiment_collect", 20, time.Minute) {
+		response.Error(w, "任务提交过于频繁，请稍后再试")
+		return
+	}
 	ticket, err := s.Queue.Submit(r.Context(), "sentiment_collect", map[string]interface{}{"analyze": true})
 	if err != nil || ticket == nil {
 		response.Error(w, "队列不可用，请稍后在任务中心执行舆情采集")
@@ -102,7 +112,7 @@ func (s *Server) SymbolAIAnalyze(w http.ResponseWriter, r *http.Request) {
 func (s *Server) WatchlistAnalyze(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	body, _ := readJSONBody(r)
@@ -141,7 +151,7 @@ func (s *Server) QuantFactorQCRun(w http.ResponseWriter, r *http.Request) {
 func (s *Server) QuantStrategyRun(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	body, _ := readJSONBody(r)
@@ -160,7 +170,7 @@ func (s *Server) QuantStrategyRun(w http.ResponseWriter, r *http.Request) {
 func (s *Server) QuantDailyListScan(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	body, _ := readJSONBody(r)

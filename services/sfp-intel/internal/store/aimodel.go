@@ -162,7 +162,7 @@ func (s *Store) InsertAiModel(ctx context.Context, m map[string]interface{}, ope
 	apiKey := strField(m, "apiKey", "")
 	if apiKey != "" && apiKey != maskedAPIKey {
 		var err error
-		apiKey, err = crypto.EncryptCredential(apiKey, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret)
+		apiKey, err = crypto.EncryptCredentialForEnv(apiKey, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret, s.cfg.AppEnv)
 		if err != nil {
 			return err
 		}
@@ -208,7 +208,7 @@ func (s *Store) UpdateAiModel(ctx context.Context, m map[string]interface{}, ope
 	}
 	if v := newKey; !keepsOldKey {
 		var err error
-		apiKey, err = crypto.EncryptCredential(v, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret)
+		apiKey, err = crypto.EncryptCredentialForEnv(v, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret, s.cfg.AppEnv)
 		if err != nil {
 			return err
 		}

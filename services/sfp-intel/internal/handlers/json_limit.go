@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 const (
@@ -59,9 +61,9 @@ func checkUserLLMRateLimit(ctx context.Context, kv openKV, userID int64) error {
 	if kv == nil || userID <= 0 {
 		return nil
 	}
-	key := fmt.Sprintf("sfp:intel:llm:rl:%d:%d", userID, time.Now().Unix()/int64(llmRateWindow.Seconds()))
-	n, err := kv.IncrWithTTL(ctx, key, llmRateWindow)
-	if err == nil && n > llmRateLimitMax {
+	key := httpx.FixedWindowKey("sfp:intel:llm:rl", userID, llmRateWindow, time.Now())
+	allowed, _, _ := httpx.AllowFixedWindow(ctx, kv, key, llmRateLimitMax, llmRateWindow)
+	if !allowed {
 		return fmt.Errorf("模型调用过于频繁，请稍后再试")
 	}
 	return nil

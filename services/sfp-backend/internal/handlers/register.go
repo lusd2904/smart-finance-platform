@@ -6,6 +6,7 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/response"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 func (s *Server) Register(w http.ResponseWriter, r *http.Request) {
@@ -32,7 +33,7 @@ func (s *Server) Register(w http.ResponseWriter, r *http.Request) {
 	captchaEnabled := s.Auth.ConfigFlag(ctx, "sys.account.captchaEnabled", true)
 	if captchaEnabled {
 		if err := s.Auth.CheckCaptcha(ctx, body.UUID, body.Code); err != nil {
-			response.Warn(w, err.Error())
+			response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))
 			return
 		}
 	}
@@ -46,7 +47,7 @@ func (s *Server) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := validatePassword(userName, body.Password); err != nil { // S9a
-		response.Warn(w, err.Error())
+		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	hash, err := auth.HashPassword(body.Password)
@@ -59,7 +60,7 @@ func (s *Server) Register(w http.ResponseWriter, r *http.Request) {
 		"userName": userName, "nickName": userName, "status": "0",
 	}
 	if _, err := s.DB.InsertUser(ctx, payload, nil, nil, hash, userName); err != nil {
-		response.Warn(w, err.Error())
+		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	s.Auth.InvalidateAllUsers(ctx)

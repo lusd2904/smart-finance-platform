@@ -35,4 +35,7 @@ func TestDecryptCredentialRotationFallback(t *testing.T) {
 	if got := DecryptCredential(legacy, "new-cred-key", "old-jwt-secret"); got != "sk-legacy" {
 		t.Fatalf("expected key rotation fallback to succeed, got %q", got)
 	}
+	if _, err := EncryptCredentialForEnv("sk-prod", "", "jwt-only", "prod"); err == nil {
+		t.Fatal("prod must reject JWT fallback when CREDENTIAL_ENCRYPTION_KEY is empty")
+	}
 }

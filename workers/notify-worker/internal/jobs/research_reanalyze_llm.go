@@ -1,0 +1,304 @@
+package jobs
+
+// research_reanalyze LLM conversation, streaming, and JSON validation helpers.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+type rrChatResp struct {
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage struct {
+		Prompt     int `json:"prompt_tokens"`
+		Completion int `json:"completion_tokens"`
+	} `json:"usage"`
+}
+
+func rrChat(ctx context.Context, baseURL, apiKey, model string, messages []map[string]string, temp float64, maxTokens int, extra map[string]interface{}, stream bool) (string, rrUsage, error) {
+	url := strings.TrimRight(baseURL, "/")
+	if !strings.HasSuffix(url, "/chat/completions") {
+		url += "/chat/completions"
+	}
+	// 流式调用：sub2api 在 Cloudflare 后面，非流式长输出会 524 超时
+	req := map[string]interface{}{"model": model, "messages": messages, "temperature": temp, "max_tokens": maxTokens}
+	if stream {
+		req["stream"] = true
+		req["stream_options"] = map[string]interface{}{"include_usage": true}
+	}
+	for k, v := range extra { // research_prompt.params_json.extra_body，可在库里调参
+		req[k] = v
+	}
+	body, _ := json.Marshal(req)
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(5 * time.Second)
+		}
+		content, u, retry, err := rrChatStream(ctx, url, apiKey, body)
+		if err == nil {
+			if strings.TrimSpace(content) == "" {
+				return "", u, fmt.Errorf("empty model response")
+			}
+			return content, u, nil
+		}
+		lastErr = err
+		if !retry {
+			return "", u, err
+		}
+	}
+	return "", rrUsage{}, lastErr
+}
+
+func rrChatStream(ctx context.Context, url, apiKey string, body []byte) (string, rrUsage, bool, error) {
+	cctx, cancel := context.WithTimeout(ctx, 420*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(cctx, http.MethodPost, url, bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", rrUsage{}, true, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
+		e := fmt.Errorf("http %d: %s", resp.StatusCode, rrTrunc(string(raw), 300))
+		return "", rrUsage{}, resp.StatusCode == 429 || resp.StatusCode >= 500, e
+	}
+	ct := resp.Header.Get("Content-Type")
+	if !strings.Contains(ct, "event-stream") {
+		// 网关不支持流式时退回整包 JSON
+		raw, _ := io.ReadAll(resp.Body)
+		var data rrChatResp
+		if err := json.Unmarshal(raw, &data); err != nil {
+			return "", rrUsage{}, false, err
+		}
+		u := rrUsage{Prompt: data.Usage.Prompt, Completion: data.Usage.Completion}
+		if len(data.Choices) == 0 {
+			return "", u, false, fmt.Errorf("empty model response")
+		}
+		return data.Choices[0].Message.Content, u, false, nil
+	}
+	var sb strings.Builder
+	var u rrUsage
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	finish := ""
+	sawDone := false
+	reasoning := 0
+	started := time.Now()
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		d := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if d == "[DONE]" {
+			sawDone = true
+			break
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content   string `json:"content"`
+					Reasoning string `json:"reasoning_content"`
+				} `json:"delta"`
+				FinishReason *string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage *struct {
+				Prompt     int `json:"prompt_tokens"`
+				Completion int `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal([]byte(d), &chunk) != nil {
+			continue
+		}
+		for _, c := range chunk.Choices {
+			sb.WriteString(c.Delta.Content)
+			reasoning += len([]rune(c.Delta.Reasoning))
+			if c.FinishReason != nil && *c.FinishReason != "" {
+				finish = *c.FinishReason
+			}
+		}
+		if chunk.Usage != nil {
+			u.Prompt, u.Completion = chunk.Usage.Prompt, chunk.Usage.Completion
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return sb.String(), u, true, fmt.Errorf("stream read: %w", err)
+	}
+	diag := fmt.Sprintf("elapsed=%ds content=%d reasoning=%d finish=%q done=%v", int(time.Since(started).Seconds()), len([]rune(sb.String())), reasoning, finish, sawDone)
+	if !sawDone && finish == "" {
+		return sb.String(), u, true, fmt.Errorf("流中断(%s)", diag)
+	}
+	if strings.TrimSpace(sb.String()) == "" {
+		return "", u, false, fmt.Errorf("模型无正文输出(%s)", diag)
+	}
+	if finish == "length" {
+		return sb.String(), u, false, fmt.Errorf("输出被截断(%s)", diag)
+	}
+	return sb.String(), u, false, nil
+}
+
+var rrJSONBlockRe = regexp.MustCompile("(?s)```json\\s*(\\{.*?\\})\\s*```")
+
+var rrScoreKeys = []string{"valuation", "growth", "moat", "financial_quality", "shareholder_return", "catalyst_sentiment"}
+
+func rrBand(total float64) string {
+	switch {
+	case total >= 22:
+		return "建议买入"
+	case total >= 18:
+		return "逢低关注"
+	case total >= 14:
+		return "持有观望"
+	default:
+		return "不建议买入"
+	}
+}
+
+// rrValidate 返回 (markdown, json, error)
+func rrValidate(content, sym string, prior rrRating, params map[string]interface{}) (string, map[string]interface{}, error) {
+	ms := rrJSONBlockRe.FindAllStringSubmatchIndex(content, -1)
+	if len(ms) == 0 {
+		return "", nil, fmt.Errorf("缺少最后的 ```json 代码块")
+	}
+	last := ms[len(ms)-1]
+	js := content[last[2]:last[3]]
+	md := strings.TrimSpace(content[:last[0]])
+	var j map[string]interface{}
+	if err := json.Unmarshal([]byte(js), &j); err != nil {
+		return "", nil, fmt.Errorf("json 解析失败: %w", err)
+	}
+	errs := []string{}
+	if s := strings.ToUpper(strOr(j["symbol"])); s != "" && s != strings.ToUpper(sym) {
+		errs = append(errs, "symbol 不一致")
+	}
+	sc, _ := j["scores"].(map[string]interface{})
+	sum := 0.0
+	for _, k := range rrScoreKeys {
+		v, ok := sc[k].(float64)
+		if !ok {
+			errs = append(errs, "scores 缺 "+k)
+			continue
+		}
+		if v < 1 || v > 5 || v != math.Trunc(v) {
+			errs = append(errs, fmt.Sprintf("scores.%s=%v 不在 1–5 整数", k, v))
+		}
+		sum += v
+	}
+	total, ok := j["total_score"].(float64)
+	if !ok {
+		errs = append(errs, "缺 total_score")
+	} else if total != sum {
+		errs = append(errs, fmt.Sprintf("分项和 %v ≠ total_score %v", sum, total))
+	}
+	rating := strOr(j["rating"])
+	hard := strings.TrimSpace(strOr(j["hard_flaw"]))
+	if hard == "null" || hard == "无" || hard == "<nil>" {
+		hard = ""
+		j["hard_flaw"] = nil
+	}
+	exp := rrBand(sum)
+	if hard != "" {
+		exp = "不建议买入"
+	}
+	if rating != exp {
+		errs = append(errs, fmt.Sprintf("评级 %s 与规则不符（按分数/硬伤应为 %s）", rating, exp))
+	}
+	sections := []string{"为什么能买", "最大的担忧", "要认清的风险", "操作方案", "失效条件", "结论"}
+	if arr, ok := params["sections"].([]interface{}); ok && len(arr) > 0 {
+		sections = sections[:0]
+		for _, a := range arr {
+			sections = append(sections, fmt.Sprint(a))
+		}
+	}
+	for _, sec := range sections {
+		if !strings.Contains(md, sec) {
+			errs = append(errs, "缺章节 "+sec)
+		}
+	}
+	if idx := strings.LastIndex(md, "结论"); idx >= 0 && rating != "" && !strings.Contains(md[idx:], rating) {
+		errs = append(errs, "结论段未写评级")
+	}
+	if len([]rune(md)) < 600 {
+		errs = append(errs, "报告过短")
+	}
+	acct := toF(params["account_size"])
+	if acct <= 0 {
+		acct = 90000
+	}
+	maxPct := toF(params["max_position_pct"])
+	if maxPct <= 0 {
+		maxPct = 8
+	}
+	if plan, ok := j["plan"].([]interface{}); ok {
+		spent := 0.0
+		for _, x := range plan {
+			if m, ok := x.(map[string]interface{}); ok {
+				px := toF(m["price"])
+				if px == 0 {
+					px = toF(m["price_below"])
+				}
+				spent += toF(m["shares"]) * px
+			}
+		}
+		if spent > acct*(maxPct+0.5)/100 {
+			errs = append(errs, fmt.Sprintf("仓位 $%.0f 超过约 %.0f%%", spent, maxPct))
+		}
+	}
+	if strings.Contains(prior.AccountRule, "不符合") && !strings.Contains(strOr(j["account_rule"]), "不符合") {
+		errs = append(errs, "原账户规则为不符合，新结果未标注")
+	}
+	if strings.Contains(strOr(j["account_rule"]), "不符合") {
+		head := md
+		if r := []rune(md); len(r) > 400 {
+			head = string(r[:400])
+		}
+		if !strings.Contains(head, "不符合") {
+			errs = append(errs, "账户规则不符合未在开头标注")
+		}
+	}
+	if len(errs) > 0 {
+		sort.Strings(errs)
+		return md, j, fmt.Errorf("%s", strings.Join(errs, "；"))
+	}
+	return md, j, nil
+}
+
+func rrPlanText(j map[string]interface{}) string {
+	plan, _ := j["plan"].([]interface{})
+	parts := []string{}
+	for _, x := range plan {
+		m, ok := x.(map[string]interface{})
+		if !ok || toF(m["shares"]) == 0 {
+			continue
+		}
+		if toF(m["price"]) > 0 {
+			parts = append(parts, fmt.Sprintf("第%v笔：约$%v买%v股", m["tranche"], m["price"], m["shares"]))
+		} else if toF(m["price_below"]) > 0 {
+			parts = append(parts, fmt.Sprintf("第%v笔：跌破约$%v再买%v股", m["tranche"], m["price_below"], m["shares"]))
+		}
+	}
+	if len(parts) == 0 {
+		return "暂不建仓"
+	}
+	return strings.Join(parts, "；")
+}

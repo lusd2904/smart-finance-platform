@@ -6,6 +6,7 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/response"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 func (s *Server) RoleList(w http.ResponseWriter, r *http.Request) {
@@ -19,7 +20,7 @@ func (s *Server) RoleList(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, total, err := s.DB.ListRoles(r.Context(), q)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	hasNext := q.PageNum*q.PageSize < total
@@ -30,7 +31,7 @@ func (s *Server) RoleGet(w http.ResponseWriter, r *http.Request) {
 	id := pathInt64(r.URL.Path, "/system/role/", "")
 	m, err := s.DB.GetRoleByID(r.Context(), id)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.Success(w, m)
@@ -47,7 +48,7 @@ func (s *Server) RoleAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.InsertRole(r.Context(), body, menuIDs, operatorName(r)); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	s.Auth.InvalidateAllUsers(r.Context())
@@ -66,7 +67,7 @@ func (s *Server) RoleEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.UpdateRole(r.Context(), roleID, body, menuIDs, operatorName(r), false); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	s.Auth.InvalidateAllUsers(r.Context())
@@ -84,7 +85,7 @@ func (s *Server) RoleChangeStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.UpdateRole(r.Context(), roleID, body, nil, operatorName(r), true); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	response.SuccessMsg(w, "操作成功")
@@ -103,7 +104,7 @@ func (s *Server) RoleDataScope(w http.ResponseWriter, r *http.Request) {
 	}
 	deptIDs := intSliceFromJSON(body["deptIds"])
 	if err := s.DB.UpdateRoleDataScope(r.Context(), roleID, dataScope, deptIDs, operatorName(r)); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	s.Auth.InvalidateAllUsers(r.Context())
@@ -117,7 +118,7 @@ func (s *Server) RoleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.DeleteRoles(r.Context(), ids); err != nil {
-		response.Warn(w, err.Error())
+		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	s.Auth.InvalidateAllUsers(r.Context())
@@ -128,7 +129,7 @@ func (s *Server) RoleDeptTree(w http.ResponseWriter, r *http.Request) {
 	roleID := pathInt64(r.URL.Path, "/system/role/deptTree/", "")
 	tree, err := s.DB.ListDeptTree(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	checked, _ := s.DB.GetRoleDeptIDs(r.Context(), roleID)
@@ -151,7 +152,7 @@ func (s *Server) roleAuthUserList(w http.ResponseWriter, r *http.Request, alloca
 	rows, total, err := s.DB.ListRoleUsers(r.Context(), roleID, allocated, pageNum, pageSize,
 		r.URL.Query().Get("userName"), r.URL.Query().Get("phonenumber"))
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	hasNext := pageNum*pageSize < total
@@ -170,7 +171,7 @@ func (s *Server) RoleAuthUserCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.CancelRoleUsers(r.Context(), roleID, []int64{userID}); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	s.Auth.InvalidateUser(r.Context(), userID)
@@ -184,7 +185,7 @@ func (s *Server) RoleAuthUserCancelAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.CancelRoleUsers(r.Context(), roleID, userIDs); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	for _, uid := range userIDs {
@@ -200,7 +201,7 @@ func (s *Server) RoleAuthUserSelectAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.AssignRoleUsers(r.Context(), roleID, userIDs); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
 	for _, uid := range userIDs {

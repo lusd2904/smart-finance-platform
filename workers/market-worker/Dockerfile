@@ -1,6 +1,6 @@
 # Build with compose context: . (repo root). go.mod replace points at
 # ../../services/{quantfactor,sfpshared}.
-FROM golang:1.24-alpine AS build
+FROM golang:1.26-alpine AS build
 WORKDIR /src/workers/market-worker
 RUN apk add --no-cache git ca-certificates
 COPY workers/market-worker/go.mod workers/market-worker/go.sum ./

@@ -102,17 +102,21 @@ func TestRefreshBoardQuotesCacheReadsInjectedMySQLStore(t *testing.T) {
 }
 
 func TestLatestDailySQLTargetsMySQLNotFlux(t *testing.T) {
-	sql := strings.ToLower(latestDailySQL)
+	body, err := os.ReadFile("board_klines.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql := strings.ToLower(string(body))
 	for _, frag := range []string{
 		"from market_price_history_daily",
-		"symbol=?",
+		"symbol in (",
 		"market=?",
 		"trade_date",
 		"open_price", "high_price", "low_price", "close_price", "volume",
-		"limit ?",
+		"where rn<=?",
 	} {
 		if !strings.Contains(sql, frag) {
-			t.Fatalf("latestDailySQL missing %q", frag)
+			t.Fatalf("board_klines.go SQL missing %q", frag)
 		}
 	}
 	if strings.Contains(sql, "daily_kline") || strings.Contains(sql, "from(") {

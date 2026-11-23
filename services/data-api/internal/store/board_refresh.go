@@ -5,9 +5,6 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
-
-	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/longbridge"
-	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
 var boardInstruments = []struct {
@@ -74,17 +71,6 @@ VALUES ('board', ?, NOW())`, string(raw)); err != nil {
 		return nil, err
 	}
 	return map[string]interface{}{"count": len(board), "asOf": asOf}, nil
-}
-
-func (d *DB) loadLongbridgeCredsForUser(ctx context.Context, userID int64) (longbridge.Creds, error) {
-	credKey, jwtSecret, appEnv := tradeexec.EncryptionKeysFromEnv()
-	creds, err := d.LoadLongbridgeCreds(ctx, userID, credKey, jwtSecret, appEnv)
-	if err != nil {
-		return longbridge.Creds{}, err
-	}
-	return longbridge.Creds{
-		AppKey: creds.AppKey, AppSecret: creds.AppSecret, AccessToken: creds.AccessToken, Region: creds.Region,
-	}, nil
 }
 
 func round4(v float64) float64 {

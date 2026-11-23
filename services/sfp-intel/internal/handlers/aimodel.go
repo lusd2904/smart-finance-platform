@@ -8,6 +8,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/response"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 func (s *Server) AiModelList(w http.ResponseWriter, r *http.Request) {
@@ -22,7 +23,7 @@ func (s *Server) AiModelList(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, total, err := s.Store.ListAiModels(r.Context(), q, true)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	out := make([]map[string]interface{}, 0, len(rows))
@@ -36,7 +37,7 @@ func (s *Server) AiModelAll(w http.ResponseWriter, r *http.Request) {
 	q := store.AiModelQuery{Status: "0"}
 	rows, _, err := s.Store.ListAiModels(r.Context(), q, false)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	out := make([]map[string]interface{}, 0, len(rows))
@@ -78,7 +79,7 @@ func (s *Server) AiModelAdd(w http.ResponseWriter, r *http.Request) {
 	}
 	deptID := int64(0)
 	if err := s.Store.InsertAiModel(r.Context(), body, user.UserName, user.UserID, deptID); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.SuccessMsg(w, "新增成功", nil)
@@ -104,7 +105,7 @@ func (s *Server) AiModelEdit(w http.ResponseWriter, r *http.Request) {
 	}
 	body["updateBy"] = user.UserName
 	if err := s.Store.UpdateAiModel(r.Context(), body, user.UserName); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.SuccessMsg(w, "修改成功", nil)
@@ -130,7 +131,7 @@ func (s *Server) AiModelDelete(w http.ResponseWriter, r *http.Request) {
 		ids = append(ids, id)
 	}
 	if err := s.Store.DeleteAiModels(r.Context(), ids); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.SuccessMsg(w, "删除成功", nil)

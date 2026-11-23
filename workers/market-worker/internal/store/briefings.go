@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -361,8 +362,11 @@ func (s *Service) briefingDuplicate(ctx context.Context, market, headline string
 SELECT id FROM finance_briefing
 WHERE market = ? AND headline = ? AND generated_at >= ?
 LIMIT 1`, market, headline, since).Scan(&id)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
+	}
+	if err != nil {
+		return false, err
 	}
 	return id > 0, nil
 }

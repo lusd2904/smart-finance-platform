@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
 
@@ -110,7 +110,7 @@ func (s *Service) RunStockPick(ctx context.Context, payload map[string]interface
 		return map[string]interface{}{"runs": runs}, firstErr
 	}
 	if _, ok := marketTZName[mkt]; !ok {
-		return nil, fmt.Errorf("unsupported market %q", mkt)
+		return nil, jobspec.Permanent(fmt.Errorf("unsupported market %q", mkt))
 	}
 	session := strings.ToLower(stringFrom(payload["session"]))
 	if session != "intraday" {
@@ -691,12 +691,4 @@ INSERT INTO market_stock_pick_item (
 		}
 	}
 	return tx.Commit()
-}
-
-func maxString(items []string) string {
-	if len(items) == 0 {
-		return ""
-	}
-	sort.Strings(items)
-	return items[len(items)-1]
 }

@@ -142,7 +142,6 @@ func (s *Service) collect(ctx context.Context, userID int64, has func(string) bo
 			mu.Unlock()
 			continue
 		}
-		sec := sec
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -404,17 +403,6 @@ func (s *Service) quotesBlock(ctx context.Context) map[string]interface{} {
 			"indices": indices, "quotes": quotes, "source": snap.source, "stale": snap.stale,
 		},
 	}
-}
-
-func sliceLimit(v interface{}, n int) []interface{} {
-	arr, ok := v.([]interface{})
-	if !ok {
-		return []interface{}{}
-	}
-	if len(arr) > n {
-		return arr[:n]
-	}
-	return arr
 }
 
 func (s *Service) heatBlock(ctx context.Context) map[string]interface{} {

@@ -8,12 +8,13 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/response"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 func (s *Server) ReqBotsGet(w http.ResponseWriter, r *http.Request) {
 	bots, err := s.Store.ListReqBots(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.Success(w, store.FormatReqBots(bots))
@@ -32,7 +33,7 @@ func (s *Server) ReqBotsPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Store.ReplaceReqBots(r.Context(), body.Bots); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	bots, _ := s.Store.ListReqBots(r.Context())
@@ -42,12 +43,12 @@ func (s *Server) ReqBotsPut(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ReqRoom(w http.ResponseWriter, r *http.Request) {
 	members, err := s.Store.ListReqMembers(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	bots, err := s.Store.ListReqBots(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.Success(w, store.FormatReqRoom(members, bots))
@@ -58,7 +59,7 @@ func (s *Server) ReqMessagesGet(w http.ResponseWriter, r *http.Request) {
 	limit := queryInt(r, "limit", 200)
 	rows, err := s.Store.ListReqMessages(r.Context(), afterID, limit)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	out := make([]map[string]interface{}, 0, len(rows))
@@ -96,7 +97,7 @@ func (s *Server) ReqMessagesPost(w http.ResponseWriter, r *http.Request) {
 	}
 	msg, err := s.Store.AddReqMessage(r.Context(), user.UserID, user.UserName, user.UserName, "user", content)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	ticket, err := s.Queue.Submit(r.Context(), "req_send", map[string]any{
@@ -131,7 +132,7 @@ func (s *Server) ReqSummarize(w http.ResponseWriter, r *http.Request) {
 	}
 	count, err := s.Store.CountReqMessages(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	if count < 2 {
@@ -140,7 +141,7 @@ func (s *Server) ReqSummarize(w http.ResponseWriter, r *http.Request) {
 	}
 	msg, err := s.Store.AddReqMessage(r.Context(), user.UserID, user.UserName, user.UserName, "user", "请总结已确定的需求并写入需求清单。")
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	ticket, err := s.Queue.Submit(r.Context(), "req_summarize", map[string]any{
@@ -165,7 +166,7 @@ func (s *Server) ReqJobStatus(w http.ResponseWriter, r *http.Request) {
 	jobID = strings.Trim(jobID, "/")
 	ticket, err := s.Queue.GetTicket(r.Context(), jobID)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.Success(w, ticket)
@@ -175,7 +176,7 @@ func (s *Server) ReqItemsGet(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
 	items, err := s.Store.ListReqItems(r.Context(), status)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	out := make([]map[string]interface{}, 0, len(items))
@@ -206,7 +207,7 @@ func (s *Server) ReqItemStatusPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Store.UpdateReqItemStatus(r.Context(), id, body.Status, body.Remark); err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.SuccessMsg(w, "状态已更新", nil)
@@ -216,7 +217,7 @@ func (s *Server) ReqItemsExport(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
 	data, err := store.ExportReqItems(r.Context(), s.Store, status)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	response.Success(w, data)

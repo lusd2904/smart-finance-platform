@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/config"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/crypto"
@@ -74,6 +75,34 @@ type NewsQuery struct {
 	PageSize    int
 }
 
+func buildTitleFulltextBooleanQuery(raw string) (string, bool) {
+	replacer := strings.NewReplacer(
+		"+", " ", "-", " ", "*", " ", "<", " ", ">", " ",
+		"(", " ", ")", " ", "~", " ", "@", " ", "\"", " ",
+	)
+	fields := strings.Fields(replacer.Replace(strings.TrimSpace(raw)))
+	if len(fields) == 0 {
+		return "", false
+	}
+	parts := make([]string, 0, len(fields))
+	for _, f := range fields {
+		// MySQL 默认 ngram_token_size=2，单字符关键词保留 LIKE 以免漏召回。
+		if utf8.RuneCountInString(f) < 2 {
+			return "", false
+		}
+		parts = append(parts, `+"`+f+`"`)
+	}
+	return strings.Join(parts, " "), true
+}
+
+func isMissingFulltextErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "1191") || strings.Contains(msg, "fulltext index")
+}
+
 func (s *Store) ListNews(ctx context.Context, q NewsQuery) ([]NewsRow, int64, error) {
 	if q.PageNum < 1 {
 		q.PageNum = 1
@@ -84,6 +113,14 @@ func (s *Store) ListNews(ctx context.Context, q NewsQuery) ([]NewsRow, int64, er
 	if q.PageSize > 200 {
 		q.PageSize = 200
 	}
+	rows, total, usedFT, err := s.runNewsListQuery(ctx, q, true)
+	if err != nil && usedFT && isMissingFulltextErr(err) {
+		rows, total, _, err = s.runNewsListQuery(ctx, q, false)
+	}
+	return rows, total, err
+}
+
+func (s *Store) runNewsListQuery(ctx context.Context, q NewsQuery, allowFulltext bool) ([]NewsRow, int64, bool, error) {
 	where, args := []string{"skip_analysis = 0"}, []interface{}{}
 	if q.NewsID > 0 {
 		where = append(where, "news_id = ?")
@@ -97,9 +134,19 @@ func (s *Store) ListNews(ctx context.Context, q NewsQuery) ([]NewsRow, int64, er
 		where = append(where, "source = ?")
 		args = append(args, q.Source)
 	}
+	usedFT := false
 	if q.Title != "" {
-		where = append(where, "title LIKE ?")
-		args = append(args, "%"+q.Title+"%")
+		if allowFulltext {
+			if ft, ok := buildTitleFulltextBooleanQuery(q.Title); ok {
+				where = append(where, "MATCH(title) AGAINST(? IN BOOLEAN MODE)")
+				args = append(args, ft)
+				usedFT = true
+			}
+		}
+		if !usedFT {
+			where = append(where, "title LIKE ?")
+			args = append(args, "%"+q.Title+"%")
+		}
 	}
 	if q.Analyzed != "" {
 		where = append(where, "analyzed = ?")
@@ -113,16 +160,19 @@ func (s *Store) ListNews(ctx context.Context, q NewsQuery) ([]NewsRow, int64, er
 	}
 	clause := strings.Join(where, " AND ")
 
-	// P4a/P4b: COUNT(*) 与列表 SELECT 并发执行；列表摘要模式仅返回前 240 字，避免传输大段正文。
+	// P4a/P4b: OFFSET 列表并发统计总数；BeforeID 游标续翻跳过冗余 COUNT(*)。
+	// 列表摘要模式仅返回前 240 字，避免传输大段正文。
 	var total int64
 	var countErr error
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		countArgs := append([]interface{}{}, args...)
-		countErr = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news WHERE "+clause, countArgs...).Scan(&total)
-	}()
+	if q.BeforeID <= 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			countArgs := append([]interface{}{}, args...)
+			countErr = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sentiment_news WHERE "+clause, countArgs...).Scan(&total)
+		}()
+	}
 
 	contentCol := "content"
 	if q.SummaryOnly {
@@ -146,7 +196,7 @@ FROM sentiment_news WHERE `+clause+` ORDER BY pub_time DESC LIMIT ? OFFSET ?`, c
 	}
 	if err != nil {
 		wg.Wait()
-		return nil, 0, err
+		return nil, 0, usedFT, err
 	}
 	defer rows.Close()
 	out := make([]NewsRow, 0, q.PageSize)
@@ -154,7 +204,7 @@ FROM sentiment_news WHERE `+clause+` ORDER BY pub_time DESC LIMIT ? OFFSET ?`, c
 		var r NewsRow
 		if err := rows.Scan(&r.NewsID, &r.Source, &r.Title, &r.Content, &r.URL, &r.PubTime, &r.UniqHash, &r.Analyzed, &r.CreateTime); err != nil {
 			wg.Wait()
-			return nil, 0, err
+			return nil, 0, usedFT, err
 		}
 		if r.PubTime != nil {
 			t := *r.PubTime
@@ -164,9 +214,9 @@ FROM sentiment_news WHERE `+clause+` ORDER BY pub_time DESC LIMIT ? OFFSET ?`, c
 	}
 	wg.Wait()
 	if countErr != nil {
-		return nil, 0, countErr
+		return nil, 0, usedFT, countErr
 	}
-	return out, total, rows.Err()
+	return out, total, usedFT, rows.Err()
 }
 
 func (s *Store) DeleteNews(ctx context.Context, ids []int64) error {

@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -372,5 +373,39 @@ func TestPromoteOnceUsesSlowIndexFirst(t *testing.T) {
 	// Slow index entry should be cleaned up after promotion.
 	if exists, _ := rdb.HExists(ctx, "sfp:job:slow_idx:llm", "slow-idx-1").Result(); exists {
 		t.Fatal("expected slow_idx entry to be deleted after promotion")
+	}
+}
+
+func TestRunOneSkipsRetryAndDLQOnPermanentError(t *testing.T) {
+	c, rdb, cleanup := newTestConsumer(t, 30*time.Second, 3)
+	defer cleanup()
+	ctx := context.Background()
+
+	c.handler = func(context.Context, Job) (interface{}, error) {
+		return nil, jobspec.Permanent(errors.New("请先在AI配置中填写Base URL"))
+	}
+	raw := mustJobRaw(t, "sentiment_analyze", "job-perm", 0)
+	_ = rdb.LPush(ctx, processingKey(), raw).Err()
+	_ = rdb.HSet(ctx, jobspec.ActiveIndexKey(jobspec.QueueLLM), "job-perm", "1").Err()
+
+	c.runOne(ctx, raw)
+
+	if n, _ := rdb.LLen(ctx, QueueKeyLLM).Result(); n != 0 {
+		t.Fatalf("permanent error must not requeue, queue depth=%d", n)
+	}
+	if n, _ := rdb.LLen(ctx, deadKey()).Result(); n != 0 {
+		t.Fatalf("permanent error must not flood DLQ, dead depth=%d", n)
+	}
+	if exists, _ := rdb.HExists(ctx, jobspec.ActiveIndexKey(jobspec.QueueLLM), "job-perm").Result(); exists {
+		t.Fatal("active_idx entry must be removed after permanent failure")
+	}
+	tkRaw, err := rdb.Get(ctx, fmt.Sprintf(TicketKeyFmt, "job-perm")).Result()
+	if err != nil {
+		t.Fatalf("expected ticket for permanent failure: %v", err)
+	}
+	var ticket map[string]interface{}
+	_ = json.Unmarshal([]byte(tkRaw), &ticket)
+	if ticket["status"] != "failed" || ticket["error"] != "请先在AI配置中填写Base URL" {
+		t.Fatalf("unexpected permanent failure ticket: %+v", ticket)
 	}
 }

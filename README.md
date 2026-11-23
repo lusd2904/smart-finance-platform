@@ -55,7 +55,7 @@ Web 管理端基于 RuoYi-Vue3，后端与任务全部为 Go 服务（Python 运
 | `workers/notify-worker` | 选股、LLM、通知、自学习权重（`internal/jobs/learner.go`） |
 | `algo/sfp-algo` | 算法信号容器（Python） |
 | `sql/` | 增量 SQL（`scripts/sql_migrate.py apply`） |
-| `docker-compose*.yml` | 部署编排（基础 + slim overlay 等） |
+| `docker-compose*.yml` | 部署编排（基础 + slim overlay；历史主机叠加位于 `deploy/legacy-compose/`） |
 | `deploy/` | 部署说明与主从切换方案 |
 | `docs/`、`monitoring/`、`scripts/` | 文档、Prometheus/Grafana、运维脚本 |
 
@@ -94,6 +94,8 @@ Web 管理端基于 RuoYi-Vue3，后端与任务全部为 Go 服务（Python 运
 - 切换告警发送到飞书（Webhook 通过环境变量配置）。
 
 ## 近期更新（2026 年 10–11 月）
+
+- **2026-11-23** 完成全仓库一/二/三阶段深度优化：前端 `KlineChart` 按需打包（ECharts chunk 降为 `917.55 kB`）；三大 Worker 区分永久错误（`jobspec.Permanent`）不再刷死信；`sfp-scheduler` 增设长暂停租约栅栏；新增 `sfpshared/httpx` 全栈错误脱敏与回测/批量 AI/任务投递限流；全量 Go 基础镜像与 CI 升级 Go `1.26` + Node `22` + Action SHA 锁定，清零 46 项存量 `golangci-lint` 与全部 `govulncheck` 告警；拆分 8 个 >800 行大文件并补齐 12 个包单元测试；归档历史 compose overlay 至 `deploy/legacy-compose/`、清理 `sq.py`、收窄 `algo.py` 异常并取消 Redis CLI 密码参数；升级 QC 批量 upsert、三市场交易所自然日窗口（`T6`）、数据库节假日表 `market_holiday`（`T13`）及 `sentiment_news` `ngram` 全文索引（`P4a/P4b`）。
 
 - **2026-11-22** 完成全栈安全/交易/量化/运维深度加固与跨服务大重构（详见 [CHANGELOG.md](./CHANGELOG.md) 与 [FIX_CHANGES_20261122.md](./FIX_CHANGES_20261122.md)）：`sfpshared` 统一沉淀 `rbac`（Redis 失配/过期自动回退 MySQL DB 权限表）、`halt`、`logx`、`crypto.KeyRing`（`v2:<kid>`）与集群主锁两阶段原子抢占；`trade-exec` 新增 `TradeContext` 连接池、`lot_size` 港股整手缓存与 `shopspring/decimal` 精确计算；接入 Redis Active/Slow Hash 索引（`active_idx:*`/`slow_idx:llm`）、`reconcile_unknown_orders` 异常委托对账（`job_id=124`）、历史成分股时点快照 `quant_universe_snapshot`、`trade-api` 强类型平台 DTO 与回测防歪曲选项；升级 `gorilla/websocket@v1.5.3` 清零第三方 Go CVE、前端 ESLint 告警清零（`--max-warnings 0`）并补齐 CI 13 模块静态分析与密钥扫描。
 - **2026-11-20（终版收口）** 加固 `data-api` Longbridge `AppKey` 脱敏与生产无密钥拒写保护；`market-worker` 彻底移除 InfluxDB Flux 读路径并全仓清理 `mysql_to_influx` 死任务；扩展 `sp_sfp_prune_old_data()` 至 10 张高增长表并接入 5 条 Prometheus 告警规则；全仓 Go 升级 `1.24` 且 CI 全量启用 `-race`；整合 `x_monitor` 舆情来源并将前端 ESLint 存量错误清零（`BUDGET=0`）。

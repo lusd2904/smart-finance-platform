@@ -11,6 +11,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/response"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/timeutil"
 	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 func (s *Server) FactorSchema(w http.ResponseWriter, r *http.Request) {
@@ -61,7 +62,7 @@ func (s *Server) FactorQC(w http.ResponseWriter, r *http.Request) {
 func (s *Server) QuantWatchlistList(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	q := r.URL.Query()
@@ -77,7 +78,7 @@ func (s *Server) QuantWatchlistList(w http.ResponseWriter, r *http.Request) {
 func (s *Server) QuantWatchlistAdd(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	body, err := readJSONBody(r)
@@ -95,7 +96,7 @@ func (s *Server) QuantWatchlistAdd(w http.ResponseWriter, r *http.Request) {
 func (s *Server) QuantWatchlistDelete(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	idsRaw := strings.TrimPrefix(r.URL.Path, "/quant/watchlist/")
@@ -109,7 +110,7 @@ func (s *Server) QuantWatchlistDelete(w http.ResponseWriter, r *http.Request) {
 func (s *Server) StrategyHistory(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	q := r.URL.Query()
@@ -125,7 +126,7 @@ func (s *Server) StrategyHistory(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ScanRuns(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	data, err := s.DB.ScanRuns(r.Context(), userID, intQuery(r.URL.Query().Get("limit"), 20))
@@ -139,7 +140,7 @@ func (s *Server) ScanRuns(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ScanRunDetail(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	u := auth.UserFrom(r.Context())
@@ -148,7 +149,7 @@ func (s *Server) ScanRunDetail(w http.ResponseWriter, r *http.Request) {
 	cycleID = strings.Trim(cycleID, "/")
 	data, err := s.DB.ScanRunDetail(r.Context(), userID, isAdmin, cycleID)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	Success(w, data)
@@ -157,7 +158,7 @@ func (s *Server) ScanRunDetail(w http.ResponseWriter, r *http.Request) {
 func (s *Server) SymbolLatestScan(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	symbol := pathParam(r.URL.Path, "/quant/symbols/", "/latest")
@@ -173,7 +174,7 @@ func (s *Server) SymbolLatestScan(w http.ResponseWriter, r *http.Request) {
 func (s *Server) DailyList(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	data, err := s.DB.DailyListLatest(r.Context(), userID)

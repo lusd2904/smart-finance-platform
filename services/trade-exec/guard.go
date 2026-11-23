@@ -9,9 +9,6 @@ import (
 var (
 	buySides  = map[string]struct{}{"buy": {}, "b": {}, "买": {}, "买入": {}}
 	sellSides = map[string]struct{}{"sell": {}, "s": {}, "卖": {}, "卖出": {}}
-	skipOrder = map[string]struct{}{
-		"cancelled": {}, "canceled": {}, "rejected": {}, "expired": {}, "failed": {},
-	}
 )
 
 func NormalizeSide(side string) string {

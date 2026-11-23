@@ -19,6 +19,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/quotes"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/response"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 // BoardCacheStore abstracts Redis JSON reads for BoardQuotes/HeatDaily testability.
@@ -491,7 +492,7 @@ func (s *Server) boardQuotesUncached(rec *boardRecorder, ctx context.Context, ca
 func (s *Server) HeatDaily(w http.ResponseWriter, r *http.Request) {
 	market, err := heat.NormalizeMarket(r.URL.Query().Get("market"))
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("market-read", err))
 		return
 	}
 	tradeDate := strings.TrimSpace(r.URL.Query().Get("tradeDate"))
@@ -570,7 +571,7 @@ func (s *Server) HeatDaily(w http.ResponseWriter, r *http.Request) {
 func (s *Server) HeatTrend(w http.ResponseWriter, r *http.Request) {
 	market, err := heat.NormalizeMarket(r.URL.Query().Get("market"))
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("market-read", err))
 		return
 	}
 	days := 5
@@ -601,7 +602,7 @@ func (s *Server) HeatTrend(w http.ResponseWriter, r *http.Request) {
 func (s *Server) HeatDates(w http.ResponseWriter, r *http.Request) {
 	market, err := heat.NormalizeMarket(r.URL.Query().Get("market"))
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("market-read", err))
 		return
 	}
 	limit := 30
