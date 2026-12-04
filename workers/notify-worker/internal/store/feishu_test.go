@@ -1,6 +1,8 @@
 package store
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,4 +26,45 @@ func TestDueNowRespectsPushWindow(t *testing.T) {
 	if dueNow("18:30", timeutil.ShanghaiTZ, early) {
 		t.Fatal("18:20 CST should be before push window")
 	}
+}
+
+func TestShouldTriggerSentimentAlert(t *testing.T) {
+	if !shouldTriggerSentimentAlert(-50, 0) {
+		t.Fatal("score <= -50 should trigger alert")
+	}
+	if !shouldTriggerSentimentAlert(-20, 3.0) {
+		t.Fatal("ratio >= 3.0 and score <= -20 should trigger alert")
+	}
+	if shouldTriggerSentimentAlert(-20, 2.5) {
+		t.Fatal("score -20 without 3x news surge should not trigger alert")
+	}
+	if shouldTriggerSentimentAlert(10, 4.0) {
+		t.Fatal("positive sentiment with news surge should not trigger negative risk alert")
+	}
+}
+
+func TestBuildSentimentAlertCardAndDedup(t *testing.T) {
+	card := buildSentimentAlertCard([]SentimentAlertItem{
+		{UserID: 1, Symbol: "TSLA", Market: "US", Name: "特斯拉", Score: -62.5, EventRatio: 3.4, LastTitle: "负面突发报道"},
+	}, "2026-12-04")
+	cardMap := card["card"].(map[string]interface{})
+	header := cardMap["header"].(map[string]interface{})
+	if header["template"] != "red" {
+		t.Fatalf("expected red template, got %v", header["template"])
+	}
+	elems := cardMap["elements"].([]map[string]interface{})
+	text := elems[1]["text"].(map[string]interface{})["content"].(string)
+	if !strings.Contains(text, "TSLA/US") || !strings.Contains(text, "-62.5") || !strings.Contains(text, "3.4") {
+		t.Fatalf("unexpected alert card body: %s", text)
+	}
+	key := alertDedupKey(99, "TSLA", "2026-12-04")
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	releaseAlertDedup(context.Background(), nil, key)
+	if !claimAlertDedup(context.Background(), nil, key, now) {
+		t.Fatal("first claim should succeed")
+	}
+	if claimAlertDedup(context.Background(), nil, key, now.Add(time.Minute)) {
+		t.Fatal("second claim within 24h should be deduped")
+	}
+	releaseAlertDedup(context.Background(), nil, key)
 }

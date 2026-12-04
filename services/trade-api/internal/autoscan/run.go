@@ -2,6 +2,7 @@ package autoscan
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -28,6 +29,10 @@ const (
 type pendingDecisionStore interface {
 	InsertPendingDecision(ctx context.Context, userID int, cycleID, symbol, market, side string, qty int, price float64, confidence int, reason, source, errText string) (int64, error)
 	FinalizeDecision(ctx context.Context, decisionID int64, userID int, cycleID, symbol, market, side string, qty int, price float64, confidence int, status, reason, source, orderID, errText string) error
+}
+
+type sentimentGuardStore interface {
+	CheckSentimentGuard(ctx context.Context, userID int, symbol, market string) (bool, string)
 }
 
 func acquireAutoscanUserLock(ctx context.Context, rdb *redis.Client, userID int, lockToken string) (bool, func(), error) {
@@ -85,6 +90,7 @@ type ProfileConfigLoader interface {
 
 // StrategyEvaluator computes 8-family quantfactor signals locally without remote HTTP calls.
 type StrategyEvaluator struct {
+	DB       *sql.DB
 	Klines   KlineSource
 	Profiles ProfileConfigLoader
 }
@@ -144,12 +150,14 @@ func (s *StrategyEvaluator) Evaluate(ctx context.Context, profile string, userID
 	}
 
 	barsByMarket := map[string]map[string][]klineread.Bar{}
+	modelWeightsByMkt := map[string]map[string]float64{}
 	for mkt, syms := range byMarket {
 		grouped, err := s.Klines.QueryDailyMany(ctx, mkt, syms, "-2y", 260)
 		if err != nil {
 			return nil, err
 		}
 		barsByMarket[mkt] = grouped
+		modelWeightsByMkt[mkt] = quantfactor.LoadActiveModelWeights(ctx, s.DB, mkt)
 	}
 
 	signals := make([]StrategySignal, 0, len(targets))
@@ -163,7 +171,8 @@ func (s *StrategyEvaluator) Evaluate(ctx context.Context, profile string, userID
 			rawBars = barsByMarket[mkt][t.Symbol]
 		}
 		qbars := toQuantBars(rawBars)
-		res := quantfactor.EvaluateSymbol(code, mkt, profile, qbars, customCfg)
+		evalCfg := quantfactor.MergeEvalConfig(profile, mkt, modelWeightsByMkt[mkt], customCfg)
+		res := quantfactor.EvaluateSymbol(code, mkt, profile, qbars, evalCfg)
 		if !res.OK {
 			signals = append(signals, StrategySignal{
 				Symbol: code,
@@ -489,6 +498,12 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 			if tradeexec.ShouldSkipHeldBuy(pos) {
 				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "已持有该标的，跳过重复买入"})
 				continue
+			}
+			if sg, ok := store.(sentimentGuardStore); ok {
+				if blocked, guardReason := sg.CheckSentimentGuard(ctx, userID, symbol, market); blocked {
+					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": guardReason})
+					continue
+				}
 			}
 			actionable = append(actionable, opp)
 		}

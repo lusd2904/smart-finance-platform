@@ -227,17 +227,33 @@ func (s *Server) WatchlistAnalysis(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) WatchlistBacktest(w http.ResponseWriter, r *http.Request) {
-	SuccessMsg(w, "回测完成（Go 简化版：完整回测需 legacy Python）", map[string]interface{}{
-		"message": "Go data-api 简化回测：请使用 legacy Python 获取完整前瞻收益统计",
-		"items":   []interface{}{}, "hitRate": nil,
-	})
+	userID, err := requireUser(r.Context())
+	if err != nil {
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
+		return
+	}
+	q := r.URL.Query()
+	data, err := s.DB.WatchlistBacktest(r.Context(), userID, intQuery(q.Get("days"), 0), intQuery(q.Get("limit"), 100))
+	if err != nil {
+		response.Error(w, "自选回测查询失败")
+		return
+	}
+	Success(w, data)
 }
 
 func (s *Server) WatchlistCorrelation(w http.ResponseWriter, r *http.Request) {
-	SuccessMsg(w, "操作成功", map[string]interface{}{
-		"message": "Go data-api 相关矩阵简化响应（完整计算需扩展 MySQL 批量查询）",
-		"symbols": []interface{}{}, "matrix": []interface{}{},
-	})
+	userID, err := requireUser(r.Context())
+	if err != nil {
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
+		return
+	}
+	q := r.URL.Query()
+	data, err := s.DB.WatchlistCorrelation(r.Context(), userID, intQuery(q.Get("days"), 60), intQuery(q.Get("limit"), 12))
+	if err != nil {
+		response.Error(w, "相关性矩阵计算失败")
+		return
+	}
+	Success(w, data)
 }
 
 // OPS 2026-11-01: overview = 3 independent reads (instrument, daily bars,

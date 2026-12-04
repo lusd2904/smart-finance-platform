@@ -3,6 +3,7 @@ package platform
 import (
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
@@ -158,5 +159,43 @@ func TestEvaluateRiskRulesByRealRuleType(t *testing.T) {
 	}
 	if byRule[4] < 2 {
 		t.Fatalf("expected portfolio drawdown (-10%%) + 0700.HK cost drawdown (-13.33%%) hits, got %d hits: %+v", byRule[4], hits)
+	}
+}
+
+func TestEvaluateRiskRulesSectorConcentrationAndSentimentGuard(t *testing.T) {
+	rules := []RiskRuleView{
+		{RuleID: 10, RuleName: "行业集中度", RuleType: "concentration", Threshold: 40.0, Enabled: "1"},
+		{RuleID: 11, RuleName: "负面舆情预警", RuleType: "sentiment_guard", Threshold: 50.0, Enabled: "1"},
+	}
+	fx := tradeexec.FxRates{USDHKD: 7.80, USDCNY: 7.20}
+	account := tradeexec.Account{
+		Configured: true,
+		Balances:   []tradeexec.Balance{{Currency: "USD", NetAssets: 10000, AvailableCash: 3300}},
+	}
+	// NVDA 25% + AMD 22% (both in Semiconductors -> 47% > 40%), MSFT 20% (Software)
+	positions := []tradeexec.Position{
+		{Symbol: "NVDA.US", Quantity: 25, CostPrice: 100, LastPrice: 100, MarketValue: 2500, Currency: "USD"},
+		{Symbol: "AMD.US", Quantity: 22, CostPrice: 100, LastPrice: 100, MarketValue: 2200, Currency: "USD"},
+		{Symbol: "MSFT.US", Quantity: 20, CostPrice: 100, LastPrice: 100, MarketValue: 2000, Currency: "USD"},
+	}
+	industries := map[string]string{
+		"NVDA|US": "半导体",
+		"AMD|US":  "半导体",
+		"MSFT|US": "软件服务",
+	}
+	sentMap := map[string]SymbolSentimentInfo{
+		"AMD|US":  {HasScore: true, Score: -62.5, NewsCount: 6, LastTitle: "AMD遭遇订单下修预期"},
+		"MSFT|US": {HasScore: true, Score: 18.0, NewsCount: 3, LastTitle: "微软云增长稳健"},
+	}
+
+	hits := evaluateRiskRulesWithContext(rules, account, positions, nil, fx, nil, nil, industries, sentMap)
+	if len(hits) != 2 {
+		t.Fatalf("expected 2 hits (Semiconductors sector concentration + AMD sentiment_guard), got %d: %+v", len(hits), hits)
+	}
+	if hits[0].RuleID != 10 || hits[0].Symbol != "SECTOR:半导体" || !strings.Contains(hits[0].Content, "47.00%") {
+		t.Fatalf("unexpected concentration hit: %+v", hits[0])
+	}
+	if hits[1].RuleID != 11 || hits[1].Symbol != "AMD" || hits[1].Level != "danger" {
+		t.Fatalf("unexpected sentiment_guard hit: %+v", hits[1])
 	}
 }

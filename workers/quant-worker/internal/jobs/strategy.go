@@ -58,7 +58,7 @@ func (s *LocalFactorStrategy) Evaluate(ctx context.Context, profile string, user
 			return nil, fmt.Errorf("query klines for %s: %w", mkt, err)
 		}
 		klinesByMkt[mkt] = fetched
-		modelWeightsByMkt[mkt] = resolveAlgoMarketWeights(ctx, s.DB, mkt)
+		modelWeightsByMkt[mkt] = quantfactor.LoadActiveModelWeights(ctx, s.DB, mkt)
 	}
 
 	signals := make([]StrategySignal, 0, len(targets))
@@ -71,7 +71,7 @@ func (s *LocalFactorStrategy) Evaluate(ctx context.Context, profile string, user
 		if mkt == "" {
 			mkt = "US"
 		}
-		evalCfg := mergeEvalConfigWithWeights(profileCfg, modelWeightsByMkt[mkt])
+		evalCfg := quantfactor.MergeEvalConfig(profile, mkt, modelWeightsByMkt[mkt], profileCfg)
 		bars := toQuantFactorBars(klinesByMkt[mkt][sym])
 		res := quantfactor.EvaluateSymbol(sym, mkt, profile, bars, evalCfg)
 		price := res.Metrics.Get("latestClose", 0)
@@ -128,44 +128,6 @@ SELECT config_json FROM plat_strategy_profile WHERE profile_code = ?`, profile).
 		return map[string]any{}
 	}
 	return cfg
-}
-
-func resolveAlgoMarketWeights(ctx context.Context, db *sql.DB, market string) map[string]float64 {
-	if db != nil {
-		var raw []byte
-		err := db.QueryRowContext(ctx, `
-SELECT params FROM algo_model_versions
-WHERE learner='pick_weights' AND market=? AND active=1
-ORDER BY id DESC LIMIT 1`, market).Scan(&raw)
-		if err == nil && len(raw) > 0 {
-			var parsed struct {
-				Weights map[string]float64 `json:"weights"`
-			}
-			if json.Unmarshal(raw, &parsed) == nil && len(parsed.Weights) > 0 {
-				return quantfactor.NormalizeWeights(parsed.Weights)
-			}
-		}
-	}
-	return quantfactor.MarketWeights(market)
-}
-
-func mergeEvalConfigWithWeights(base map[string]any, learned map[string]float64) map[string]any {
-	out := make(map[string]any, len(base)+1)
-	for k, v := range base {
-		out[k] = v
-	}
-	if len(learned) == 0 {
-		return out
-	}
-	if _, hasCustom := out["weights"]; hasCustom {
-		return out
-	}
-	wMap := make(map[string]any, len(learned))
-	for k, v := range learned {
-		wMap[k] = v
-	}
-	out["weights"] = wMap
-	return out
 }
 
 // InternalJobsStrategy evaluates auto-trade signals via Go sfp-backend /internal/jobs/run.

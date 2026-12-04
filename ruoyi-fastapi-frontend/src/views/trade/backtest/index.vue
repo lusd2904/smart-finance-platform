@@ -1,6 +1,6 @@
 <template>
   <div class="app-container">
-    <div class="page-hero"><div><h2>策略回测</h2><p>用当前账户的 8 族因子档位对 Influx 日K 做多回测，只看本登录账户的历史</p></div></div>
+    <div class="page-hero"><div><h2>策略回测</h2><p>用当前账户的 8 族因子档位对 MySQL 日K 做多回测，只看本登录账户的历史</p></div></div>
     <el-form :inline="true" class="mb16">
       <el-form-item label="标的"><el-input v-model="form.symbol" style="width:120px"/></el-form-item>
       <el-form-item label="市场">
@@ -31,8 +31,11 @@
       </el-col>
       <el-col :md="14" :xs="24">
         <el-card shadow="never" v-loading="running"><template #header>权益曲线 · {{ current.symbol || '-' }} · {{ current.returnPct ?? '--' }}%</template>
+          <el-alert v-if="current.sampleWarning" :title="current.sampleWarning" type="warning" show-icon :closable="false" style="margin-bottom:10px" />
           <div ref="chartRef" style="height:320px"></div>
-          <div class="meta" v-if="current.message">{{ current.message }} · 终值 {{ current.finalEquity }} · 交易 {{ current.trades }} · 胜率 {{ current.winRate ?? '--' }}%</div>
+          <div class="meta" v-if="current.message">
+            {{ current.message }} · 终值 {{ current.finalEquity ?? '--' }} · 年化 {{ current.annualReturnPct != null ? current.annualReturnPct + '%' : '--' }} · 交易 {{ current.trades ?? '--' }}（回合 {{ current.roundTrips ?? '--' }}） · 胜率 {{ current.winRate ?? '--' }}% · Sharpe {{ current.sharpe ?? '--' }} · Sortino {{ current.sortino ?? '--' }} · Calmar {{ current.calmar ?? '--' }} · 换手率 {{ current.turnover != null ? current.turnover + '%' : '--' }}
+          </div>
         </el-card>
       </el-col>
     </el-row>

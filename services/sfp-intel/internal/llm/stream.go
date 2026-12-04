@@ -15,8 +15,61 @@ import (
 )
 
 type ChatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string   `json:"role"`
+	Content string   `json:"content"`
+	Images  []string `json:"images,omitempty"`
+}
+
+func isValidImageURL(raw string) (string, bool) {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return "", false
+	}
+	lower := strings.ToLower(u)
+	if strings.HasPrefix(lower, "data:image/") || strings.HasPrefix(lower, "https://") {
+		return u, true
+	}
+	return "", false
+}
+
+// MarshalJSON encodes plain text messages as strings and valid multimodal messages
+// as OpenAI-compatible content part arrays.
+func (m ChatMessage) MarshalJSON() ([]byte, error) {
+	validImages := make([]string, 0, len(m.Images))
+	for _, img := range m.Images {
+		if u, ok := isValidImageURL(img); ok {
+			validImages = append(validImages, u)
+		}
+	}
+	if len(validImages) == 0 {
+		return json.Marshal(struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}{
+			Role:    m.Role,
+			Content: m.Content,
+		})
+	}
+	parts := make([]map[string]interface{}, 0, 1+len(validImages))
+	parts = append(parts, map[string]interface{}{
+		"type": "text",
+		"text": m.Content,
+	})
+	for _, img := range validImages {
+		parts = append(parts, map[string]interface{}{
+			"type": "image_url",
+			"image_url": map[string]string{
+				"url": img,
+			},
+		})
+	}
+	return json.Marshal(struct {
+		Role    string                   `json:"role"`
+		Content []map[string]interface{} `json:"content"`
+	}{
+		Role:    m.Role,
+		Content: parts,
+	})
 }
 
 type StreamRequest struct {

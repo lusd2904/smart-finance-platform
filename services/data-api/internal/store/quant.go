@@ -94,6 +94,7 @@ FROM quant_factor_qc WHERE market = ? ORDER BY create_time DESC LIMIT 200`, stri
 			"spread": nullFloat(spread), "sampleDates": nullInt(sampleDates),
 			"symbolCount": nullInt(symbolCount), "quantiles": quantiles,
 			"icPositiveRatio": payload["icPositiveRatio"], "ok": payload["ok"],
+			"tStat": payload["tStat"], "pValue": payload["pValue"], "turnover": payload["turnover"],
 			"asOf": nullStr(asOfVal), "createTime": fmtTime(createTime),
 		}
 		items = append(items, item)

@@ -69,17 +69,22 @@ func (s *Service) scanDailyListUser(ctx context.Context, userID int, profile str
 	pairs := make([]symbolMarket, 0, len(activeWatch))
 	nameMap := map[string]string{}
 	itemTradeDates := map[string]string{}
+	modelWeightsByMkt := map[string]map[string]float64{}
 	for _, w := range activeWatch {
 		pairs = append(pairs, symbolMarket{w.Symbol, w.Market})
 		nameMap[w.Symbol+"|"+w.Market] = w.Name
 		itemTradeDates[w.Symbol+"|"+w.Market] = tradeexec.NextTradingDay(w.Market, now).Format("2006-01-02")
+		if _, ok := modelWeightsByMkt[w.Market]; !ok {
+			modelWeightsByMkt[w.Market] = quantfactor.LoadActiveModelWeights(ctx, s.db, w.Market)
+		}
 	}
 	listTradeDate := tradeexec.NextTradingDay(activeWatch[0].Market, now)
 
 	klines, _ := s.prefetchKlines(ctx, pairs, "-1y", 320)
 	buys := []quantfactor.Signal{}
 	for _, w := range activeWatch {
-		sig := quantfactor.EvaluateSymbol(w.Symbol, w.Market, profile, toFactorBars(klines[w.Symbol+"|"+w.Market]), cfg)
+		evalCfg := quantfactor.MergeEvalConfig(profile, w.Market, modelWeightsByMkt[w.Market], cfg)
+		sig := quantfactor.EvaluateSymbol(w.Symbol, w.Market, profile, toFactorBars(klines[w.Symbol+"|"+w.Market]), evalCfg)
 		if strings.EqualFold(sig.Signal, "BUY") {
 			buys = append(buys, sig)
 		}

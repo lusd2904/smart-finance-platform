@@ -97,6 +97,7 @@ func main() {
 			AppEnv:        cfg.AppEnv,
 		},
 		AutoScan: &autoscan.StrategyEvaluator{
+			DB:       db,
 			Klines:   klineread.NewSQL(db),
 			Profiles: platformRepo,
 		},

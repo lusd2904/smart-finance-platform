@@ -182,19 +182,27 @@ func buildUserPromptWithDelimiters(news []NewsItem, openTag, closeTag string) st
 	return b.String()
 }
 
-func sanitizePromptField(s, openTag, closeTag string) string {
+func SanitizePromptField(s, openTag, closeTag string) string {
 	s = strings.ReplaceAll(s, "\x00", "")
 	s = strings.ReplaceAll(s, openTag, "")
 	s = strings.ReplaceAll(s, closeTag, "")
 	return s
 }
 
-func randomPromptNonce() string {
+func sanitizePromptField(s, openTag, closeTag string) string {
+	return SanitizePromptField(s, openTag, closeTag)
+}
+
+func RandomPromptNonce() string {
 	buf := make([]byte, 12)
 	if _, err := rand.Read(buf); err != nil {
 		return fmt.Sprintf("%x", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(buf)
+}
+
+func randomPromptNonce() string {
+	return RandomPromptNonce()
 }
 
 func parseJSON(text string) (*AnalysisResult, error) {
@@ -237,7 +245,7 @@ func clampScore(v float64) float64 {
 	return v
 }
 
-func clipRunes(s string, max int) string {
+func ClipRunes(s string, max int) string {
 	if max <= 0 {
 		return ""
 	}
@@ -258,6 +266,10 @@ func clipRunes(s string, max int) string {
 		n++
 	}
 	return s
+}
+
+func clipRunes(s string, max int) string {
+	return ClipRunes(s, max)
 }
 
 func truncate(s string, n int) string {

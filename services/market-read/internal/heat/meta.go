@@ -12,9 +12,9 @@ type MarketInfo struct {
 }
 
 var MarketMeta = map[string]MarketInfo{
-	"US": {Label: "美股", Currency: "USD", IndexSymbol: "^GSPC", IndexName: "标普500", CapRule: "10亿-1000亿美元", Timezone: "America/New_York"},
-	"HK": {Label: "港股", Currency: "HKD", IndexSymbol: "HSI.HK", IndexName: "恒生指数", CapRule: "100亿-1000亿港币", Timezone: "Asia/Hong_Kong"},
-	"CN": {Label: "A股", Currency: "CNY", IndexSymbol: "000001", IndexName: "上证指数", CapRule: "100亿-2000亿人民币", Timezone: "Asia/Shanghai"},
+	"US": {Label: "美股", Currency: "USD", IndexSymbol: "^GSPC", IndexName: "标普500", CapRule: "≥10亿美元", Timezone: "America/New_York"},
+	"HK": {Label: "港股", Currency: "HKD", IndexSymbol: "HSI.HK", IndexName: "恒生指数", CapRule: "≥100亿港币", Timezone: "Asia/Hong_Kong"},
+	"CN": {Label: "A股", Currency: "CNY", IndexSymbol: "000001", IndexName: "上证指数", CapRule: "≥100亿人民币", Timezone: "Asia/Shanghai"},
 }
 
 var WeightConfigKeys = map[string]string{

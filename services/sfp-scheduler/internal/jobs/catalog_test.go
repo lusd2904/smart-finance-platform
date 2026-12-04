@@ -210,3 +210,33 @@ func payloadEqual(got, want map[string]any) bool {
 	}
 	return true
 }
+
+func TestResolveStockPickKwargsPassthrough(t *testing.T) {
+	kw := `{"market":"HK","session":"intraday","slot":"14:00","localTime":"2026-12-04 14:00","useAi":true,"aiConcurrency":2}`
+	for _, target := range []string{"module_task.market_task.run_stock_pick_job", "stock_pick_run"} {
+		spec, err := Resolve(target, "", kw)
+		if err != nil {
+			t.Fatalf("%s: %v", target, err)
+		}
+		if spec.JobType != "stock_pick_run" || spec.Queue != QueueLLM {
+			t.Fatalf("%s unexpected spec: %+v", target, spec)
+		}
+		if spec.Payload["trigger"] != "schedule" {
+			t.Fatalf("%s missing default trigger=schedule: %+v", target, spec.Payload)
+		}
+		if spec.Payload["market"] != "HK" || spec.Payload["session"] != "intraday" || spec.Payload["slot"] != "14:00" {
+			t.Fatalf("%s lost kwargs: %+v", target, spec.Payload)
+		}
+		if spec.Payload["useAi"] != true || fmt.Sprint(spec.Payload["aiConcurrency"]) != "2" {
+			t.Fatalf("%s lost AI kwargs: %+v", target, spec.Payload)
+		}
+	}
+
+	emptySpec, err := Resolve("module_task.market_task.run_stock_pick_job", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptySpec.Payload["trigger"] != "schedule" || len(emptySpec.Payload) != 1 {
+		t.Fatalf("empty stock_pick_run payload=%+v", emptySpec.Payload)
+	}
+}

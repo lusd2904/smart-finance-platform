@@ -12,6 +12,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/newscollect"
+	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/store"
 )
 
 const (
@@ -268,6 +269,13 @@ func (s *Service) RunSentimentAnalyze(ctx context.Context) (map[string]interface
 	if err != nil {
 		return nil, err
 	}
+	alertCtx, alertCancel := context.WithTimeout(ctx, 5*time.Second)
+	if pushed, aerr := store.PushSentimentRiskAlerts(alertCtx, s.db, s.rdb); aerr != nil {
+		slog.Warn("push sentiment risk alerts failed", "err", aerr)
+	} else if pushed > 0 {
+		slog.Info("pushed sentiment risk alerts", "count", pushed)
+	}
+	alertCancel()
 	return map[string]interface{}{
 		"analyzed": len(newsIDs), "analysisId": analysisID, "message": "分析成功",
 	}, nil

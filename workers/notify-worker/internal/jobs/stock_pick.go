@@ -460,6 +460,9 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 		})
 	}
 	picked := market.SelectTopPicks(scored, market.PicksPerMarket)
+	for _, row := range picked {
+		row["symbolNews"] = s.loadSymbolNewsBundle(ctx, mkt, stringFrom(row["symbol"]), stringFrom(row["name"]))
+	}
 	contextData := s.buildAnalyzerContext(mood)
 	aiCount, aiCalls := 0, 0
 	modelName, aiError := "", ""

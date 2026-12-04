@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/redis/go-redis/v9"
 
 	mwcfg "github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/config"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/timeutil"
@@ -24,7 +26,7 @@ type Service struct {
 }
 
 func NewService(cfg mwcfg.Config) (*Service, error) {
-	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=Local&timeout=5s&readTimeout=120s&writeTimeout=60s",
+	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=UTC&timeout=5s&readTimeout=120s&writeTimeout=60s",
 		cfg.MySQLUser, cfg.MySQLPassword, cfg.MySQLHost, cfg.MySQLPort, cfg.MySQLDatabase)
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
@@ -236,4 +238,222 @@ func postWebhook(ctx context.Context, webhook string, payload map[string]interfa
 		return false, fmt.Sprint(data["msg"])
 	}
 	return true, "ok"
+}
+
+type SentimentAlertItem struct {
+	UserID     int64
+	Symbol     string
+	Market     string
+	Name       string
+	Score      float64
+	NewsCount  int
+	LastTitle  string
+	EventRatio float64
+}
+
+var (
+	alertDedupMu    sync.Mutex
+	alertDedupCache = map[string]time.Time{}
+)
+
+func shouldTriggerSentimentAlert(score, eventRatio float64) bool {
+	return score <= -50 || (eventRatio >= 3.0 && score <= -20)
+}
+
+func alertDedupKey(userID int64, symbol, day string) string {
+	return fmt.Sprintf("sfp:feishu:sent_alert:%d:%s:%s", userID, strings.ToUpper(strings.TrimSpace(symbol)), day)
+}
+
+func claimAlertDedup(ctx context.Context, rdb *redis.Client, key string, now time.Time) bool {
+	if rdb != nil {
+		ok, err := rdb.SetNX(ctx, key, "1", 24*time.Hour).Result()
+		if err == nil {
+			return ok
+		}
+	}
+	alertDedupMu.Lock()
+	defer alertDedupMu.Unlock()
+	for k, exp := range alertDedupCache {
+		if now.After(exp) {
+			delete(alertDedupCache, k)
+		}
+	}
+	if exp, exists := alertDedupCache[key]; exists && now.Before(exp) {
+		return false
+	}
+	alertDedupCache[key] = now.Add(24 * time.Hour)
+	return true
+}
+
+func releaseAlertDedup(ctx context.Context, rdb *redis.Client, key string) {
+	if rdb != nil {
+		_ = rdb.Del(ctx, key).Err()
+	}
+	alertDedupMu.Lock()
+	delete(alertDedupCache, key)
+	alertDedupMu.Unlock()
+}
+
+func buildSentimentAlertCard(items []SentimentAlertItem, day string) map[string]interface{} {
+	lines := make([]string, 0, len(items))
+	for i, it := range items {
+		if i >= 10 {
+			break
+		}
+		reason := fmt.Sprintf("舆情分 %.1f", it.Score)
+		if it.EventRatio >= 3.0 {
+			reason += fmt.Sprintf(" · 声量突增 %.1f×", it.EventRatio)
+		}
+		title := strings.TrimSpace(it.LastTitle)
+		if title != "" {
+			rs := []rune(title)
+			if len(rs) > 48 {
+				title = string(rs[:48]) + "…"
+			}
+			reason += " · " + title
+		}
+		lines = append(lines, fmt.Sprintf("- **%s** (%s/%s)：%s", it.Name, it.Symbol, it.Market, reason))
+	}
+	body := strings.Join(lines, "\n")
+	if body == "" {
+		body = "自选股触发负面舆情风险预警"
+	}
+	return map[string]interface{}{
+		"msg_type": "interactive",
+		"card": map[string]interface{}{
+			"header": map[string]interface{}{
+				"title":    map[string]interface{}{"tag": "plain_text", "content": "自选股负面舆情预警"},
+				"template": "red",
+			},
+			"elements": []map[string]interface{}{
+				{"tag": "div", "text": map[string]interface{}{"tag": "lark_md", "content": fmt.Sprintf("**触发日期** %s · 共 **%d** 只自选标的", day, len(items))}},
+				{"tag": "div", "text": map[string]interface{}{"tag": "lark_md", "content": body}},
+				{"tag": "hr"},
+				{"tag": "note", "elements": []map[string]interface{}{{"tag": "plain_text", "content": disclaimer}}},
+			},
+		},
+	}
+}
+
+// PushSentimentRiskAlerts sends per-user Feishu red alert cards when watchlist symbols hit negative sentiment thresholds.
+func PushSentimentRiskAlerts(ctx context.Context, db *sql.DB, rdb *redis.Client) (int, error) {
+	return pushSentimentRiskAlertsWithSender(ctx, db, rdb, time.Now(), postWebhook)
+}
+
+func pushSentimentRiskAlertsWithSender(
+	ctx context.Context,
+	db *sql.DB,
+	rdb *redis.Client,
+	now time.Time,
+	sender func(context.Context, string, map[string]interface{}) (bool, string),
+) (int, error) {
+	if db == nil {
+		return 0, nil
+	}
+	type subWebhook struct {
+		subID           int64
+		userID          int64
+		personalEnabled string
+		groupEnabled    string
+		personalWebhook sql.NullString
+		groupWebhook    sql.NullString
+	}
+	subRows, err := db.QueryContext(ctx, `
+SELECT sub_id, user_id, personal_enabled, group_enabled, personal_webhook, group_webhook
+FROM plat_feishu_subscription
+WHERE (personal_enabled='1' AND IFNULL(personal_webhook,'') != '')
+   OR (group_enabled='1' AND IFNULL(group_webhook,'') != '')`)
+	if err != nil {
+		return 0, err
+	}
+	subsByUser := map[int64]subWebhook{}
+	for subRows.Next() {
+		var sub subWebhook
+		if err := subRows.Scan(&sub.subID, &sub.userID, &sub.personalEnabled, &sub.groupEnabled, &sub.personalWebhook, &sub.groupWebhook); err == nil {
+			subsByUser[sub.userID] = sub
+		}
+	}
+	if err := subRows.Err(); err != nil {
+		_ = subRows.Close()
+		return 0, err
+	}
+	_ = subRows.Close()
+	if len(subsByUser) == 0 {
+		return 0, nil
+	}
+
+	alertRows, err := db.QueryContext(ctx, `
+SELECT w.user_id, w.symbol, w.market, COALESCE(NULLIF(w.name,''), NULLIF(ss.name,''), w.symbol),
+       ss.score, COALESCE(ss.news_count, 0), COALESCE(ss.last_title, ''), COALESCE(ev.max_ratio, 0)
+FROM market_watchlist w
+JOIN (
+  SELECT symbol, market, MAX(as_of) AS max_as_of
+  FROM algo_symbol_sentiment
+  WHERE as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
+  GROUP BY symbol, market
+) latest ON latest.symbol = w.symbol AND latest.market = w.market
+JOIN algo_symbol_sentiment ss ON ss.symbol = latest.symbol AND ss.market = latest.market AND ss.as_of = latest.max_as_of
+LEFT JOIN (
+  SELECT symbol, market, MAX(ratio) AS max_ratio
+  FROM algo_news_event
+  WHERE day >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
+  GROUP BY symbol, market
+) ev ON ev.symbol = w.symbol AND ev.market = w.market
+WHERE w.enabled = '1'
+  AND (ss.score <= -50 OR (COALESCE(ev.max_ratio, 0) >= 3.0 AND ss.score <= -20))
+ORDER BY ss.score ASC`)
+	if err != nil {
+		return 0, err
+	}
+	day := now.In(timeutil.LocationFor(timeutil.ShanghaiTZ)).Format("2006-01-02")
+	grouped := map[int64][]SentimentAlertItem{}
+	claimedKeys := map[int64][]string{}
+	for alertRows.Next() {
+		var it SentimentAlertItem
+		if err := alertRows.Scan(&it.UserID, &it.Symbol, &it.Market, &it.Name, &it.Score, &it.NewsCount, &it.LastTitle, &it.EventRatio); err != nil {
+			continue
+		}
+		if _, hasSub := subsByUser[it.UserID]; !hasSub || !shouldTriggerSentimentAlert(it.Score, it.EventRatio) {
+			continue
+		}
+		dkey := alertDedupKey(it.UserID, it.Symbol, day)
+		if !claimAlertDedup(ctx, rdb, dkey, now) {
+			continue
+		}
+		grouped[it.UserID] = append(grouped[it.UserID], it)
+		claimedKeys[it.UserID] = append(claimedKeys[it.UserID], dkey)
+	}
+	if err := alertRows.Err(); err != nil {
+		_ = alertRows.Close()
+		return 0, err
+	}
+	_ = alertRows.Close()
+
+	sent := 0
+	for uid, items := range grouped {
+		if len(items) == 0 {
+			continue
+		}
+		sub := subsByUser[uid]
+		card := buildSentimentAlertCard(items, day)
+		userSent := false
+		if sub.personalEnabled == "1" && sub.personalWebhook.Valid && sub.personalWebhook.String != "" {
+			if ok, _ := sender(ctx, sub.personalWebhook.String, card); ok {
+				sent++
+				userSent = true
+			}
+		}
+		if sub.groupEnabled == "1" && sub.groupWebhook.Valid && sub.groupWebhook.String != "" {
+			if ok, _ := sender(ctx, sub.groupWebhook.String, card); ok {
+				sent++
+				userSent = true
+			}
+		}
+		if !userSent {
+			for _, dkey := range claimedKeys[uid] {
+				releaseAlertDedup(ctx, rdb, dkey)
+			}
+		}
+	}
+	return sent, nil
 }

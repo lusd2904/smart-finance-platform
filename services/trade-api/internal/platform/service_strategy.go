@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -179,7 +180,26 @@ func (s *Service) EvaluateRisk(ctx context.Context, userID int) (*EvaluateRiskRe
 	}
 
 	signals, _ := s.Repo.ListRecentStrategySignals(ctx, userID, 30)
-	hits := evaluateRiskRules(enabled, account, positions, quotes, fx, portDrawdown, signals)
+	var riskTargets []Target
+	if len(positions) > 0 && (hasRuleType(enabled, "concentration") || hasRuleType(enabled, "sentiment_guard")) {
+		riskTargets = make([]Target, 0, len(positions))
+		for _, pos := range positions {
+			if pos.Symbol == "" {
+				continue
+			}
+			code, mkt := tradeexec.ParseSymbolMarket(pos.Symbol, "US")
+			riskTargets = append(riskTargets, Target{Symbol: code, Market: mkt, Name: pos.SymbolName})
+		}
+	}
+	var industryMap map[string]string
+	if hasRuleType(enabled, "concentration") && len(riskTargets) > 0 && s.Repo != nil {
+		industryMap = s.Repo.LoadSymbolIndustries(ctx, riskTargets)
+	}
+	var symSentMap map[string]SymbolSentimentInfo
+	if hasRuleType(enabled, "sentiment_guard") && len(riskTargets) > 0 && s.Repo != nil {
+		symSentMap = s.Repo.LoadSymbolSentimentSignals(ctx, riskTargets)
+	}
+	hits := evaluateRiskRulesWithContext(enabled, account, positions, quotes, fx, portDrawdown, signals, industryMap, symSentMap)
 	created := 0
 	for _, hit := range hits {
 		var ruleID *int
@@ -351,6 +371,8 @@ func normalizeRiskRuleType(raw string) string {
 		return "drawdown"
 	case "factor", "score", "signal":
 		return "factor"
+	case "sentiment", "sentiment_guard", "negative_sentiment":
+		return "sentiment_guard"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
@@ -364,6 +386,45 @@ func evaluateRiskRules(
 	fx tradeexec.FxRates,
 	portDrawdown *float64,
 	signals []StrategySignal,
+) []riskHit {
+	return evaluateRiskRulesWithContext(rules, account, positions, quotes, fx, portDrawdown, signals, nil, nil)
+}
+
+func lookupSymbolIndustry(industryMap map[string]string, code, market string) string {
+	mkt := strings.ToUpper(strings.TrimSpace(market))
+	if mkt == "" {
+		mkt = "US"
+	}
+	if industryMap != nil {
+		codeU := strings.ToUpper(strings.TrimSpace(code))
+		if ind := strings.TrimSpace(industryMap[codeU+"|"+mkt]); ind != "" {
+			return ind
+		}
+		if ind := strings.TrimSpace(industryMap[codeU]); ind != "" {
+			return ind
+		}
+	}
+	return "未分类(" + mkt + ")"
+}
+
+func clipSymbol32(s string) string {
+	rs := []rune(strings.TrimSpace(s))
+	if len(rs) <= 32 {
+		return string(rs)
+	}
+	return string(rs[:32])
+}
+
+func evaluateRiskRulesWithContext(
+	rules []RiskRuleView,
+	account tradeexec.Account,
+	positions []tradeexec.Position,
+	quotes []tradeexec.Quote,
+	fx tradeexec.FxRates,
+	portDrawdown *float64,
+	signals []StrategySignal,
+	industryMap map[string]string,
+	symSentMap map[string]SymbolSentimentInfo,
 ) []riskHit {
 	type posMetric struct {
 		code        string
@@ -461,16 +522,48 @@ func evaluateRiskRules(
 			if denom <= 0 {
 				continue
 			}
+			type sectorAgg struct {
+				mv      float64
+				symbols []string
+				seen    map[string]bool
+			}
+			bySector := map[string]*sectorAgg{}
+			var sectorOrder []string
 			for _, pm := range posMetrics {
 				if ruleSym != "" && pm.code != ruleSym {
 					continue
 				}
-				pct := pm.mvUSD / denom * 100
+				sec := lookupSymbolIndustry(industryMap, pm.code, pm.market)
+				agg, ok := bySector[sec]
+				if !ok {
+					agg = &sectorAgg{seen: map[string]bool{}}
+					bySector[sec] = agg
+					sectorOrder = append(sectorOrder, sec)
+				}
+				agg.mv += pm.mvUSD
+				if !agg.seen[pm.code] {
+					agg.seen[pm.code] = true
+					agg.symbols = append(agg.symbols, pm.code)
+				}
+			}
+			sort.Strings(sectorOrder)
+			for _, sec := range sectorOrder {
+				agg := bySector[sec]
+				pct := agg.mv / denom * 100
 				if pct > thr {
+					sort.Strings(agg.symbols)
+					symTag := agg.symbols[0]
+					if len(agg.symbols) > 1 {
+						symTag = clipSymbol32("SECTOR:" + sec)
+					}
+					lvl := "warn"
+					if pct > thr*1.5 {
+						lvl = "danger"
+					}
 					hits = append(hits, riskHit{
-						RuleID: ruleID, Level: "warn", Symbol: pm.code,
-						Title:   fmt.Sprintf("%s · %s", ruleName, pm.code),
-						Content: fmt.Sprintf("标的 %s 集中度 %.2f%% 超过警戒线 %.2f%%（市值 $%.2f）", pm.code, pct, thr, pm.mvUSD),
+						RuleID: ruleID, Level: lvl, Symbol: symTag,
+						Title:   fmt.Sprintf("%s · %s", ruleName, sec),
+						Content: fmt.Sprintf("行业/主题[%s]集中度 %.2f%% 超过警戒线 %.2f%%（合计市值 $%.2f / 基准 $%.2f，含标的 %s）", sec, pct, thr, agg.mv, denom, strings.Join(agg.symbols, ", ")),
 					})
 				}
 			}
@@ -548,6 +641,35 @@ func evaluateRiskRules(
 						RuleID: ruleID, Level: "warn", Symbol: sig.Symbol,
 						Title:   fmt.Sprintf("%s · %s", ruleName, sig.Symbol),
 						Content: fmt.Sprintf("标的 %s 综合分 %.2f 低于因子阈值 %.0f（signal=%s）", sig.Symbol, sig.Score, thr, sig.Signal),
+					})
+				}
+			}
+		case "sentiment_guard":
+			if symSentMap == nil {
+				continue
+			}
+			for _, pm := range posMetrics {
+				if ruleSym != "" && pm.code != ruleSym {
+					continue
+				}
+				info, ok := symSentMap[strings.ToUpper(pm.code)+"|"+strings.ToUpper(pm.market)]
+				if !ok {
+					info, ok = symSentMap[strings.ToUpper(pm.code)]
+				}
+				if !ok {
+					continue
+				}
+				if info.HasScore && info.Score <= -thr {
+					hits = append(hits, riskHit{
+						RuleID: ruleID, Level: "danger", Symbol: pm.code,
+						Title:   fmt.Sprintf("%s · %s", ruleName, pm.code),
+						Content: fmt.Sprintf("持仓 %s 近72h负面舆情分 %.1f <= -%.1f（%d条，最新：%s）", pm.code, info.Score, thr, info.NewsCount, info.LastTitle),
+					})
+				} else if info.HasEvent && info.EventRatio >= 3 && info.HasScore && info.Score <= -20 {
+					hits = append(hits, riskHit{
+						RuleID: ruleID, Level: "danger", Symbol: pm.code,
+						Title:   fmt.Sprintf("%s · %s 负面突增", ruleName, pm.code),
+						Content: fmt.Sprintf("持仓 %s 资讯突增 %.1f 倍且情绪偏空(%.1f)：%s", pm.code, info.EventRatio, info.Score, info.EventTitle),
 					})
 				}
 			}

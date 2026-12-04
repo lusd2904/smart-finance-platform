@@ -256,50 +256,70 @@ func MergeProfileConfig(profile string, cfg map[string]any) map[string]float64 {
 func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 	profile = NormalizeProfile(profile)
 	g := func(k string, d float64) float64 { return m.Get(k, d) }
+	gs := func(k string) (float64, bool) { return m.GetStrict(k) }
 
-	latestClose := g("latestClose", 0)
-	ma5, ma10, ma20 := g("ma5", 0), g("ma10", 0), g("ma20", 0)
-	ma30, ma60, ma120 := g("ma30", 0), g("ma60", 0), g("ma120", 0)
-	ema12, ema26 := g("ema12", 0), g("ema26", 0)
-	rsi6, rsi14, rsi28 := g("rsi6", 50), g("rsi14", 50), g("rsi28", 50)
+	latestClose, _ := gs("latestClose")
+	if latestClose == 0 {
+		latestClose = g("latestClose", 0)
+	}
+	ma5, okMA5 := gs("ma5")
+	ma10, okMA10 := gs("ma10")
+	ma20, okMA20 := gs("ma20")
+	ma30, okMA30 := gs("ma30")
+	ma60, okMA60 := gs("ma60")
+	ma120, okMA120 := gs("ma120")
+	ema12, okEMA12 := gs("ema12")
+	ema26, okEMA26 := gs("ema26")
+	rsi6, okRSI6 := gs("rsi6")
+	rsi14, okRSI14 := gs("rsi14")
+	rsi28, okRSI28 := gs("rsi28")
+	if !okRSI14 {
+		rsi14 = 50
+	}
 	tags := []string{}
 
 	// 1. Trend (raw ~ [-50, +50])
 	trend := 0.0
-	if latestClose > 0 && ma20 > 0 {
+	if latestClose > 0 && okMA20 && ma20 > 0 {
 		dist20 := (latestClose - ma20) / ma20 * 100
 		trend += smoothRamp(dist20, -6, 6, -10, 10)
 		if dist20 >= 0 {
 			tags = append(tags, "站上20日线")
 		}
 	}
-	if ma5 > 0 && ma10 > 0 {
+	if okMA5 && okMA10 && ma5 > 0 && ma10 > 0 {
 		trend += smoothRamp((ma5-ma10)/ma10*100, -3, 3, -4, 4)
 	}
-	if ma20 > 0 && ma60 > 0 {
+	if okMA20 && okMA60 && ma20 > 0 && ma60 > 0 {
 		sp := (ma20 - ma60) / ma60 * 100
 		trend += smoothRamp(sp, -8, 8, -10, 10)
 		if sp >= 0 {
 			tags = append(tags, "20/60多头")
 		}
 	}
-	if ma60 > 0 && ma120 > 0 {
+	if okMA60 && okMA120 && ma60 > 0 && ma120 > 0 {
 		sp := (ma60 - ma120) / ma120 * 100
 		trend += smoothRamp(sp, -10, 10, -5, 5)
 		if sp >= 0 {
 			tags = append(tags, "中期趋势顺")
 		}
 	}
-	if ma20 > 0 && ma30 > 0 {
+	if okMA20 && okMA30 && ma20 > 0 && ma30 > 0 {
 		trend += smoothRamp((ma20-ma30)/ma30*100, -4, 4, -3, 3)
 	}
-	if ema12 > 0 && ema26 > 0 {
+	if okEMA12 && okEMA26 && ema12 > 0 && ema26 > 0 {
 		trend += smoothRamp((ema12-ema26)/ema26*100, -4, 4, -4, 4)
 	}
-	trend += smoothRamp(g("return20", 0), -18, 18, -6, 6)
-	trend += smoothRamp(g("return60", 0), -30, 30, -5, 5)
-	trend += smoothRamp(g("maSlope20", 0), -5, 5, -5, 5)
-	if adx14 := g("adx14", 0); adx14 >= 20 {
+	if ret20, ok := gs("return20"); ok {
+		trend += smoothRamp(ret20, -18, 18, -6, 6)
+	}
+	if ret60, ok := gs("return60"); ok {
+		trend += smoothRamp(ret60, -30, 30, -5, 5)
+	}
+	if slope20, ok := gs("maSlope20"); ok {
+		trend += smoothRamp(slope20, -5, 5, -5, 5)
+	}
+	if adx14, ok := gs("adx14"); ok && adx14 >= 20 {
 		// ADX measures trend strength; sign follows trend direction
 		dirSign := 1.0
 		if trend < 0 {
@@ -310,24 +330,29 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 			tags = append(tags, "ADX趋势确认")
 		}
 	}
-	if mh := g("macdHist", 0); mh > 0 {
-		trend += 3
-		tags = append(tags, "MACD偏多")
-	} else if mh < 0 {
-		trend -= 3
+	if mh, ok := gs("macdHist"); ok {
+		if mh > 0 {
+			trend += 3
+			tags = append(tags, "MACD偏多")
+		} else if mh < 0 {
+			trend -= 3
+		}
 	}
 	trend = clamp(trend, -50, 50)
 
 	// 2. PriceAction (raw ~ [-25, +25] -> scaled x2 to [-50, +50])
 	pa := 0.0
-	pp20, pp60 := g("pricePosition20", 50), g("pricePosition60", 50)
-	kMid := g("kMid", 0)
-	if pp20 <= 90 {
-		pa += smoothRamp(pp20, 15, 85, -6, 7)
-	} else {
-		pa += smoothRamp(pp20, 90, 100, 7, 3)
+	if pp20, ok := gs("pricePosition20"); ok {
+		if pp20 <= 90 {
+			pa += smoothRamp(pp20, 15, 85, -6, 7)
+		} else {
+			pa += smoothRamp(pp20, 90, 100, 7, 3)
+		}
 	}
-	pa += smoothRamp(pp60, 20, 85, -4, 5)
+	if pp60, ok := gs("pricePosition60"); ok {
+		pa += smoothRamp(pp60, 20, 85, -4, 5)
+	}
+	kMid := g("kMid", 0)
 	pa += smoothRamp(kMid, -3, 3, -4, 5)
 	if g("lowerShadow", 0) >= g("upperShadow", 0)*1.4 && kMid >= -1 {
 		pa += 4
@@ -336,61 +361,78 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 	if g("upperShadow", 0) >= 3 && kMid < 0 {
 		pa -= 5
 	}
-	bollB := g("bollPercentB20", 50)
-	if bollB <= 90 {
-		pa += smoothRamp(bollB, 15, 80, -3, 4)
-	} else {
-		pa += smoothRamp(bollB, 90, 120, 4, -5)
+	bollB, okBollB := gs("bollPercentB20")
+	if okBollB {
+		if bollB <= 90 {
+			pa += smoothRamp(bollB, 15, 80, -3, 4)
+		} else {
+			pa += smoothRamp(bollB, 90, 120, 4, -5)
+		}
 	}
-	pa += smoothRamp(g("vwapDistance20", 0), -8, 8, -4, 4)
+	if vwapDist, ok := gs("vwapDistance20"); ok {
+		pa += smoothRamp(vwapDist, -8, 8, -4, 4)
+	}
 	priceAction := clamp(pa*1.8, -50, 50)
 
 	// 3. Momentum (removed duplicate williamsR14 == stochK14-100; scaled to [-50, +50])
 	mom := 0.0
-	mom += smoothRamp(g("roc12", 0), -14, 14, -8, 8)
-	mom += smoothRamp(g("returnVolatilityRatio20", 0), -1.5, 1.5, -8, 8)
-	if rsi14 <= 72 {
-		mom += smoothRamp(rsi14, 30, 68, -6, 8)
-		if rsi14 >= 52 {
-			tags = append(tags, "RSI强势区")
+	if roc12, ok := gs("roc12"); ok {
+		mom += smoothRamp(roc12, -14, 14, -8, 8)
+	}
+	if _, okVol20 := gs("volatility20"); okVol20 {
+		mom += smoothRamp(g("returnVolatilityRatio20", 0), -1.5, 1.5, -8, 8)
+	}
+	if okRSI14 {
+		if rsi14 <= 72 {
+			mom += smoothRamp(rsi14, 30, 68, -6, 8)
+			if rsi14 >= 52 {
+				tags = append(tags, "RSI强势区")
+			}
+		} else {
+			mom += smoothRamp(rsi14, 72, 86, 8, -7)
 		}
-	} else {
-		mom += smoothRamp(rsi14, 72, 86, 8, -7)
 	}
-	if rsi6 >= rsi14 && rsi14 >= rsi28 && rsi14 >= 50 {
-		mom += 5
-	} else if rsi6 < rsi14 && rsi14 < rsi28 && rsi14 < 48 {
-		mom -= 4
+	if okRSI6 && okRSI14 && okRSI28 {
+		if rsi6 >= rsi14 && rsi14 >= rsi28 && rsi14 >= 50 {
+			mom += 5
+		} else if rsi6 < rsi14 && rsi14 < rsi28 && rsi14 < 48 {
+			mom -= 4
+		}
 	}
-	stoch := g("stochK14", 50)
-	if stoch <= 82 {
-		mom += smoothRamp(stoch, 20, 78, -4, 5)
-	} else {
-		mom += smoothRamp(stoch, 82, 98, 5, -5)
+	if stoch, ok := gs("stochK14"); ok {
+		if stoch <= 82 {
+			mom += smoothRamp(stoch, 20, 78, -4, 5)
+		} else {
+			mom += smoothRamp(stoch, 82, 98, 5, -5)
+		}
 	}
-	cciV := g("cci20", 0)
-	if cciV <= 180 {
-		mom += smoothRamp(cciV, -180, 140, -5, 5)
-	} else {
-		mom += smoothRamp(cciV, 180, 260, 5, -5)
+	if cciV, ok := gs("cci20"); ok {
+		if cciV <= 180 {
+			mom += smoothRamp(cciV, -180, 140, -5, 5)
+		} else {
+			mom += smoothRamp(cciV, 180, 260, 5, -5)
+		}
 	}
 	momentum := clamp(mom*1.4, -50, 50)
 
 	// 4. Breakout (scaled to [-50, +50])
 	brk := 0.0
-	dh20, dh60 := g("distanceHigh20", 0), g("distanceHigh60", 0)
-	vr20 := g("volumeRatio20", 0)
-	bollBW := g("bollBandwidth20", 0)
-	if vr20 > 0 && bollBW > 0 {
+	dh20, okDH20 := gs("distanceHigh20")
+	dh60, okDH60 := gs("distanceHigh60")
+	vr20, _ := gs("volumeRatio20")
+	bollBW, okBW := gs("bollBandwidth20")
+	if okDH20 && vr20 > 0 && okBW && bollBW > 0 {
 		brk += smoothRamp(dh20, -12, 2, -10, 14)
+	}
+	if okDH60 && vr20 > 0 && okBW && bollBW > 0 {
 		brk += smoothRamp(dh60, -18, 2, -6, 10)
 	}
-	if dh20 > 0 && vr20 > 0 && bollBW > 0 {
+	if okDH20 && dh20 > 0 && vr20 > 0 && bollBW > 0 {
 		tags = append(tags, "20日突破")
-	} else if dh20 >= -2 && dh20 < 0 && vr20 > 0 && bollBW > 0 {
+	} else if okDH20 && dh20 >= -2 && dh20 < 0 && vr20 > 0 && bollBW > 0 {
 		tags = append(tags, "接近20日高点")
 	}
-	if dh60 > 0 && vr20 > 0 && bollBW > 0 {
+	if okDH60 && dh60 > 0 && vr20 > 0 && bollBW > 0 {
 		tags = append(tags, "60日突破")
 	}
 	brk += smoothRamp(vr20, 0.5, 2.0, -5, 10)
@@ -399,37 +441,43 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 	} else if vr20 >= 1.15 {
 		tags = append(tags, "温和放量")
 	}
-	brk += smoothRamp(g("volumeRatio60", 0), 0.6, 1.8, -2, 4)
-	if g("dayChangePercent", 0) > 0 && dh20 >= -3 && vr20 > 0 && bollBW > 0 {
+	if vr60, ok := gs("volumeRatio60"); ok {
+		brk += smoothRamp(vr60, 0.6, 1.8, -2, 4)
+	}
+	if g("dayChangePercent", 0) > 0 && okDH20 && dh20 >= -3 && vr20 > 0 && bollBW > 0 {
 		brk += smoothRamp(g("dayChangePercent", 0), 0, 5, 0, 4)
 	}
-	if dh20 > 0 && vr20 > 0 && bollBW > 0 && bollBW <= 10 {
+	if okDH20 && dh20 > 0 && vr20 > 0 && bollBW > 0 && bollBW <= 10 {
 		brk += 4
 	}
 	breakout := clamp(brk*1.15, -50, 50)
 
 	// 5. VolumeFlow (scaled to [-50, +50])
 	vf := 0.0
-	if g("dayChangePercent", 0) > 0 {
-		vf += smoothRamp(g("volumeRatio5", 0), 0.8, 1.8, 0, 6)
-	} else if g("dayChangePercent", 0) < -1 {
-		vf -= smoothRamp(g("volumeRatio5", 0), 1.0, 2.0, 0, 5)
+	if vr5, ok := gs("volumeRatio5"); ok {
+		if g("dayChangePercent", 0) > 0 {
+			vf += smoothRamp(vr5, 0.8, 1.8, 0, 6)
+		} else if g("dayChangePercent", 0) < -1 {
+			vf -= smoothRamp(vr5, 1.0, 2.0, 0, 5)
+		}
 	}
 	obvS := g("obvSlope20", 0)
 	vf += smoothRamp(obvS, -40, 40, -8, 10)
 	if obvS > 10 {
 		tags = append(tags, "OBV走强")
 	}
-	mfiV := g("mfi14", 50)
-	if mfiV <= 75 {
-		vf += smoothRamp(mfiV, 20, 70, -5, 6)
-	} else {
-		vf += smoothRamp(mfiV, 75, 92, 6, -5)
+	if mfiV, ok := gs("mfi14"); ok {
+		if mfiV <= 75 {
+			vf += smoothRamp(mfiV, 20, 70, -5, 6)
+		} else {
+			vf += smoothRamp(mfiV, 75, 92, 6, -5)
+		}
 	}
-	cmfV := g("cmf20", 0)
-	vf += smoothRamp(cmfV, -0.18, 0.18, -7, 7)
-	if cmfV > 0.05 {
-		tags = append(tags, "资金流入")
+	if cmfV, ok := gs("cmf20"); ok {
+		vf += smoothRamp(cmfV, -0.18, 0.18, -7, 7)
+		if cmfV > 0.05 {
+			tags = append(tags, "资金流入")
+		}
 	}
 	vf += smoothRamp(g("closeVolumeCorr20", 0), -0.8, 0.8, -5, 5)
 	volumeFlow := clamp(vf*1.5, -50, 50)
@@ -437,15 +485,15 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 	// 6. Reversion (scaled to [-50, +50]; focuses on pullback/oversold bounce without clashing with deep crashes)
 	rev := 0.0
 	support := g("supportDistance", 100)
-	if rsi14 >= 26 && rsi14 <= 48 && support <= 6 {
+	if okRSI14 && rsi14 >= 26 && rsi14 <= 48 && support <= 6 {
 		rev += smoothRamp(support, 6, 0, 2, 12)
 		tags = append(tags, "支撑回升")
 	}
-	if rsi14 < 38 && g("dayChangePercent", 0) > 0 {
+	if okRSI14 && rsi14 < 38 && g("dayChangePercent", 0) > 0 {
 		rev += smoothRamp(38-rsi14, 0, 15, 2, 10)
 		tags = append(tags, "RSI低位反弹")
 	}
-	if latestClose > 0 && ma20 > 0 {
+	if latestClose > 0 && okMA20 && ma20 > 0 {
 		dist20 := (latestClose - ma20) / ma20 * 100
 		if dist20 < 0 && dist20 > -9 {
 			rev += smoothRamp(dist20, -9, 0, 1, 6)
@@ -453,43 +501,45 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 			rev -= smoothRamp(dist20, 12, 24, 0, 8)
 		}
 	}
-	if bollB <= 22 && g("dayChangePercent", 0) > 0 {
+	if okBollB && bollB <= 22 && g("dayChangePercent", 0) > 0 {
 		rev += smoothRamp(22-bollB, 0, 22, 2, 9)
 		tags = append(tags, "布林下轨反弹")
 	}
-	if g("distanceLow20", 0) <= 5 && g("return5", 0) > 0 {
+	if ret5, okRet5 := gs("return5"); okRet5 && g("distanceLow20", 0) <= 5 && ret5 > 0 {
 		rev += 5
 	}
 	reversion := clamp(rev*1.3, -50, 50)
 
 	// 7. Volatility (low/moderate controlled volatility rewarded symmetrically in [-50, +50])
 	vol := 0.0
-	vol20 := g("volatility20", 0)
-	atrPct := g("atr14Percent", 0)
-	bandwidth := g("bollBandwidth20", 0)
-	if vol20 > 0 {
+	vol20, okVol20 := gs("volatility20")
+	atrPct, okATR := gs("atr14Percent")
+	bandwidth := bollBW
+	if okVol20 && vol20 > 0 {
 		if vol20 <= 2.2 {
 			vol += smoothRamp(vol20, 0.4, 2.2, 10, 12)
 		} else {
 			vol += smoothRamp(vol20, 2.2, 6.0, 12, -16)
 		}
 	}
-	if atrPct > 0 {
+	if okATR && atrPct > 0 {
 		if atrPct <= 2.8 {
 			vol += smoothRamp(atrPct, 0.4, 2.8, 7, 8)
 		} else {
 			vol += smoothRamp(atrPct, 2.8, 7.0, 8, -12)
 		}
 	}
-	if bandwidth > 0 {
+	if okBW && bandwidth > 0 {
 		if bandwidth <= 16 {
 			vol += smoothRamp(bandwidth, 3, 16, 4, 6)
 		} else {
 			vol += smoothRamp(bandwidth, 16, 35, 6, -8)
 		}
 	}
-	if vol20 > 0 {
-		vol += smoothRamp(g("downsideVol20", 0), 1.0, 4.5, 6, -10)
+	if okVol20 && vol20 > 0 {
+		if dvol, ok := gs("downsideVol20"); ok {
+			vol += smoothRamp(dvol, 1.0, 4.5, 6, -10)
+		}
 	}
 	volatility := clamp(vol*1.3, -50, 50)
 
@@ -504,40 +554,73 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 		logAdv := math.Log10(advUSD)
 		// $100k (5.0) -> -15; $5M (6.7) -> +8; $100M+ (8.0) -> +22
 		liq += smoothRamp(logAdv, 5.0, 8.2, -15, 22)
-	} else if g("avgVolume20", 0) > 0 {
+	} else if avgVol20, ok := gs("avgVolume20"); ok && avgVol20 > 0 {
 		liq += 2
 	}
 	liq += smoothRamp(g("volumeTrend20", 0), -30, 50, -6, 10)
-	liq += smoothRamp(abs(g("vwapDistance20", 0)), 12, 0, -5, 8)
+	if vwapDist, ok := gs("vwapDistance20"); ok {
+		liq += smoothRamp(abs(vwapDist), 12, 0, -5, 8)
+	}
 	liquidity := clamp(liq*1.25, -50, 50)
 
 	// Tail Risk Penalty (dedicated to extreme crash/overbought tail risk; smooth ramp avoids cliff jumps)
 	riskPenalty := 0.0
 	riskLevel := "low"
-	if vol20 >= 5.2 || atrPct >= 6.0 {
-		riskPenalty += smoothRamp(math.Max(vol20-5.2, atrPct-6.0), 0, 3.0, 6, 14)
+	if (okVol20 && vol20 >= 5.2) || (okATR && atrPct >= 6.0) {
+		vOver := 0.0
+		if okVol20 {
+			vOver = vol20 - 5.2
+		}
+		aOver := 0.0
+		if okATR {
+			aOver = atrPct - 6.0
+		}
+		riskPenalty += smoothRamp(math.Max(vOver, aOver), 0, 3.0, 6, 14)
 		riskLevel = "high"
-	} else if vol20 >= 3.6 || atrPct >= 4.2 {
-		riskPenalty += smoothRamp(math.Max(vol20-3.6, atrPct-4.2), 0, 1.6, 1, 5)
+	} else if (okVol20 && vol20 >= 3.6) || (okATR && atrPct >= 4.2) {
+		vOver := 0.0
+		if okVol20 {
+			vOver = vol20 - 3.6
+		}
+		aOver := 0.0
+		if okATR {
+			aOver = atrPct - 4.2
+		}
+		riskPenalty += smoothRamp(math.Max(vOver, aOver), 0, 1.6, 1, 5)
 		riskLevel = "medium"
 	}
-	if rsi14 >= 80 {
+	if okRSI14 && rsi14 >= 80 {
 		riskPenalty += smoothRamp(rsi14, 80, 92, 2, 9)
 		if riskLevel == "low" {
 			riskLevel = "medium"
 		}
 	}
-	if ret20 := g("return20", 0); ret20 <= -12 || dh20 <= -18 {
-		sev := math.Max((-12-ret20)/10, (-18-dh20)/12)
+	ret20, okRet20 := gs("return20")
+	if (okRet20 && ret20 <= -12) || (okDH20 && dh20 <= -18) {
+		sev := 0.0
+		if okRet20 {
+			sev = math.Max(sev, (-12-ret20)/10)
+		}
+		if okDH20 {
+			sev = math.Max(sev, (-18-dh20)/12)
+		}
 		riskPenalty += smoothRamp(sev, 0, 1.5, 4, 12)
 		riskLevel = "high"
 	}
-	if mdd20, mdd60 := g("maxDrawdown20", 0), g("maxDrawdown60", 0); mdd20 <= -14 || mdd60 <= -22 {
-		sev := math.Max((-14-mdd20)/10, (-22-mdd60)/15)
+	mdd20, okMDD20 := gs("maxDrawdown20")
+	mdd60, okMDD60 := gs("maxDrawdown60")
+	if (okMDD20 && mdd20 <= -14) || (okMDD60 && mdd60 <= -22) {
+		sev := 0.0
+		if okMDD20 {
+			sev = math.Max(sev, (-14-mdd20)/10)
+		}
+		if okMDD60 {
+			sev = math.Max(sev, (-22-mdd60)/15)
+		}
 		riskPenalty += smoothRamp(sev, 0, 1.5, 3, 9)
 		riskLevel = "high"
 	}
-	if dvol := g("downsideVol20", 0); dvol >= 4.0 {
+	if dvol, ok := gs("downsideVol20"); ok && dvol >= 4.0 {
 		riskPenalty += smoothRamp(dvol, 4.0, 7.0, 2, 7)
 		if riskLevel == "low" {
 			riskLevel = "medium"

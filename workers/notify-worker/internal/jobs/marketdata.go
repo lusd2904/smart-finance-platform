@@ -390,6 +390,184 @@ ORDER BY as_of ASC`
 	return out, nil
 }
 
+func escapeLikePattern(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+func cleanSymbolMatchTerms(symbol, name string) []string {
+	terms := []string{}
+	add := func(t string) {
+		t = strings.TrimSpace(t)
+		if len([]rune(t)) < 2 {
+			return
+		}
+		for _, prev := range terms {
+			if strings.EqualFold(prev, t) {
+				return
+			}
+		}
+		terms = append(terms, t)
+	}
+	add(symbol)
+	bare := symbol
+	for _, suf := range []string{".HK", ".SH", ".SZ", ".US"} {
+		if strings.HasSuffix(strings.ToUpper(bare), suf) {
+			bare = bare[:len(bare)-len(suf)]
+			break
+		}
+	}
+	add(bare)
+	cleanedName := strings.TrimSpace(name)
+	for _, suffix := range []string{"股份有限公司", "控股有限公司", "集团有限公司", "有限公司", "股份", "控股", "集团", "公司"} {
+		cleanedName = strings.TrimSuffix(cleanedName, suffix)
+	}
+	cleanedName = strings.TrimSpace(cleanedName)
+	if cleanedName != "" && !strings.EqualFold(cleanedName, symbol) {
+		add(cleanedName)
+	}
+	return terms
+}
+
+// loadSymbolNewsBundle loads per-symbol 72h sentiment, surge events, and top-5 matching sentiment_news titles.
+func (s *Service) loadSymbolNewsBundle(ctx context.Context, marketName, symbol, name string) map[string]interface{} {
+	symbol = strings.ToUpper(strings.TrimSpace(symbol))
+	marketName = strings.ToUpper(strings.TrimSpace(marketName))
+	out := map[string]interface{}{
+		"score":     nil,
+		"newsCount": 0,
+		"lastTitle": "",
+		"events":    []map[string]interface{}{},
+		"news":      []map[string]interface{}{},
+	}
+	if s == nil || s.db == nil || symbol == "" {
+		return out
+	}
+	resolvedName := strings.TrimSpace(name)
+	if resolvedName == "" {
+		resolvedName = s.resolveInstrumentName(symbol, marketName)
+	}
+	if resolvedName == "" || strings.EqualFold(resolvedName, symbol) {
+		var dbName sql.NullString
+		if err := s.db.QueryRowContext(ctx, `SELECT name FROM market_instrument WHERE symbol=? AND market=? LIMIT 1`, symbol, marketName).Scan(&dbName); err == nil && dbName.Valid && strings.TrimSpace(dbName.String) != "" {
+			resolvedName = strings.TrimSpace(dbName.String)
+		}
+	}
+
+	var asOf sql.NullString
+	var score sql.NullFloat64
+	var sentCount sql.NullInt64
+	var lastTitle sql.NullString
+	if err := s.db.QueryRowContext(ctx, `
+SELECT DATE_FORMAT(as_of,'%Y-%m-%d'), score, news_count, IFNULL(last_title,'')
+FROM algo_symbol_sentiment
+WHERE symbol=? AND market=? AND as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
+ORDER BY as_of DESC LIMIT 1`, symbol, marketName).Scan(&asOf, &score, &sentCount, &lastTitle); err == nil {
+		if asOf.Valid && asOf.String != "" {
+			out["asOf"] = asOf.String
+		}
+		if score.Valid {
+			out["score"] = score.Float64
+		}
+		if sentCount.Valid {
+			out["newsCount"] = int(sentCount.Int64)
+		}
+		if lastTitle.Valid && strings.TrimSpace(lastTitle.String) != "" {
+			out["lastTitle"] = llm.TruncateRunes(strings.TrimSpace(lastTitle.String), 120)
+		}
+	}
+
+	events := []map[string]interface{}{}
+	if eRows, err := s.db.QueryContext(ctx, `
+SELECT DATE_FORMAT(day,'%Y-%m-%d'), news_count, ratio, IFNULL(sample_title,'')
+FROM algo_news_event
+WHERE symbol=? AND market=? AND day >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
+ORDER BY day DESC LIMIT 2`, symbol, marketName); err == nil {
+		for eRows.Next() {
+			var day string
+			var cnt sql.NullInt64
+			var ratio sql.NullFloat64
+			var sampleTitle string
+			if eRows.Scan(&day, &cnt, &ratio, &sampleTitle) == nil {
+				events = append(events, map[string]interface{}{
+					"day":         day,
+					"newsCount":   cnt.Int64,
+					"ratio":       ratio.Float64,
+					"sampleTitle": llm.TruncateRunes(strings.TrimSpace(sampleTitle), 120),
+				})
+			}
+		}
+		_ = eRows.Close()
+	}
+	out["events"] = events
+
+	terms := cleanSymbolMatchTerms(symbol, resolvedName)
+	news := []map[string]interface{}{}
+	if len(terms) > 0 {
+		likes := make([]string, 0, len(terms))
+		args := make([]interface{}, 0, len(terms)*2)
+		for _, kw := range terms {
+			pat := "%" + escapeLikePattern(kw) + "%"
+			likes = append(likes, "(title LIKE ? OR content LIKE ?)")
+			args = append(args, pat, pat)
+		}
+		q := `SELECT title, IFNULL(source,''), DATE_FORMAT(COALESCE(pub_time, create_time), '%Y-%m-%d %H:%i')
+FROM sentiment_news
+WHERE COALESCE(skip_analysis,0)=0
+  AND COALESCE(pub_time, create_time) >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 72 HOUR)
+  AND (` + strings.Join(likes, " OR ") + `)
+ORDER BY COALESCE(pub_time, create_time) DESC LIMIT 5`
+		if nRows, err := s.db.QueryContext(ctx, q, args...); err == nil {
+			for nRows.Next() {
+				var title, src, pub string
+				if nRows.Scan(&title, &src, &pub) == nil {
+					news = append(news, map[string]interface{}{
+						"title":   llm.TruncateRunes(strings.TrimSpace(title), 120),
+						"source":  strings.TrimSpace(src),
+						"pubTime": pub,
+					})
+				}
+			}
+			_ = nRows.Close()
+		}
+	}
+	out["news"] = news
+	return out
+}
+
+func formatSymbolNewsReview(bundle map[string]interface{}) string {
+	if bundle == nil {
+		return "暂无近72h个股相关新闻"
+	}
+	parts := []string{}
+	if s, ok := bundle["score"].(float64); ok {
+		parts = append(parts, fmt.Sprintf("个股舆情分 %.1f（%d条）", s, intFrom(bundle["newsCount"])))
+	}
+	if evs, ok := bundle["events"].([]map[string]interface{}); ok && len(evs) > 0 {
+		parts = append(parts, fmt.Sprintf("突增事件 %v（%.1f倍）", evs[0]["day"], floatFrom(evs[0]["ratio"])))
+	}
+	if news, ok := bundle["news"].([]map[string]interface{}); ok && len(news) > 0 {
+		titles := make([]string, 0, 3)
+		for i, item := range news {
+			if i >= 3 {
+				break
+			}
+			if t := strings.TrimSpace(stringFrom(item["title"])); t != "" {
+				titles = append(titles, t)
+			}
+		}
+		if len(titles) > 0 {
+			parts = append(parts, fmt.Sprintf("近72h新闻 %d 条：%s", len(news), strings.Join(titles, "；")))
+		}
+	} else if lt := strings.TrimSpace(stringFrom(bundle["lastTitle"])); lt != "" {
+		parts = append(parts, "最新标题："+lt)
+	}
+	if len(parts) == 0 {
+		return "暂无近72h个股相关新闻"
+	}
+	return llm.TruncateRunes(strings.Join(parts, "；"), 300)
+}
+
 // resolveSymbolSentiment100 maps per-symbol algo_symbol_sentiment to [0, 100];
 // uncovered symbols fall back to neutral 50.0, matching learner.go backtest semantics.
 func resolveSymbolSentiment100(symSent map[string]float64, symbol string) float64 {

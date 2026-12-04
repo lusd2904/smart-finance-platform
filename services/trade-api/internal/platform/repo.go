@@ -588,9 +588,9 @@ WHERE user_id = ? ORDER BY create_time DESC LIMIT ?`, userID, limit)
 
 func (r *Repo) EnsureSeedProfiles(ctx context.Context) error {
 	seeds := map[string]map[string]interface{}{
-		"conservative": {"name": "保守", "buyThreshold": 72, "sellThreshold": 42},
-		"balanced":     {"name": "均衡", "buyThreshold": 64, "sellThreshold": 38},
-		"aggressive":   {"name": "进取", "buyThreshold": 56, "sellThreshold": 32},
+		"conservative": {"name": "保守", "buyThreshold": 70, "sellThreshold": 42},
+		"balanced":     {"name": "均衡", "buyThreshold": 62, "sellThreshold": 38},
+		"aggressive":   {"name": "进取", "buyThreshold": 56, "sellThreshold": 34},
 	}
 	for code, cfg := range seeds {
 		var id sql.NullInt64
@@ -656,4 +656,303 @@ func nullIntPtr(v *int) interface{} {
 		return nil
 	}
 	return *v
+}
+
+type SymbolSentimentInfo struct {
+	HasScore   bool
+	Score      float64
+	NewsCount  int
+	LastTitle  string
+	HasEvent   bool
+	EventRatio float64
+	EventCount int
+	EventTitle string
+}
+
+func (r *Repo) LookupInstrumentName(ctx context.Context, symbol, market string) string {
+	if r == nil || r.DB == nil {
+		return ""
+	}
+	code, mkt := tradeexec.ParseSymbolMarket(symbol, market)
+	symU := strings.ToUpper(strings.TrimSpace(symbol))
+	codeU := strings.ToUpper(strings.TrimSpace(code))
+	mktU := strings.ToUpper(strings.TrimSpace(mkt))
+	var name sql.NullString
+	_ = r.DB.QueryRowContext(ctx, `
+SELECT IFNULL(name, '') FROM market_instrument
+WHERE (UPPER(symbol) = ? OR UPPER(SUBSTRING_INDEX(symbol, '.', 1)) = ?)
+  AND UPPER(market) = ?
+LIMIT 1`, symU, codeU, mktU).Scan(&name)
+	return strings.TrimSpace(name.String)
+}
+
+func uniqueUpperCodes(targets []Target) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(targets)*2)
+	add := func(s string) {
+		s = strings.ToUpper(strings.TrimSpace(s))
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, t := range targets {
+		code, mkt := tradeexec.ParseSymbolMarket(t.Symbol, t.Market)
+		add(code)
+		add(t.Symbol)
+		if code != "" && mkt != "" {
+			add(tradeexec.ToLongbridgeSymbol(code, mkt))
+		}
+	}
+	return out
+}
+
+// LoadSymbolIndustries resolves each symbol's industry/sector in priority order:
+// market_symbol_industry -> latest market_heat_snapshot -> research_company_rating.
+func (r *Repo) LoadSymbolIndustries(ctx context.Context, targets []Target) map[string]string {
+	out := map[string]string{}
+	if r == nil || r.DB == nil || len(targets) == 0 {
+		return out
+	}
+	syms := uniqueUpperCodes(targets)
+	if len(syms) == 0 {
+		return out
+	}
+	ph := strings.Repeat("?,", len(syms))
+	ph = ph[:len(ph)-1]
+	args := make([]interface{}, 0, len(syms)*2)
+	for _, s := range syms {
+		args = append(args, s)
+	}
+	for _, s := range syms {
+		args = append(args, s)
+	}
+
+	assign := func(sym, mkt, ind string) {
+		ind = strings.TrimSpace(ind)
+		if ind == "" {
+			return
+		}
+		code, parsedMkt := tradeexec.ParseSymbolMarket(sym, mkt)
+		codeU := strings.ToUpper(strings.TrimSpace(code))
+		mktU := strings.ToUpper(strings.TrimSpace(parsedMkt))
+		if codeU == "" {
+			codeU = strings.ToUpper(strings.TrimSpace(sym))
+		}
+		key := codeU + "|" + mktU
+		if _, exists := out[key]; !exists {
+			out[key] = ind
+		}
+	}
+
+	// 1. market_symbol_industry
+	if rows, err := r.DB.QueryContext(ctx, `
+SELECT UPPER(symbol), UPPER(IFNULL(market,'')),
+       COALESCE(NULLIF(TRIM(industry),''), NULLIF(TRIM(sub_industry),''))
+FROM market_symbol_industry
+WHERE (UPPER(symbol) IN (`+ph+`) OR UPPER(SUBSTRING_INDEX(symbol,'.',1)) IN (`+ph+`))
+  AND COALESCE(NULLIF(TRIM(industry),''), NULLIF(TRIM(sub_industry),'')) IS NOT NULL`, args...); err == nil {
+		for rows.Next() {
+			var sym, mkt string
+			var ind sql.NullString
+			if rows.Scan(&sym, &mkt, &ind) == nil {
+				assign(sym, mkt, ind.String)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	// 2. latest market_heat_snapshot per market
+	if rows, err := r.DB.QueryContext(ctx, `
+SELECT UPPER(s.symbol), UPPER(IFNULL(s.market,'')), TRIM(s.industry)
+FROM market_heat_snapshot s
+JOIN (SELECT market, MAX(snap_time) AS snap_time FROM market_heat_snapshot GROUP BY market) m
+  ON s.market = m.market AND s.snap_time = m.snap_time
+WHERE (UPPER(s.symbol) IN (`+ph+`) OR UPPER(SUBSTRING_INDEX(s.symbol,'.',1)) IN (`+ph+`))
+  AND TRIM(IFNULL(s.industry,'')) <> ''`, args...); err == nil {
+		for rows.Next() {
+			var sym, mkt, ind string
+			if rows.Scan(&sym, &mkt, &ind) == nil {
+				assign(sym, mkt, ind)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	// 3. US fallback from research_company_rating
+	if rows, err := r.DB.QueryContext(ctx, `
+SELECT UPPER(symbol),
+       COALESCE(NULLIF(TRIM(sector),''), NULLIF(TRIM(sub_industry),''))
+FROM research_company_rating
+WHERE UPPER(symbol) IN (`+ph+`)
+  AND COALESCE(NULLIF(TRIM(sector),''), NULLIF(TRIM(sub_industry),'')) IS NOT NULL`, args[:len(syms)]...); err == nil {
+		for rows.Next() {
+			var sym string
+			var ind sql.NullString
+			if rows.Scan(&sym, &ind) == nil {
+				assign(sym, "US", ind.String)
+			}
+		}
+		_ = rows.Close()
+	}
+	return out
+}
+
+// LoadSymbolSentimentSignals loads 3-day algo_symbol_sentiment and 2-day algo_news_event for held positions.
+func (r *Repo) LoadSymbolSentimentSignals(ctx context.Context, targets []Target) map[string]SymbolSentimentInfo {
+	out := map[string]SymbolSentimentInfo{}
+	if r == nil || r.DB == nil || len(targets) == 0 {
+		return out
+	}
+	syms := uniqueUpperCodes(targets)
+	if len(syms) == 0 {
+		return out
+	}
+	ph := strings.Repeat("?,", len(syms))
+	ph = ph[:len(ph)-1]
+	args := make([]interface{}, 0, len(syms)*2)
+	for _, s := range syms {
+		args = append(args, s)
+	}
+	for _, s := range syms {
+		args = append(args, s)
+	}
+
+	if rows, err := r.DB.QueryContext(ctx, `
+SELECT UPPER(symbol), UPPER(IFNULL(market,'')), score, IFNULL(news_count,0), IFNULL(last_title,'')
+FROM algo_symbol_sentiment
+WHERE as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
+  AND (UPPER(symbol) IN (`+ph+`) OR UPPER(SUBSTRING_INDEX(symbol,'.',1)) IN (`+ph+`))
+ORDER BY as_of DESC`, args...); err == nil {
+		for rows.Next() {
+			var sym, mkt, title string
+			var score float64
+			var cnt int
+			if rows.Scan(&sym, &mkt, &score, &cnt, &title) == nil {
+				code, parsedMkt := tradeexec.ParseSymbolMarket(sym, mkt)
+				key := strings.ToUpper(code) + "|" + strings.ToUpper(parsedMkt)
+				cur := out[key]
+				if !cur.HasScore {
+					cur.HasScore = true
+					cur.Score = score
+					cur.NewsCount = cnt
+					cur.LastTitle = strings.TrimSpace(title)
+					out[key] = cur
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if rows, err := r.DB.QueryContext(ctx, `
+SELECT UPPER(symbol), UPPER(IFNULL(market,'')), ratio, IFNULL(news_count,0), IFNULL(sample_title,'')
+FROM algo_news_event
+WHERE day >= DATE_SUB(CURDATE(), INTERVAL 2 DAY)
+  AND (UPPER(symbol) IN (`+ph+`) OR UPPER(SUBSTRING_INDEX(symbol,'.',1)) IN (`+ph+`))
+ORDER BY day DESC, ratio DESC`, args...); err == nil {
+		for rows.Next() {
+			var sym, mkt, title string
+			var ratio float64
+			var cnt int
+			if rows.Scan(&sym, &mkt, &ratio, &cnt, &title) == nil {
+				code, parsedMkt := tradeexec.ParseSymbolMarket(sym, mkt)
+				key := strings.ToUpper(code) + "|" + strings.ToUpper(parsedMkt)
+				cur := out[key]
+				if !cur.HasEvent {
+					cur.HasEvent = true
+					cur.EventRatio = ratio
+					cur.EventCount = cnt
+					cur.EventTitle = strings.TrimSpace(title)
+					out[key] = cur
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+	return out
+}
+
+func (r *Repo) CheckSentimentGuard(ctx context.Context, userID int, symbol, market string) (bool, string) {
+	if r == nil {
+		return false, ""
+	}
+	return CheckSentimentGuardWithDB(ctx, r.DB, userID, symbol, market)
+}
+
+// CheckSentimentGuardWithDB blocks BUY orders only when an enabled sentiment_guard rule exists
+// and the symbol has a negative 72h algo_symbol_sentiment score <= -threshold.
+// Missing sentiment rows never block cold/unmentioned symbols.
+func CheckSentimentGuardWithDB(ctx context.Context, db *sql.DB, userID int, symbol, market string) (bool, string) {
+	if db == nil || strings.TrimSpace(symbol) == "" {
+		return false, ""
+	}
+	code, mkt := tradeexec.ParseSymbolMarket(symbol, market)
+	symU := strings.ToUpper(strings.TrimSpace(symbol))
+	codeU := strings.ToUpper(strings.TrimSpace(code))
+	lbU := strings.ToUpper(strings.TrimSpace(tradeexec.ToLongbridgeSymbol(code, mkt)))
+	if codeU == "" {
+		codeU = symU
+	}
+	if lbU == "" {
+		lbU = symU
+	}
+
+	rows, err := db.QueryContext(ctx, `
+SELECT rule_name, IFNULL(symbol,''), threshold
+FROM plat_risk_rule
+WHERE LOWER(TRIM(rule_type)) IN ('sentiment', 'sentiment_guard', 'negative_sentiment')
+  AND enabled = '1' AND threshold > 0
+  AND (user_id = 0 OR user_id = ?)`, userID)
+	if err != nil {
+		return false, ""
+	}
+	defer rows.Close()
+
+	minThr := 0.0
+	minName := ""
+	for rows.Next() {
+		var rName, rSym string
+		var thr float64
+		if rows.Scan(&rName, &rSym, &thr) != nil || thr <= 0 {
+			continue
+		}
+		rSymU := strings.ToUpper(strings.TrimSpace(rSym))
+		if rSymU != "" && rSymU != symU && rSymU != codeU && rSymU != lbU {
+			continue
+		}
+		if minThr == 0 || thr < minThr {
+			minThr = thr
+			minName = strings.TrimSpace(rName)
+			if minName == "" {
+				minName = "舆情熔断"
+			}
+		}
+	}
+	_ = rows.Close()
+	if minThr <= 0 {
+		return false, ""
+	}
+
+	var score float64
+	var cnt int
+	var lastTitle string
+	qerr := db.QueryRowContext(ctx, `
+SELECT score, IFNULL(news_count,0), IFNULL(last_title,'')
+FROM algo_symbol_sentiment
+WHERE as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
+  AND (UPPER(symbol) = ? OR UPPER(symbol) = ? OR UPPER(symbol) = ?)
+ORDER BY as_of DESC LIMIT 1`, symU, codeU, lbU).Scan(&score, &cnt, &lastTitle)
+	if qerr != nil {
+		return false, ""
+	}
+	if score <= -minThr {
+		titleRunes := []rune(strings.TrimSpace(lastTitle))
+		if len(titleRunes) > 60 {
+			lastTitle = string(titleRunes[:60]) + "…"
+		} else {
+			lastTitle = string(titleRunes)
+		}
+		return true, fmt.Sprintf("触发负面舆情熔断(%s)：近72h舆情分 %.1f <= -%.1f（%d条，最新：%s）", minName, score, minThr, cnt, lastTitle)
+	}
+	return false, ""
 }

@@ -61,8 +61,19 @@ func (s *Server) algoReply(w http.ResponseWriter, r *http.Request, query string,
 func (s *Server) AlgoBacktest(w http.ResponseWriter, r *http.Request) {
 	m := algoMarket(r.URL.Query().Get("market"))
 	s.algoReply(w, r, `SELECT market, recommendation, horizon, version, n, hit_rate AS hitRate, avg_ret AS avgRet, avg_excess AS avgExcess,
+median_ret AS medianRet, profit_loss_ratio AS profitLossRatio, ret_std AS retStd, excess_ir AS excessIr,
 DATE_FORMAT(DATE_ADD(update_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS updateTime
 FROM algo_pick_backtest_summary WHERE (?='' OR market=?) ORDER BY version DESC, market, horizon, n DESC`, m, m)
+}
+
+// GET /market/algo/sentiment-corr[?market=US]
+func (s *Server) AlgoSentimentCorr(w http.ResponseWriter, r *http.Request) {
+	m := algoMarket(r.URL.Query().Get("market"))
+	s.algoReply(w, r, `SELECT market, window_days AS windowDays, n, corr_same AS corrSame, corr_next AS corrNext,
+hit_next AS hitNext, spearman_same AS spearmanSame, spearman_next AS spearmanNext,
+t_stat_same AS tStatSame, t_stat_next AS tStatNext,
+DATE_FORMAT(DATE_ADD(update_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS updateTime
+FROM algo_sentiment_price_corr WHERE (?='' OR market=?) ORDER BY market, window_days`, m, m)
 }
 
 // GET /market/algo/symbol-sentiment?symbol=AAPL  或  ?market=US&limit=20（按热度取前 N）

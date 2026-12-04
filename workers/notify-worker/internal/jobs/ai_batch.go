@@ -27,17 +27,24 @@ func (s *Service) RunAIBatch(ctx context.Context, payload map[string]interface{}
 			}
 		}
 	}
-	cycle := strings.ReplaceAll(uuid.New().String(), "-", "")[:16]
-	res, err := s.db.ExecContext(ctx, `
-INSERT INTO plat_ai_batch_run (cycle_id, symbols_count, success_count, status, summary, create_time)
-VALUES (?, ?, 0, '0', '任务执行中', ?)`, cycle, len(symbols), nowBeijing())
-	if err != nil {
-		return nil, err
+	cycle := strings.TrimSpace(stringFrom(payload["cycleId"]))
+	if cycle == "" {
+		cycle = strings.ReplaceAll(uuid.New().String(), "-", "")[:16]
 	}
-	batchID, _ := res.LastInsertId()
+	batchID := intFrom(payload["batchId"])
+	if batchID <= 0 {
+		userID := intFrom(payload["userId"])
+		res, err := s.db.ExecContext(ctx, `
+INSERT INTO plat_ai_batch_run (user_id, cycle_id, symbols_count, success_count, status, summary, create_time)
+VALUES (?, ?, ?, 0, '0', '任务执行中', ?)`, userID, cycle, len(symbols), nowBeijing())
+		if err != nil {
+			return nil, err
+		}
+		batchID, _ = res.LastInsertId()
+	}
 	success := 0
 	for _, sym := range symbols {
-		itemStatus := "2"
+		itemStatus := "1"
 		decision := interface{}(nil)
 		confidence := interface{}(nil)
 		summary := ""
@@ -49,7 +56,7 @@ VALUES (?, ?, 0, '0', '任务执行中', ?)`, cycle, len(symbols), nowBeijing())
 			if boolFrom(flat["ok"], false) {
 				if err := s.persistSymbolAIAnalysis(ctx, flat); err == nil {
 					success++
-					itemStatus = "1"
+					itemStatus = "0"
 					decision = flat["finalDecision"]
 					confidence = flat["finalConfidence"]
 					summary = stringFrom(flat["summary"])
@@ -65,7 +72,7 @@ VALUES (?, ?, 0, '0', '任务执行中', ?)`, cycle, len(symbols), nowBeijing())
 INSERT INTO plat_ai_batch_item (batch_id, symbol, market, decision, confidence, summary, status, create_time)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, batchID, sym, marketName, decision, confidence, summary, itemStatus, nowBeijing())
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err := s.db.ExecContext(ctx, `
 UPDATE plat_ai_batch_run SET success_count = ?, status = '1', summary = ? WHERE batch_id = ?`,
 		success, fmt.Sprintf("完成 %d/%d", success, len(symbols)), batchID)
 	if err != nil {

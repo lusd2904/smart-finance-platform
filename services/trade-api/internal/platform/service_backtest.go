@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/backtest"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/kline"
@@ -66,10 +67,15 @@ func (s *Service) RunBacktest(ctx context.Context, userID int, symbol, market st
 		})
 	}
 	var customCfg map[string]interface{}
+	var modelWeights map[string]float64
 	if s.Repo != nil {
 		customCfg = s.Repo.GetStrategyProfileConfig(ctx, userID, profile)
+		modelWeights = quantfactor.LoadActiveModelWeights(ctx, s.Repo.DB, market)
+	} else {
+		modelWeights = quantfactor.MarketWeights(market)
 	}
-	signals := backtest.FactorSignalsForMarket(klines, profile, market, nil, customCfg)
+	evalCfg := quantfactor.MergeEvalConfig(profile, market, modelWeights, customCfg)
+	signals := backtest.FactorSignalsForMarket(klines, profile, market, nil, evalCfg)
 	opts := backtest.SimOptions{
 		RiskFreeRate:       0.02,
 		ShortSampleMinDays: 60,
@@ -80,7 +86,11 @@ func (s *Service) RunBacktest(ctx context.Context, userID int, symbol, market st
 		opts.LotSize = 100
 	}
 	if mktNorm == "CN" {
-		opts.LimitMovePct = backtest.LimitMovePctForSymbol(mktNorm, symbol, "")
+		symName := ""
+		if s.Repo != nil {
+			symName = s.Repo.LookupInstrumentName(ctx, symbol, mktNorm)
+		}
+		opts.LimitMovePct = backtest.LimitMovePctForSymbol(mktNorm, symbol, symName)
 	}
 	sim := backtest.SimulateLongOnlyWithOptions(klines, signals, 100000, backtest.DefaultFee, backtest.DefaultSlip, opts)
 	strategyName := "factor-8family:" + profile

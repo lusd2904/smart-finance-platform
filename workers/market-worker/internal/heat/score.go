@@ -164,7 +164,7 @@ func FilterTop50(market string, candidates []Candidate) []Top50Item {
 			continue
 		}
 		cap := *item.MarketCap
-		if cap < meta.CapMin || cap > meta.CapMax {
+		if cap < meta.CapMin || (meta.CapMax > 0 && cap > meta.CapMax) {
 			continue
 		}
 		filtered = append(filtered, item)
@@ -198,7 +198,7 @@ func FallbackTop50(market string, candidates []Candidate) []Top50Item {
 			continue
 		}
 		withCap = append(withCap, c)
-		if *c.MarketCap >= looseMin && *c.MarketCap <= looseMax {
+		if *c.MarketCap >= looseMin && (looseMax <= 0 || *c.MarketCap <= looseMax) {
 			loose = append(loose, c)
 		}
 	}

@@ -62,13 +62,28 @@ const refreshing = ref(false)
 const expanded = ref('')
 
 const backtest = ref([])
-// 选股回测：新版(v2)次日命中率，按当前市场；样本不足 5 只不展示
+// 选股回测：优先匹配最新新版(v2-m* / v2)次日命中率，按当前市场；样本不足 5 只不展示
+function versionPriority(ver) {
+  const s = String(ver || '')
+  const m = /^v2-m(\d+)$/.exec(s)
+  if (m) return [2, Number(m[1])]
+  if (s === 'v2') return [1, 0]
+  if (s === 'v1') return [0, 0]
+  return [-1, 0]
+}
 const btLine = computed(() => {
   const m = market.value || '全部'
-  const pick = (ver) => backtest.value.find((r) => r.market === m && r.recommendation === '全部' && Number(r.horizon) === 1 && r.version === ver && Number(r.n) >= 5)
-  const r = pick('v2') || pick('v1')
+  const cands = backtest.value
+    .filter((r) => r.market === m && r.recommendation === '全部' && Number(r.horizon) === 1 && Number(r.n) >= 5)
+    .sort((a, b) => {
+      const [pa0, pa1] = versionPriority(a.version)
+      const [pb0, pb1] = versionPriority(b.version)
+      return pb0 - pa0 || pb1 - pa1
+    })
+  const r = cands[0]
   if (!r) return ''
-  return `次日命中 ${Math.round(Number(r.hitRate))}%`
+  const ratio = r.profitLossRatio != null ? ` · 盈亏比 ${Number(r.profitLossRatio).toFixed(2)}` : ''
+  return `次日命中 ${Math.round(Number(r.hitRate))}%${ratio}`
 })
 async function loadBacktest() {
   try { backtest.value = unwrapList(await getAlgoBacktest()) } catch { /* ignore */ }

@@ -99,7 +99,7 @@ func resolveTarget(target string, args []string, kwargs map[string]any) (Spec, b
 	case "module_task.market_task.eod_kline_sync_us_job":
 		return Spec{JobType: "eod_kline_sync", Payload: map[string]any{"market": "US"}}, true
 	case "module_task.market_task.run_stock_pick_job":
-		return Spec{JobType: "stock_pick_run", Payload: map[string]any{"trigger": "schedule"}}, true
+		return stockPickSpec(kwargs), true
 	case "module_task.quant_task.run_strategy_job":
 		return Spec{JobType: "strategy_run", Payload: optionalProfileUser(args, kwargs)}, true
 	case "module_task.quant_task.run_daily_factor_scan_job":
@@ -167,7 +167,7 @@ func resolveGoKey(target string, args []string, kwargs map[string]any) (Spec, bo
 		}
 		return Spec{JobType: target, Payload: map[string]any{"market": market}}, true
 	case "stock_pick_run":
-		return Spec{JobType: target, Payload: map[string]any{"trigger": "schedule"}}, true
+		return stockPickSpec(kwargs), true
 	case "strategy_run", "auto_trade_scan":
 		return Spec{JobType: target, Payload: optionalProfileUser(args, kwargs)}, true
 	case "factor_scan":
@@ -201,6 +201,39 @@ func heatSpec(market string) Spec {
 	return Spec{
 		JobType: "market_heat_collect",
 		Payload: map[string]any{"market": market, "tradeDate": nil},
+	}
+}
+
+func stockPickSpec(kwargs map[string]any) Spec {
+	payload := map[string]any{}
+	for k, v := range kwargs {
+		payload[k] = cloneJSONValue(v)
+	}
+	if trig, ok := payload["trigger"]; !ok || strings.TrimSpace(fmt.Sprint(trig)) == "" || trig == nil {
+		payload["trigger"] = "schedule"
+	}
+	return Spec{
+		JobType: "stock_pick_run",
+		Payload: payload,
+	}
+}
+
+func cloneJSONValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			out[k] = cloneJSONValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i, val := range tv {
+			out[i] = cloneJSONValue(val)
+		}
+		return out
+	default:
+		return v
 	}
 }
 

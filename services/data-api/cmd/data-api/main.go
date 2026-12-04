@@ -94,6 +94,7 @@ func main() {
 	mux.Handle("/market/algo/events", algoPerm(http.HandlerFunc(srv.AlgoEvents)))
 	mux.Handle("/market/algo/heat-anomaly", algoPerm(http.HandlerFunc(srv.AlgoHeatAnomaly)))
 	mux.Handle("/market/algo/rating-changes", algoPerm(http.HandlerFunc(srv.AlgoRatingChanges)))
+	mux.Handle("/market/algo/sentiment-corr", algoPerm(http.HandlerFunc(srv.AlgoSentimentCorr)))
 	mux.Handle("/market/algo/learner/models", algoPerm(http.HandlerFunc(srv.AlgoLearnerModels)))
 	mux.Handle("/market/algo/learner/runs", algoPerm(http.HandlerFunc(srv.AlgoLearnerRuns)))
 	mux.Handle("/market/watchlist/overview", mw.RequirePerms("market:watchlist:list")(http.HandlerFunc(srv.WatchlistOverview)))

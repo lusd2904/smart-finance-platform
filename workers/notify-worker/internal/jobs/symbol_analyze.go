@@ -46,6 +46,9 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 			"symbol":  symbol, "market": marketName, "name": name, "klineCount": len(bars),
 		}, nil
 	}
+	symbolNews := s.loadSymbolNewsBundle(ctx, marketName, symbol, name)
+	row["symbolNews"] = symbolNews
+	row["newsReview"] = formatSymbolNewsReview(symbolNews)
 	aiAvailable := false
 	aiError := ""
 	aiOK := false
@@ -89,9 +92,10 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 		"price": row["price"], "changePct": row["changePct"], "factorScore": row["factorScore"],
 		"pickScore": row["pickScore"], "signal": row["signal"], "recommendation": row["recommendation"],
 		"stance": row["stance"], "confidence": row["confidence"], "summary": row["summary"],
-		"indicatorReview": row["indicatorReview"], "sentimentReview": row["sentimentReview"],
+		"indicatorReview": row["indicatorReview"], "newsReview": row["newsReview"], "sentimentReview": row["sentimentReview"],
 		"operationAdvice": row["operationAdvice"], "riskWarning": row["riskWarning"],
 		"tags": row["tags"], "source": row["source"], "metrics": row["metrics"],
+		"symbolNews": row["symbolNews"],
 		"reason": row["reason"], "klineCount": row["klineCount"], "message": message,
 		"aiOk": aiOK,
 	}

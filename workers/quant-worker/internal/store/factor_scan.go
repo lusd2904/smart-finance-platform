@@ -28,8 +28,13 @@ type factorSnap struct {
 func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string]any, error) {
 	profile = quantfactor.NormalizeProfile(profile)
 	cfg := s.loadProfileConfig(ctx, profile, 0)
-	weights := quantfactor.MergeProfileConfig(profile, cfg)
 	universe := quantfactor.ScanUniverse()
+	modelWeightsByMkt := map[string]map[string]float64{}
+	for _, inst := range universe {
+		if _, ok := modelWeightsByMkt[inst.Market]; !ok {
+			modelWeightsByMkt[inst.Market] = quantfactor.LoadActiveModelWeights(ctx, s.db, inst.Market)
+		}
+	}
 
 	items := make([]symbolMarket, 0, len(universe))
 	for _, inst := range universe {
@@ -48,6 +53,8 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 			failed = append(failed, map[string]string{"symbol": inst.Symbol, "reason": "K线拉取失败"})
 			continue
 		}
+		effCfg := quantfactor.MergeEvalConfig(profile, inst.Market, modelWeightsByMkt[inst.Market], cfg)
+		weights := quantfactor.MergeProfileConfig(profile, effCfg)
 		bars := toFactorBars(klines[inst.Symbol+"|"+inst.Market])
 		res := quantfactor.ComputeFromKlines(bars, profile, weights, inst.Market)
 		if !res.OK {

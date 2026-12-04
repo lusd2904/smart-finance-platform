@@ -76,6 +76,11 @@ func buildStockPickUserPrompt(item, contextData map[string]interface{}) string {
 	if extra, ok := item["extraContext"]; ok && extra != nil {
 		lines = append(lines, "【日线指标快照/美股研究V4（收盘后预计算）】", sanitizeUntrusted(truncateJSON(extra, 1500), nonce))
 	}
+	if sn, ok := item["symbolNews"].(map[string]interface{}); ok && sn != nil {
+		if formatted := formatSymbolNewsPromptBlock(sn); formatted != "" {
+			lines = append(lines, "【个股近72h舆情与新闻标题】", sanitizeUntrusted(TruncateRunes(formatted, 1200), nonce))
+		}
+	}
 	sentSummary := sanitizeUntrusted(TruncateRunes(nestedString(contextData, "sentiment", "summary", "暂无"), 600), nonce)
 	lines = append(lines,
 		"【舆情综述】",
@@ -420,4 +425,83 @@ func ifElse(cond bool, a, b string) string {
 		return a
 	}
 	return b
+}
+
+func formatSymbolNewsPromptBlock(sn map[string]interface{}) string {
+	if sn == nil {
+		return ""
+	}
+	parts := []string{}
+	if s, ok := floatVal(sn["score"]); ok {
+		cnt := intFrom(sn["newsCount"])
+		asOf := strings.TrimSpace(fmt.Sprint(sn["asOf"]))
+		if asOf == "<nil>" {
+			asOf = ""
+		}
+		if asOf != "" {
+			parts = append(parts, fmt.Sprintf("个股舆情分 %.1f（%s，%d条）", s, asOf, cnt))
+		} else {
+			parts = append(parts, fmt.Sprintf("个股舆情分 %.1f（%d条）", s, cnt))
+		}
+	}
+	appendEvent := func(ev map[string]interface{}) {
+		if ev == nil {
+			return
+		}
+		ratio, _ := floatVal(ev["ratio"])
+		sample := strings.TrimSpace(fmt.Sprint(ev["sampleTitle"]))
+		if sample == "<nil>" {
+			sample = ""
+		}
+		parts = append(parts, fmt.Sprintf("资讯突增[%v]: %v条(%.1f倍均值) %s", ev["day"], ev["newsCount"], ratio, TruncateRunes(sample, 100)))
+	}
+	switch evs := sn["events"].(type) {
+	case []map[string]interface{}:
+		for _, ev := range evs {
+			appendEvent(ev)
+		}
+	case []interface{}:
+		for _, raw := range evs {
+			if ev, ok := raw.(map[string]interface{}); ok {
+				appendEvent(ev)
+			}
+		}
+	}
+	var newsLines []string
+	appendNews := func(n map[string]interface{}) {
+		if n == nil || len(newsLines) >= 5 {
+			return
+		}
+		title := strings.TrimSpace(fmt.Sprint(n["title"]))
+		if title == "" || title == "<nil>" {
+			return
+		}
+		src := strings.TrimSpace(fmt.Sprint(n["source"]))
+		if src == "<nil>" {
+			src = ""
+		}
+		pub := strings.TrimSpace(fmt.Sprint(n["pubTime"]))
+		if pub == "<nil>" {
+			pub = ""
+		}
+		newsLines = append(newsLines, fmt.Sprintf("%d. [%s %s] %s", len(newsLines)+1, src, pub, TruncateRunes(title, 120)))
+	}
+	switch ns := sn["news"].(type) {
+	case []map[string]interface{}:
+		for _, n := range ns {
+			appendNews(n)
+		}
+	case []interface{}:
+		for _, raw := range ns {
+			if n, ok := raw.(map[string]interface{}); ok {
+				appendNews(n)
+			}
+		}
+	}
+	if len(newsLines) > 0 {
+		parts = append(parts, "近期相关新闻标题：", strings.Join(newsLines, "\n"))
+	} else if lt := strings.TrimSpace(fmt.Sprint(sn["lastTitle"])); lt != "" && lt != "<nil>" {
+		parts = append(parts, "最新舆情标题："+TruncateRunes(lt, 120))
+	}
+	return strings.Join(parts, "\n")
 }

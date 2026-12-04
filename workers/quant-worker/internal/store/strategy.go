@@ -68,14 +68,19 @@ func (s *Service) runStrategyForUser(ctx context.Context, userID int, override s
 	}
 
 	pairs := make([]symbolMarket, 0, len(targets))
+	modelWeightsByMkt := map[string]map[string]float64{}
 	for _, t := range targets {
 		pairs = append(pairs, symbolMarket{t.symbol, t.market})
+		if _, ok := modelWeightsByMkt[t.market]; !ok {
+			modelWeightsByMkt[t.market] = quantfactor.LoadActiveModelWeights(ctx, s.db, t.market)
+		}
 	}
 	klines, _ := s.prefetchKlines(ctx, pairs, "-1y", 320)
 
 	signals := []quantfactor.Signal{}
 	for _, t := range targets {
-		sig := quantfactor.EvaluateSymbol(t.symbol, t.market, profile, toFactorBars(klines[t.symbol+"|"+t.market]), cfg)
+		evalCfg := quantfactor.MergeEvalConfig(profile, t.market, modelWeightsByMkt[t.market], cfg)
+		sig := quantfactor.EvaluateSymbol(t.symbol, t.market, profile, toFactorBars(klines[t.symbol+"|"+t.market]), evalCfg)
 		signals = append(signals, sig)
 	}
 	sort.Slice(signals, func(i, j int) bool { return signals[i].Score > signals[j].Score })

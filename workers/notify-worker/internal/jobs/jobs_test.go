@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/newscollect"
@@ -145,5 +146,21 @@ func TestStringSliceFrom(t *testing.T) {
 	got := stringSliceFrom([]interface{}{"AAPL", "MSFT"})
 	if len(got) != 2 || got[0] != "AAPL" {
 		t.Fatalf("unexpected slice: %v", got)
+	}
+}
+
+func TestCleanSymbolMatchTermsAndFormatNewsReview(t *testing.T) {
+	terms := cleanSymbolMatchTerms("00700.HK", "腾讯控股有限公司")
+	if len(terms) != 3 || terms[0] != "00700.HK" || terms[1] != "00700" || terms[2] != "腾讯" {
+		t.Fatalf("unexpected match terms: %v", terms)
+	}
+	review := formatSymbolNewsReview(map[string]interface{}{
+		"score":     -42.5,
+		"newsCount": 7,
+		"events":    []map[string]interface{}{{"day": "2026-12-04", "ratio": 3.2}},
+		"news":      []map[string]interface{}{{"title": "业绩低于预期引发抛压"}},
+	})
+	if !strings.Contains(review, "-42.5") || !strings.Contains(review, "3.2倍") || !strings.Contains(review, "业绩低于预期") {
+		t.Fatalf("unexpected review summary: %s", review)
 	}
 }

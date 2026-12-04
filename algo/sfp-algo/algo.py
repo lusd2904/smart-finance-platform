@@ -132,6 +132,10 @@ def _chunks(seq, size=500):
 
 
 # ---------- 1. 选股回测 ----------
+# 双边交易成本（百分点：%）：含双边佣金、滑点及港股/A股卖出印花税
+BT_COST_PCT = {"US": 0.14, "HK": 0.24, "CN": 0.15}
+
+
 def closes(c, symbol, start):
     """兼容旧接口：拉取单标的日线收盘价序列。"""
     return q(
@@ -178,7 +182,7 @@ def compound_range(series_dates, bench, start_excl, end_incl):
 
 def load_daily_bars_batch(c, market, symbols, min_td):
     """按 (market, min_trade_date) 批量拉取相关股票日线到内存索引，彻底消除 N+1 SQL。
-    返回 {symbol: [(trade_date_str, open_price_or_None, close_price), ...]}（按 trade_date 升序）。
+    返回 {symbol: [(trade_date_str, open_or_None, close, high_or_None, low_or_None, vol_or_None), ...]}（按 trade_date 升序）。
     """
     bars = {}
     if not symbols:
@@ -186,15 +190,24 @@ def load_daily_bars_batch(c, market, symbols, min_td):
     for batch in _chunks(sorted(set(symbols)), 500):
         ph = ",".join(["%s"] * len(batch))
         sql = (
-            "SELECT symbol, trade_date, open_price, close_price "
+            "SELECT symbol, trade_date, open_price, high_price, low_price, close_price, volume "
             "FROM market_price_history_daily "
             f"WHERE market=%s AND trade_date>=%s AND symbol IN ({ph}) AND close_price>0 "
             "ORDER BY symbol, trade_date"
         )
         rows = q(c, sql, [market, min_td, *batch])
-        for sym, d, op, cl in rows:
+        for row in rows:
+            if len(row) >= 7:
+                sym, d, op, hi, lo, cl, vol = row[:7]
+            else:
+                # 兼容旧 4 列测试 stub: (symbol, trade_date, open_price, close_price)
+                sym, d, op, cl = row[:4]
+                hi, lo, vol = None, None, None
             op_f = float(op) if op is not None and float(op) > 0 else None
-            bars.setdefault(sym, []).append((str(d), op_f, float(cl)))
+            hi_f = float(hi) if hi is not None and float(hi) > 0 else None
+            lo_f = float(lo) if lo is not None and float(lo) > 0 else None
+            vol_f = float(vol) if vol is not None else None
+            bars.setdefault(sym, []).append((str(d), op_f, float(cl), hi_f, lo_f, vol_f))
     return bars
 
 
@@ -252,49 +265,65 @@ def adj_ratio_to_latest(adj_series, td):
     return f_td / f_latest
 
 
-def resolve_entry_price(sess, td, item_price, bars, adj_series=None):
-    """确定同源可成交入场价，消除前复权日线与未复权快照价混除导致的拆股假盈亏。
-    返回 (entry_price, after_bars)，其中 after_bars 为 trade_date > td 的 [(d, open, close), ...]。
+def _is_untradable_t1(bar, prev_close, market):
+    """判定 T+1 日线是否不可买入：停牌 (volume<=0) 或 A 股一字涨停板。"""
+    if bar is None:
+        return True
+    op, cl = bar[1], bar[2]
+    if op is None or op <= 0:
+        return True
+    vol = bar[5] if len(bar) >= 6 else None
+    if vol is not None and vol <= 0:
+        return True
+    if str(market or "").strip().upper() == "CN" and len(bar) >= 5:
+        hi, lo = bar[3], bar[4]
+        if hi is not None and lo is not None and hi > 0 and lo > 0:
+            one_line = abs(hi - lo) <= 1e-6 * op and abs(op - cl) <= 1e-6 * op
+            if one_line and prev_close is not None and prev_close > 0:
+                if (op / prev_close - 1.0) >= 0.095:
+                    return True
+    return False
+
+
+def resolve_entry_price(sess, td, item_price, bars, adj_series=None, market=""):
+    """确定同源可成交入场价，消除前视偏差与除权混除失真。
+    收盘版强制以 T+1 开盘价成交，不可成交（未开盘/停牌/A股一字涨停）返回 (0.0, [])；
+    盘中版优先复权盘中价，否则退回 T+1 开盘价。
+    返回 (entry_price, after_bars)，其中 after_bars 为 trade_date > td 的日线序列。
     """
-    same_close = None
+    prev_close = None
     after = []
     if bars:
         dates = [b[0] for b in bars]
         idx = bisect.bisect_left(dates, td)
         if idx < len(bars) and bars[idx][0] == td:
-            same_close = bars[idx][2]
+            prev_close = bars[idx][2]
             after = bars[idx + 1 :]
         else:
+            if idx > 0:
+                prev_close = bars[idx - 1][2]
             after = bars[idx:]
 
-    t1_open = after[0][1] if after and after[0][1] is not None and after[0][1] > 0 else None
+    t1_bar = after[0] if after else None
+    t1_open = t1_bar[1] if t1_bar and t1_bar[1] is not None and t1_bar[1] > 0 else None
+    t1_untradable = _is_untradable_t1(t1_bar, prev_close, market)
     ratio = adj_ratio_to_latest(adj_series, td)
     raw_price = float(item_price)
     is_intraday = (sess or "").strip().lower() == "intraday"
 
     if is_intraday:
         # 盘中版：若有复权因子，保留真实盘中价并乘以复权比对齐前复权日线；
-        # 否则优先用同源日线当日收盘价或 T+1 可成交开盘价，避免拆股后混除造假。
+        # 否则退回 T+1 可成交开盘价（禁止使用 T 日收盘价引发前视）。
         if ratio is not None:
-            entry = raw_price * ratio
-        elif same_close is not None and same_close > 0:
-            entry = same_close
-        elif t1_open is not None:
-            entry = t1_open
-        else:
-            entry = raw_price
-    else:
-        # 收盘版：优先同源当日日线收盘价，次选 T+1 可成交开盘价，最后降级复权/原始 price
-        if same_close is not None and same_close > 0:
-            entry = same_close
-        elif t1_open is not None:
-            entry = t1_open
-        elif ratio is not None:
-            entry = raw_price * ratio
-        else:
-            entry = raw_price
+            return raw_price * ratio, after
+        if t1_open is not None and not t1_untradable:
+            return t1_open, after
+        return 0.0, []
 
-    return entry, after
+    # 收盘版：强制采用 T+1 开盘价，过滤尚未开盘、停牌与 A 股一字涨停样本。
+    if t1_open is not None and not t1_untradable:
+        return t1_open, after
+    return 0.0, []
 
 
 def parse_pick_version(trade_date, context_json):
@@ -406,12 +435,15 @@ def backtest(c):
         bars = daily_bars.get(mkt, {}).get(sym, [])
         sym_adj = adj_factors.get(mkt, {}).get(sym)
 
-        entry_price, after = resolve_entry_price(sess, td_s, price, bars, sym_adj)
+        entry_price, after = resolve_entry_price(sess, td_s, price, bars, sym_adj, market=mkt)
+        cost_pct = BT_COST_PCT.get(str(mkt or "").upper(), 0.15)
 
         def ret_and_bench(k):
             if len(after) >= k and entry_price > 0:
-                end_d, _, exit_close = after[k - 1]
-                r_val = round((exit_close / entry_price - 1.0) * 100.0, 4)
+                end_d = after[k - 1][0]
+                exit_close = after[k - 1][2]
+                raw_ret = (exit_close / entry_price - 1.0) * 100.0
+                r_val = round(raw_ret - cost_pct, 4)
                 b_val = compound_range(bdates, b, td_s, end_d)
                 return r_val, (round(b_val, 4) if b_val is not None else None)
             b_fallback = compound(bdates, b, td_s, k)
@@ -1238,7 +1270,7 @@ def match_news(c, hours):
         "SELECT news_id, COALESCE(source,''), title, COALESCE(LEFT(content,600),''), "
         "COALESCE(pub_time, create_time) AS eff_time, create_time "
         "FROM sentiment_news "
-        "WHERE COALESCE(pub_time, create_time) >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s HOUR)",
+        "WHERE COALESCE(skip_analysis, 0) = 0 AND COALESCE(pub_time, create_time) >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL %s HOUR)",
         (hours,),
     )
 

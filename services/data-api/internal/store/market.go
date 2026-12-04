@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
 )
 
@@ -595,4 +597,456 @@ ORDER BY analysis_id DESC LIMIT 1`,
 		}
 	}
 	return result, nil
+}
+
+// DailyPriceBar holds one chronological daily close bar for watchlist backtest / correlation.
+type DailyPriceBar struct {
+	Date  string
+	Close float64
+}
+
+type watchlistAnalysisRow struct {
+	AnalysisTime   string
+	AnalysisDate   string
+	Symbol         string
+	Market         string
+	Price          float64
+	Recommendation string
+}
+
+func normWatchlistMarket(mkt string) string {
+	switch strings.ToUpper(strings.TrimSpace(mkt)) {
+	case "SH", "SZ", "CN":
+		return "CN"
+	case "HK":
+		return "HK"
+	case "US":
+		return "US"
+	default:
+		return strings.ToUpper(strings.TrimSpace(mkt))
+	}
+}
+
+func watchlistRecoSign(rec string) int {
+	switch strings.TrimSpace(rec) {
+	case "买入", "关注", "增持", "加仓":
+		return 1
+	case "回避", "卖出", "减仓":
+		return -1
+	default:
+		return 0
+	}
+}
+
+func roundFloat(v float64, decimals int) float64 {
+	scale := math.Pow10(decimals)
+	return math.Round(v*scale) / scale
+}
+
+func findBarsForSymbol(barsByKey map[string][]DailyPriceBar, symbol, market string) []DailyPriceBar {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	mkt := normWatchlistMarket(market)
+	if b, ok := barsByKey[sym+"|"+mkt]; ok && len(b) > 0 {
+		return b
+	}
+	if mkt == "US" && strings.HasSuffix(sym, ".US") {
+		if b, ok := barsByKey[strings.TrimSuffix(sym, ".US")+"|US"]; ok && len(b) > 0 {
+			return b
+		}
+	}
+	return nil
+}
+
+func computeWatchlistBacktest(rows []watchlistAnalysisRow, barsByKey map[string][]DailyPriceBar) map[string]interface{} {
+	items := make([]map[string]interface{}, 0, len(rows))
+	var cnt1, hitCnt1, cnt5, hitCnt5, scoredCount int
+	var sumSigned1, sumSigned5 float64
+
+	for _, r := range rows {
+		var fwd1, fwd5 *float64
+		var hit1, hit5 *bool
+		bars := findBarsForSymbol(barsByKey, r.Symbol, r.Market)
+		if len(bars) > 0 {
+			idx := sort.Search(len(bars), func(i int) bool {
+				return bars[i].Date >= r.AnalysisDate
+			})
+			if idx < len(bars) {
+				base := bars[idx].Close
+				if bars[idx].Date > r.AnalysisDate && r.Price > 0 {
+					base = r.Price
+				}
+				if base > 0 {
+					if idx+1 < len(bars) && bars[idx+1].Close > 0 {
+						v := roundFloat((bars[idx+1].Close/base-1)*100, 2)
+						fwd1 = &v
+					}
+					if idx+5 < len(bars) && bars[idx+5].Close > 0 {
+						v := roundFloat((bars[idx+5].Close/base-1)*100, 2)
+						fwd5 = &v
+					}
+				}
+			}
+		}
+
+		sign := watchlistRecoSign(r.Recommendation)
+		rowScored := false
+		if sign != 0 {
+			if fwd1 != nil {
+				h := (*fwd1 * float64(sign)) > 0
+				hit1 = &h
+				cnt1++
+				if h {
+					hitCnt1++
+				}
+				sumSigned1 += *fwd1 * float64(sign)
+				rowScored = true
+			}
+			if fwd5 != nil {
+				h := (*fwd5 * float64(sign)) > 0
+				hit5 = &h
+				cnt5++
+				if h {
+					hitCnt5++
+				}
+				sumSigned5 += *fwd5 * float64(sign)
+				rowScored = true
+			}
+			if rowScored {
+				scoredCount++
+			}
+		}
+
+		item := map[string]interface{}{
+			"analysisTime":   r.AnalysisTime,
+			"symbol":         r.Symbol,
+			"market":         r.Market,
+			"recommendation": r.Recommendation,
+			"fwd1":           nil,
+			"fwd5":           nil,
+			"hit1":           nil,
+			"hit5":           nil,
+		}
+		if fwd1 != nil {
+			item["fwd1"] = *fwd1
+		}
+		if fwd5 != nil {
+			item["fwd5"] = *fwd5
+		}
+		if hit1 != nil {
+			item["hit1"] = *hit1
+		}
+		if hit5 != nil {
+			item["hit5"] = *hit5
+		}
+		items = append(items, item)
+	}
+
+	var hitRate1, hitRate5, avgSigned1, avgSigned5 interface{}
+	if cnt1 > 0 {
+		hitRate1 = roundFloat(float64(hitCnt1)/float64(cnt1), 4)
+		avgSigned1 = roundFloat(sumSigned1/float64(cnt1), 2)
+	}
+	if cnt5 > 0 {
+		hitRate5 = roundFloat(float64(hitCnt5)/float64(cnt5), 4)
+		avgSigned5 = roundFloat(sumSigned5/float64(cnt5), 2)
+	}
+	msg := "样本尚未覆盖足够交易日，暂无法统计胜率"
+	if scoredCount > 0 {
+		msg = fmt.Sprintf("回测完成：有效样本 %d/%d", scoredCount, len(rows))
+	}
+	return map[string]interface{}{
+		"count":       len(rows),
+		"scoredCount": scoredCount,
+		"hitRate1":    hitRate1,
+		"hitRate5":    hitRate5,
+		"avgSigned1":  avgSigned1,
+		"avgSigned5":  avgSigned5,
+		"items":       items,
+		"message":     msg,
+	}
+}
+
+func (d *DB) loadDailyBarsForPairs(ctx context.Context, pairs []struct{ Symbol, Market string }, minDate string) (map[string][]DailyPriceBar, error) {
+	out := map[string][]DailyPriceBar{}
+	if len(pairs) == 0 {
+		return out, nil
+	}
+	symSet := map[string]struct{}{}
+	mktSet := map[string]struct{}{}
+	for _, p := range pairs {
+		sym := strings.ToUpper(strings.TrimSpace(p.Symbol))
+		mkt := normWatchlistMarket(p.Market)
+		if sym != "" {
+			symSet[sym] = struct{}{}
+			if mkt == "US" && strings.HasSuffix(sym, ".US") {
+				symSet[strings.TrimSuffix(sym, ".US")] = struct{}{}
+			}
+		}
+		if mkt != "" {
+			mktSet[mkt] = struct{}{}
+		}
+	}
+	syms := make([]string, 0, len(symSet))
+	for s := range symSet {
+		syms = append(syms, s)
+	}
+	mkts := make([]string, 0, len(mktSet))
+	for m := range mktSet {
+		mkts = append(mkts, m)
+	}
+	if len(syms) == 0 || len(mkts) == 0 {
+		return out, nil
+	}
+
+	symPH := strings.TrimSuffix(strings.Repeat("?,", len(syms)), ",")
+	mktPH := strings.TrimSuffix(strings.Repeat("?,", len(mkts)), ",")
+	args := make([]interface{}, 0, len(syms)+len(mkts)+1)
+	for _, s := range syms {
+		args = append(args, s)
+	}
+	for _, m := range mkts {
+		args = append(args, m)
+	}
+	q := `SELECT symbol, market, trade_date, close_price
+FROM market_price_history_daily
+WHERE symbol IN (` + symPH + `) AND market IN (` + mktPH + `) AND close_price > 0`
+	if minDate != "" {
+		q += ` AND trade_date >= ?`
+		args = append(args, minDate)
+	}
+	q += ` ORDER BY trade_date ASC`
+
+	rows, err := d.sql.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sym, mkt, td string
+		var closePx float64
+		if err := rows.Scan(&sym, &mkt, &td, &closePx); err != nil {
+			return nil, err
+		}
+		key := strings.ToUpper(strings.TrimSpace(sym)) + "|" + normWatchlistMarket(mkt)
+		out[key] = append(out[key], DailyPriceBar{Date: td, Close: closePx})
+	}
+	return out, rows.Err()
+}
+
+// WatchlistBacktest evaluates historical watchlist AI recommendations against T+1 and T+5 daily closes.
+func (d *DB) WatchlistBacktest(ctx context.Context, userID int64, days, limit int) (map[string]interface{}, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	q := `SELECT analysis_time, symbol, market, IFNULL(price, 0), IFNULL(recommendation, '')
+FROM market_watchlist_analysis
+WHERE user_id = ?`
+	args := []interface{}{userID}
+	if days > 0 {
+		q += ` AND analysis_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL ? DAY)`
+		args = append(args, days)
+	}
+	q += ` ORDER BY analysis_time DESC, analysis_id DESC LIMIT ?`
+	args = append(args, limit)
+
+	sqlRows, err := d.sql.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer sqlRows.Close()
+
+	rows := []watchlistAnalysisRow{}
+	minDate := ""
+	pairSeen := map[string]struct{}{}
+	pairs := []struct{ Symbol, Market string }{}
+	for sqlRows.Next() {
+		var at sql.NullTime
+		var sym, mkt, rec string
+		var px float64
+		if err := sqlRows.Scan(&at, &sym, &mkt, &px, &rec); err != nil {
+			return nil, err
+		}
+		if !at.Valid {
+			continue
+		}
+		aDate := at.Time.Format("2006-01-02")
+		if minDate == "" || aDate < minDate {
+			minDate = aDate
+		}
+		rows = append(rows, watchlistAnalysisRow{
+			AnalysisTime:   at.Time.Format("2006-01-02 15:04:05"),
+			AnalysisDate:   aDate,
+			Symbol:         strings.ToUpper(strings.TrimSpace(sym)),
+			Market:         normWatchlistMarket(mkt),
+			Price:          px,
+			Recommendation: strings.TrimSpace(rec),
+		})
+		pk := strings.ToUpper(strings.TrimSpace(sym)) + "|" + normWatchlistMarket(mkt)
+		if _, ok := pairSeen[pk]; !ok {
+			pairSeen[pk] = struct{}{}
+			pairs = append(pairs, struct{ Symbol, Market string }{sym, mkt})
+		}
+	}
+	if err := sqlRows.Err(); err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return map[string]interface{}{
+			"count": 0, "scoredCount": 0,
+			"hitRate1": nil, "hitRate5": nil,
+			"avgSigned1": nil, "avgSigned5": nil,
+			"items":   []map[string]interface{}{},
+			"message": "暂无自选分析记录",
+		}, nil
+	}
+	barsByKey, err := d.loadDailyBarsForPairs(ctx, pairs, minDate)
+	if err != nil {
+		return nil, err
+	}
+	return computeWatchlistBacktest(rows, barsByKey), nil
+}
+
+func dailyReturnsMap(bars []DailyPriceBar) map[string]float64 {
+	out := map[string]float64{}
+	var prev float64
+	for _, b := range bars {
+		if b.Close <= 0 {
+			continue
+		}
+		if prev > 0 {
+			out[b.Date] = b.Close/prev - 1
+		}
+		prev = b.Close
+	}
+	return out
+}
+
+func pearsonCorrelation(a, b map[string]float64) (float64, bool) {
+	if len(a) < 10 || len(b) < 10 {
+		return 0, false
+	}
+	xs := make([]float64, 0, len(a))
+	ys := make([]float64, 0, len(a))
+	for d, xv := range a {
+		if yv, ok := b[d]; ok {
+			xs = append(xs, xv)
+			ys = append(ys, yv)
+		}
+	}
+	n := len(xs)
+	if n < 10 {
+		return 0, false
+	}
+	var sumX, sumY float64
+	for i := 0; i < n; i++ {
+		sumX += xs[i]
+		sumY += ys[i]
+	}
+	meanX := sumX / float64(n)
+	meanY := sumY / float64(n)
+	var cov, varX, varY float64
+	for i := 0; i < n; i++ {
+		dx := xs[i] - meanX
+		dy := ys[i] - meanY
+		cov += dx * dy
+		varX += dx * dx
+		varY += dy * dy
+	}
+	if varX <= 1e-18 || varY <= 1e-18 {
+		return 0, false
+	}
+	return roundFloat(cov/math.Sqrt(varX*varY), 3), true
+}
+
+func computeCorrelationMatrix(n int, returnsByIdx []map[string]float64) [][]interface{} {
+	mat := make([][]interface{}, n)
+	for i := 0; i < n; i++ {
+		mat[i] = make([]interface{}, n)
+		mat[i][i] = 1.0
+	}
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			if corr, ok := pearsonCorrelation(returnsByIdx[i], returnsByIdx[j]); ok {
+				mat[i][j] = corr
+				mat[j][i] = corr
+			}
+		}
+	}
+	return mat
+}
+
+// WatchlistCorrelation computes the Pearson return correlation matrix over daily klines for user's watchlist.
+func (d *DB) WatchlistCorrelation(ctx context.Context, userID int64, days, limit int) (map[string]interface{}, error) {
+	if days <= 0 {
+		days = 60
+	}
+	if days < 20 {
+		days = 20
+	} else if days > 365 {
+		days = 365
+	}
+	if limit <= 0 {
+		limit = 12
+	}
+	if limit > 20 {
+		limit = 20
+	}
+
+	items, err := d.WatchlistEnabled(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) > limit {
+		items = items[:limit]
+	}
+	symbols := make([]string, 0, len(items))
+	names := make([]string, 0, len(items))
+	pairs := make([]struct{ Symbol, Market string }, 0, len(items))
+	for _, it := range items {
+		sym := strings.ToUpper(strings.TrimSpace(fmt.Sprint(it["symbol"])))
+		mkt := normWatchlistMarket(fmt.Sprint(it["market"]))
+		name := strings.TrimSpace(fmt.Sprint(it["name"]))
+		if name == "" || name == "<nil>" {
+			name = sym
+		}
+		symbols = append(symbols, sym)
+		names = append(names, name)
+		pairs = append(pairs, struct{ Symbol, Market string }{sym, mkt})
+	}
+	if len(symbols) < 2 {
+		return map[string]interface{}{
+			"symbols": symbols,
+			"names":   names,
+			"matrix":  [][]interface{}{},
+			"days":    days,
+			"message": "至少需要 2 只自选股才能计算相关性",
+		}, nil
+	}
+
+	var startDate string
+	_ = d.sql.QueryRowContext(ctx, `SELECT DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL ? DAY), '%Y-%m-%d')`, days+25).Scan(&startDate)
+	barsByKey, err := d.loadDailyBarsForPairs(ctx, pairs, startDate)
+	if err != nil {
+		return nil, err
+	}
+
+	returnsByIdx := make([]map[string]float64, len(pairs))
+	for i, p := range pairs {
+		bars := findBarsForSymbol(barsByKey, p.Symbol, p.Market)
+		if len(bars) > days+1 {
+			bars = bars[len(bars)-(days+1):]
+		}
+		returnsByIdx[i] = dailyReturnsMap(bars)
+	}
+	matrix := computeCorrelationMatrix(len(pairs), returnsByIdx)
+	return map[string]interface{}{
+		"symbols": symbols,
+		"names":   names,
+		"matrix":  matrix,
+		"days":    days,
+		"message": fmt.Sprintf("近 %d 日收益率相关性矩阵（%d 只标的）", days, len(symbols)),
+	}, nil
 }

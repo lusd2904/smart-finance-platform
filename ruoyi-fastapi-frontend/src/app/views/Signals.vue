@@ -10,11 +10,12 @@
           <button v-for="h in [1, 5, 20]" :key="h" type="button" class="m-chip" :class="{ 'is-on': horizon === h }" @click="horizon = h">{{ h }}日</button>
         </div>
         <div v-for="g in btGroups" :key="g.ver" class="sg__grp">
-          <div class="sg__h">{{ g.ver === 'v2' ? '新版 10-28 起' : '旧版' }}</div>
+          <div class="sg__h">{{ g.ver.startsWith('v2-') ? `新版 (${g.ver})` : (g.ver === 'v2' ? '新版 10-28 起' : `旧版 (${g.ver})`) }}</div>
           <div v-for="r in g.rows" :key="r.market + r.recommendation" class="sg__row">
             <span class="l">{{ mk(r.market) }} {{ r.recommendation }}</span>
             <span class="m-num">{{ r.n }}只</span>
             <span class="m-num">命中 {{ pct0(r.hitRate) }}</span>
+            <span v-if="r.profitLossRatio != null" class="m-num sub1">比 {{ fx(r.profitLossRatio, 1) }}</span>
             <span class="m-num" :class="tone(r.avgExcess ?? r.avgRet)">{{ sp(r.avgExcess ?? r.avgRet) }}</span>
           </div>
         </div>
@@ -77,10 +78,24 @@ const sp = (v) => (v == null || v === '' ? '--' : (Number(v) > 0 ? '+' : '') + N
 const pct0 = (v) => (v == null ? '--' : Math.round(Number(v)) + '%')
 const tone = (v) => (v == null ? '' : Number(v) > 0 ? 'm-up' : Number(v) < 0 ? 'm-down' : '')
 
+function btVersionOrder(ver) {
+  const s = String(ver || 'v1')
+  const m = /^v2-m(\d+)$/.exec(s)
+  if (m) return [3, Number(m[1])]
+  if (s === 'v2') return [2, 0]
+  if (s === 'v1') return [0, 0]
+  return [1, 0]
+}
+
 const btGroups = computed(() => {
   const rows = backtest.value.filter((r) => Number(r.horizon) === horizon.value && r.market !== '全部')
-  return ['v2', 'v1']
-    .map((ver) => ({ ver, rows: rows.filter((r) => r.version === ver) }))
+  const vers = [...new Set(rows.map((r) => String(r.version || 'v1')))].sort((a, b) => {
+    const [pa0, pa1] = btVersionOrder(a)
+    const [pb0, pb1] = btVersionOrder(b)
+    return pb0 - pa0 || pb1 - pa1
+  })
+  return vers
+    .map((ver) => ({ ver, rows: rows.filter((r) => String(r.version || 'v1') === ver) }))
     .filter((g) => g.rows.length)
 })
 const currentCount = computed(() => ({ bt: btGroups.value.length, ev: events.value.length, an: anomalies.value.length, rt: ratings.value.length }[tab.value]))

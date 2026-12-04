@@ -103,7 +103,7 @@
               <el-table-column prop="summary" label="摘要" min-width="200" show-overflow-tooltip />
               <el-table-column prop="status" label="状态" width="70">
                 <template #default="{ row }">
-                  <el-tag size="small" :type="row.status === '0' ? 'success' : 'danger'">{{ row.status === '0' ? 'OK' : '失败' }}</el-tag>
+                  <el-tag size="small" :type="['0', 'ok', 'success'].includes(String(row.status)) ? 'success' : 'danger'">{{ ['0', 'ok', 'success'].includes(String(row.status)) ? 'OK' : '失败' }}</el-tag>
                 </template>
               </el-table-column>
             </el-table>

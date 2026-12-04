@@ -89,7 +89,7 @@ ORDER BY COALESCE(filed_at, expected_date) DESC LIMIT ?`, strings.ToUpper(symbol
 		args = append(args, limit)
 		rows, err := d.sql.QueryContext(ctx, `
 SELECT news_id, source, title, LEFT(content, 400), url, pub_time FROM sentiment_news
-WHERE pub_time >= DATE_SUB(NOW(), INTERVAL 30 DAY) AND (`+strings.Join(conds, " OR ")+`)
+WHERE COALESCE(skip_analysis, 0) = 0 AND pub_time >= DATE_SUB(NOW(), INTERVAL 30 DAY) AND (`+strings.Join(conds, " OR ")+`)
 ORDER BY pub_time DESC LIMIT ?`, args...)
 		if err != nil {
 			return nil, ""

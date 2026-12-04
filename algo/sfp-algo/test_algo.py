@@ -73,28 +73,48 @@ class MockConn:
 # 1. 选股回测 (backtest) 测试
 # ==============================================================================
 class TestBacktest(unittest.TestCase):
-    def test_resolve_entry_price_close_prevents_split_distortion(self):
-        # 场景：拆股 1拆4 后，前复权日线显示当日收盘 25.0，次日 27.5（真实 +10%）；
-        # 但选股表 item.price 仍存着拆股前未复权价 100.0。
+    def test_resolve_entry_price_close_uses_t1_open(self):
+        # 收盘版严禁使用 T 日收盘价（防前视），强制按 T+1 开盘价 25.2 入场
         bars = [
             ("2026-11-01", 24.5, 25.0),
             ("2026-11-02", 25.2, 27.5),
             ("2026-11-03", 27.0, 30.0),
         ]
-        entry, after = algo.resolve_entry_price("close", "2026-11-01", 100.0, bars, adj_series=None)
-        self.assertAlmostEqual(entry, 25.0)
+        entry, after = algo.resolve_entry_price("close", "2026-11-01", 100.0, bars, adj_series=None, market="US")
+        self.assertAlmostEqual(entry, 25.2)
         self.assertEqual(len(after), 2)
         ret_1d = (after[0][2] / entry - 1.0) * 100.0
-        self.assertAlmostEqual(ret_1d, 10.0, places=4)
+        self.assertAlmostEqual(ret_1d, (27.5 / 25.2 - 1.0) * 100.0, places=4)
 
     def test_resolve_entry_price_close_missing_same_day_falls_back_to_t1_open(self):
-        # 当日无日线，应采用 T+1 开盘价作为同源可成交入场价
+        # 当日无日线，同样采用 T+1 开盘价作为同源可成交入场价
         bars = [
             ("2026-11-02", 26.0, 28.6),
         ]
-        entry, after = algo.resolve_entry_price("close", "2026-11-01", 100.0, bars, adj_series=None)
+        entry, after = algo.resolve_entry_price("close", "2026-11-01", 100.0, bars, adj_series=None, market="US")
         self.assertAlmostEqual(entry, 26.0)
         self.assertAlmostEqual((after[0][2] / entry - 1.0) * 100.0, 10.0, places=4)
+
+    def test_resolve_entry_price_skips_untradable_t1(self):
+        # 1) 尚未有次日开盘数据 -> (0.0, [])
+        entry0, after0 = algo.resolve_entry_price("close", "2026-11-01", 10.0, [("2026-11-01", 9.8, 10.0)], market="CN")
+        self.assertEqual((entry0, after0), (0.0, []))
+
+        # 2) T+1 停牌 (volume == 0) -> (0.0, [])
+        bars_susp = [
+            ("2026-11-01", 9.8, 10.0, 10.1, 9.7, 1000.0),
+            ("2026-11-02", 10.0, 10.0, 10.0, 10.0, 0.0),
+        ]
+        entry_s, after_s = algo.resolve_entry_price("close", "2026-11-01", 10.0, bars_susp, market="US")
+        self.assertEqual((entry_s, after_s), (0.0, []))
+
+        # 3) A 股 T+1 一字涨停板 (+10%, open==high==low==close) -> (0.0, [])
+        bars_limit = [
+            ("2026-11-01", 9.8, 10.0, 10.1, 9.7, 1000.0),
+            ("2026-11-02", 11.0, 11.0, 11.0, 11.0, 500.0),
+        ]
+        entry_l, after_l = algo.resolve_entry_price("close", "2026-11-01", 10.0, bars_limit, market="CN")
+        self.assertEqual((entry_l, after_l), (0.0, []))
 
     def test_resolve_entry_price_intraday_with_and_without_adj_factor(self):
         bars = [
@@ -103,12 +123,12 @@ class TestBacktest(unittest.TestCase):
         ]
         # 有复权因子：11-01 后发生 1拆4（adj_factor 1.0 -> 4.0），盘中未复权价 96.0 -> 复权价 24.0
         adj = [("2026-11-01", 1.0), ("2026-11-02", 4.0)]
-        entry, _ = algo.resolve_entry_price("intraday", "2026-11-01", 96.0, bars, adj_series=adj)
+        entry, _ = algo.resolve_entry_price("intraday", "2026-11-01", 96.0, bars, adj_series=adj, market="US")
         self.assertAlmostEqual(entry, 24.0)
 
-        # 无复权因子时优雅降级：优先用当日同源收盘价避免混除
-        entry_no_adj, _ = algo.resolve_entry_price("intraday", "2026-11-01", 96.0, bars, adj_series=None)
-        self.assertAlmostEqual(entry_no_adj, 25.0)
+        # 无复权因子时不再使用 T 日收盘价，退回 T+1 开盘价 25.5
+        entry_no_adj, _ = algo.resolve_entry_price("intraday", "2026-11-01", 96.0, bars, adj_series=None, market="US")
+        self.assertAlmostEqual(entry_no_adj, 25.5)
 
     def test_compound_range_aligns_suspended_stock_dates(self):
         # 个股在 11-01 选出，11-02 正常交易，11-03~11-04 停牌，11-05 复牌（after[1] 为 11-05）
@@ -221,11 +241,12 @@ class TestBacktest(unittest.TestCase):
         # 验证彻底去 N+1：3 条选股跨越 2 个市场，仅查了 2 次日线 SQL（每个市场 1 次）！
         self.assertEqual(len(daily_queries), 2)
 
-        # 验证 AAPL 收益按同源收盘 100 -> 110 = +10%，且基准按 (11-02, 11-04] = 1.01*1.02 - 1 = 3.02% 严格对齐！
+        # 验证 AAPL 按 T+1 开盘价 105.0 -> 110.0 扣除 US 双边成本 0.14%，且基准严格对齐 (11-02, 11-04] = 3.02%！
         bt_rows = [rows for sql, rows in c.executed_many if "algo_pick_backtest" in sql and "summary" not in sql][0]
         aapl_row = [r for r in bt_rows if r[5] == "AAPL"][0]
-        self.assertAlmostEqual(aapl_row[9], 100.0)   # entry_price
-        self.assertAlmostEqual(aapl_row[10], 10.0)   # ret_1d
+        self.assertAlmostEqual(aapl_row[9], 105.0)   # entry_price (T+1 open)
+        expected_aapl_ret = round((110.0 / 105.0 - 1.0) * 100.0 - algo.BT_COST_PCT["US"], 4)
+        self.assertAlmostEqual(aapl_row[10], expected_aapl_ret, places=4)   # ret_1d 扣成本后净收益
         self.assertAlmostEqual(aapl_row[13], 3.02, places=2)  # bench_1d 严格对齐到 11-04
 
         # 验证显式事务原子更新
@@ -295,7 +316,7 @@ class TestBacktest(unittest.TestCase):
         algo.backtest(c)
         bt_rows = [rows for sql, rows in c.executed_many if "algo_pick_backtest" in sql and "summary" not in sql][0]
         self.assertAlmostEqual(bt_rows[0][9], 24.0)    # 96.0 * (1.0 / 4.0) = 24.0
-        self.assertAlmostEqual(bt_rows[0][10], 10.0)   # (26.4 / 24.0 - 1) * 100 = 10.0%
+        self.assertAlmostEqual(bt_rows[0][10], round(10.0 - algo.BT_COST_PCT["US"], 4))   # 扣除 US 双边成本 0.14%
 
 
 # ==============================================================================
@@ -436,6 +457,7 @@ class TestSentimentAndEvent(unittest.TestCase):
         # 3) NVDA 一条 48h 前发布的旧闻但刚入库（pub_time 是 48h 前，create_time 是 1 分钟前）-> 按 pub_time 衰减！
         t_now = fixed_now
         t_48h_ago = fixed_now - dt.timedelta(hours=48)
+        news_sqls = []
 
         def handler(sql, args, many):
             if "FROM market_heat_snapshot" in sql:
@@ -443,6 +465,7 @@ class TestSentimentAndEvent(unittest.TestCase):
             if "SHOW COLUMNS" in sql:
                 return []
             if "FROM sentiment_news" in sql:
+                news_sqls.append(sql)
                 return [
                     # 同标题重复转载：eastmoney (w=1.0) vs x_monitor (w=0.55)
                     (1, "x_monitor", "$AAPL beats estimates and surges - 新浪财经", "", t_now, t_now),
@@ -469,7 +492,9 @@ class TestSentimentAndEvent(unittest.TestCase):
         expected_nvda = round(100.0 * expected_w / (expected_w + 1.5), 1)
         self.assertAlmostEqual(saved["NVDA"][4], expected_nvda, places=1)
 
-        # 确认清理 SQL 使用 210 天保留窗口
+        # 确认清理 SQL 使用 210 天保留窗口，且 match_news 过滤了 skip_analysis=0
+        self.assertEqual(len(news_sqls), 1)
+        self.assertIn("skip_analysis", news_sqls[0])
         del_sqls = [sql for sql, _ in c.executed if "DELETE FROM algo_symbol_sentiment" in sql]
         self.assertEqual(len(del_sqls), 1)
         self.assertIn("INTERVAL 210 DAY", del_sqls[0])

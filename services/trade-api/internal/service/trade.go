@@ -308,15 +308,20 @@ func (s *Trade) RealtimeQuotes(ctx context.Context, userID int, symbols []string
 	return map[string]interface{}{"configured": true, "quotes": items}, nil
 }
 
+type sentimentGuardChecker interface {
+	CheckSentimentGuard(ctx context.Context, userID int, symbol, market string) (bool, string)
+}
+
 type SubmitInput struct {
-	Symbol        string
-	Side          string
-	Quantity      float64
-	OrderType     string
-	Price         float64
-	HasPrice      bool
-	Market        string
-	ClientOrderID string
+	Symbol               string
+	Side                 string
+	Quantity             float64
+	OrderType            string
+	Price                float64
+	HasPrice             bool
+	Market               string
+	ClientOrderID        string
+	IgnoreSentimentGuard bool
 }
 
 // SubmitManualOrder acquires per-user lock, enforces idempotency and Fail-Closed halt checks,
@@ -410,6 +415,19 @@ func (s *Trade) SubmitOrder(ctx context.Context, userID int, in SubmitInput) (ma
 			"message":    block,
 			"reason":     block,
 		}, nil
+	}
+	if !in.IgnoreSentimentGuard && tradeexec.IsBuySide(in.Side) {
+		if sg, ok := s.Repo.(sentimentGuardChecker); ok {
+			if blocked, guardReason := sg.CheckSentimentGuard(renewCtx, userID, in.Symbol, in.Market); blocked {
+				return map[string]interface{}{
+					"configured": true,
+					"ok":         false,
+					"blocked":    true,
+					"message":    guardReason,
+					"reason":     guardReason,
+				}, nil
+			}
+		}
 	}
 
 	creds, err := s.creds(renewCtx, userID)

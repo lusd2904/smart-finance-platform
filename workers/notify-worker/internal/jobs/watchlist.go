@@ -189,24 +189,42 @@ func (s *Service) analyzeWatchlistOne(ctx context.Context, symbol, marketName st
 }
 
 func (s *Service) insertWatchlistAnalysis(ctx context.Context, watchlistID *int64, userID int64, analyzed map[string]interface{}) (int64, error) {
+	symbolNews, _ := analyzed["symbolNews"].(map[string]interface{})
+	newsReview := strings.TrimSpace(stringFrom(analyzed["newsReview"]))
+	if newsReview == "" && symbolNews != nil {
+		newsReview = formatSymbolNewsReview(symbolNews)
+	}
+	newsList := interface{}([]interface{}{})
+	var symSentScore interface{}
+	if symbolNews != nil {
+		if nl, ok := symbolNews["news"]; ok && nl != nil {
+			newsList = nl
+		}
+		symSentScore = symbolNews["score"]
+	}
+	newsJSON := dumpJSON(newsList, 60000)
+	if strings.TrimSpace(newsJSON) == "" || newsJSON == "null" {
+		newsJSON = "[]"
+	}
 	raw := dumpJSON(map[string]interface{}{
 		"recommendation": analyzed["recommendation"], "stance": analyzed["stance"], "confidence": analyzed["confidence"],
 		"summary": analyzed["summary"], "indicatorReview": analyzed["indicatorReview"],
-		"sentimentReview": analyzed["sentimentReview"], "operationAdvice": analyzed["operationAdvice"],
-		"riskWarning": analyzed["riskWarning"], "pickScore": analyzed["pickScore"],
-		"factorScore": analyzed["factorScore"], "signal": analyzed["signal"], "source": analyzed["source"],
+		"newsReview": newsReview, "sentimentReview": analyzed["sentimentReview"],
+		"operationAdvice": analyzed["operationAdvice"], "riskWarning": analyzed["riskWarning"],
+		"pickScore": analyzed["pickScore"], "factorScore": analyzed["factorScore"],
+		"signal": analyzed["signal"], "source": analyzed["source"],
 	}, 60000)
 	res, err := s.db.ExecContext(ctx, `
 INSERT INTO market_watchlist_analysis (
   watchlist_id, user_id, symbol, market, price, change_percent, stance, recommendation, confidence,
   summary, indicator_review, news_review, sentiment_review, operation_advice, risk_warning,
   source, model_name, indicators_json, news_json, sentiment_json, raw_json, analysis_time
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		watchlistID, userID, analyzed["symbol"], analyzed["market"], analyzed["price"], analyzed["changePct"],
 		analyzed["stance"], analyzed["recommendation"], analyzed["confidence"], analyzed["summary"],
-		analyzed["indicatorReview"], analyzed["sentimentReview"], analyzed["operationAdvice"], analyzed["riskWarning"],
-		analyzed["source"], analyzed["modelName"], dumpJSON(analyzed["metrics"], 60000),
-		dumpJSON(map[string]interface{}{"summary": analyzed["sentimentReview"]}, 60000), raw, nowBeijing(),
+		analyzed["indicatorReview"], newsReview, analyzed["sentimentReview"], analyzed["operationAdvice"], analyzed["riskWarning"],
+		analyzed["source"], analyzed["modelName"], dumpJSON(analyzed["metrics"], 60000), newsJSON,
+		dumpJSON(map[string]interface{}{"summary": analyzed["sentimentReview"], "symbolScore": symSentScore}, 60000), raw, nowBeijing(),
 	)
 	if err != nil {
 		return 0, err

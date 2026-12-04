@@ -120,40 +120,67 @@ func (s *Service) collectMarketReviewContext(ctx context.Context, marketName str
 			"tradeDate": quote["tradeDate"],
 		})
 	}
-	pool := []string{}
-	for _, inst := range factor.TargetUniverse {
-		if inst.Market == marketName && !strings.HasPrefix(inst.Symbol, "^") {
-			pool = append(pool, inst.Symbol)
+	upCount, downCount, flatCount, sampleCount, snapOK := s.loadMarketBreadthFromSnapshot(ctx, marketName)
+	if !snapOK {
+		pool := []string{}
+		for _, inst := range factor.TargetUniverse {
+			if inst.Market == marketName && !strings.HasPrefix(inst.Symbol, "^") {
+				pool = append(pool, inst.Symbol)
+			}
+			if len(pool) >= 24 {
+				break
+			}
 		}
-		if len(pool) >= 24 {
-			break
-		}
-	}
-	upCount, downCount := 0, 0
-	if len(pool) > 0 {
-		bars, err := reader.QueryLatestKlines(ctx, marketName, pool, 2, "-60d")
-		if err == nil {
-			for _, sym := range pool {
-				q := quoteFromBars(bars[sym])
-				chg, ok := q["changeRate"].(float64)
-				if !ok {
-					continue
-				}
-				if chg > 0 {
-					upCount++
-				} else if chg < 0 {
-					downCount++
+		if len(pool) > 0 {
+			bars, err := reader.QueryLatestKlines(ctx, marketName, pool, 2, "-60d")
+			if err == nil {
+				for _, sym := range pool {
+					q := quoteFromBars(bars[sym])
+					chg, ok := q["changeRate"].(float64)
+					if !ok {
+						continue
+					}
+					if chg > 0 {
+						upCount++
+					} else if chg < 0 {
+						downCount++
+					} else {
+						flatCount++
+					}
 				}
 			}
 		}
+		sampleCount = upCount + downCount + flatCount
 	}
 	newsRows := s.loadFinanceBriefings(ctx, marketName, 8)
 	sentimentRows := s.loadMatchingSentiment(ctx, marketName, 8)
 	return map[string]interface{}{
 		"market": marketName, "marketLabel": marketLabels[marketName], "tradeDate": tradeDate,
-		"benchmarks": benchmarks, "upCount": upCount, "downCount": downCount,
-		"sampleCount": upCount + downCount, "news": newsRows, "sentiment": sentimentRows,
+		"benchmarks": benchmarks, "upCount": upCount, "downCount": downCount, "flatCount": flatCount,
+		"sampleCount": sampleCount, "news": newsRows, "sentiment": sentimentRows,
 	}, nil
+}
+
+// loadMarketBreadthFromSnapshot aggregates market-wide advance/decline/flat counts from latest market_heat_snapshot.
+func (s *Service) loadMarketBreadthFromSnapshot(ctx context.Context, marketName string) (up, down, flat, total int, ok bool) {
+	if s == nil || s.db == nil {
+		return 0, 0, 0, 0, false
+	}
+	var upCnt, downCnt, flatCnt, totCnt sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `
+SELECT
+  COALESCE(SUM(CASE WHEN change_pct > 0 THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(CASE WHEN change_pct < 0 THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(CASE WHEN change_pct = 0 THEN 1 ELSE 0 END), 0),
+  COUNT(*)
+FROM market_heat_snapshot
+WHERE market = ? AND snap_time = (
+  SELECT MAX(snap_time) FROM market_heat_snapshot WHERE market = ?
+)`, marketName, marketName).Scan(&upCnt, &downCnt, &flatCnt, &totCnt)
+	if err != nil || !totCnt.Valid || totCnt.Int64 <= 0 {
+		return 0, 0, 0, 0, false
+	}
+	return int(upCnt.Int64), int(downCnt.Int64), int(flatCnt.Int64), int(totCnt.Int64), true
 }
 
 func (s *Service) loadFinanceBriefings(ctx context.Context, marketName string, limit int) []map[string]interface{} {

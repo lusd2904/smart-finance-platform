@@ -7,6 +7,7 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	mwcfg "github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/config"
@@ -18,6 +19,7 @@ import (
 
 type Service struct {
 	db     *sql.DB
+	rdb    *redis.Client
 	ownDB  bool
 	cfg    mwcfg.Config
 	llm    *llm.Client
@@ -26,7 +28,7 @@ type Service struct {
 }
 
 func NewService(cfg mwcfg.Config) (*Service, error) {
-	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=Local&timeout=5s&readTimeout=120s&writeTimeout=60s",
+	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=UTC&timeout=5s&readTimeout=120s&writeTimeout=60s",
 		cfg.MySQLUser, cfg.MySQLPassword, cfg.MySQLHost, cfg.MySQLPort, cfg.MySQLDatabase)
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
@@ -45,6 +47,11 @@ func NewService(cfg mwcfg.Config) (*Service, error) {
 // NewServiceWithDB creates a jobs Service sharing an existing *sql.DB pool.
 func NewServiceWithDB(db *sql.DB, cfg mwcfg.Config) *Service {
 	return &Service{db: db, ownDB: false, cfg: cfg, llm: llm.NewClient()}
+}
+
+// NewServiceWithDeps creates a jobs Service sharing existing *sql.DB and *redis.Client pools.
+func NewServiceWithDeps(db *sql.DB, rdb *redis.Client, cfg mwcfg.Config) *Service {
+	return &Service{db: db, rdb: rdb, ownDB: false, cfg: cfg, llm: llm.NewClient()}
 }
 
 func (s *Service) Close() error {

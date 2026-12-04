@@ -156,15 +156,22 @@ func readRESP(r *bufio.Reader) ([]string, error) {
 }
 
 type fakeRepo struct {
-	creds       tradeexec.Creds
-	settings    tradeexec.UserSettings
-	settingsErr error
-	intents     []string
+	creds         tradeexec.Creds
+	settings      tradeexec.UserSettings
+	settingsErr   error
+	intents       []string
+	sentGuardDeny map[string]string
 }
 
 func (f *fakeRepo) LoadCreds(context.Context, int) (tradeexec.Creds, error) { return f.creds, nil }
 func (f *fakeRepo) LoadSettings(context.Context, int) (tradeexec.UserSettings, error) {
 	return f.settings, f.settingsErr
+}
+func (f *fakeRepo) CheckSentimentGuard(_ context.Context, _ int, symbol, _ string) (bool, string) {
+	if msg, ok := f.sentGuardDeny[strings.ToUpper(strings.TrimSpace(symbol))]; ok {
+		return true, msg
+	}
+	return false, ""
 }
 func (f *fakeRepo) SaveAutoSettings(context.Context, int, bool, float64, float64) error {
 	return nil
@@ -320,5 +327,53 @@ func TestSubmitManualOrderFatFingerLiveQuoteAndIdempotencyAndUserLock(t *testing
 	}
 	if lockedRes["blocked"] != true || len(broker.submitted) != 1 {
 		t.Fatalf("expected user lock to block concurrent manual order, got %+v", lockedRes)
+	}
+}
+
+func TestSubmitOrderSentimentGuardBlocksBuyAllowsSell(t *testing.T) {
+	rdb, _ := newMemRedis(t)
+	repo := &fakeRepo{
+		creds: tradeexec.Creds{UserID: 9, AppKey: "ak", AppSecret: "sk", AccessToken: "tok"},
+		settings: tradeexec.UserSettings{
+			UserID: 9, AutoTradeEnabled: true, DailyBuyRatio: 0.25, MaxSymbolPositionPct: 0.25,
+		},
+		sentGuardDeny: map[string]string{
+			"TSLA": "触发负面舆情熔断：近72h舆情分 -72.0 <= -50.0",
+		},
+	}
+	broker := &fakeTradeBroker{
+		account: tradeexec.Account{
+			Configured: true,
+			Balances:   []tradeexec.Balance{{Currency: "USD", NetAssets: 100000, AvailableCash: 50000}},
+		},
+		positions: []tradeexec.Position{
+			{Symbol: "TSLA.US", Quantity: 20, AvailableQuantity: 20, CostPrice: 250, LastPrice: 200},
+		},
+		quotes: []tradeexec.Quote{
+			{Symbol: "TSLA.US", LastDone: 200.0},
+		},
+	}
+	svc := &Trade{Broker: broker, Repo: repo, Redis: rdb}
+
+	// 1. BUY must be blocked by sentiment_guard before reaching broker
+	buyRes, err := svc.SubmitManualOrder(context.Background(), 9, SubmitInput{
+		Symbol: "TSLA", Side: "BUY", Quantity: 10, OrderType: "LO", Price: 200.0, HasPrice: true, Market: "US", ClientOrderID: "sg-buy-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if buyRes["blocked"] != true || !strings.Contains(fmt.Sprint(buyRes["message"]), "负面舆情熔断") || len(broker.submitted) != 0 {
+		t.Fatalf("expected BUY blocked by sentiment_guard, got %+v submitted=%d", buyRes, len(broker.submitted))
+	}
+
+	// 2. SELL must NEVER be blocked by sentiment_guard
+	sellRes, err := svc.SubmitManualOrder(context.Background(), 9, SubmitInput{
+		Symbol: "TSLA", Side: "SELL", Quantity: 10, OrderType: "LO", Price: 200.0, HasPrice: true, Market: "US", ClientOrderID: "sg-sell-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sellRes["ok"] != true || len(broker.submitted) != 1 || broker.submitted[0].Side != "SELL" {
+		t.Fatalf("expected SELL allowed even under sentiment_guard, got %+v submitted=%+v", sellRes, broker.submitted)
 	}
 }

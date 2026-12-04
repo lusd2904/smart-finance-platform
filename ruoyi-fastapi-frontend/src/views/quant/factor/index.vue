@@ -57,12 +57,14 @@
             <div ref="radarRef" class="radar-chart"></div>
             <el-table :data="factorRows" style="width: 100%" size="small" max-height="300">
               <el-table-column label="因子族" prop="name" />
-              <el-table-column label="因子值" prop="value" width="140" align="center">
-                <template #default="scope">{{ formatValue(scope.row.value) }}</template>
-              </el-table-column>
-              <el-table-column label="得分" prop="score" width="120" align="center">
+              <el-table-column label="族得分 (-50~+50)" prop="score" width="150" align="center">
                 <template #default="scope">
-                  <span :style="{ color: scoreColor(scope.row.score), fontWeight: 600 }">{{ scope.row.score ?? '--' }}</span>
+                  <span :style="{ color: familyScoreColor(scope.row.score), fontWeight: 600 }">{{ formatValue(scope.row.score) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="强弱" width="90" align="center">
+                <template #default="scope">
+                  <el-tag size="small" :color="familyScoreColor(scope.row.score)" effect="dark" style="border:none;color:#fff">{{ familyScoreLevel(scope.row.score) }}</el-tag>
                 </template>
               </el-table-column>
             </el-table>
@@ -101,6 +103,11 @@
           <span class="panel-title">因子质检（Alphalens 风格）</span>
           <div class="qc-actions">
             <span class="panel-sub">{{ qcHint || '截面 Spearman IC / IR / 五分位收益' }}</span>
+            <el-select v-model="qcMarket" size="small" style="width: 90px" @change="loadQc">
+              <el-option label="美股" value="US" />
+              <el-option label="港股" value="HK" />
+              <el-option label="A股" value="CN" />
+            </el-select>
             <el-button type="primary" plain :loading="qcLoading" @click="handleQc" v-hasPermi="['quant:factor:compute']">运行质检</el-button>
           </div>
         </div>
@@ -116,8 +123,17 @@
         <el-table-column label="IR" width="90" align="right">
           <template #default="scope">{{ formatValue(scope.row.ir) }}</template>
         </el-table-column>
+        <el-table-column label="t-stat" width="85" align="right">
+          <template #default="scope">{{ formatValue(scope.row.tStat) }}</template>
+        </el-table-column>
+        <el-table-column label="p值" width="85" align="right">
+          <template #default="scope">{{ formatValue(scope.row.pValue) }}</template>
+        </el-table-column>
         <el-table-column label="IC>0占比" width="100" align="right">
           <template #default="scope">{{ formatPct(scope.row.icPositiveRatio) }}</template>
+        </el-table-column>
+        <el-table-column label="换手率" width="90" align="right">
+          <template #default="scope">{{ formatPct(scope.row.turnover) }}</template>
         </el-table-column>
         <el-table-column label="Q1" width="80" align="right">
           <template #default="scope">{{ formatValue(scope.row.quantiles && scope.row.quantiles.q1) }}</template>
@@ -154,6 +170,7 @@ const computeLoading = ref(false);
 const scanLoading = ref(false);
 const snapshotHint = ref('');
 const qcRows = ref([]);
+const qcMarket = ref('US');
 const qcHint = ref('');
 const qcLoading = ref(false);
 
@@ -246,13 +263,13 @@ function applyQcPayload(payload) {
 }
 
 function loadQc() {
-  getFactorQc('US').then(res => applyQcPayload(res.data)).catch(() => {});
+  getFactorQc(qcMarket.value).then(res => applyQcPayload(res.data)).catch(() => {});
 }
 
 async function handleQc() {
   qcLoading.value = true;
   try {
-    const res = await runFactorQc('US');
+    const res = await runFactorQc(qcMarket.value);
     const jobId = res.data && res.data.jobId;
     if (jobId) {
       proxy.$modal.msgSuccess(res.msg || '已入队');
@@ -270,6 +287,21 @@ async function handleQc() {
   } finally {
     qcLoading.value = false;
   }
+}
+
+function familyScoreColor(score) {
+  const s = Number(score);
+  if (isNaN(s)) return '#909399';
+  if (s >= 15) return '#f56c6c';
+  if (s <= -15) return '#67c23a';
+  return '#e6a23c';
+}
+function familyScoreLevel(score) {
+  const s = Number(score);
+  if (isNaN(s)) return '未知';
+  if (s >= 15) return '强';
+  if (s <= -15) return '弱';
+  return '中性';
 }
 
 function scoreColor(score) {
@@ -371,7 +403,7 @@ function handleCompute() {
 function renderRadar() {
   if (!radarRef.value) return;
   const rows = factorRows.value;
-  const indicator = rows.map(r => ({ name: r.name, max: 100 }));
+  const indicator = rows.map(r => ({ name: r.name, min: -50, max: 50 }));
   const values = rows.map(r => (r.score != null ? Number(r.score) : 0));
   setRadarOption({
     tooltip: {},

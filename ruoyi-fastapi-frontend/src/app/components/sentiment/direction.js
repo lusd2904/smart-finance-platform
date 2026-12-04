@@ -26,7 +26,9 @@ export const SOURCE_LABEL = {
   cls: '财联社/同花顺',
   wallstreetcn: '华尔街见闻',
   google_news: '谷歌新闻',
-  jin10: '金十数据'
+  jin10: '金十数据',
+  x_monitor: 'X/Twitter 监控',
+  x_morning_report: 'X 早报'
 }
 
 export function sourceLabel(source) {

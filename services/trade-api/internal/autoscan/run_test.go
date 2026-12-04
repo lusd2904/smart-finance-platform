@@ -172,14 +172,22 @@ func (f *fakeKlineSource) QueryDailyMany(ctx context.Context, market string, sym
 }
 
 type fakeStore struct {
-	settings    tradeexec.UserSettings
-	creds       tradeexec.Creds
-	targets     []platform.Target
-	todayOrders int
-	todayBuyUSD float64
-	todayBought map[string]struct{}
-	decisions   []string
-	runLogs     int
+	settings      tradeexec.UserSettings
+	creds         tradeexec.Creds
+	targets       []platform.Target
+	todayOrders   int
+	todayBuyUSD   float64
+	todayBought   map[string]struct{}
+	decisions     []string
+	runLogs       int
+	sentGuardDeny map[string]string
+}
+
+func (f *fakeStore) CheckSentimentGuard(_ context.Context, _ int, symbol, _ string) (bool, string) {
+	if msg, ok := f.sentGuardDeny[strings.ToUpper(strings.TrimSpace(symbol))]; ok {
+		return true, msg
+	}
+	return false, ""
 }
 
 func (f *fakeStore) BoundProfile(ctx context.Context, userID int, override string) string {
@@ -539,5 +547,38 @@ func TestRunWatchlistCycleRejectsInvalidUserAndZeroSellableQty(t *testing.T) {
 	}
 	if out["submittedOrdersCount"] != 0 || len(broker.submitted) != 0 {
 		t.Fatalf("expected T+1 locked position (AvailableQuantity=0) not to sell, got submitted=%+v", broker.submitted)
+	}
+}
+
+func TestRunWatchlistCycleSentimentGuardBlocksBuyAllowsSell(t *testing.T) {
+	rdb, _ := newMemRedisClient(t)
+	store := &fakeStore{
+		settings:      tradeexec.UserSettings{UserID: 8, AutoTradeEnabled: true, DailyBuyRatio: 0.25, MaxSymbolPositionPct: 0.25},
+		creds:         tradeexec.Creds{UserID: 8, AppKey: "ak", AppSecret: "sk", AccessToken: "tok"},
+		sentGuardDeny: map[string]string{"NVDA": "负面舆情熔断(-68分)", "AAPL": "负面舆情熔断(-65分)"},
+	}
+	broker := &fakeBroker{
+		account: tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 50000, AvailableCash: 50000}}},
+		positions: []tradeexec.Position{
+			{Symbol: "AAPL.US", Quantity: 10, AvailableQuantity: 10, CostPrice: 100, LastPrice: 95},
+		},
+		quotesByMkt: map[string][]tradeexec.Quote{
+			"US": {{Symbol: "NVDA.US", LastDone: 120}, {Symbol: "AAPL.US", LastDone: 95}},
+		},
+	}
+	strat := &fakeStrategyRunner{
+		signals: []StrategySignal{
+			{Symbol: "NVDA", Market: "US", Signal: "BUY", Score: 85, Confidence: 85, Price: 120},
+			{Symbol: "AAPL", Market: "US", Signal: "SELL", Score: 30, Confidence: 80, Price: 95},
+		},
+	}
+	out, err := runWatchlistCycle(context.Background(), store, broker, strat, rdb, Keys{}, RunInput{
+		UserID: 8, CustomSymbols: []platform.Target{{Symbol: "NVDA", Market: "US"}, {Symbol: "AAPL", Market: "US"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(broker.submitted) != 1 || broker.submitted[0].Symbol != "AAPL" || broker.submitted[0].Side != "SELL" {
+		t.Fatalf("expected BUY NVDA blocked and SELL AAPL allowed, got out=%+v submitted=%+v", out, broker.submitted)
 	}
 }

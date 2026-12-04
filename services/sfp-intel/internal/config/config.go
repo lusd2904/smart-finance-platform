@@ -31,6 +31,7 @@ type Config struct {
 	CredentialEncryptionKey string
 	XMonitorIngestToken     string
 	InternalJobToken        string
+	TradeAPIURL             string
 }
 
 func Load() (*Config, error) {
@@ -55,6 +56,7 @@ func Load() (*Config, error) {
 		CredentialEncryptionKey: strings.TrimSpace(os.Getenv("CREDENTIAL_ENCRYPTION_KEY")),
 		XMonitorIngestToken:     strings.TrimSpace(os.Getenv("SFP_X_MONITOR_INGEST_TOKEN")),
 		InternalJobToken:        strings.TrimSpace(os.Getenv("INTERNAL_JOB_TOKEN")),
+		TradeAPIURL:             env("TRADE_API_URL", "http://sentiment-trade-api:8080"),
 	}
 	jwtMinutes := envInt("JWT_REDIS_EXPIRE_MINUTES", 480)
 	cfg.JWTRedisExpire = time.Duration(jwtMinutes) * time.Minute
@@ -69,7 +71,7 @@ func Load() (*Config, error) {
 }
 
 func (c *Config) MySQLDSN() string {
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=Local&charset=utf8mb4&interpolateParams=true&timeout=5s&readTimeout=120s&writeTimeout=60s",
+	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=UTC&charset=utf8mb4&interpolateParams=true&timeout=5s&readTimeout=120s&writeTimeout=60s",
 		c.MySQLUser, c.MySQLPassword, c.MySQLHost, c.MySQLPort, c.MySQLDatabase)
 }
 

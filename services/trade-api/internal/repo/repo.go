@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/platform"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
@@ -150,4 +151,11 @@ ON DUPLICATE KEY UPDATE
 		}
 	}
 	return nil
+}
+
+func (r *Repo) CheckSentimentGuard(ctx context.Context, userID int, symbol, market string) (bool, string) {
+	if r == nil {
+		return false, ""
+	}
+	return platform.CheckSentimentGuardWithDB(ctx, r.DB, userID, symbol, market)
 }

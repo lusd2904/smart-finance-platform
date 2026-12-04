@@ -1,6 +1,7 @@
 package quantfactor_test
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"testing"
@@ -287,6 +288,45 @@ func TestAuditHardeningQuantFactor(t *testing.T) {
 	}, "conservative", nil)
 	if decUnknownRisk.Signal == "BUY" {
 		t.Fatalf("unknown RiskLevel must fail-closed and block BUY for conservative profile, got %+v", decUnknownRisk)
+	}
+}
+
+func TestShortHistoryWarmupInScoringAndMergeEvalConfig(t *testing.T) {
+	// On 25 bars (just above min=20, below 60-day indicators), 60-day indicators are unready
+	// and must not produce "60日突破" or false breakout bonuses from sentinel 0s.
+	bars25 := makeTrendBars(25, 100, 1.0)
+	m25 := quantfactor.ComputeCoreMetrics(bars25)
+	if !m25.OK {
+		t.Fatalf("expected 25 bars OK, got %s", m25.Reason)
+	}
+	comp25 := quantfactor.ExtractFamilyComponents(m25, "balanced", "US")
+	for _, tag := range comp25.Tags {
+		if tag == "60日突破" || tag == "20/60多头" || tag == "中期趋势顺" {
+			t.Fatalf("25 bars must not emit 60/120d tag %q", tag)
+		}
+	}
+
+	// MergeEvalConfig: nil DB falls back to MarketWeights("HK")
+	hkW := quantfactor.LoadActiveModelWeights(context.Background(), nil, "HK")
+	if hkW == nil || math.Abs(hkW["reversion"]-0.14) > 1e-6 {
+		t.Fatalf("expected HK market fallback weights, got %+v", hkW)
+	}
+	merged := quantfactor.MergeEvalConfig("balanced", "HK", hkW, map[string]any{"buyThreshold": 66.0})
+	if merged["buyThreshold"] != 66.0 {
+		t.Fatalf("lost user buyThreshold: %+v", merged)
+	}
+	wMap, ok := merged["weights"].(map[string]any)
+	if !ok || wMap["reversion"] == nil {
+		t.Fatalf("expected model weights injected when user weights absent, got %+v", merged)
+	}
+	// When user sets explicit weights, user weights must win over model weights while preserving custom thresholds.
+	custom := map[string]any{"buyThreshold": 68.0, "weights": map[string]any{"trend": 1.0}}
+	mergedCustom := quantfactor.MergeEvalConfig("balanced", "HK", hkW, custom)
+	cw := quantfactor.MergeProfileConfig("balanced", mergedCustom)
+	wantTrend := 1.0 / 1.74 // balanced starts with trend=0.26 + others=0.74; explicit trend=1.0 -> 1.0/1.74
+	wantRev := 0.07 / 1.74 // must NOT inject hkW reversion=0.14
+	if math.Abs(cw["trend"]-wantTrend) > 1e-6 || math.Abs(cw["reversion"]-wantRev) > 1e-6 {
+		t.Fatalf("explicit user weights should override model weights: got %+v", cw)
 	}
 }
 

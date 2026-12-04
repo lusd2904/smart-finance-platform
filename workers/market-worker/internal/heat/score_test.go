@@ -17,21 +17,22 @@ func TestFilterTop50US(t *testing.T) {
 		{Symbol: "D", Name: "D", MarketCap: f64(200e9), Turnover: f64(9e9), ChangePct: f64(0.5), Last: f64(40), Currency: "USD"},
 	}
 	top := FilterTop50("US", candidates)
-	if len(top) != 2 || top[0].Symbol != "C" || top[1].Symbol != "B" {
+	if len(top) != 3 || top[0].Symbol != "D" || top[1].Symbol != "C" || top[2].Symbol != "B" {
 		t.Fatalf("symbols=%v", top)
 	}
-	if top[0].RankNo != 1 || top[0].Last == nil || *top[0].Last != 30 {
+	if top[0].RankNo != 1 || top[0].Last == nil || *top[0].Last != 40 {
 		t.Fatalf("rank/last %+v", top[0])
 	}
 }
 
 func TestFilterTop50CN(t *testing.T) {
 	candidates := []Candidate{
+		{Symbol: "S", Name: "小盘", MarketCap: f64(5e9), Turnover: f64(10e9), ChangePct: f64(2), Currency: "CNY"},
 		{Symbol: "600519", Name: "茅台", MarketCap: f64(15e9), Turnover: f64(8e9), ChangePct: f64(1), Currency: "CNY"},
 		{Symbol: "000001", Name: "平安", MarketCap: f64(250e9), Turnover: f64(9e9), ChangePct: f64(-0.5), Currency: "CNY"},
 	}
 	top := FilterTop50("CN", candidates)
-	if len(top) != 1 || top[0].Symbol != "600519" {
+	if len(top) != 2 || top[0].Symbol != "000001" || top[1].Symbol != "600519" {
 		t.Fatalf("top=%+v", top)
 	}
 }
@@ -91,13 +92,13 @@ func TestBuildCollectSkipsEmpty(t *testing.T) {
 
 func TestBuildCollectUsesFallbackWhenCapEmpty(t *testing.T) {
 	candidates := []Candidate{
-		{Symbol: "MEGA", Name: "Mega", MarketCap: f64(500e9), Turnover: f64(9e9), ChangePct: f64(1), Last: f64(100), Currency: "USD"},
+		{Symbol: "SMALL", Name: "Small", MarketCap: f64(5e8), Turnover: f64(9e9), ChangePct: f64(1), Last: f64(100), Currency: "USD"},
 	}
 	res := BuildCollect("US", "2026-09-08", NormalizeWeights(DefaultWeights()), candidates, Extras{Source: []string{"sina-us"}}, nil)
 	if res.Skipped {
 		t.Fatalf("skipped %+v", res)
 	}
-	if !res.Fallback || len(res.Top50) != 1 || res.Top50[0].Symbol != "MEGA" {
+	if !res.Fallback || len(res.Top50) != 1 || res.Top50[0].Symbol != "SMALL" {
 		t.Fatalf("fallback %+v", res)
 	}
 	if res.Status != "ok" {

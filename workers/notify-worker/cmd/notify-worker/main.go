@@ -34,7 +34,7 @@ func main() {
 		cfg.WorkerPort = 9096
 	}
 
-	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=Local&timeout=5s&readTimeout=120s&writeTimeout=60s",
+	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=UTC&timeout=5s&readTimeout=120s&writeTimeout=60s",
 		cfg.MySQLUser, cfg.MySQLPassword, cfg.MySQLHost, cfg.MySQLPort, cfg.MySQLDatabase)
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
@@ -67,7 +67,7 @@ func main() {
 
 	// Share a single *sql.DB connection pool between store and jobs services.
 	svc := store.NewServiceWithDB(db)
-	jobsSvc := jobs.NewServiceWithDB(db, cfg)
+	jobsSvc := jobs.NewServiceWithDeps(db, rdb, cfg)
 
 	h := handler.New(svc, jobsSvc)
 	consumer := queue.NewConsumer(rdb, h.Handle, cfg.VisibilityTimeout, cfg.MaxRetries, cfg.ConsumerPollInterval, cfg.ReclaimInterval, logger)
