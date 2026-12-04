@@ -94,11 +94,17 @@ func (s *Service) scanDailyListUser(ctx context.Context, userID int, profile str
 func (s *Service) upsertDailyList(ctx context.Context, userID int, scanDate, tradeDate time.Time, profile, status, message string, buys []quantfactor.Signal, nameMap map[string]string, itemTradeDates map[string]string) (map[string]any, error) {
 	scanS := calendar.FormatDate(scanDate)
 	tradeS := tradeDate.Format("2006-01-02")
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var listID int64
-	err := s.db.QueryRowContext(ctx, `
-SELECT list_id FROM quant_daily_list WHERE user_id = ? AND trade_date = ?`, userID, tradeS).Scan(&listID)
+	err = tx.QueryRowContext(ctx, `
+SELECT list_id FROM quant_daily_list WHERE user_id = ? AND trade_date = ? FOR UPDATE`, userID, tradeS).Scan(&listID)
 	if err == sql.ErrNoRows {
-		res, err := s.db.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 INSERT INTO quant_daily_list
 (user_id, scan_date, trade_date, profile, status, auto_enabled, item_count, message, create_time, update_time)
 VALUES (?, ?, ?, ?, ?, '0', ?, ?, NOW(), NOW())`,
@@ -110,18 +116,48 @@ VALUES (?, ?, ?, ?, ?, '0', ?, ?, NOW(), NOW())`,
 	} else if err != nil {
 		return nil, err
 	} else {
-		if _, err := s.db.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 UPDATE quant_daily_list
 SET scan_date=?, profile=?, status=?, item_count=?, message=?, update_time=NOW()
 WHERE list_id=?`, scanS, profile, status, len(buys), message, listID); err != nil {
 			return nil, err
 		}
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM quant_daily_list_item WHERE list_id=?`, listID); err != nil {
+
+	protected := map[string]struct{}{}
+	protectedCount := 0
+	pRows, err := tx.QueryContext(ctx, `
+SELECT symbol, market FROM quant_daily_list_item
+WHERE list_id=? AND status IN ('queued','submitting','submitted','filled','unknown')`, listID)
+	if err != nil {
+		return nil, err
+	}
+	for pRows.Next() {
+		var sym, mkt string
+		if scanErr := pRows.Scan(&sym, &mkt); scanErr != nil {
+			_ = pRows.Close()
+			return nil, scanErr
+		}
+		protected[strings.ToUpper(strings.TrimSpace(sym))+"|"+strings.ToUpper(strings.TrimSpace(mkt))] = struct{}{}
+		protectedCount++
+	}
+	if err := pRows.Err(); err != nil {
+		_ = pRows.Close()
+		return nil, err
+	}
+	_ = pRows.Close()
+
+	if _, err := tx.ExecContext(ctx, `
+DELETE FROM quant_daily_list_item
+WHERE list_id=? AND status NOT IN ('queued','submitting','submitted','filled','unknown')`, listID); err != nil {
 		return nil, err
 	}
 	items := []map[string]any{}
 	for _, sig := range buys {
+		key := strings.ToUpper(strings.TrimSpace(sig.Symbol)) + "|" + strings.ToUpper(strings.TrimSpace(sig.Market))
+		if _, exists := protected[key]; exists {
+			continue
+		}
 		name := ""
 		if nameMap != nil {
 			name = nameMap[sig.Symbol+"|"+sig.Market]
@@ -136,7 +172,7 @@ WHERE list_id=?`, scanS, profile, status, len(buys), message, listID); err != ni
 		if sig.Price != nil && *sig.Price > 0 {
 			price = *sig.Price
 		}
-		res, err := s.db.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 INSERT INTO quant_daily_list_item
 (list_id, user_id, trade_date, symbol, market, name, signal, score, confidence, reason,
  selected, auto_trade, status, side, price, create_time, update_time)
@@ -152,10 +188,17 @@ VALUES (?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, '0', '0', 'listed', 'BUY', ?, NOW(), N
 			"price": price, "reason": sig.Reason, "selected": false, "autoTrade": false, "status": "listed", "side": "BUY",
 		})
 	}
+	totalCount := protectedCount + len(items)
+	if _, err := tx.ExecContext(ctx, `UPDATE quant_daily_list SET item_count=?, update_time=NOW() WHERE list_id=?`, totalCount, listID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return map[string]any{
 		"listId": listID, "userId": userID, "scanDate": scanS, "tradeDate": tradeS,
 		"profile": profile, "status": status, "autoEnabled": false,
-		"itemCount": len(items), "message": message, "items": items,
+		"itemCount": totalCount, "message": message, "items": items,
 	}, nil
 }
 

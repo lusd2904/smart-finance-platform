@@ -11,6 +11,7 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/cache"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/timeutil"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 const sectorCachePrefix = "market:flow:board:"
@@ -39,7 +40,7 @@ type Service struct {
 func New(cacheClient *cache.Cache) *Service {
 	return &Service{
 		Cache:  cacheClient,
-		Client: &http.Client{Timeout: 12 * time.Second},
+		Client: httpx.NewSafePublicHTTPClient(12 * time.Second),
 	}
 }
 
@@ -55,28 +56,50 @@ func (s *Service) GetBoard(ctx context.Context, sectorKind string, limit int) ma
 		limit = 30
 	}
 	cacheKey := fmt.Sprintf("%s%s:%d", sectorCachePrefix, kind, limit)
-	if cached, err := s.Cache.GetJSON(ctx, cacheKey); err == nil && cached != nil && cached["sectors"] != nil {
-		return cached
+	staleKey := fmt.Sprintf("%sstale:%s:%d", sectorCachePrefix, kind, limit)
+	if s.Cache != nil {
+		if cached, err := s.Cache.GetJSON(ctx, cacheKey); err == nil && cached != nil && cached["sectors"] != nil {
+			return cached
+		}
 	}
 	sectors := s.fetchSectors(kind, limit)
+	staleFallback := false
+	if len(sectors) == 0 && s.Cache != nil {
+		if stale, err := s.Cache.GetJSON(ctx, staleKey); err == nil && stale != nil && stale["sectors"] != nil {
+			stale["stale"] = true
+			return stale
+		}
+		staleFallback = true
+	} else if len(sectors) == 0 {
+		staleFallback = true
+	}
+	industry := []map[string]interface{}{}
+	concept := []map[string]interface{}{}
+	if kind == "concept" {
+		concept = sectors
+	} else {
+		industry = sectors
+	}
 	payload := map[string]interface{}{
 		"asOf":         timeutil.NowBeijing().Format("2006-01-02 15:04:05"),
 		"tradeDate":    time.Now().Format("2006-01-02"),
 		"sectorKind":   kind,
 		"sectors":      sectors,
-		"industry":     sectors,
-		"concept":      []interface{}{},
+		"industry":     industry,
+		"concept":      concept,
 		"limitUp":      []interface{}{},
 		"limitUpCount": 0,
 		"lhb":          []interface{}{},
 		"calendar":     map[string]interface{}{"date": time.Now().Format("2006-01-02"), "macro": []interface{}{}, "earnings": []interface{}{}},
 		"sources":      map[string]interface{}{"sectors": "eastmoney", "limitUp": "eastmoney", "lhb": "eastmoney", "calendar": "nasdaq"},
-		"stale":        len(sectors) == 0,
+		"stale":        staleFallback,
 	}
-	if kind == "concept" {
-		payload["sectors"] = sectors
+	if s.Cache != nil {
+		_ = s.Cache.SetJSON(ctx, cacheKey, payload, 90)
+		if len(sectors) > 0 {
+			_ = s.Cache.SetJSON(ctx, staleKey, payload, 3600)
+		}
 	}
-	_ = s.Cache.SetJSON(ctx, cacheKey, payload, 90)
 	return payload
 }
 
@@ -111,7 +134,7 @@ func (s *Service) fetchSectorsFrom(base, fs string, limit int) []map[string]inte
 	if resp.StatusCode >= 300 {
 		return nil
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return nil
 	}
@@ -131,23 +154,30 @@ func parseSectorPayload(payload map[string]interface{}, limit int) []map[string]
 		if !ok {
 			continue
 		}
-		name := strings.TrimSpace(fmt.Sprint(m["f14"]))
+		name := strings.TrimSpace(safeFlowStr(m["f14"]))
 		if name == "" {
 			continue
 		}
 		items = append(items, map[string]interface{}{
-			"code":         fmt.Sprint(m["f12"]),
+			"code":         safeFlowStr(m["f12"]),
 			"name":         name,
 			"last":         m["f2"],
 			"changePct":    m["f3"],
 			"netInflow":    m["f62"],
 			"netInflowPct": m["f184"],
-			"leaderName":   strings.ReplaceAll(fmt.Sprint(m["f204"]), " ", ""),
-			"leaderCode":   fmt.Sprint(m["f205"]),
+			"leaderName":   strings.ReplaceAll(safeFlowStr(m["f204"]), " ", ""),
+			"leaderCode":   safeFlowStr(m["f205"]),
 		})
 		if len(items) >= limit {
 			break
 		}
 	}
 	return items
+}
+
+func safeFlowStr(v interface{}) string {
+	if v == nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(v))
 }

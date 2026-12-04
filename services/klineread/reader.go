@@ -135,6 +135,9 @@ func (s *SQLStore) QueryDailyPage(ctx context.Context, market, since string, pag
 	if pageSize <= 0 {
 		pageSize = 1000
 	}
+	if pageSize > maxQueryLimit {
+		pageSize = maxQueryLimit
+	}
 	if offset < 0 {
 		offset = 0
 	}

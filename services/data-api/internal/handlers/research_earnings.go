@@ -7,10 +7,21 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/response"
 )
 
+func clampInt(val, minVal, maxVal int) int {
+	if val < minVal {
+		return minVal
+	}
+	if val > maxVal {
+		return maxVal
+	}
+	return val
+}
+
 // GET /market/research/earnings-calendar?from=YYYY-MM-DD&to=&status=scheduled,released,analyzed,failed&symbols=&limit=
 func (s *Server) ResearchEarningsCalendar(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	items, err := s.DB.ResearchEarningsCalendar(r.Context(), q.Get("from"), q.Get("to"), q.Get("status"), q.Get("symbols"), intQuery(q.Get("limit"), 500))
+	limit := clampInt(intQuery(q.Get("limit"), 500), 1, 500)
+	items, err := s.DB.ResearchEarningsCalendar(r.Context(), q.Get("from"), q.Get("to"), q.Get("status"), q.Get("symbols"), limit)
 	if err != nil {
 		response.Error(w, "财报日历查询失败")
 		return
@@ -36,7 +47,8 @@ func (s *Server) ResearchVersions(w http.ResponseWriter, r *http.Request) {
 // GET /market/research/reanalysis-tasks?status=&symbol=&limit=
 func (s *Server) ResearchReanalysisTasks(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	items, err := s.DB.ResearchReanalysisTasks(r.Context(), q.Get("status"), q.Get("symbol"), intQuery(q.Get("limit"), 100))
+	limit := clampInt(intQuery(q.Get("limit"), 100), 1, 200)
+	items, err := s.DB.ResearchReanalysisTasks(r.Context(), q.Get("status"), q.Get("symbol"), limit)
 	if err != nil {
 		response.Error(w, "重分析任务查询失败")
 		return

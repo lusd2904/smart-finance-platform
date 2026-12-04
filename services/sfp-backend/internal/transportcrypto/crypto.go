@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -194,6 +195,10 @@ func (p *Provider) DecryptEnvelopeContext(ctx context.Context, envelope map[stri
 	if nonce == "" || len(nonce) > 128 || strings.ContainsAny(nonce, " \t\r\n") {
 		return nil, fmt.Errorf("invalid nonce")
 	}
+	canonicalTS, err := canonicalTSString(envelope["ts"])
+	if err != nil {
+		return nil, err
+	}
 	kid := fmt.Sprint(envelope["kid"])
 	pair, ok := p.pairs[kid]
 	if !ok {
@@ -203,9 +208,20 @@ func (p *Provider) DecryptEnvelopeContext(ctx context.Context, envelope map[stri
 	if !ok {
 		return nil, fmt.Errorf("invalid aad")
 	}
+	aadTSRaw, hasAADTS := aadRaw["ts"]
+	aadNonceRaw, hasAADNonce := aadRaw["nonce"]
+	if !hasAADTS || !hasAADNonce {
+		return nil, fmt.Errorf("aad missing ts or nonce")
+	}
+	aadTS, err := canonicalTSString(aadTSRaw)
+	if err != nil || aadTS != canonicalTS || strings.TrimSpace(fmt.Sprint(aadNonceRaw)) != nonce {
+		return nil, fmt.Errorf("aad mismatch")
+	}
 	aad := map[string]string{
 		"method": strings.ToUpper(fmt.Sprint(aadRaw["method"])),
+		"nonce":  nonce,
 		"path":   fmt.Sprint(aadRaw["path"]),
+		"ts":     canonicalTS,
 	}
 	if aad["method"] != strings.ToUpper(method) || aad["path"] != path {
 		return nil, fmt.Errorf("aad mismatch")
@@ -230,6 +246,9 @@ func (p *Provider) DecryptEnvelopeContext(ctx context.Context, envelope map[stri
 	if err != nil {
 		return nil, err
 	}
+	if len(iv) != gcm.NonceSize() {
+		return nil, fmt.Errorf("invalid iv length")
+	}
 	plaintext, err := gcm.Open(nil, iv, ct, buildAADBytes(aad))
 	if err != nil {
 		return nil, err
@@ -242,8 +261,62 @@ func (p *Provider) DecryptEnvelopeContext(ctx context.Context, envelope map[stri
 		if !acquired {
 			return nil, fmt.Errorf("replay nonce rejected")
 		}
+		ctDigest := sha256.Sum256(append(append([]byte{}, iv...), ct...))
+		ctKey := ReplayNonceKeyPrefix + "ct:" + hex.EncodeToString(ctDigest[:16])
+		ctAcquired, err := p.nonceStore.AcquireNonce(ctx, ctKey, ReplayWindowSeconds*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("ciphertext replay check failed: %w", err)
+		}
+		if !ctAcquired {
+			return nil, fmt.Errorf("replayed ciphertext rejected")
+		}
 	}
 	return &DecryptedEnvelope{KID: kid, AESKey: aesKey, AAD: aad, Plaintext: plaintext}, nil
+}
+
+func canonicalTSString(raw interface{}) (string, error) {
+	switch v := raw.(type) {
+	case int:
+		return strconv.Itoa(v), nil
+	case int64:
+		return strconv.FormatInt(v, 10), nil
+	case uint64:
+		return strconv.FormatUint(v, 10), nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return "", fmt.Errorf("invalid timestamp")
+		}
+		if math.Trunc(v) == v {
+			return strconv.FormatInt(int64(v), 10), nil
+		}
+		return strconv.FormatFloat(v, 'f', -1, 64), nil
+	case float32:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", fmt.Errorf("invalid timestamp")
+		}
+		if math.Trunc(f) == f {
+			return strconv.FormatInt(int64(f), 10), nil
+		}
+		return strconv.FormatFloat(f, 'f', -1, 64), nil
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return strconv.FormatInt(i, 10), nil
+		}
+		f, err := v.Float64()
+		if err != nil {
+			return "", fmt.Errorf("invalid timestamp")
+		}
+		return strconv.FormatFloat(f, 'f', -1, 64), nil
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return "", fmt.Errorf("invalid timestamp")
+		}
+		return s, nil
+	default:
+		return "", fmt.Errorf("invalid timestamp")
+	}
 }
 
 func parseTimestampSeconds(raw interface{}) (float64, error) {

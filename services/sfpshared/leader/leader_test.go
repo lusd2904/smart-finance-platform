@@ -13,11 +13,12 @@ import (
 )
 
 type leaderState struct {
-	mu         sync.Mutex
-	holder     string
-	epoch      int64
-	leaseUntil time.Time
-	failExec   bool
+	mu           sync.Mutex
+	holder       string
+	epoch        int64
+	heartbeatSeq int64
+	leaseUntil   time.Time
+	failExec     bool
 }
 
 type leaderConnector struct{ st *leaderState }
@@ -41,7 +42,7 @@ func (c *leaderConn) ExecContext(_ context.Context, query string, args []driver.
 	}
 	q := strings.ToUpper(strings.TrimSpace(query))
 	switch {
-	case strings.HasPrefix(q, "CREATE TABLE"):
+	case strings.HasPrefix(q, "CREATE TABLE") || strings.HasPrefix(q, "ALTER TABLE"):
 		return driver.RowsAffected(0), nil
 	case strings.Contains(q, "INSERT IGNORE INTO SFP_CLUSTER_LEADER"):
 		if c.st.holder != "" {
@@ -51,32 +52,31 @@ func (c *leaderConn) ExecContext(_ context.Context, query string, args []driver.
 		ttlSec, _ := args[2].Value.(int64)
 		c.st.holder = holder
 		c.st.epoch = 1
-		c.st.leaseUntil = time.Now().Add(time.Duration(ttlSec) * time.Second)
+		c.st.leaseUntil = time.Now().UTC().Truncate(time.Second).Add(time.Duration(ttlSec) * time.Second)
 		return driver.RowsAffected(1), nil
 	case strings.Contains(q, "SET EPOCH = EPOCH + 1"):
 		holder, _ := args[0].Value.(string)
 		ttlSec, _ := args[1].Value.(int64)
-		reqOther, _ := args[3].Value.(string)
-		if c.st.holder != "" && c.st.holder != reqOther && !c.st.leaseUntil.After(time.Now()) {
+		if c.st.holder != "" && !c.st.leaseUntil.After(time.Now().UTC()) {
 			c.st.epoch++
 			c.st.holder = holder
-			c.st.leaseUntil = time.Now().Add(time.Duration(ttlSec) * time.Second)
+			c.st.leaseUntil = time.Now().UTC().Truncate(time.Second).Add(time.Duration(ttlSec) * time.Second)
 			return driver.RowsAffected(1), nil
 		}
 		return driver.RowsAffected(0), nil
 	case strings.Contains(q, "UPDATE SFP_CLUSTER_LEADER") && strings.Contains(q, "LEASE_UNTIL > UTC_TIMESTAMP()"):
 		ttlSec, _ := args[0].Value.(int64)
 		holder, _ := args[2].Value.(string)
-		if c.st.holder == holder && c.st.leaseUntil.After(time.Now()) {
-			c.st.leaseUntil = time.Now().Add(time.Duration(ttlSec) * time.Second)
-			return driver.RowsAffected(1), nil
-		}
-		return driver.RowsAffected(0), nil
-	case strings.Contains(q, "UPDATE SFP_CLUSTER_LEADER"):
-		ttlSec, _ := args[0].Value.(int64)
-		holder, _ := args[2].Value.(string)
-		if c.st.holder == holder {
-			c.st.leaseUntil = time.Now().Add(time.Duration(ttlSec) * time.Second)
+		if c.st.holder == holder && c.st.leaseUntil.After(time.Now().UTC()) {
+			nextLease := time.Now().UTC().Truncate(time.Second).Add(time.Duration(ttlSec) * time.Second)
+			changed := !nextLease.Equal(c.st.leaseUntil) || strings.Contains(q, "HEARTBEAT_SEQ")
+			c.st.leaseUntil = nextLease
+			if strings.Contains(q, "HEARTBEAT_SEQ") {
+				c.st.heartbeatSeq++
+			}
+			if !changed {
+				return driver.RowsAffected(0), nil // Simulates MySQL changed-rows=0 within same second
+			}
 			return driver.RowsAffected(1), nil
 		}
 		return driver.RowsAffected(0), nil
@@ -130,14 +130,19 @@ func TestLockerAcquireRenewTakeoverRelease(t *testing.T) {
 
 	ctx := context.Background()
 	a := New(db, "scheduler", "node-a", 2*time.Second)
-	if a.ttlSec != 15 {
-		t.Fatalf("short ttl must clamp to 15s, got %d", a.ttlSec)
+	if a.ttlSec != 5 || a.TTL() != 5*time.Second {
+		t.Fatalf("short ttl must clamp to 5s, got %d (%s)", a.ttlSec, a.TTL())
 	}
 	b := New(db, "scheduler", "node-b", 20*time.Second)
+
+	if _, err := (*Locker)(nil).Inspect(ctx); err == nil {
+		t.Fatal("nil locker Inspect must return error, not panic")
+	}
 
 	if err := a.EnsureTable(ctx); err != nil {
 		t.Fatal(err)
 	}
+	_ = b.EnsureTable(ctx)
 	lease, err := a.Inspect(ctx)
 	if err != nil || lease.Held || lease.HolderID != "" {
 		t.Fatalf("empty inspect got %+v err=%v", lease, err)
@@ -155,17 +160,27 @@ func TestLockerAcquireRenewTakeoverRelease(t *testing.T) {
 	if ok, rerr := b.Renew(ctx); rerr != nil || ok {
 		t.Fatalf("non-owner renew must return false, ok=%v err=%v", ok, rerr)
 	}
+	// Same-second renew must succeed via heartbeat_seq even when truncated DATETIME matches.
 	if ok, rerr := a.Renew(ctx); rerr != nil || !ok {
-		t.Fatalf("owner renew failed, ok=%v err=%v", ok, rerr)
+		t.Fatalf("owner same-second renew failed, ok=%v err=%v", ok, rerr)
+	}
+
+	// Simulate lease expiry: same holder re-acquiring MUST bump epoch (no silent zombie revival).
+	st.mu.Lock()
+	st.leaseUntil = time.Now().UTC().Add(-time.Second)
+	st.mu.Unlock()
+	leaseA2, err := a.TryAcquire(ctx)
+	if err != nil || !leaseA2.Held || leaseA2.Epoch != 2 {
+		t.Fatalf("same-holder expired reacquire must bump epoch to 2: %+v err=%v", leaseA2, err)
 	}
 
 	// Simulate lease expiry so node-b takes over with epoch increment
 	st.mu.Lock()
-	st.leaseUntil = time.Now().Add(-time.Second)
+	st.leaseUntil = time.Now().UTC().Add(-time.Second)
 	st.mu.Unlock()
 
 	leaseB, err = b.TryAcquire(ctx)
-	if err != nil || !leaseB.Held || leaseB.HolderID != "node-b" || leaseB.Epoch != 2 {
+	if err != nil || !leaseB.Held || leaseB.HolderID != "node-b" || leaseB.Epoch != 3 {
 		t.Fatalf("expired takeover failed: %+v err=%v", leaseB, err)
 	}
 	if err := a.Release(ctx); err != nil {

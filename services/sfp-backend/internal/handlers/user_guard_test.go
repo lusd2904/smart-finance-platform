@@ -38,6 +38,10 @@ func TestGuardRoleManageBlocksNonAdminPrivilegeEscalation(t *testing.T) {
 	if s.guardRoleManage(httptest.NewRecorder(), req, nil, "custom_role", "1", nil) {
 		t.Fatal("non-admin must not set dataScope=1")
 	}
+	// 2b) Non-admin cannot set unknown dataScope=9
+	if s.guardRoleManage(httptest.NewRecorder(), req, nil, "custom_role", "9", nil) {
+		t.Fatal("non-admin must not set unknown dataScope=9")
+	}
 	// 3) Non-admin cannot mutate adminRoleID=1
 	if s.guardRoleManage(httptest.NewRecorder(), req, []int64{1}, "custom_role", "3", nil) {
 		t.Fatal("non-admin must not manage roleId=1")

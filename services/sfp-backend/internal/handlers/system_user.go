@@ -64,6 +64,9 @@ func (s *Server) UserAdd(w http.ResponseWriter, r *http.Request) {
 	if !s.guardRoleGrant(w, r, roleIDs) {
 		return
 	}
+	if !s.guardDeptScope(w, r, intField(body, "deptId")) {
+		return
+	}
 	if exists, _ := s.DB.UserNameExists(r.Context(), userName, 0); exists {
 		response.Warn(w, "新增用户"+userName+"失败，登录账号已存在")
 		return
@@ -104,6 +107,18 @@ func (s *Server) UserEdit(w http.ResponseWriter, r *http.Request) {
 	postIDs := intSliceFromJSON(body["postIds"])
 	if !s.guardTargetUsers(w, r, []int64{userID}, roleIDs) {
 		return
+	}
+	if opUser := auth.UserFrom(r.Context()); !operatorIsAdmin(opUser) {
+		newDeptID := intField(body, "deptId")
+		existing, _, _, _, _, err := s.DB.GetUserDetail(r.Context(), userID)
+		if err != nil {
+			response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
+			return
+		}
+		curDeptID := intField(existing, "deptId")
+		if newDeptID != curDeptID && !s.guardDeptScope(w, r, newDeptID) {
+			return
+		}
 	}
 	if err := s.DB.UpdateUser(r.Context(), userID, body, roleIDs, postIDs, op); err != nil {
 		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
@@ -201,6 +216,9 @@ func (s *Server) UserDeptTree(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) UserAuthRoleGet(w http.ResponseWriter, r *http.Request) {
 	userID := pathInt64(r.URL.Path, "/system/user/authRole/", "")
+	if !s.guardTargetUsers(w, r, []int64{userID}, nil) {
+		return
+	}
 	user, _, _, roleIDs, _, err := s.DB.GetUserDetail(r.Context(), userID)
 	if err != nil {
 		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))

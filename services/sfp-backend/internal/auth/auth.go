@@ -17,6 +17,7 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/config"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/rbac"
 )
 
 const (
@@ -75,6 +76,10 @@ func (s *Service) Authenticate(ctx context.Context, header string) (*User, error
 	if err != nil {
 		return nil, err
 	}
+	return s.AuthenticateToken(ctx, token)
+}
+
+func (s *Service) AuthenticateToken(ctx context.Context, token string) (*User, error) {
 	userID, err := s.verifySession(ctx, token)
 	if err != nil {
 		return nil, err
@@ -136,7 +141,7 @@ func (s *Service) loadUser(ctx context.Context, userID int64) (*User, error) {
 			Epoch string                   `json:"epoch"`
 			User  store.CurrentUserPayload `json:"user"`
 		}
-		if json.Unmarshal([]byte(raw), &cached) == nil {
+		if json.Unmarshal([]byte(raw), &cached) == nil && len(cached.User.User) > 0 && cached.User.User["userName"] != nil {
 			epoch, _ := s.redis.Get(ctx, currentUserEpoch).Result()
 			if epoch == "" {
 				epoch = "0"
@@ -243,7 +248,7 @@ func (s *Service) LoginFromIP(ctx context.Context, userName, password, code, uui
 		}
 	}
 	lock, _ := s.redis.Get(ctx, fmt.Sprintf("%s:%s", accountLockKey, lockSubject(userName, clientIP))).Result()
-	if lock == userName {
+	if lock != "" && subtle.ConstantTimeCompare([]byte(lock), []byte(userName)) == 1 {
 		return "", errors.New("账号已锁定，请稍后再试")
 	}
 	if captchaEnabled {
@@ -352,7 +357,12 @@ func (s *Service) InvalidateAllUsers(ctx context.Context) {
 }
 
 func (s *Service) InvalidateUser(ctx context.Context, userID int64) {
-	_ = s.redis.Del(ctx, fmt.Sprintf("%s:%d", currentUserKey, userID), fmt.Sprintf("%s:%d", routersKey, userID)).Err()
+	_ = s.redis.Del(
+		ctx,
+		fmt.Sprintf("%s:%d", currentUserKey, userID),
+		fmt.Sprintf("%s:%d", routersKey, userID),
+		rbac.PermsCacheKey(userID),
+	).Err()
 }
 
 // lockSubject 返回登录失败计数 / 锁定所用的主体标识（S8：用户名+IP）。

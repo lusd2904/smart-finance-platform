@@ -50,8 +50,32 @@ export function bindJobsSocket({ onData, onUp, onDown, intervalSec = 5 } = {}) {
     retryTimer = setTimeout(connect, delay)
   }
 
+  function handleVisibilityChange() {
+    if (closed || typeof document === 'undefined') return
+    if (!document.hidden && !ws) {
+      if (retryTimer) {
+        clearTimeout(retryTimer)
+        retryTimer = null
+      }
+      connect()
+    }
+  }
+
+  function bindVisibility() {
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', handleVisibilityChange)
+    }
+  }
+
+  function unbindVisibility() {
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
+  }
+
   function connect() {
     if (closed) return
+    if (typeof document !== 'undefined' && document.hidden) return
     try {
       ws = new WebSocket(jobsWsUrl(intervalSec))
     } catch {
@@ -69,9 +93,14 @@ export function bindJobsSocket({ onData, onUp, onDown, intervalSec = 5 } = {}) {
       if (parsed.kind === 'jobs') emitJobs(parsed.data)
     }
     ws.onerror = () => {}
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       ws = null
       if (closed) return
+      if (ev && ev.code === 4401) {
+        closed = true
+        unbindVisibility()
+        return
+      }
       if (typeof onDown === 'function') onDown()
       scheduleRetry()
     }
@@ -82,10 +111,12 @@ export function bindJobsSocket({ onData, onUp, onDown, intervalSec = 5 } = {}) {
       if (!closed) return
       closed = false
       attempt = 0
+      bindVisibility()
       connect()
     },
     stop() {
       closed = true
+      unbindVisibility()
       if (retryTimer) {
         clearTimeout(retryTimer)
         retryTimer = null

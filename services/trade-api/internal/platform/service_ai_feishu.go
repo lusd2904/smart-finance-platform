@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 func (s *Service) ListAiTradeRuns(ctx context.Context, userID, limit int) ([]map[string]interface{}, error) {
@@ -54,23 +55,26 @@ func (s *Service) ListAutoDecisions(ctx context.Context, userID, limit int, cycl
 	return out, nil
 }
 
-func (s *Service) ListAiBatches(ctx context.Context) ([]map[string]interface{}, error) {
-	rows, err := s.Repo.ListAiBatches(ctx, 20)
+func (s *Service) ListAiBatches(ctx context.Context, userID int, isAdmin bool, limit int) ([]map[string]interface{}, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 20
+	}
+	rows, err := s.Repo.ListAiBatches(ctx, userID, isAdmin, limit)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]map[string]interface{}, 0, len(rows))
 	for _, b := range rows {
 		out = append(out, map[string]interface{}{
-			"batchId": b.ID, "cycleId": b.CycleID, "symbolsCount": b.SymbolsCount,
+			"batchId": b.ID, "userId": b.UserID, "cycleId": b.CycleID, "symbolsCount": b.SymbolsCount,
 			"successCount": b.SuccessCount, "status": b.Status, "summary": b.Summary, "createTime": b.CreateTime,
 		})
 	}
 	return out, nil
 }
 
-func (s *Service) ListAiBatchItems(ctx context.Context, batchID int) ([]map[string]interface{}, error) {
-	rows, err := s.Repo.ListAiBatchItems(ctx, batchID)
+func (s *Service) ListAiBatchItems(ctx context.Context, batchID, userID int, isAdmin bool) ([]map[string]interface{}, error) {
+	rows, err := s.Repo.ListAiBatchItems(ctx, batchID, userID, isAdmin)
 	if err != nil {
 		return nil, err
 	}
@@ -85,9 +89,22 @@ func (s *Service) ListAiBatchItems(ctx context.Context, batchID int) ([]map[stri
 	return out, nil
 }
 
-func (s *Service) SubmitAiBatch(ctx context.Context, symbols []string, market string, days int) (map[string]interface{}, error) {
+const maxAiBatchSymbols = 50
+
+func (s *Service) SubmitAiBatch(ctx context.Context, userID int, symbols []string, market string, days int) (map[string]interface{}, error) {
 	if s.Queue == nil {
 		return nil, fmt.Errorf("队列不可用")
+	}
+	if len(symbols) > maxAiBatchSymbols {
+		return nil, httpx.NewPublicError(fmt.Sprintf("单次批量研判最多支持 %d 个标的", maxAiBatchSymbols))
+	}
+	if days <= 0 {
+		days = 90
+	}
+	if days < 30 {
+		days = 30
+	} else if days > 365 {
+		days = 365
 	}
 	cycle := strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 	if len(symbols) == 0 {
@@ -101,12 +118,12 @@ func (s *Service) SubmitAiBatch(ctx context.Context, symbols []string, market st
 			}
 		}
 	}
-	batchID, err := s.Repo.AddAiBatchRun(ctx, cycle, len(symbols), "任务执行中")
+	batchID, err := s.Repo.AddAiBatchRun(ctx, userID, cycle, len(symbols), "任务执行中")
 	if err != nil {
 		return nil, err
 	}
 	ticket, err := s.Queue.Submit(ctx, "ai_batch", map[string]any{
-		"batchId": batchID, "cycleId": cycle, "symbols": symbols, "market": market, "days": days,
+		"batchId": batchID, "userId": userID, "cycleId": cycle, "symbols": symbols, "market": market, "days": days,
 	})
 	if err != nil {
 		return nil, err

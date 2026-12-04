@@ -1,6 +1,6 @@
 <template>
   <div class="wp">
-    <PageBar fallback="/app/heat">加入自选</PageBar>
+    <PageBar fallback="/app">加入自选</PageBar>
     <section class="wp__card">
       <div class="sym">{{ symbol }}<span v-if="name && name !== symbol">{{ name }}</span><em>{{ market }}</em></div>
     </section>
@@ -43,7 +43,7 @@ async function submit(note) {
     await addMarketWatchlist(watchlistAddBody({ symbol, market, note }))
     sessionStorage.setItem('app-watch-dirty', '1')
     msg.value = '已加入'
-    setTimeout(() => { if (window.history.state && window.history.state.back) router.back(); else router.replace('/app/heat') }, 500)
+    setTimeout(() => { if (window.history.state && window.history.state.back) router.back(); else router.replace('/app') }, 500)
   } catch (e) {
     msg.value = (e && e.message) || '加入失败'
     busy.value = false

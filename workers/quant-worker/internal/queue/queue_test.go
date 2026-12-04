@@ -29,17 +29,47 @@ func newMemRedisQueue() *memRedisQueue {
 	}
 }
 
-func (m *memRedisQueue) RPopLPush(_ context.Context, src, dst string) *redis.StringCmd {
+func (m *memRedisQueue) PopClaim(_ context.Context, src, dst, claimsKey string, nowUnix int64) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	arr := m.lists[src]
 	if len(arr) == 0 {
-		return redis.NewStringResult("", redis.Nil)
+		return "", redis.Nil
 	}
 	v := arr[len(arr)-1]
 	m.lists[src] = arr[:len(arr)-1]
 	m.lists[dst] = append([]string{v}, m.lists[dst]...)
-	return redis.NewStringResult(v, nil)
+	var parsed Job
+	if json.Unmarshal([]byte(v), &parsed) == nil && parsed.JobID != "" {
+		if m.hashes[claimsKey] == nil {
+			m.hashes[claimsKey] = map[string]string{}
+		}
+		m.hashes[claimsKey][parsed.JobID] = fmt.Sprint(nowUnix)
+	}
+	return v, nil
+}
+
+func (m *memRedisQueue) RequeueFromProcessing(_ context.Context, procKey, qKey, claimsKey, oldRaw, newRaw, jobID string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	arr := m.lists[procKey]
+	var removed int64
+	out := make([]string, 0, len(arr))
+	for _, s := range arr {
+		if s == oldRaw && removed == 0 {
+			removed++
+			continue
+		}
+		out = append(out, s)
+	}
+	m.lists[procKey] = out
+	if removed == 1 {
+		if m.hashes[claimsKey] != nil && jobID != "" {
+			delete(m.hashes[claimsKey], jobID)
+		}
+		m.lists[qKey] = append([]string{newRaw}, m.lists[qKey]...)
+	}
+	return removed, nil
 }
 
 func (m *memRedisQueue) LRem(_ context.Context, key string, count int64, value interface{}) *redis.IntCmd {

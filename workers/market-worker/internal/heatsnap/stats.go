@@ -64,7 +64,7 @@ func refreshStats(ctx context.Context, db *sql.DB, market string, force bool, co
 			}
 			pick[sym] = code
 		}
-		kl := fetchKlines(pick, 260)
+		kl := fetchKlines(ctx, pick, 260)
 		if len(kl) == 0 {
 			return false, fmt.Errorf("tencent kline: 0/%d fetched", len(pick))
 		}
@@ -100,7 +100,7 @@ func refreshStats(ctx context.Context, db *sql.DB, market string, force bool, co
 	if !force && last.Valid && last.String == time.Now().UTC().Format("2006-01-02") {
 		return false, nil
 	}
-	rs, err := db.QueryContext(ctx, `SELECT symbol, MAX(high_price), MIN(NULLIF(low_price,0)) FROM market_price_history_daily FORCE INDEX(ix_price_date_symbol)
+	rs, err := db.QueryContext(ctx, `SELECT symbol, MAX(high_price), MIN(NULLIF(low_price,0)) FROM market_price_history_daily
 WHERE trade_date>=? AND market=? GROUP BY symbol`, from1y, market)
 	if err != nil {
 		return false, err
@@ -113,7 +113,7 @@ WHERE trade_date>=? AND market=? GROUP BY symbol`, from1y, market)
 		}
 	}
 	rs.Close()
-	rs, err = db.QueryContext(ctx, `SELECT symbol, trade_date, close_price, IFNULL(volume,0) FROM market_price_history_daily FORCE INDEX(ix_price_date_symbol)
+	rs, err = db.QueryContext(ctx, `SELECT symbol, trade_date, close_price, IFNULL(volume,0) FROM market_price_history_daily
 WHERE trade_date>=? AND market=? AND close_price>0`, from50, market)
 	if err != nil {
 		return false, err

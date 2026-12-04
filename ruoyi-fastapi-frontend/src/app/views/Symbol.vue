@@ -59,7 +59,14 @@ import { overviewGroups } from '@/app/utils/watchlist'
 
 const route = useRoute()
 const router = useRouter()
-const code = computed(() => decodeURIComponent(route.params.code || ''))
+const code = computed(() => {
+  const raw = route.params.code || ''
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return String(raw)
+  }
+})
 const market = computed(() => String(route.query.market || 'US').toUpperCase())
 const periods = KLINE_PERIODS.filter((p) => p.key !== 'intraday')
 
@@ -238,6 +245,7 @@ watch(() => [code.value, market.value], () => {
   snapshotLoaded.value = false
   moreOpen.value = false
   load()
+  loadSenti()
 })
 const senti = ref(null)
 async function loadSenti() {

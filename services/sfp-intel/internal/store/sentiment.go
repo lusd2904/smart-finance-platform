@@ -491,6 +491,9 @@ func (s *Store) RecentAnalysisTrend(ctx context.Context, limit int) ([]map[strin
 	if limit < 1 {
 		limit = 24
 	}
+	if limit > 500 {
+		limit = 500
+	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT create_time, us_score, hk_score, a_score
 FROM sentiment_analysis WHERE status = '0' ORDER BY create_time DESC LIMIT ?`, limit)
@@ -666,18 +669,18 @@ FROM ai_models WHERE status = '0' ORDER BY model_sort, model_id`)
 
 func selectModelRow(models []AiModelRow) *AiModelRow {
 	preferredCodes := []string{"grok-4.6", "x-ai/grok-4.6"}
+	for _, code := range preferredCodes {
+		for _, m := range models {
+			if m.Scope.Valid && m.Scope.String == "sentiment" && m.ModelCode.Valid && m.ModelCode.String == code {
+				copy := m
+				return &copy
+			}
+		}
+	}
 	scopes := []string{"sentiment", "global", "chat"}
 	for _, scope := range scopes {
 		for _, m := range models {
 			if m.Scope.Valid && m.Scope.String == scope {
-				if scope == "sentiment" {
-					for _, code := range preferredCodes {
-						if m.ModelCode.Valid && m.ModelCode.String == code {
-							copy := m
-							return &copy
-						}
-					}
-				}
 				copy := m
 				return &copy
 			}

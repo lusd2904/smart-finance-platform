@@ -112,3 +112,42 @@ export function isArray(arg) {
   }
   return Array.isArray(arg)
 }
+
+/**
+ * 对动态文本执行 HTML 实体转义，防止 ECharts HTML tooltip 等拼接场景触发 XSS。
+ * @param {*} value
+ * @returns {string}
+ */
+export function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+/**
+ * 校验外部 HTTP(S) URL，拦截 javascript:/data:/vbscript: 等危险协议。
+ * @param {*} raw
+ * @returns {string} 校验通过返回去除首尾空白的 URL，否则返回空串
+ */
+export function sanitizeHttpUrl(raw) {
+  const s = String(raw ?? '').trim()
+  if (/^https?:\/\//i.test(s)) {
+    return s
+  }
+  return ''
+}
+
+/**
+ * 校验 iframe / 导航目标 URL：允许 http(s):// 或同源单斜杠相对路径，拦截 // 与脚本伪协议。
+ * @param {*} raw
+ * @returns {string}
+ */
+export function sanitizeFrameUrl(raw) {
+  const s = String(raw ?? '').trim()
+  if (/^https?:\/\//i.test(s)) return s
+  if (s.startsWith('/') && !s.startsWith('//') && !s.includes('\\')) return s
+  return 'about:blank'
+}

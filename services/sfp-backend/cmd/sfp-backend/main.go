@@ -130,6 +130,10 @@ func main() {
 	mux.Handle("/common/guide/", mw.RequireAuth(http.HandlerFunc(srv.CommonGuide)))
 	mux.Handle("/common/download", mw.RequireAuth(http.HandlerFunc(srv.CommonDownload)))
 	mux.Handle("/common/download/resource", mw.RequireAuth(http.HandlerFunc(srv.CommonDownloadResource)))
+	mux.HandleFunc("/profile/", srv.ProfileStatic)
+	if staticPrefix := strings.TrimSuffix(cfg.UploadPrefix, "/") + "/"; staticPrefix != "/" && staticPrefix != "/profile/" {
+		mux.HandleFunc(staticPrefix, srv.ProfileStatic)
+	}
 
 	registerSystemRoutes(mux, mw, srv)
 
@@ -138,8 +142,9 @@ func main() {
 		Handler: reg.Middleware(httpx.LimitRequestBody(
 			httpx.DefaultMaxJSONBodyBytes,
 			map[string]int64{
-				"/common/upload": 20 << 20,
-				"/open/sync/":    4 << 20,
+				"/common/upload":              20 << 20,
+				"/system/user/profile/avatar": 6 << 20,
+				"/open/sync/":                 4 << 20,
 			},
 			mux,
 		)),
@@ -189,6 +194,18 @@ func registerSystemRoutes(mux *http.ServeMux, mw *middleware.Middleware, srv *ha
 	mux.Handle("/system/user/resetPwd", mw.RequirePerms("system:user:resetPwd")(http.HandlerFunc(methodPUTHandler(srv.UserResetPwd))))
 	mux.Handle("/system/user/changeStatus", mw.RequirePerms("system:user:edit")(http.HandlerFunc(methodPUTHandler(srv.UserChangeStatus))))
 	mux.Handle("/system/user/authRole", mw.RequirePerms("system:user:edit")(http.HandlerFunc(methodPUTHandler(srv.UserAuthRolePut))))
+	mux.Handle("/system/user/profile", mw.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			srv.ProfileGet(w, r)
+		case http.MethodPut:
+			srv.ProfileUpdate(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})))
+	mux.Handle("/system/user/profile/updatePwd", mw.RequireAuth(http.HandlerFunc(methodPUTHandler(srv.ProfileUpdatePwd))))
+	mux.Handle("/system/user/profile/avatar", mw.RequireAuth(http.HandlerFunc(methodPOST(srv.ProfileAvatar))))
 	mux.Handle("/system/user", routeCRUD(mw, srv,
 		[]string{"system:user:list"},
 		[]string{"system:user:add"},

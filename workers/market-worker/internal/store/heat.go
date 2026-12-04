@@ -40,7 +40,7 @@ func (s *Service) CollectMarketHeat(ctx context.Context, market, tradeDate strin
 			"keptExistingTop50": existing,
 		}, nil
 	}
-	if err := s.persistHeat(ctx, result); err != nil {
+	if err := s.persistHeat(ctx, result, weights); err != nil {
 		return nil, err
 	}
 	asOf := time.Now().In(beijingLoc())
@@ -106,7 +106,7 @@ func (s *Service) countTop50(ctx context.Context, market, tradeDate string) (int
 	return n, err
 }
 
-func (s *Service) persistHeat(ctx context.Context, result heat.CollectResult) error {
+func (s *Service) persistHeat(ctx context.Context, result heat.CollectResult, weights map[string]float64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -114,7 +114,10 @@ func (s *Service) persistHeat(ctx context.Context, result heat.CollectResult) er
 	defer func() { _ = tx.Rollback() }()
 	asOf := time.Now().In(beijingLoc())
 	meta := heat.MarketMeta[result.Market]
-	weightsJSON, _ := json.Marshal(s.heatWeights(ctx))
+	weightsJSON, err := json.Marshal(weights)
+	if err != nil {
+		return fmt.Errorf("marshal heat weights: %w", err)
+	}
 	_, err = tx.ExecContext(ctx, `
 INSERT INTO market_heat_daily (
   market, trade_date, index_symbol, index_name, index_change_pct, total_turnover,

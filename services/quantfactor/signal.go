@@ -47,11 +47,14 @@ func DecideSignal(score Score, profile string, custom map[string]any) Decision {
 	if trend == "" {
 		trend = "sideways"
 	}
-	maxRank := riskRank[th.MaxRisk]
-	if _, ok := riskRank[th.MaxRisk]; !ok {
+	maxRank, ok := riskRank[th.MaxRisk]
+	if !ok {
 		maxRank = 2
 	}
-	rr := riskRank[risk]
+	rr, ok := riskRank[risk]
+	if !ok {
+		rr = 2
+	}
 
 	if trend == "down" || total <= th.Sell || rr > maxRank {
 		reasons := []string{}

@@ -4,22 +4,26 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/indicators"
+	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/auth"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/kline"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/response"
 	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
 const (
 	stopLossPct          = -8.0
 	indicatorCacheTTLSec = 60
-	tradeLockTTL         = 20 * time.Second
+	tradeLockTTL         = 60 * time.Second
+	renewLuaScript       = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("PEXPIRE", KEYS[1], ARGV[2]) else return 0 end`
 	unlockLuaScript      = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end`
 )
 
@@ -73,6 +77,10 @@ func (s *Server) MarketAIAnalyzeStream(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "symbol 不能为空")
 		return
 	}
+	if !s.allowJobRateLimit(r.Context(), r, "ai_analyze_stream", 15, time.Minute) {
+		response.Error(w, "请求过于频繁，请稍后再试")
+		return
+	}
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -81,56 +89,73 @@ func (s *Server) MarketAIAnalyzeStream(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "streaming unsupported")
 		return
 	}
-	writeSSE := func(text string) {
-		_, _ = w.Write([]byte(text))
+	writeSSE := func(text string) error {
+		if _, err := w.Write([]byte(text)); err != nil {
+			return err
+		}
 		flusher.Flush()
+		return nil
 	}
-	writeSSE("正在加载 K 线与市场环境…\n")
-	ticket, err := s.Queue.Submit(r.Context(), "ai_analyze", map[string]interface{}{
+	if err := writeSSE("正在加载 K 线与市场环境…\n"); err != nil {
+		return
+	}
+	jobPayload := map[string]interface{}{
 		"symbol": symbol, "market": market, "days": intQuery(q.Get("days"), 90),
-	})
+	}
+	if u := auth.UserFrom(r.Context()); u != nil && u.UserID > 0 {
+		jobPayload["userId"] = u.UserID
+	}
+	ticket, err := s.Queue.Submit(r.Context(), "ai_analyze", jobPayload)
 	if err != nil || ticket == nil {
-		writeSSE(jsonError("分析任务入队失败"))
+		_ = writeSSE(jsonError("分析任务入队失败"))
 		return
 	}
 	deadline := time.Now().Add(90 * time.Second)
-	jobID := fmt.Sprint(ticket["jobId"])
+	jobID := jsonString(ticket["jobId"])
 	for time.Now().Before(deadline) {
 		t, _ := s.Queue.GetTicket(r.Context(), jobID)
 		if t != nil {
-			status := strings.ToLower(fmt.Sprint(t["status"]))
+			status := strings.ToLower(jsonString(t["status"]))
 			if status == "failed" || status == "error" {
-				writeSSE(jsonError(fmt.Sprint(t["message"])))
+				_ = writeSSE(jsonError(jsonString(t["message"])))
 				return
 			}
 			if status == "done" || status == "success" || status == "completed" {
 				break
 			}
-			if msg := fmt.Sprint(t["message"]); msg != "" && msg != "<nil>" {
-				writeSSE(msg + "\n")
+			if msg := jsonString(t["message"]); msg != "" {
+				if err := writeSSE(msg + "\n"); err != nil {
+					return
+				}
 			}
 		}
-		time.Sleep(800 * time.Millisecond)
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(800 * time.Millisecond):
+		}
 	}
 	data, err := s.DB.LatestAIAnalysis(r.Context(), symbol, market)
 	if err != nil || data == nil {
-		writeSSE(jsonError("分析结果暂不可用，请稍后重试"))
+		_ = writeSSE(jsonError("分析结果暂不可用，请稍后重试"))
 		return
 	}
 	sections := []struct{ title, body string }{
 		{"建议", fmt.Sprintf("%v · %v · 置信度 %v", data["recommendation"], data["stance"], data["confidence"])},
-		{"综合", fmt.Sprint(data["summary"])},
-		{"指标", fmt.Sprint(data["indicatorReview"])},
-		{"舆情", fmt.Sprint(data["sentimentReview"])},
-		{"操作", fmt.Sprint(data["operationAdvice"])},
-		{"风险", fmt.Sprint(data["riskWarning"])},
+		{"综合", jsonString(data["summary"])},
+		{"指标", jsonString(data["indicatorReview"])},
+		{"舆情", jsonString(data["sentimentReview"])},
+		{"操作", jsonString(data["operationAdvice"])},
+		{"风险", jsonString(data["riskWarning"])},
 	}
 	for _, sec := range sections {
-		if strings.TrimSpace(sec.body) != "" && sec.body != "<nil>" {
-			writeSSE(fmt.Sprintf("\n【%s】\n%s\n", sec.title, sec.body))
+		if sec.body != "" {
+			if err := writeSSE(fmt.Sprintf("\n【%s】\n%s\n", sec.title, sec.body)); err != nil {
+				return
+			}
 		}
 	}
-	writeSSE("\n[完成]\n")
+	_ = writeSSE("\n[完成]\n")
 }
 
 func (s *Server) SymbolContent(w http.ResponseWriter, r *http.Request) {
@@ -138,11 +163,11 @@ func (s *Server) SymbolContent(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	market := defaultStr(q.Get("market"), "US")
 	contentType := defaultStr(q.Get("type"), "news")
-	limit := intQuery(q.Get("limit"), 20)
+	limit := clampInt(intQuery(q.Get("limit"), 20), 1, 100)
 	refresh := strings.EqualFold(q.Get("refresh"), "true") || q.Get("refresh") == "1"
 	data, err := s.DB.GetSymbolContent(r.Context(), symbol, market, contentType, limit, refresh)
 	if err != nil {
-		response.Error(w, err.Error())
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	Success(w, data)
@@ -217,7 +242,12 @@ func (s *Server) ScanIndicators(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ScanPositions(w http.ResponseWriter, r *http.Request) {
-	data, err := s.runPositionMonitor(r.Context())
+	userID, err := requireUser(r.Context())
+	if err != nil {
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
+		return
+	}
+	data, err := s.runPositionMonitorUser(r.Context(), userID)
 	if err != nil {
 		response.Error(w, "持仓监控失败")
 		return
@@ -362,5 +392,5 @@ func toFloat64(v interface{}) (float64, bool) {
 }
 
 func round4(v float64) float64 {
-	return float64(int(v*10000+0.5)) / 10000
+	return math.Round(v*10000) / 10000
 }

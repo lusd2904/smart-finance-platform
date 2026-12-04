@@ -96,8 +96,7 @@ func alpha101(o, h, l, c, v, vw, r []float64) map[string]float64 {
 	}
 	adv20 := rollingMeanSeries(v, 20)
 
-	// alpha001: WorldQuant Ts_ArgMax(((r < 0) ? stddev(r, 20) : close/ma20), 5) normalized to [-0.5, 0.5]
-	// Using close/ma20 avoids clipping high-priced stocks (e.g. >1000) to a constant.
+	// alpha001: unified dimensionless branches ((r < 0) ? stddev(r,20) : max(0, close/ma20 - 1))
 	ma20s := rollingMeanSeries(c, 20)
 	stdR20 := rollingStdSeries(r, 20)
 	signed := make([]float64, n)
@@ -106,9 +105,7 @@ func alpha101(o, h, l, c, v, vw, r []float64) map[string]float64 {
 		if r[i] < 0 {
 			x = stdR20[i]
 		} else if ma20s[i] > 0 {
-			x = c[i] / ma20s[i]
-		} else {
-			x = 1.0
+			x = math.Max(0, c[i]/ma20s[i]-1.0)
 		}
 		signed[i] = x * x
 	}
@@ -116,7 +113,7 @@ func alpha101(o, h, l, c, v, vw, r []float64) map[string]float64 {
 	for i := 4; i < n; i++ {
 		argSeries[i] = argMaxLast(signed[:i+1], 5)
 	}
-	put(out, "alpha001", tsRankLast(argSeries, alphaRankWindow)-0.5)
+	put(out, "alpha001", tsRankValidTail(argSeries, 4, alphaRankWindow)-0.5)
 
 	// alpha002
 	put(out, "alpha002", -1*rollingCorrLast(
@@ -125,51 +122,71 @@ func alpha101(o, h, l, c, v, vw, r []float64) map[string]float64 {
 		6,
 	))
 
-	// alpha003 & alpha004
-	put(out, "alpha003", -1*rollingCorrLast(rankSeries(o), rankSeries(v), 10))
-	put(out, "alpha004", -1*tsRankLast(rankSeries(l), 9))
+	// alpha003 & alpha004: causal rolling rank (eliminates look-ahead bias & fetch-length dependence)
+	rankO := rollingTsRankSeries(o, alphaRankWindow)
+	rankV := rollingTsRankSeries(v, alphaRankWindow)
+	put(out, "alpha003", -1*rollingCorrLast(rankO, rankV, 10))
+	put(out, "alpha004", -1*tsRankLast(l, 9))
 
 	// alpha006 = -corr(open, volume, 10)
 	put(out, "alpha006", -1*rollingCorrLast(o, v, 10))
 
 	// alpha007
 	cond7 := last(adv20) < last(v)
-	a7 := -1 * tsRankLast(absSeries(deltaSeries(c, 7)), 60) * sign(delta(c, 7))
+	a7 := -1 * tsRankValidTail(absSeries(deltaSeries(c, 7)), 7, 60) * sign(delta(c, 7))
 	if !cond7 {
 		a7 = -1
 	}
 	put(out, "alpha007", a7)
 
-	// alpha009 (5-day) & alpha010 (distinct 4-day window)
-	d1 := deltaSeries(c, 1)
-	a9 := -1 * last(d1)
-	if rollingMin(d1, 5) > 0 || rollingMax(d1, 5) < 0 {
-		a9 = last(d1)
+	// alpha009 (price-normalized 5-day) & alpha010 (causal tsRank over 4-day conditional return)
+	d1Pct := make([]float64, n)
+	for i := 1; i < n; i++ {
+		if c[i-1] > 0 {
+			d1Pct[i] = (c[i] - c[i-1]) / c[i-1]
+		}
+	}
+	a9 := -1 * last(d1Pct)
+	if rollingMin(d1Pct[1:], 5) > 0 || rollingMax(d1Pct[1:], 5) < 0 {
+		a9 = last(d1Pct)
 	}
 	put(out, "alpha009", a9)
-	a10 := -1 * last(d1)
-	if rollingMin(d1, 4) > 0 || rollingMax(d1, 4) < 0 {
-		a10 = last(d1)
+	a10Series := make([]float64, n)
+	for i := 4; i < n; i++ {
+		win := d1Pct[i-3 : i+1]
+		val := -1 * d1Pct[i]
+		if rollingMin(win, 4) > 0 || rollingMax(win, 4) < 0 {
+			val = d1Pct[i]
+		}
+		a10Series[i] = val
 	}
-	put(out, "alpha010", a10)
+	put(out, "alpha010", tsRankValidTail(a10Series, 4, alphaRankWindow))
 
-	// alpha012 = sign(delta(vol,1)) * (-delta(close,1))
-	put(out, "alpha012", sign(delta(v, 1))*(-1*delta(c, 1)))
+	// alpha012 = sign(delta(vol,1)) * (-ret1) (price-normalized so high-price stocks do not dominate TopAlpha)
+	lastRet1 := 0.0
+	if n >= 2 && c[n-2] > 0 {
+		lastRet1 = (c[n-1] - c[n-2]) / c[n-2]
+	}
+	put(out, "alpha012", sign(delta(v, 1))*(-1*lastRet1))
 
-	// alpha013 & alpha016: rank over rolling 5-day covariance series (fixes constant -1 bug)
-	covCV := rollingCovSeries(rankSeries(c), rankSeries(v), 5)
-	put(out, "alpha013", -1*tsRankLast(covCV, alphaRankWindow))
-	covHV := rollingCovSeries(rankSeries(h), rankSeries(v), 5)
-	put(out, "alpha016", -1*tsRankLast(covHV, alphaRankWindow))
+	// alpha013 & alpha016: causal rolling rank over rolling 5-day covariance series
+	rankC := rollingTsRankSeries(c, alphaRankWindow)
+	rankH := rollingTsRankSeries(h, alphaRankWindow)
+	covCV := rollingCovSeries(rankC, rankV, 5)
+	put(out, "alpha013", -1*tsRankValidTail(covCV, 4, alphaRankWindow))
+	covHV := rollingCovSeries(rankH, rankV, 5)
+	put(out, "alpha016", -1*tsRankValidTail(covHV, 4, alphaRankWindow))
 
-	// alpha014: fixed window tsRank
-	put(out, "alpha014", (-1*tsRankLast(deltaSeries(r, 3), alphaRankWindow))*rollingCorrLast(o, v, 10))
+	// alpha014: fixed window tsRank excluding leading warmup zeros
+	put(out, "alpha014", (-1*tsRankValidTail(deltaSeries(r, 3), 3, alphaRankWindow))*rollingCorrLast(o, v, 10))
 
-	// alpha018: true rolling 10-day corr series (not a scalar constant canceled by rank)
+	// alpha018: true rolling 10-day corr series
 	absCO := make([]float64, n)
 	co := make([]float64, n)
 	for i := range c {
-		co[i] = c[i] - o[i]
+		if c[i] > 0 {
+			co[i] = (c[i] - o[i]) / c[i]
+		}
 		absCO[i] = math.Abs(co[i])
 	}
 	corrCO := rollingCorrSeries(c, o, 10)
@@ -178,28 +195,34 @@ func alpha101(o, h, l, c, v, vw, r []float64) map[string]float64 {
 	for i := range c {
 		sum18[i] = stdAbsCO[i] + co[i] + corrCO[i]
 	}
-	put(out, "alpha018", -1*tsRankLast(sum18, alphaRankWindow))
+	put(out, "alpha018", -1*tsRankValidTail(sum18, 9, alphaRankWindow))
 
-	// alpha023
+	// alpha023 (price-normalized)
 	meanH20 := rollingMeanSeries(h, 20)
 	a23 := 0.0
-	if last(meanH20) < last(h) {
-		a23 = -1 * delta(h, 2)
+	if last(meanH20) < last(h) && n >= 3 && h[n-3] > 0 {
+		a23 = -1 * (h[n-1] - h[n-3]) / h[n-3]
 	}
 	put(out, "alpha023", a23)
 
 	// alpha033: fixed window
 	inner33 := make([]float64, n)
 	for i := range c {
-		inner33[i] = -1 * (1 - o[i]/(c[i]+1e-12))
+		if c[i] > 0 {
+			inner33[i] = -1 * (1 - o[i]/c[i])
+		}
 	}
 	put(out, "alpha033", tsRankLast(inner33, alphaRankWindow))
 
 	// alpha040: fixed window
-	put(out, "alpha040", -1*tsRankLast(rollingStdSeries(h, 10), alphaRankWindow)*rollingCorrLast(h, v, 10))
+	put(out, "alpha040", -1*tsRankValidTail(rollingStdSeries(h, 10), 1, alphaRankWindow)*rollingCorrLast(h, v, 10))
 
 	// alpha041 = sqrt(high*low) - vwap (relative to close so scale-invariant)
-	put(out, "alpha041", (math.Sqrt(math.Max(last(h)*last(l), 0))-last(vw))/(last(c)+1e-12))
+	if last(c) > 0 {
+		put(out, "alpha041", (math.Sqrt(math.Max(last(h)*last(l), 0))-last(vw))/last(c))
+	} else {
+		put(out, "alpha041", 0)
+	}
 
 	// alpha042: fixed window
 	vwC := make([]float64, n)
@@ -208,20 +231,22 @@ func alpha101(o, h, l, c, v, vw, r []float64) map[string]float64 {
 		vwC[i] = vw[i] - c[i]
 		vwP[i] = vw[i] + c[i]
 	}
-	put(out, "alpha042", tsRankLast(vwC, alphaRankWindow)/(tsRankLast(vwP, alphaRankWindow)+1e-12))
+	den42 := tsRankLast(vwP, alphaRankWindow)
+	if den42 > 0 {
+		put(out, "alpha042", tsRankLast(vwC, alphaRankWindow)/den42)
+	} else {
+		put(out, "alpha042", 0)
+	}
 
 	// alpha044
-	put(out, "alpha044", -1*rollingCorrLast(h, rankSeries(v), 5))
+	put(out, "alpha044", -1*rollingCorrLast(h, rankV, 5))
 
-	// alpha054
+	// alpha054: ratio form ((cl-lo)/(hi-lo))*(op/cl)^5 avoids 1e40 blowup on non-positive prices
 	lo, hi := last(l), last(h)
 	cl, op := last(c), last(o)
-	close5 := math.Pow(math.Max(cl, 1e-6), 5)
-	open5 := math.Pow(math.Max(op, 1e-6), 5)
-	denom54 := (lo - hi) * close5
 	a54 := 0.0
-	if denom54 != 0 {
-		a54 = -1 * ((lo - cl) * open5) / denom54
+	if cl > 0 && op > 0 && hi > lo {
+		a54 = -1 * ((cl - lo) / (hi - lo)) * math.Pow(clamp(op/cl, 0.1, 10.0), 5)
 	}
 	put(out, "alpha054", a54)
 
@@ -230,54 +255,68 @@ func alpha101(o, h, l, c, v, vw, r []float64) map[string]float64 {
 	return out
 }
 
+func safeDiv(num, den float64) float64 {
+	if den <= 0 || math.IsNaN(den) || math.IsInf(den, 0) || math.IsNaN(num) || math.IsInf(num, 0) {
+		return 0
+	}
+	return num / den
+}
+
 func alpha158(o, h, l, c, v, vw []float64) map[string]float64 {
 	out := map[string]float64{}
 	n := len(c)
-	rng := last(h) - last(l)
-	if rng == 0 {
-		rng = 1e-12
+	lastO, lastH, lastL, lastC, lastV := last(o), last(h), last(l), last(c), last(v)
+	rng := lastH - lastL
+	if rng <= 0 {
+		rng = 0
 	}
-	put(out, "KMID", (last(c)-last(o))/(last(o)+1e-12))
-	put(out, "KLEN", (last(h)-last(l))/(last(o)+1e-12))
-	put(out, "KMID2", (last(c)-last(o))/rng)
-	put(out, "KUP", (last(h)-math.Max(last(o), last(c)))/(last(o)+1e-12))
-	put(out, "KUP2", (last(h)-math.Max(last(o), last(c)))/rng)
-	put(out, "KLOW", (math.Min(last(o), last(c))-last(l))/(last(o)+1e-12))
-	put(out, "KLOW2", (math.Min(last(o), last(c))-last(l))/rng)
-	put(out, "KSFT", (2*last(c)-last(h)-last(l))/(last(o)+1e-12))
-	put(out, "KSFT2", (2*last(c)-last(h)-last(l))/rng)
+	put(out, "KMID", safeDiv(lastC-lastO, lastO))
+	put(out, "KLEN", safeDiv(math.Max(0, lastH-lastL), lastO))
+	put(out, "KMID2", safeDiv(lastC-lastO, rng))
+	put(out, "KUP", safeDiv(math.Max(0, lastH-math.Max(lastO, lastC)), lastO))
+	put(out, "KUP2", safeDiv(math.Max(0, lastH-math.Max(lastO, lastC)), rng))
+	put(out, "KLOW", safeDiv(math.Max(0, math.Min(lastO, lastC)-lastL), lastO))
+	put(out, "KLOW2", safeDiv(math.Max(0, math.Min(lastO, lastC)-lastL), rng))
+	put(out, "KSFT", safeDiv(2*lastC-lastH-lastL, lastO))
+	put(out, "KSFT2", safeDiv(2*lastC-lastH-lastL, rng))
 
 	for lag := 0; lag < 5; lag++ {
-		put(out, fmt.Sprintf("OPEN%d", lag), delay(o, lag)/(last(c)+1e-12))
-		put(out, fmt.Sprintf("HIGH%d", lag), delay(h, lag)/(last(c)+1e-12))
-		put(out, fmt.Sprintf("LOW%d", lag), delay(l, lag)/(last(c)+1e-12))
-		put(out, fmt.Sprintf("VWAP%d", lag), delay(vw, lag)/(last(c)+1e-12))
-		put(out, fmt.Sprintf("VOLUME%d", lag), delay(v, lag)/(last(v)+1e-12))
+		put(out, fmt.Sprintf("OPEN%d", lag), safeDiv(delay(o, lag), lastC))
+		put(out, fmt.Sprintf("HIGH%d", lag), safeDiv(delay(h, lag), lastC))
+		put(out, fmt.Sprintf("LOW%d", lag), safeDiv(delay(l, lag), lastC))
+		put(out, fmt.Sprintf("VWAP%d", lag), safeDiv(delay(vw, lag), lastC))
+		put(out, fmt.Sprintf("VOLUME%d", lag), safeDiv(delay(v, lag), lastV))
 	}
 
 	logVol := make([]float64, n)
-	volChg := make([]float64, n)
-	ret1 := make([]float64, n)
-	chg := make([]float64, n)
-	up := make([]float64, n)
-	down := make([]float64, n)
+	volChg := make([]float64, 0, n)
+	ret1 := make([]float64, 0, n)
+	chg := make([]float64, 0, n)
+	up := make([]float64, 0, n)
+	down := make([]float64, 0, n)
 	for i := 0; i < n; i++ {
-		logVol[i] = math.Log(v[i] + 1)
+		logVol[i] = math.Log(math.Max(0, v[i]) + 1)
 		if i > 0 {
-			prevV := v[i-1]
-			if prevV < 1e-12 {
-				prevV = 1e-12
+			if v[i-1] > 0 && v[i] >= 0 {
+				volChg = append(volChg, math.Log(v[i]/v[i-1]+1))
+			} else {
+				volChg = append(volChg, 0)
 			}
-			volChg[i] = math.Log(v[i]/prevV + 1)
-			if c[i-1] != 0 {
-				ret1[i] = c[i] / c[i-1]
+			if c[i-1] > 0 {
+				ret1 = append(ret1, c[i]/c[i-1])
+			} else {
+				ret1 = append(ret1, 1)
 			}
-			chg[i] = c[i] - c[i-1]
+			chg = append(chg, c[i]-c[i-1])
 			if c[i] > c[i-1] {
-				up[i] = 1
+				up = append(up, 1)
+			} else {
+				up = append(up, 0)
 			}
 			if c[i] < c[i-1] {
-				down[i] = 1
+				down = append(down, 1)
+			} else {
+				down = append(down, 0)
 			}
 		}
 	}
@@ -286,31 +325,38 @@ func alpha158(o, h, l, c, v, vw []float64) map[string]float64 {
 	posChg := clipLower(chg, 0)
 	negChg := clipLower(negSeries(chg), 0)
 	for _, w := range []int{5, 10, 20, 30, 60} {
-		put(out, fmt.Sprintf("ROC%d", w), delay(c, w)/(last(c)+1e-12))
-		put(out, fmt.Sprintf("MA%d", w), rollingMean(c, w)/(last(c)+1e-12))
-		put(out, fmt.Sprintf("STD%d", w), rollingStd(c, w)/(last(c)+1e-12))
-		put(out, fmt.Sprintf("BETA%d", w), slopeLast(c, w)/(last(c)+1e-12))
+		if n < w {
+			continue
+		}
+		put(out, fmt.Sprintf("ROC%d", w), safeDiv(delay(c, w), lastC))
+		put(out, fmt.Sprintf("MA%d", w), safeDiv(rollingMean(c, w), lastC))
+		put(out, fmt.Sprintf("STD%d", w), safeDiv(rollingStd(c, w), lastC))
+		put(out, fmt.Sprintf("BETA%d", w), safeDiv(slopeLast(c, w), lastC))
 		put(out, fmt.Sprintf("RSQR%d", w), rsquareLast(c, w))
-		put(out, fmt.Sprintf("MAX%d", w), rollingMax(h, w)/(last(c)+1e-12))
-		put(out, fmt.Sprintf("MIN%d", w), rollingMin(l, w)/(last(c)+1e-12))
+		put(out, fmt.Sprintf("MAX%d", w), safeDiv(rollingMax(h, w), lastC))
+		put(out, fmt.Sprintf("MIN%d", w), safeDiv(rollingMin(l, w), lastC))
 		put(out, fmt.Sprintf("RANK%d", w), tsRankLast(c, w))
 		lo := rollingMin(l, w)
 		hi := rollingMax(h, w)
-		put(out, fmt.Sprintf("RSV%d", w), (last(c)-lo)/(hi-lo+1e-12))
+		put(out, fmt.Sprintf("RSV%d", w), safeDiv(lastC-lo, hi-lo))
 		put(out, fmt.Sprintf("IMAX%d", w), argMaxLast(h, w)/float64(w))
 		put(out, fmt.Sprintf("IMIN%d", w), argMinLast(l, w)/float64(w))
 		put(out, fmt.Sprintf("IMXD%d", w), (argMaxLast(h, w)-argMinLast(l, w))/float64(w))
 		put(out, fmt.Sprintf("CORR%d", w), rollingCorrLast(c, logVol, w))
-		put(out, fmt.Sprintf("CORD%d", w), rollingCorrLast(ret1, volChg, w))
-		put(out, fmt.Sprintf("CNTP%d", w), rollingMean(up, w))
-		put(out, fmt.Sprintf("CNTN%d", w), rollingMean(down, w))
-		put(out, fmt.Sprintf("CNTD%d", w), rollingMean(up, w)-rollingMean(down, w))
+		diffW := w
+		if diffW > len(ret1) {
+			diffW = len(ret1)
+		}
+		put(out, fmt.Sprintf("CORD%d", w), rollingCorrLast(ret1, volChg, diffW))
+		put(out, fmt.Sprintf("CNTP%d", w), rollingMean(up, diffW))
+		put(out, fmt.Sprintf("CNTN%d", w), rollingMean(down, diffW))
+		put(out, fmt.Sprintf("CNTD%d", w), rollingMean(up, diffW)-rollingMean(down, diffW))
 		// Removed bogus SUM{w}=rollingSum(c,w)/last(c)≈w that polluted TopAlpha; keep Qlib SUMP/SUMN/SUMD.
-		sumAbs := rollingSum(absChg, w)
-		pos := rollingSum(posChg, w)
-		neg := rollingSum(negChg, w)
-		sump := pos / (sumAbs + 1e-12)
-		sumn := neg / (sumAbs + 1e-12)
+		sumAbs := rollingSum(absChg, diffW)
+		pos := rollingSum(posChg, diffW)
+		neg := rollingSum(negChg, diffW)
+		sump := safeDiv(pos, sumAbs)
+		sumn := safeDiv(neg, sumAbs)
 		put(out, fmt.Sprintf("SUMP%d", w), sump)
 		put(out, fmt.Sprintf("SUMN%d", w), sumn)
 		put(out, fmt.Sprintf("SUMD%d", w), sump-sumn)
@@ -331,8 +377,6 @@ func rollingSum(xs []float64, length int) float64 {
 	}
 	return s
 }
-
-func rankSeries(xs []float64) []float64 { return rank(xs) }
 
 func rankWindow(xs []float64, window int) []float64 {
 	if len(xs) == 0 {

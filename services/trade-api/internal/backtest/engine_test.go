@@ -223,3 +223,57 @@ func TestSimulateLongOnlyOptionsLotLimitAndShortSample(t *testing.T) {
 		t.Fatalf("expected limit-up locked bar to block buy fill, got trades=%d", resLimit.Trades)
 	}
 }
+
+func TestBlockedSellPreservedWarmupSkippedAndBoardLimits(t *testing.T) {
+	// 1. Limit-down / suspended day must NOT wipe pending SELL signal
+	bars := []Kline{
+		{Date: "2026-11-01", Open: 10, High: 10, Low: 10, Close: 10, Volume: 1000},
+		{Date: "2026-11-02", Open: 10, High: 10.5, Low: 9.8, Close: 10, Volume: 1000}, // BUY fills at open=10
+		{Date: "2026-11-03", Open: 10, High: 10.2, Low: 9.5, Close: 9.5, Volume: 1000}, // SELL emitted here
+		{Date: "2026-11-04", Open: 9.5, High: 9.5, Low: 9.5, Close: 9.0, Volume: 0},    // suspended: pending SELL blocked, must NOT be overwritten by HOLD
+		{Date: "2026-11-05", Open: 9.2, High: 9.4, Low: 9.1, Close: 9.3, Volume: 1000}, // reopened: retries pending SELL and fills
+	}
+	res := SimulateLongOnlyWithOptions(bars, []string{"BUY", "HOLD", "SELL", "HOLD", "HOLD"}, 10000, 0, 0, SimOptions{})
+	if res.RoundTrips != 1 || res.Trades != 2 {
+		t.Fatalf("expected blocked pending SELL to retry and fill on day 4 open, got trades=%d rt=%d", res.Trades, res.RoundTrips)
+	}
+
+	// 2. WarmupBars skips leading HOLD warmup in return/risk denominator
+	warmBars := make([]Kline, 15)
+	for i := range warmBars {
+		px := 100.0 + float64(i)
+		warmBars[i] = Kline{Date: fmt.Sprintf("2026-11-%02d", i+1), Open: px, Close: px, Volume: 1000}
+	}
+	warmSigs := make([]string, 15)
+	for i := range warmSigs {
+		warmSigs[i] = "HOLD"
+	}
+	warmSigs[10] = "BUY"
+	resWarm := SimulateLongOnlyWithOptions(warmBars, warmSigs, 10000, 0, 0, SimOptions{WarmupBars: 10})
+	if len(resWarm.Equity) != 15 {
+		t.Fatalf("equity curve length = %d, want 15", len(resWarm.Equity))
+	}
+	if resWarm.AnnualReturnPct == 0 || resWarm.Sharpe == 0 {
+		t.Fatalf("expected non-zero post-warmup stats, got %+v", resWarm)
+	}
+
+	// 3. Board-aware limit thresholds
+	if got := LimitMovePctForSymbol("CN", "600519", ""); got != 0.095 {
+		t.Fatalf("CN main board limit=%v, want 0.095", got)
+	}
+	if got := LimitMovePctForSymbol("CN", "300750", ""); got != 0.195 {
+		t.Fatalf("ChiNext limit=%v, want 0.195", got)
+	}
+	if got := LimitMovePctForSymbol("CN", "688001", ""); got != 0.195 {
+		t.Fatalf("STAR limit=%v, want 0.195", got)
+	}
+	if got := LimitMovePctForSymbol("CN", "920001", ""); got != 0.295 {
+		t.Fatalf("BSE limit=%v, want 0.295", got)
+	}
+	if got := LimitMovePctForSymbol("CN", "600000", "ST某某"); got != 0.048 {
+		t.Fatalf("ST limit=%v, want 0.048", got)
+	}
+	if got := LimitMovePctForSymbol("US", "AAPL", ""); got != 0 {
+		t.Fatalf("US limit=%v, want 0", got)
+	}
+}

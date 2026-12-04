@@ -88,7 +88,12 @@ func encryptTestEnvelope(t *testing.T, pub *rsa.PublicKey, kid, method, path str
 	if err != nil {
 		t.Fatal(err)
 	}
-	aad := map[string]string{"method": strings.ToUpper(method), "path": path}
+	aad := map[string]string{
+		"method": strings.ToUpper(method),
+		"nonce":  nonce,
+		"path":   path,
+		"ts":     canonicalTSForTest(ts),
+	}
 	ct := gcm.Seal(nil, iv, plaintext, buildAADBytes(aad))
 	return map[string]interface{}{
 		"v":     EnvelopeVersion,
@@ -101,9 +106,16 @@ func encryptTestEnvelope(t *testing.T, pub *rsa.PublicKey, kid, method, path str
 		"ct":    urlsafeB64Encode(ct),
 		"aad": map[string]interface{}{
 			"method": method,
+			"nonce":  nonce,
 			"path":   path,
+			"ts":     ts,
 		},
 	}
+}
+
+func canonicalTSForTest(ts interface{}) string {
+	s, _ := canonicalTSString(ts)
+	return s
 }
 
 func TestNewProviderPreParsesPrivateKeyAndRejectsInvalidPEM(t *testing.T) {
@@ -238,5 +250,51 @@ func TestMiddlewareMaxBytesAndRoundTrip(t *testing.T) {
 	}
 	if downstreamCalls != 1 {
 		t.Fatalf("downstream must not be called on replayed request, calls=%d", downstreamCalls)
+	}
+}
+
+func TestDecryptEnvelopeRejectsMalformedIVAndSwappedTSOrNonce(t *testing.T) {
+	privPEM, pubPEM, pub := generateTestRSAKeyPairPEM(t, false)
+	p, err := NewProvider(true, "required", "RSA_OAEP_AES_256_GCM", "k1", privPEM, pubPEM, "[]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixedNow := time.Unix(1770000000, 0)
+	p.nowFn = func() time.Time { return fixedNow }
+	p.WithNonceStore(newMemNonceStore())
+
+	env := encryptTestEnvelope(t, pub, "k1", "POST", "/open/sync/token", fixedNow.Unix(), "nonce-bind-1", []byte(`{"ok":1}`))
+
+	// Mutating outer nonce or ts without matching AAD must fail.
+	tamperNonce := map[string]interface{}{}
+	for k, v := range env {
+		tamperNonce[k] = v
+	}
+	tamperNonce["nonce"] = "nonce-bind-swapped"
+	if _, err := p.DecryptEnvelope(tamperNonce, "POST", "/open/sync/token"); err == nil {
+		t.Fatal("expected swapped outer nonce to be rejected")
+	}
+
+	tamperTS := map[string]interface{}{}
+	for k, v := range env {
+		tamperTS[k] = v
+	}
+	tamperTS["ts"] = fixedNow.Unix() + 10
+	if _, err := p.DecryptEnvelope(tamperTS, "POST", "/open/sync/token"); err == nil {
+		t.Fatal("expected swapped outer ts to be rejected")
+	}
+
+	// Short IV must return error cleanly instead of panicking in cipher.GCM.Open.
+	badIV := map[string]interface{}{}
+	for k, v := range env {
+		badIV[k] = v
+	}
+	badIV["iv"] = urlsafeB64Encode([]byte("short"))
+	badIV["nonce"] = "nonce-bad-iv"
+	badIV["aad"] = map[string]interface{}{
+		"method": "POST", "nonce": "nonce-bad-iv", "path": "/open/sync/token", "ts": fixedNow.Unix(),
+	}
+	if _, err := p.DecryptEnvelope(badIV, "POST", "/open/sync/token"); err == nil {
+		t.Fatal("expected malformed iv length to fail cleanly")
 	}
 }

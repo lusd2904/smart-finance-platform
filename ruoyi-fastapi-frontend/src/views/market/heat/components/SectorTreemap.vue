@@ -53,6 +53,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import echarts from '@/utils/echarts'
+import { escapeHtml } from '@/utils/validate'
 import { getHeatSnapshotTreemap } from '@/api/market/heatSnapshot'
 
 const props = defineProps({
@@ -368,17 +369,17 @@ function depthOf(nodes) {
 function tipOf(p) {
   const n = p.data && p.data.info
   if (!n) return ''
-  const lines = [`<b>${n.name}</b>${n.kind === 'stock' ? ' <span style="opacity:.7">' + n.symbol + '</span>' : ''}`]
-  lines.push(`涨跌幅 <b style="color:${colorOf(n.chg)}">${fmtPct(n.chg)}</b>${n.kind !== 'stock' ? '（市值加权）' : ''}`)
-  lines.push(`市值 ${fmtAmt(n.cap)} · 成交额 ${fmtAmt(n.turn)}`)
+  const lines = [`<b>${escapeHtml(n.name)}</b>${n.kind === 'stock' ? ' <span style="opacity:.7">' + escapeHtml(n.symbol) + '</span>' : ''}`]
+  lines.push(`涨跌幅 <b style="color:${colorOf(n.chg)}">${escapeHtml(fmtPct(n.chg))}</b>${n.kind !== 'stock' ? '（市值加权）' : ''}`)
+  lines.push(`市值 ${escapeHtml(fmtAmt(n.cap))} · 成交额 ${escapeHtml(fmtAmt(n.turn))}`)
   if (n.kind !== 'stock' && n.n != null && n.up != null) lines.push(`${n.n} 只 · 上涨 ${n.up} / 下跌 ${n.down}`)
-  if (n.kind === 'sub' && !path.value.length) lines.push(`所属：${n.sec}`)
+  if (n.kind === 'sub' && !path.value.length) lines.push(`所属：${escapeHtml(n.sec)}`)
   if (n.kind === 'other') {
     if (n.n) lines.push(`${n.n} 只`)
     if (n.realShare != null) lines.push(`真实占比 <b>${(n.realShare * 100).toFixed(1)}%</b>（按${sizeBy.value === 'cap' ? '市值' : '成交额'}；图中面积已压缩显示）`)
-    lines[1] = `涨跌幅 <b>${fmtPct(n.chg)}</b>（合并部分市值加权）`
-    if (n.members && n.members.length) lines.push(`<span style="opacity:.8">含 ${n.members.join('、')}${n.more ? ' 等' : ''}</span>`)
-    else lines.push(`<span style="opacity:.8">其余较小的${n.label || '成分'}合并显示</span>`)
+    lines[1] = `涨跌幅 <b>${escapeHtml(fmtPct(n.chg))}</b>（合并部分市值加权）`
+    if (n.members && n.members.length) lines.push(`<span style="opacity:.8">含 ${n.members.map(escapeHtml).join('、')}${n.more ? ' 等' : ''}</span>`)
+    else lines.push(`<span style="opacity:.8">其余较小的${escapeHtml(n.label || '成分')}合并显示</span>`)
     lines.push('<span style="opacity:.7">切到列表视图可查看全部</span>')
     return lines.join('<br/>')
   }

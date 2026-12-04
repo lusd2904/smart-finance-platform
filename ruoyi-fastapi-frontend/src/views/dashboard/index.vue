@@ -123,6 +123,7 @@ async function refreshAll(force = false) {
 }
 
 let pollTimer = null
+let pageActive = true
 
 function stopPollTimer() {
   if (pollTimer) {
@@ -135,6 +136,7 @@ function startPollTimer() {
   pollTimer = setInterval(() => refreshAll(false), 5 * 60 * 1000)
 }
 function handleVisibility() {
+  if (!pageActive) return
   if (document.visibilityState === 'visible') {
     if (!pollTimer) {
       refreshAll(false)
@@ -146,17 +148,23 @@ function handleVisibility() {
 }
 
 onMounted(() => {
+  pageActive = true
   refreshAll()
   // 5 分钟静默轮询；命中后端 30s 缓存，成本可忽略
   startPollTimer()
   document.addEventListener('visibilitychange', handleVisibility)
 })
 onActivated(() => {
+  pageActive = true
   startPollTimer()
 })
-onDeactivated(() => stopPollTimer())
+onDeactivated(() => {
+  pageActive = false
+  stopPollTimer()
+})
 
 onBeforeUnmount(() => {
+  pageActive = false
   document.removeEventListener('visibilitychange', handleVisibility)
   stopPollTimer()
 })

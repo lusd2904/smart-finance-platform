@@ -231,16 +231,13 @@ func placeOrQueueWithRisk(ctx context.Context, repo *Repo, broker tradeexec.Brok
 	if qerr == nil {
 		quoteLast = tradeexec.QuoteLastForSymbol(quotes, row.Symbol, row.Market, 1)
 	}
-	if quoteLast <= 0 && row.Price <= 0 {
+	if quoteLast <= 0 {
 		return skipWith("未能获取有效实时报价，跳过开盘下单")
 	}
-	if row.Price > 0 && quoteLast > 0 && tradeexec.SlippageExceeded(row.Price, quoteLast, 0.03) {
+	if row.Price > 0 && tradeexec.SlippageExceeded(row.Price, quoteLast, 0.03) {
 		return skipWith("实时价偏离信号价过大，跳过下单")
 	}
 	refPrice := quoteLast
-	if refPrice <= 0 {
-		refPrice = row.Price
-	}
 
 	lot := tradeexec.ResolveLotSize(ctx, broker, creds, row.Symbol, row.Market)
 	qty := tradeexec.SizeDailyListOrderWithLot(state.account, row.Market, row.Price, quoteLast, lot, state.fx)
@@ -273,7 +270,15 @@ func placeOrQueueWithRisk(ctx context.Context, repo *Repo, broker tradeexec.Brok
 		return skipWith("限价委托价格无效，跳过下单")
 	}
 
-	clientOrderID := fmt.Sprintf("dl_%d_%d", row.ItemID, now.Unix())
+	clientOrderID := fmt.Sprintf("dl_%d_%d_%d", row.ListID, row.ItemID, now.Unix())
+	row.Status = "submitting"
+	row.Error = "cid=" + clientOrderID
+	preCtx, preCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	preErr := repo.UpdateDailyItem(preCtx, row)
+	preCancel()
+	if preErr != nil {
+		return skipWith("预写 clientOrderID 失败，跳过下单: " + preErr.Error())
+	}
 	res := broker.SubmitOrder(tradeexec.WithHaltUserID(ctx, int64(row.UserID)), creds, tradeexec.SubmitReq{
 		Symbol:        row.Symbol,
 		Side:          "buy",

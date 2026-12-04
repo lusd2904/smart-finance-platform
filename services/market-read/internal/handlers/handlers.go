@@ -145,7 +145,7 @@ type boardEntry struct {
 }
 
 type boardSFCall struct {
-	wg      sync.WaitGroup
+	done    chan struct{}
 	raw     json.RawMessage
 	payload map[string]interface{}
 }
@@ -173,12 +173,18 @@ func newBoardMemCache(ttl time.Duration, maxItems int) *boardMemCache {
 }
 
 func (c *boardMemCache) get(key string) (json.RawMessage, bool) {
-	c.mu.RLock()
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	e, ok := c.entries[key]
-	c.mu.RUnlock()
-	if !ok || time.Since(e.at) >= c.ttl {
+	if !ok || now.Sub(e.at) >= c.ttl {
+		if ok {
+			delete(c.entries, key)
+		}
 		return nil, false
 	}
+	e.lastAccess = now
+	c.entries[key] = e
 	return e.raw, true
 }
 
@@ -225,27 +231,39 @@ func (c *boardMemCache) len() int {
 	return len(c.entries)
 }
 
-func (c *boardMemCache) do(key string, fn func() (json.RawMessage, map[string]interface{})) (json.RawMessage, map[string]interface{}) {
+func (c *boardMemCache) do(ctx context.Context, key string, fn func(context.Context) (json.RawMessage, map[string]interface{})) (json.RawMessage, map[string]interface{}) {
 	c.sfMu.Lock()
 	if call, ok := c.inflight[key]; ok {
 		c.sfMu.Unlock()
-		call.wg.Wait()
-		return call.raw, call.payload
+		select {
+		case <-call.done:
+			return call.raw, call.payload
+		case <-ctx.Done():
+			return nil, nil
+		}
 	}
-	call := &boardSFCall{}
-	call.wg.Add(1)
+	call := &boardSFCall{done: make(chan struct{})}
 	c.inflight[key] = call
 	c.sfMu.Unlock()
 
-	defer func() {
-		c.sfMu.Lock()
-		delete(c.inflight, key)
-		c.sfMu.Unlock()
-		call.wg.Done()
+	go func() {
+		defer func() {
+			c.sfMu.Lock()
+			delete(c.inflight, key)
+			c.sfMu.Unlock()
+			close(call.done)
+		}()
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		call.raw, call.payload = fn(sfCtx)
 	}()
 
-	call.raw, call.payload = fn()
-	return call.raw, call.payload
+	select {
+	case <-call.done:
+		return call.raw, call.payload
+	case <-ctx.Done():
+		return nil, nil
+	}
 }
 
 const (
@@ -262,19 +280,26 @@ var allowedBoardMarkets = map[string]bool{
 	"CN": true,
 }
 
+var allowedBoardCategories = map[string]bool{
+	"":              true,
+	"all":           true,
+	"listed":        true,
+	"index":         true,
+	"mag7":          true,
+	"star":          true,
+	"semiconductor": true,
+	"software":      true,
+	"tech":          true,
+	"china":         true,
+	"etf":           true,
+	"finance":       true,
+	"consumer":      true,
+	"healthcare":    true,
+	"energy":        true,
+}
+
 func isValidBoardCategory(cat string) bool {
-	if cat == "" {
-		return true
-	}
-	if len(cat) > 32 {
-		return false
-	}
-	for _, r := range cat {
-		if r < 0x20 || r == 0x7f || r == '|' {
-			return false
-		}
-	}
-	return true
+	return allowedBoardCategories[strings.ToLower(strings.TrimSpace(cat))]
 }
 
 func normalizeBoardQuery(rawCategory, rawMarket, rawLite string) (category, market, lite, cacheKey string, cacheable bool) {
@@ -343,14 +368,14 @@ func (s *Server) BoardQuotes(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	load := func() (json.RawMessage, map[string]interface{}) {
+	load := func(loadCtx context.Context) (json.RawMessage, map[string]interface{}) {
 		if paramCacheable {
 			if raw, ok := mem.get(key); ok {
 				return raw, nil
 			}
 		}
 		rec := &boardRecorder{}
-		s.boardQuotesUncached(rec, r.Context(), category, market)
+		s.boardQuotesUncached(rec, loadCtx, category, market)
 		if rec.payload != nil && rec.cacheable {
 			payload := rec.payload
 			if lite == "1" {
@@ -370,9 +395,9 @@ func (s *Server) BoardQuotes(w http.ResponseWriter, r *http.Request) {
 	var raw json.RawMessage
 	var payload map[string]interface{}
 	if paramCacheable {
-		raw, payload = mem.do(key, load)
+		raw, payload = mem.do(r.Context(), key, load)
 	} else {
-		raw, payload = load()
+		raw, payload = load(r.Context())
 	}
 
 	if raw != nil {
@@ -418,16 +443,21 @@ func (s *Server) loadBoardFromCache(ctx context.Context, market string) (map[str
 	} else if mkt == "" {
 		merged := make([]interface{}, 0)
 		var asOf interface{}
+		var asOfStr string
 		var source interface{}
-		hitAny := false
+		allShards := true
 		for _, m := range []string{"US", "HK", "CN"} {
 			part, ok := tryMarketKey(m)
 			if !ok {
-				continue
+				allShards = false
+				break
 			}
-			hitAny = true
-			if asOf == nil && part["asOf"] != nil {
-				asOf = part["asOf"]
+			if part["asOf"] != nil {
+				cur := strings.TrimSpace(fmt.Sprint(part["asOf"]))
+				if cur != "" && cur != "<nil>" && (asOfStr == "" || cur > asOfStr) {
+					asOfStr = cur
+					asOf = part["asOf"]
+				}
 			}
 			if source == nil && part["source"] != nil {
 				source = part["source"]
@@ -438,7 +468,7 @@ func (s *Server) loadBoardFromCache(ctx context.Context, market string) (map[str
 				merged = append(merged, rows...)
 			}
 		}
-		if hitAny && len(merged) > 0 {
+		if allShards && len(merged) > 0 {
 			out := map[string]interface{}{
 				"quotes": merged,
 				"asOf":   asOf,
@@ -611,14 +641,10 @@ func (s *Server) HeatDates(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	rows, err := s.Heat.ListHeatTrend(r.Context(), market, limit)
+	dates, err := s.Heat.ListHeatDates(r.Context(), market, limit)
 	if err != nil {
 		response.Error(w, "交易日查询失败")
 		return
-	}
-	dates := make([]string, 0, len(rows))
-	for _, row := range rows {
-		dates = append(dates, row.TradeDate)
 	}
 	response.Success(w, map[string]interface{}{"market": strings.ToUpper(market), "dates": dates})
 }

@@ -110,6 +110,7 @@ function changeScale(num) {
 function beforeUpload(file) {
   if (file.type.indexOf("image/") == -1) {
     proxy.$modal.msgError("文件格式错误，请上传图片类型,如：JPG，PNG后缀的文件。");
+    return false;
   } else {
     const reader = new FileReader();
     reader.readAsDataURL(file);
@@ -140,7 +141,7 @@ function realTime(data) {
 /** 关闭窗口 */
 function closeDialog() {
   options.img = userStore.avatar;
-  options.visible = false;
+  visible.value = false;
 }
 </script>
 

@@ -78,7 +78,11 @@ func BuyQuantityWithLot(targetUSD, realtimePrice float64, market string, lot int
 	if !aok || !pok || amtD.Sign() <= 0 || pxD.Sign() <= 0 {
 		return 0
 	}
-	raw := int(amtD.Div(pxD).Floor().IntPart())
+	rawDec := amtD.Div(pxD).Floor()
+	if !rawDec.IsInteger() || rawDec.GreaterThan(decimal.NewFromInt(math.MaxInt32)) {
+		return 0
+	}
+	raw := int(rawDec.IntPart())
 	qty := raw - (raw % lot)
 	if qty < lot {
 		return 0
@@ -171,8 +175,9 @@ func clampInt(n, lo, hi int) int {
 // RoundLimitPrice rounds to the official market tick size (including the full
 // HKEX price spread table) so broker limit submissions are never rejected for invalid tick.
 func RoundLimitPrice(price float64, market string) float64 {
-	if price <= 0 {
-		return price
+	priceD, ok := decFromFloatSafe(price)
+	if !ok || priceD.Sign() <= 0 {
+		return 0
 	}
 	mkt := strings.ToUpper(strings.TrimSpace(market))
 	tick := "0.01"
@@ -205,9 +210,12 @@ func RoundLimitPrice(price float64, market string) float64 {
 		tick = "0.0001"
 	}
 	tickD, _ := decimal.NewFromString(tick)
-	priceD := decimal.NewFromFloat(price)
 	steps := priceD.Div(tickD).Round(0)
-	out, _ := steps.Mul(tickD).Float64()
+	rounded := steps.Mul(tickD)
+	if rounded.Sign() <= 0 {
+		return 0
+	}
+	out, _ := rounded.Float64()
 	return out
 }
 

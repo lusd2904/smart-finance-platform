@@ -103,7 +103,7 @@ func (s *SDKBroker) AccountBalance(ctx context.Context, creds Creds) (Account, e
 	if !creds.Configured() {
 		return Account{Configured: false, Message: "长桥凭据未配置"}, nil
 	}
-	tctx, err := acquireTradeCtx(creds)
+	tctx, err := acquireTradeCtxCtx(ctx, creds)
 	if err != nil {
 		return Account{Configured: true, Reason: "unavailable", Message: err.Error()}, err
 	}
@@ -119,8 +119,8 @@ func (s *SDKBroker) AccountBalance(ctx context.Context, creds Creds) (Account, e
 				continue
 			}
 			if ci.Currency == "" || ci.Currency == b.Currency {
-				if v := decFloat(ci.AvailableCash); v > 0 {
-					avail = v
+				if ci.AvailableCash != nil {
+					avail = decFloat(ci.AvailableCash)
 					break
 				}
 			}
@@ -140,7 +140,7 @@ func (s *SDKBroker) Positions(ctx context.Context, creds Creds) ([]Position, err
 	if !creds.Configured() {
 		return nil, nil
 	}
-	tctx, err := acquireTradeCtx(creds)
+	tctx, err := acquireTradeCtxCtx(ctx, creds)
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +192,8 @@ func mapSDKOrder(o *trade.Order) Order {
 		Currency:         o.Currency,
 		SubmittedAt:      o.SubmittedAt,
 		UpdatedAt:        o.UpdatedAt,
-		Remark:           o.Msg,
+		Remark:           o.Remark,
+		Msg:              o.Msg,
 		Filled:           execQty > 0 && qty > 0 && execQty >= qty,
 		Open:             isOpenStatus(status),
 	}
@@ -202,7 +203,7 @@ func (s *SDKBroker) TodayOrders(ctx context.Context, creds Creds) ([]Order, erro
 	if !creds.Configured() {
 		return nil, nil
 	}
-	tctx, err := acquireTradeCtx(creds)
+	tctx, err := acquireTradeCtxCtx(ctx, creds)
 	if err != nil {
 		return nil, err
 	}
@@ -227,11 +228,18 @@ func (s *SDKBroker) HistoryOrders(ctx context.Context, creds Creds, limit int) (
 	if limit <= 0 {
 		limit = 50
 	}
-	tctx, err := acquireTradeCtx(creds)
+	if limit > 1000 {
+		limit = 1000
+	}
+	tctx, err := acquireTradeCtxCtx(ctx, creds)
 	if err != nil {
 		return nil, err
 	}
-	rows, hasMore, err := tctx.HistoryOrders(ctx, &trade.GetHistoryOrders{})
+	now := time.Now()
+	rows, hasMore, err := tctx.HistoryOrders(ctx, &trade.GetHistoryOrders{
+		StartAt: now.Add(-14 * 24 * time.Hour).Unix(),
+		EndAt:   now.Unix(),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -283,7 +291,7 @@ func (s *SDKBroker) CancelOrder(ctx context.Context, creds Creds, orderID string
 	if oid == "" {
 		return false, "订单号为空"
 	}
-	tctx, err := acquireTradeCtx(creds)
+	tctx, err := acquireTradeCtxCtx(ctx, creds)
 	if err != nil {
 		return false, "撤单失败: " + err.Error()
 	}
@@ -305,7 +313,7 @@ func (s *SDKBroker) RealtimeQuotes(ctx context.Context, creds Creds, symbols []s
 	if !creds.Configured() || len(symbols) == 0 {
 		return nil, nil
 	}
-	client, err := acquireTradeHTTP(creds)
+	client, err := acquireTradeHTTPCtx(ctx, creds)
 	if err != nil {
 		return nil, err
 	}
@@ -345,23 +353,25 @@ func (s *SDKBroker) RealtimeQuotes(ctx context.Context, creds Creds, symbols []s
 }
 
 func (s *SDKBroker) SubmitOrder(ctx context.Context, creds Creds, req SubmitReq) SubmitResult {
-	if s != nil && s.HaltCheck != nil {
-		h, err := s.HaltCheck(ctx)
-		if err != nil {
-			return SubmitResult{Configured: creds.Configured(), OK: false, Message: "停机状态校验异常(Fail-Closed)，已阻断下单: " + err.Error()}
-		}
-		if reason := HaltBlockReason(h); reason != "" {
-			return SubmitResult{Configured: creds.Configured(), OK: false, Message: reason}
-		}
+	if s == nil || s.HaltCheck == nil {
+		return SubmitResult{Configured: creds.Configured(), OK: false, Message: "停机状态校验未配置(Fail-Closed)，已阻断下单"}
+	}
+	h, err := s.HaltCheck(ctx)
+	if err != nil {
+		return SubmitResult{Configured: creds.Configured(), OK: false, Message: "停机状态校验异常(Fail-Closed)，已阻断下单: " + err.Error()}
+	}
+	if reason := HaltBlockReason(h); reason != "" {
+		return SubmitResult{Configured: creds.Configured(), OK: false, Message: reason}
 	}
 	if !creds.Configured() {
 		return SubmitResult{Configured: false, OK: false, Message: "长桥凭据未配置"}
 	}
 	ot := NormalizeOrderType(req.OrderType)
 	price := req.Price
-	lb := ToLongbridgeSymbol(req.Symbol, req.Market)
+	_, realMarket := ParseSymbolMarket(req.Symbol, req.Market)
+	lb := ToLongbridgeSymbol(req.Symbol, realMarket)
 	outside := ""
-	if IsUSListed(lb, req.Market) {
+	if IsUSListed(lb, realMarket) {
 		mode := USOutsideRTHMode(time.Time{})
 		outside = mode
 		// US extended/overnight hours prohibit pure market orders (MO).
@@ -379,11 +389,18 @@ func (s *SDKBroker) SubmitOrder(ctx context.Context, creds Creds, req SubmitReq)
 	if msg := ValidateOrderInput(req.Symbol, req.Side, req.Quantity, ot, price, hasPrice); msg != "" {
 		return SubmitResult{Configured: true, OK: false, Message: msg}
 	}
-	// FIX 2026-11-22 (T7): 数量必须为不小于 1 的整数，不再静默截断取整（0.5 股曾被提交为 1 股）。
-	if req.Quantity < 1 || req.Quantity != math.Trunc(req.Quantity) {
-		return SubmitResult{Configured: true, OK: false, Message: "下单数量必须为不小于 1 的整数"}
+	// FIX 2026-11-22 (T7): 数量必须为不小于 1 且不超过合理上限的整数，防止浮点截断与 uint64 溢出。
+	if req.Quantity < 1 || req.Quantity > 1e9 || math.IsNaN(req.Quantity) || math.IsInf(req.Quantity, 0) || req.Quantity != math.Trunc(req.Quantity) {
+		return SubmitResult{Configured: true, OK: false, Message: "下单数量必须为 1 到 10^9 之间的整数"}
 	}
-	tctx, err := acquireTradeCtx(creds)
+	var roundedLimit float64
+	if ot != "MO" {
+		roundedLimit = RoundLimitPrice(price, realMarket)
+		if roundedLimit <= 0 || math.IsNaN(roundedLimit) || math.IsInf(roundedLimit, 0) {
+			return SubmitResult{Configured: true, OK: false, Message: "限价单价格经价差取整后无效，已拒绝下单"}
+		}
+	}
+	tctx, err := acquireTradeCtxCtx(ctx, creds)
 	if err != nil {
 		return SubmitResult{Configured: true, OK: false, Message: "下单失败: " + err.Error()}
 	}
@@ -396,14 +413,18 @@ func (s *SDKBroker) SubmitOrder(ctx context.Context, creds Creds, req SubmitReq)
 		Symbol:            lb,
 		OrderType:         trade.OrderType(ot),
 		Side:              side,
-		SubmittedQuantity: uint64(math.Max(1, req.Quantity)),
+		SubmittedQuantity: uint64(req.Quantity),
 		TimeInForce:       trade.TimeTypeDay,
 		Remark:            strings.TrimSpace(req.ClientOrderID),
 	}
 	if ot != "MO" {
-		params.SubmittedPrice = decimal.NewFromFloat(RoundLimitPrice(price, req.Market))
+		pxD, ok := decFromFloatSafe(roundedLimit)
+		if !ok || pxD.Sign() <= 0 {
+			return SubmitResult{Configured: true, OK: false, Message: "限价单价格无效，已拒绝下单"}
+		}
+		params.SubmittedPrice = pxD
 	}
-	if IsUSListed(lb, req.Market) {
+	if IsUSListed(lb, realMarket) {
 		if outside == "overnight" {
 			params.OutsideRTH = trade.OutsideRTHOvernight
 		} else {

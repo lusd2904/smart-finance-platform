@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 
@@ -24,8 +26,18 @@ type Server struct {
 	Redis *redis.Client
 	Runs  *llm.RunRegistry
 
-	openKV   openKV
-	openAuth openUserAuth
+	llmOnce   sync.Once
+	llmClient *llm.Client
+	openKV    openKV
+	openAuth  openUserAuth
+}
+
+// LLM returns a process-shared HTTP client for upstream LLM calls so TCP/TLS pools are reused cleanly.
+func (s *Server) LLM() *llm.Client {
+	s.llmOnce.Do(func() {
+		s.llmClient = llm.NewStreamClient(300 * time.Second)
+	})
+	return s.llmClient
 }
 
 func (s *Server) Health(w http.ResponseWriter, _ *http.Request) {
@@ -112,6 +124,14 @@ func (s *Server) DeleteNews(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) CollectNews(w http.ResponseWriter, r *http.Request) {
+	var uid int64
+	if u := auth.UserFrom(r.Context()); u != nil {
+		uid = u.UserID
+	}
+	if err := checkQueueSubmitRateLimit(r.Context(), s.openKVStore(), "collect", uid, loginClientIP(r)); err != nil {
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
+		return
+	}
 	ticket, err := s.Queue.Submit(r.Context(), "sentiment_collect", map[string]any{"analyze": false})
 	if err != nil {
 		response.Error(w, "后台任务队列暂不可用，请稍后重试")
@@ -176,6 +196,14 @@ func (s *Server) AnalysisTrend(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) RunAnalysis(w http.ResponseWriter, r *http.Request) {
+	var uid int64
+	if u := auth.UserFrom(r.Context()); u != nil {
+		uid = u.UserID
+	}
+	if err := checkQueueSubmitRateLimit(r.Context(), s.openKVStore(), "analyze", uid, loginClientIP(r)); err != nil {
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
+		return
+	}
 	ticket, err := s.Queue.Submit(r.Context(), "sentiment_analyze", map[string]any{})
 	if err != nil {
 		response.Error(w, "后台任务队列暂不可用，请稍后重试")

@@ -26,11 +26,14 @@ func runAutoTradeScanWithStore(ctx context.Context, repo *Repo, broker tradeexec
 	if userID > 0 {
 		users = []int{userID}
 	} else {
-		watch, _ := repo.DistinctWatchlistUsers(ctx)
-		keysUsers, _ := repo.ListConfiguredUserIDs(ctx)
+		watch, err1 := repo.DistinctWatchlistUsers(ctx)
+		keysUsers, err2 := repo.ListConfiguredUserIDs(ctx)
+		if err1 != nil && err2 != nil {
+			return nil, fmt.Errorf("query auto scan users: %w / %w", err1, err2)
+		}
 		users = uniqueInts(watch, keysUsers)
 		if len(users) == 0 {
-			users = []int{1}
+			return map[string]interface{}{"skipped": true, "reason": "no_users", "profile": profile, "userId": userID}, nil
 		}
 	}
 	var last map[string]interface{}
@@ -316,7 +319,7 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 			decision := DecisionRow{
 				CycleID: cycleID, UserID: userID, Symbol: symbol, Market: market, Side: side,
 				Quantity: quantity, Price: orderPrice, Confidence: conf, Status: "pending",
-				Reason: fmt.Sprint(opp["reason"]), Source: "scheduler", Error: clientOrderID,
+				Reason: fmt.Sprint(opp["reason"]), Source: "scheduler", Error: "cid=" + clientOrderID,
 			}
 			// FIX 2026-11-22 (T4): 先落 pending 决策（TodayBought 会把 pending 计入去重），写入失败则不下单。
 			decisionID, derr := repo.InsertPendingDecision(ctx, decision)
@@ -341,7 +344,7 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 					submitted++
 				} else {
 					status = "unknown"
-					errText = "下单结果未知，待对账(clientOrderId=" + clientOrderID + "): " + res.Message
+					errText = "下单结果未知，待对账(cid=" + clientOrderID + "): " + res.Message
 				}
 				notionalUSD := fx.OrderNotionalUSD(float64(quantity), orderPrice, market)
 				if side == "BUY" {

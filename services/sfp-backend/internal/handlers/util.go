@@ -114,6 +114,10 @@ func intField(m map[string]interface{}, key string) int64 {
 	switch v := m[key].(type) {
 	case float64:
 		return int64(v)
+	case int64:
+		return v
+	case int:
+		return int64(v)
 	case json.Number:
 		n, _ := v.Int64()
 		return n

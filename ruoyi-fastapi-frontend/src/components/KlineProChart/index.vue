@@ -76,6 +76,8 @@ function styles() {
   }
 }
 
+let lastAppliedSig = ''
+
 function ensureChart() {
   if (chart || !hostRef.value) return chart
   chart = init(hostRef.value, { styles: styles() })
@@ -88,8 +90,15 @@ function ensureChart() {
 function apply() {
   const inst = ensureChart()
   if (!inst) return
-  const bars = toBars(props.klines)
+  const rows = props.klines || []
+  if (!rows.length) return
+  const first = rows[0]
+  const last = rows[rows.length - 1]
+  const sig = `${rows.length}:${first?.date || ''}:${last?.date || ''}:${last?.close ?? ''}:${last?.high ?? ''}:${last?.low ?? ''}`
+  if (sig === lastAppliedSig) return
+  const bars = toBars(rows)
   if (!bars.length) return
+  lastAppliedSig = sig
   inst.applyNewData(bars, true)
 }
 
@@ -109,16 +118,27 @@ function clearOverlays() {
   try { chart.removeOverlay() } catch { /* ignore */ }
 }
 
-watch(() => props.klines, () => apply(), { deep: true })
-watch(emptyText, (hidden) => { if (!hidden) nextTick(apply) })
+watch(
+  [() => props.klines, () => props.klines?.length, emptyText],
+  ([, , empty]) => {
+    if (!empty) {
+      nextTick(() => {
+        apply()
+        resize()
+      })
+    }
+  }
+)
 
 watch(() => props.liveQuote, (quote) => {
   if (!chart || !quote) return
   const last = Number(quote.last)
-  if (!Number.isFinite(last)) return
-  const bars = toBars(props.klines)
-  if (!bars.length) return
-  const prev = bars[bars.length - 1]
+  const rows = props.klines || []
+  if (!Number.isFinite(last) || !rows.length) return
+  const rawLast = rows[rows.length - 1]
+  const prevBars = toBars([rawLast])
+  if (!prevBars.length) return
+  const prev = prevBars[0]
   const next = {
     ...prev,
     close: last,
@@ -129,7 +149,7 @@ watch(() => props.liveQuote, (quote) => {
 })
 
 onMounted(() => {
-  nextTick(apply)
+  if (!emptyText.value) nextTick(apply)
   window.addEventListener('resize', resize)
 })
 onBeforeUnmount(() => {

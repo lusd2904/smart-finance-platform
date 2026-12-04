@@ -15,27 +15,52 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 // ---------- SEC 新闻稿 ----------
 
+var rrPublicIRHTTP = httpx.NewSafePublicHTTPClient(25 * time.Second)
+
 func rrSecGet(ctx context.Context, url string) ([]byte, error) {
-	time.Sleep(150 * time.Millisecond)
+	if err := ctxutil.Sleep(ctx, 150*time.Millisecond); err != nil {
+		return nil, err
+	}
 	var lastErr error
 	for i := 0; i < 3; i++ {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if rerr != nil {
+			return nil, rerr
+		}
 		req.Header.Set("User-Agent", rrSecUA())
 		resp, err := rrHTTP.Do(req)
 		if err != nil {
 			lastErr = err
-			time.Sleep(2 * time.Second)
+			if serr := ctxutil.Sleep(ctx, 2*time.Second); serr != nil {
+				return nil, serr
+			}
 			continue
 		}
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
 		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			if serr := ctxutil.Sleep(ctx, 2*time.Second); serr != nil {
+				return nil, serr
+			}
+			continue
+		}
 		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("sec http %d", resp.StatusCode)
-			time.Sleep(3 * time.Second)
+			wait := 3 * time.Second
+			if ra, perr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); perr == nil && ra > 0 && ra <= 30 {
+				wait = time.Duration(ra) * time.Second
+			}
+			if serr := ctxutil.Sleep(ctx, wait); serr != nil {
+				return nil, serr
+			}
 			continue
 		}
 		if resp.StatusCode != 200 {
@@ -113,16 +138,25 @@ func rrLatestRelease(ctx context.Context, db *sql.DB, sym string) (rrHit, error)
 		if i >= len(r.Date) || r.Date[i] < since {
 			break
 		}
-		acpt := strings.Replace(strings.TrimSuffix(r.Acpt[i], ".000Z"), "T", " ", 1)
+		if i >= len(r.Form) {
+			break
+		}
+		acptRaw := ""
+		if i < len(r.Acpt) {
+			acptRaw = r.Acpt[i]
+		}
+		acpt := strings.Replace(strings.TrimSuffix(acptRaw, ".000Z"), "T", " ", 1)
 		switch r.Form[i] {
 		case "8-K":
 			if i < len(r.Items) && strings.Contains(r.Items[i], "2.02") {
 				return rrHit{r.Acc[i], r.Form[i], acpt}, nil
 			}
 		case "6-K":
-			doc, err := rrSecGet(ctx, rrDocURL(cik, r.Acc[i], r.Doc[i]))
-			if err == nil && rrEarnRe.MatchString(rrStrip(string(doc))) {
-				return rrHit{r.Acc[i], r.Form[i], acpt}, nil
+			if i < len(r.Doc) && r.Doc[i] != "" {
+				doc, err := rrSecGet(ctx, rrDocURL(cik, r.Acc[i], r.Doc[i]))
+				if err == nil && rrEarnRe.MatchString(rrStrip(string(doc))) {
+					return rrHit{r.Acc[i], r.Form[i], acpt}, nil
+				}
 			}
 			// 6-K 正文通常在 EX-99；看索引里的展品
 			if txt, _, err := rrExhibitText(ctx, cik, r.Acc[i], 20000); err == nil && rrEarnRe.MatchString(txt) {
@@ -272,18 +306,19 @@ func rrFetchPressRelease(ctx context.Context, db *sql.DB, sym, acc string, param
 	}
 	// 外国发行人 IR 页兜底：params_json.ir_fallback_urls = {"SYM": "https://..."}
 	if m, ok := params["ir_fallback_urls"].(map[string]interface{}); ok {
-		if u := strOr(m[sym]); u != "" {
-			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-			req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; SFPResearch/1.0)")
-			if resp, e := rrHTTP.Do(req); e == nil {
-				b, _ := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
-				resp.Body.Close()
-				if resp.StatusCode == 200 {
-					ir := rrStrip(string(b))
-					if r := []rune(ir); len(r) > maxChars {
-						ir = string(r[:maxChars])
+		if u := strings.TrimSpace(strOr(m[sym])); strings.HasPrefix(strings.ToLower(u), "https://") {
+			if req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, u, nil); reqErr == nil {
+				req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; SFPResearch/1.0)")
+				if resp, e := rrPublicIRHTTP.Do(req); e == nil {
+					b, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+					resp.Body.Close()
+					if rerr == nil && resp.StatusCode == 200 {
+						ir := rrStrip(string(b))
+						if r := []rune(ir); len(r) > maxChars {
+							ir = string(r[:maxChars])
+						}
+						return strings.TrimSpace(txt + "\n=== IR 页 " + u + " ===\n" + ir), u, nil
 					}
-					return strings.TrimSpace(txt + "\n=== IR 页 " + u + " ===\n" + ir), u, nil
 				}
 			}
 		}

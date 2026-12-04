@@ -188,8 +188,8 @@ func (f *fakeStore) BoundProfile(ctx context.Context, userID int, override strin
 	}
 	return "balanced"
 }
-func (f *fakeStore) LoadSettings(ctx context.Context, userID int) tradeexec.UserSettings {
-	return f.settings
+func (f *fakeStore) LoadSettings(ctx context.Context, userID int) (tradeexec.UserSettings, error) {
+	return f.settings, nil
 }
 func (f *fakeStore) LoadCreds(ctx context.Context, userID int, _, _, _ string) (tradeexec.Creds, error) {
 	return f.creds, nil
@@ -507,5 +507,37 @@ func TestRunWatchlistCycleLowConfSellAllowedAndPositionsErrFailClosed(t *testing
 	}
 	if out2["submitAllowed"] != false || len(brokerErr.submitted) != 0 {
 		t.Fatalf("expected Positions error to fail-closed, got out=%+v submitted=%+v", out2, brokerErr.submitted)
+	}
+}
+
+func TestRunWatchlistCycleRejectsInvalidUserAndZeroSellableQty(t *testing.T) {
+	rdb, _ := newMemRedisClient(t)
+	store := &fakeStore{
+		settings: tradeexec.UserSettings{UserID: 7, AutoTradeEnabled: true, DailyBuyRatio: 0.20, MaxSymbolPositionPct: 0.10},
+		creds:    tradeexec.Creds{UserID: 7, AppKey: "ak", AppSecret: "sk", AccessToken: "tok"},
+	}
+	broker := &fakeBroker{
+		account:     tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 50000, AvailableCash: 50000}}},
+		positions:   []tradeexec.Position{{Symbol: "AAPL.US", Quantity: 20, AvailableQuantity: 0, CostPrice: 100, LastPrice: 100}},
+		quotesByMkt: map[string][]tradeexec.Quote{"US": {{Symbol: "AAPL.US", LastDone: 100}}},
+	}
+	strat := &fakeStrategyRunner{
+		signals: []StrategySignal{{Symbol: "AAPL", Market: "US", Signal: "SELL", Score: 25, Confidence: 80, Price: 100}},
+	}
+	// 1. Missing userID must fail rather than falling back to userID=1
+	if _, err := runWatchlistCycle(context.Background(), store, broker, strat, rdb, Keys{}, RunInput{
+		UserID: 0, CustomSymbols: []platform.Target{{Symbol: "AAPL", Market: "US"}},
+	}); err == nil {
+		t.Fatal("expected userID <= 0 to return an error instead of falling back to userID=1")
+	}
+	// 2. Position with Quantity=20 but AvailableQuantity=0 must NOT sell
+	out, err := runWatchlistCycle(context.Background(), store, broker, strat, rdb, Keys{}, RunInput{
+		UserID: 7, CustomSymbols: []platform.Target{{Symbol: "AAPL", Market: "US"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["submittedOrdersCount"] != 0 || len(broker.submitted) != 0 {
+		t.Fatalf("expected T+1 locked position (AvailableQuantity=0) not to sell, got submitted=%+v", broker.submitted)
 	}
 }

@@ -54,7 +54,7 @@ func ParseKeyRing(activeKID, spec string, fallbacks ...string) *KeyRing {
 				for k, v := range parsed {
 					k = strings.TrimSpace(k)
 					v = strings.TrimSpace(v)
-					if k != "" && v != "" {
+					if k != "" && !strings.Contains(k, ":") && v != "" {
 						kr.Keys[k] = v
 					}
 				}
@@ -67,7 +67,7 @@ func ParseKeyRing(activeKID, spec string, fallbacks ...string) *KeyRing {
 				}
 				k := strings.TrimSpace(kv[0])
 				v := strings.TrimSpace(kv[1])
-				if k != "" && v != "" {
+				if k != "" && !strings.Contains(k, ":") && v != "" {
 					kr.Keys[k] = v
 				}
 			}
@@ -185,7 +185,8 @@ func (kr *KeyRing) DecryptStrict(token string) (string, error) {
 }
 
 // DecryptOrRaw decrypts v2:/v1:/raw Fernet tokens with the keyring and returns ""
-// if an encrypted v1:/v2: payload fails decryption; legacy unprefixed plaintext passes through.
+// if any encrypted payload (including unprefixed Fernet tokens starting with "gAAAAA")
+// fails decryption; legacy unprefixed plaintext passes through.
 func (kr *KeyRing) DecryptOrRaw(token string) string {
 	if token == "" {
 		return ""
@@ -193,7 +194,8 @@ func (kr *KeyRing) DecryptOrRaw(token string) string {
 	if plain, err := kr.DecryptStrict(token); err == nil {
 		return plain
 	}
-	if strings.HasPrefix(token, versionPrefixV1) || strings.HasPrefix(token, versionPrefixV2) {
+	trimmed := strings.TrimSpace(token)
+	if strings.HasPrefix(token, versionPrefixV1) || strings.HasPrefix(token, versionPrefixV2) || strings.HasPrefix(trimmed, "gAAAAA") {
 		return ""
 	}
 	return token

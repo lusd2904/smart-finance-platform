@@ -72,15 +72,28 @@ const cache = ref([]);
 const commandstats = ref(null);
 const usedmemory = ref(null);
 const { proxy } = getCurrentInstance();
+let commandstatsInstance = null;
+let usedmemoryInstance = null;
+
+function handleResize() {
+  commandstatsInstance && commandstatsInstance.resize();
+  usedmemoryInstance && usedmemoryInstance.resize();
+}
 
 function getList() {
   proxy.$modal.loading("正在加载缓存监控数据，请稍候！");
   getCache().then(response => {
-    proxy.$modal.closeLoading();
     cache.value = response.data;
 
-    const commandstatsIntance = echarts.init(commandstats.value, "macarons");
-    commandstatsIntance.setOption({
+    if (!commandstats.value || !usedmemory.value) return;
+    if (commandstatsInstance && commandstatsInstance.getDom?.() !== commandstats.value) {
+      commandstatsInstance.dispose();
+      commandstatsInstance = null;
+    }
+    if (!commandstatsInstance || commandstatsInstance.isDisposed?.()) {
+      commandstatsInstance = echarts.init(commandstats.value, "macarons");
+    }
+    commandstatsInstance.setOption({
       tooltip: {
         trigger: "item",
         formatter: "{a} <br/>{b} : {c} ({d}%)"
@@ -98,7 +111,14 @@ function getList() {
         }
       ]
     });
-    const usedmemoryInstance = echarts.init(usedmemory.value, "macarons");
+
+    if (usedmemoryInstance && usedmemoryInstance.getDom?.() !== usedmemory.value) {
+      usedmemoryInstance.dispose();
+      usedmemoryInstance = null;
+    }
+    if (!usedmemoryInstance || usedmemoryInstance.isDisposed?.()) {
+      usedmemoryInstance = echarts.init(usedmemory.value, "macarons");
+    }
     usedmemoryInstance.setOption({
       tooltip: {
         formatter: "{b} <br/>{a} : " + cache.value.info.used_memory_human
@@ -120,13 +140,26 @@ function getList() {
           ]
         }
       ]
-    })
-    window.addEventListener("resize", () => {
-      commandstatsIntance.resize();
-      usedmemoryInstance.resize();
     });
-  })
+  }).catch(() => {}).finally(() => {
+    proxy.$modal.closeLoading();
+  });
 }
 
-getList();
+onMounted(() => {
+  window.addEventListener("resize", handleResize);
+  getList();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("resize", handleResize);
+  if (commandstatsInstance) {
+    commandstatsInstance.dispose();
+    commandstatsInstance = null;
+  }
+  if (usedmemoryInstance) {
+    usedmemoryInstance.dispose();
+    usedmemoryInstance = null;
+  }
+});
 </script>

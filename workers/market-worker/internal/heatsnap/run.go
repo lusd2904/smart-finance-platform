@@ -110,7 +110,11 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 	if !got.Valid || got.Int64 != 1 {
 		return map[string]any{"market": market, "skipped": "locked"}, nil
 	}
-	defer conn.ExecContext(context.Background(), `SELECT RELEASE_LOCK(?)`, "heatsnap_"+market)
+	defer func() {
+		relCtx, relCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _ = conn.ExecContext(relCtx, `SELECT RELEASE_LOCK(?)`, "heatsnap_"+market)
+		relCancel()
+	}()
 
 	started := time.Now()
 
@@ -120,7 +124,7 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 		for _, ix := range mc.Indices {
 			idx = append(idx, ix.Code)
 		}
-		iq := fetchQuotes(idx)
+		iq := fetchQuotes(ctx, idx)
 		for _, q := range iq {
 			if q.TradeDate == "" {
 				continue
@@ -173,7 +177,7 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 	for _, ix := range mc.Indices {
 		idxCodes = append(idxCodes, ix.Code)
 	}
-	quotes := fetchQuotes(append(codes, idxCodes...))
+	quotes := fetchQuotes(ctx, append(codes, idxCodes...))
 	if len(quotes) < len(codes)/3 {
 		return nil, fmt.Errorf("tencent quotes too few: %d/%d", len(quotes), len(codes))
 	}
@@ -496,6 +500,11 @@ func nf(p *float64) any {
 }
 
 func saveRows(ctx context.Context, db *sql.DB, market, tradeDate string, snap time.Time, ccy string, rows []*Row) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	for i := 0; i < len(rows); i += 300 {
 		j := i + 300
 		if j > len(rows) {
@@ -519,11 +528,11 @@ turnover_rate, volume_ratio, amplitude, market_cap, pe, pb, chg_5d, chg_20d, fro
 change_pct=VALUES(change_pct), turnover=VALUES(turnover), volume=VALUES(volume), turnover_rate=VALUES(turnover_rate), volume_ratio=VALUES(volume_ratio),
 amplitude=VALUES(amplitude), market_cap=VALUES(market_cap), pe=VALUES(pe), pb=VALUES(pb), chg_5d=VALUES(chg_5d), chg_20d=VALUES(chg_20d),
 from_52w_high=VALUES(from_52w_high), up_days=VALUES(up_days), heat_score=VALUES(heat_score), limit_flag=VALUES(limit_flag), currency=VALUES(currency)`)
-		if _, err := db.ExecContext(ctx, sb.String(), args...); err != nil {
+		if _, err := tx.ExecContext(ctx, sb.String(), args...); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func previousAnalysisTime(ctx context.Context, db *sql.DB, market, tradeDate string) time.Time {
@@ -538,14 +547,17 @@ func previousAnalysisTime(ctx context.Context, db *sql.DB, market, tradeDate str
 }
 
 func saveMeta(ctx context.Context, db *sql.DB, market, tradeDate string, snap time.Time, final bool, s *Summary, analysis, source string, regenerated bool) error {
-	js, _ := json.Marshal(s)
+	js, err := json.Marshal(s)
+	if err != nil {
+		return fmt.Errorf("marshal heat summary: %w", err)
+	}
 	fin := 0
 	if final {
 		fin = 1
 	}
 	st := snap.Format("2006-01-02 15:04:05")
 	if regenerated {
-		_, err := db.ExecContext(ctx, `INSERT INTO market_heat_snapshot_meta (market, trade_date, snap_time, is_final, total, advance, decline, flat, limit_up, limit_down,
+		_, err = db.ExecContext(ctx, `INSERT INTO market_heat_snapshot_meta (market, trade_date, snap_time, is_final, total, advance, decline, flat, limit_up, limit_down,
 turnover_total, turnover_avg5, heat_score, summary_json, analysis_text, analysis_source, analysis_time, update_time)
 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())
 ON DUPLICATE KEY UPDATE snap_time=VALUES(snap_time), is_final=GREATEST(is_final,VALUES(is_final)), total=VALUES(total), advance=VALUES(advance), decline=VALUES(decline),
@@ -556,7 +568,7 @@ analysis_time=VALUES(analysis_time), update_time=NOW()`,
 			s.Turnover.Total, nf(s.Turnover.Avg5), s.Heat.Score, string(js), analysis, source, st)
 		return err
 	}
-	_, err := db.ExecContext(ctx, `INSERT INTO market_heat_snapshot_meta (market, trade_date, snap_time, is_final, total, advance, decline, flat, limit_up, limit_down,
+	_, err = db.ExecContext(ctx, `INSERT INTO market_heat_snapshot_meta (market, trade_date, snap_time, is_final, total, advance, decline, flat, limit_up, limit_down,
 turnover_total, turnover_avg5, heat_score, summary_json, update_time)
 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())
 ON DUPLICATE KEY UPDATE snap_time=VALUES(snap_time), is_final=GREATEST(is_final,VALUES(is_final)), total=VALUES(total), advance=VALUES(advance), decline=VALUES(decline),

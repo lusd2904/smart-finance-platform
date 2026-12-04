@@ -408,13 +408,17 @@ FROM sentiment_analysis WHERE status = '0' ORDER BY create_time DESC LIMIT 1`).S
 		}
 	}
 	headlines := []map[string]interface{}{}
-	if hr, err := d.sql.QueryContext(ctx, `SELECT title, source, pub_time FROM sentiment_news WHERE pub_time IS NOT NULL ORDER BY pub_time DESC LIMIT 6`); err == nil {
+	if hr, err := d.sql.QueryContext(ctx, `SELECT title, source, pub_time FROM sentiment_news WHERE skip_analysis = 0 AND pub_time IS NOT NULL ORDER BY pub_time DESC LIMIT 6`); err == nil {
 		for hr.Next() {
 			var title, source sql.NullString
 			var pub sql.NullTime
 			if hr.Scan(&title, &source, &pub) == nil && title.String != "" {
 				headlines = append(headlines, map[string]interface{}{"title": title.String, "source": source.String, "pubTime": fmtTime(pub)})
 			}
+		}
+		if herr := hr.Err(); herr != nil {
+			hr.Close()
+			return nil, herr
 		}
 		hr.Close()
 	}

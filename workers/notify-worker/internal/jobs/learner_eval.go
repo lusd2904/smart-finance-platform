@@ -27,6 +27,7 @@ type lrnRowPrecomp struct {
 }
 
 type lrnDayPrecomp struct {
+	Idx  int
 	Date string
 	Rows []lrnRowPrecomp
 }
@@ -143,7 +144,7 @@ func buildLrnCache(d *lrnData, mkt string, win int, from string) *lrnCache {
 		if len(rows) < 30 {
 			continue
 		}
-		cache.days = append(cache.days, lrnDayPrecomp{Date: dt, Rows: rows})
+		cache.days = append(cache.days, lrnDayPrecomp{Idx: t, Date: dt, Rows: rows})
 	}
 	return cache
 }
@@ -151,10 +152,25 @@ func buildLrnCache(d *lrnData, mkt string, win int, from string) *lrnCache {
 func lrnEvalCached(d *lrnData, cache *lrnCache, mkt string, c *lrnCand, allowed map[string]bool) {
 	c.series = map[string]float64{}
 	var ex, hits, tos []float64
-	var cohorts []map[string]bool
+	type cohortRec struct {
+		idx int
+		m   map[string]bool
+	}
+	var cohorts []cohortRec
+	hasOrigIdx := false
 	for _, day := range cache.days {
+		if day.Idx > 0 {
+			hasOrigIdx = true
+			break
+		}
+	}
+	for dayPos, day := range cache.days {
 		if allowed != nil && !allowed[day.Date] {
 			continue
+		}
+		origIdx := dayPos
+		if hasOrigIdx {
+			origIdx = day.Idx
 		}
 		type sc struct {
 			s    string
@@ -200,11 +216,18 @@ func lrnEvalCached(d *lrnData, cache *lrnCache, mkt string, c *lrnCand, allowed 
 		}
 		to := 1.0
 		if len(cohorts) > 0 {
-			refIdx := len(cohorts) - lrnHoldDays
-			if refIdx < 0 {
-				refIdx = len(cohorts) - 1
+			prev := cohorts[0].m
+			foundRef := false
+			for j := len(cohorts) - 1; j >= 0; j-- {
+				if cohorts[j].idx <= origIdx-lrnHoldDays {
+					prev = cohorts[j].m
+					foundRef = true
+					break
+				}
 			}
-			prev := cohorts[refIdx]
+			if !foundRef {
+				prev = cohorts[len(cohorts)-1].m
+			}
 			k := 0
 			for s2 := range cur {
 				if prev[s2] {
@@ -213,7 +236,7 @@ func lrnEvalCached(d *lrnData, cache *lrnCache, mkt string, c *lrnCand, allowed 
 			}
 			to = 1 - float64(k)/lrnTopN
 		}
-		cohorts = append(cohorts, cur)
+		cohorts = append(cohorts, cohortRec{idx: origIdx, m: cur})
 		// Daily-equivalent excess return & turnover for 5-day overlapping cohorts
 		e := (pr - mean - 2*lrnCost[mkt]*to) / float64(lrnHoldDays)
 		ex = append(ex, e)
@@ -281,17 +304,40 @@ func pairedNeweyWestTStat(candSeries, refSeries map[string]float64, lag int) flo
 }
 
 func lrnStats(ex, hits, tos []float64) lrnStat {
-	if len(ex) == 0 {
+	n := len(ex)
+	if n == 0 {
 		return lrnStat{}
 	}
-	m, sd := lrnMeanSD(ex)
+	m, rawSD := lrnMeanSD(ex)
 	hm, _ := lrnMeanSD(hits)
 	tm, _ := lrnMeanSD(tos)
-	return lrnStat{Days: len(ex), Ex: r4(m * 100), IR: r4(m / sd * math.Sqrt(252)), Hit: r4(hm * 100), TO: r4(tm * 100)}
+	ir := 0.0
+	if rawSD > 1e-12 {
+		gamma0 := rawSD * rawSD
+		omega := gamma0
+		lag := lrnHoldDays - 1
+		for k := 1; k <= lag && k < n; k++ {
+			w := 1.0 - float64(k)/float64(lag+1)
+			gk := 0.0
+			for i := k; i < n; i++ {
+				gk += (ex[i] - m) * (ex[i-k] - m)
+			}
+			gk /= float64(n)
+			omega += 2.0 * w * gk
+		}
+		if omega < gamma0*0.25 {
+			omega = gamma0 * 0.25
+		}
+		hacSD := math.Sqrt(omega)
+		if hacSD > 1e-12 {
+			ir = r4(m / hacSD * math.Sqrt(252))
+		}
+	}
+	return lrnStat{Days: n, Ex: r4(m * 100), IR: ir, Hit: r4(hm * 100), TO: r4(tm * 100)}
 }
 func lrnMeanSD(x []float64) (float64, float64) {
 	if len(x) == 0 {
-		return 0, 1
+		return 0, 0
 	}
 	m := 0.0
 	for _, v := range x {
@@ -302,6 +348,6 @@ func lrnMeanSD(x []float64) (float64, float64) {
 	for _, v := range x {
 		s += (v - m) * (v - m)
 	}
-	return m, math.Sqrt(s/float64(len(x))) + 1e-12
+	return m, math.Sqrt(s / float64(len(x)))
 }
 func r4(v float64) float64 { return math.Round(v*10000) / 10000 }

@@ -2,6 +2,10 @@ package klineread
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -194,5 +198,89 @@ func TestApplyAdjFactors(t *testing.T) {
 	}
 	if deref(adj[1].Close) != 100.0 {
 		t.Fatalf("latest bar should remain 100, got %v", deref(adj[1].Close))
+	}
+
+	// AdjQFQTotal separates dividend price factor from split volume factor.
+	adjTotal := ApplyAdjFactorsWithSplits(
+		bars,
+		map[string]float64{"2026-06-01": 0.4, "2026-06-02": 1.0},
+		map[string]float64{"2026-06-01": 0.5, "2026-06-02": 1.0},
+		AdjQFQTotal,
+	)
+	if deref(adjTotal[0].Close) != 80.0 || deref(adjTotal[0].Volume) != 2000.0 {
+		t.Fatalf("AdjQFQTotal expected close=80 vol=2000, got close=%v vol=%v", deref(adjTotal[0].Close), deref(adjTotal[0].Volume))
+	}
+}
+
+func TestStopDateIncludesFullDayMinutesAndLimitedBatchSQL(t *testing.T) {
+	mem := NewMemStore()
+	mem.UpsertMinute(MinuteRow{
+		Symbol:  "AAPL",
+		Market:  "US",
+		BarTime: time.Date(2026, 9, 11, 14, 30, 0, 0, beijing),
+		Close:   123,
+	})
+	r := New(mem)
+	bars, err := r.QueryMinute(context.Background(), "US", "AAPL", "2026-09-11", "2026-09-11", nil)
+	if err != nil || len(bars) != 1 || deref(bars[0].Close) != 123 {
+		t.Fatalf("stop date must include full day minutes, got bars=%+v err=%v", bars, err)
+	}
+	lq, largs := dailyBatchLimitedSQL("US", []string{"AAPL"}, "2026-01-01", "2026-11-01", 60)
+	if !strings.Contains(lq, "ROW_NUMBER() OVER") || len(largs) != 5 {
+		t.Fatalf("unexpected limited batch sql: %s args=%v", lq, largs)
+	}
+}
+
+type adjStubConnector struct {
+	errAfterFirst bool
+	gotQuery      string
+}
+
+func (c *adjStubConnector) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *adjStubConnector) Driver() driver.Driver                        { return nil }
+func (c *adjStubConnector) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
+func (c *adjStubConnector) Close() error                                 { return nil }
+func (c *adjStubConnector) Begin() (driver.Tx, error)                    { return nil, errors.New("unused") }
+func (c *adjStubConnector) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.gotQuery = query
+	return &adjStubRows{errAfterFirst: c.errAfterFirst}, nil
+}
+
+type adjStubRows struct {
+	idx           int
+	errAfterFirst bool
+}
+
+func (r *adjStubRows) Columns() []string { return []string{"trade_date", "split_factor"} }
+func (r *adjStubRows) Close() error      { return nil }
+func (r *adjStubRows) Next(dest []driver.Value) error {
+	if r.idx == 0 {
+		dest[0] = "2025-12-31"
+		dest[1] = 0.5
+		r.idx++
+		return nil
+	}
+	if r.errAfterFirst {
+		return errors.New("stream reset")
+	}
+	return io.EOF
+}
+
+func TestQueryAdjFactorsAnchorAndRowsErr(t *testing.T) {
+	connOK := &adjStubConnector{}
+	dbOK := sql.OpenDB(connOK)
+	defer dbOK.Close()
+	stOK := &SQLStore{DB: dbOK}
+	m := stOK.QueryAdjFactors(context.Background(), "HK", "0700.HK", "2026-01-01", "2026-11-01", AdjQFQSplit)
+	if !strings.Contains(connOK.gotQuery, "UNION ALL") || m["2025-12-31"] != 0.5 {
+		t.Fatalf("expected UNION ALL anchor query and factor 0.5, got query=%q map=%+v", connOK.gotQuery, m)
+	}
+
+	connErr := &adjStubConnector{errAfterFirst: true}
+	dbErr := sql.OpenDB(connErr)
+	defer dbErr.Close()
+	stErr := &SQLStore{DB: dbErr}
+	if mErr := stErr.QueryAdjFactors(context.Background(), "HK", "0700.HK", "2026-01-01", "2026-11-01", AdjQFQSplit); len(mErr) != 0 {
+		t.Fatalf("rows.Err must discard partial factors, got %+v", mErr)
 	}
 }

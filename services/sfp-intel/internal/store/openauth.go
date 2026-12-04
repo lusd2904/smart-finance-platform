@@ -72,7 +72,8 @@ JOIN sys_user_role ur ON ur.user_id = u.user_id
 JOIN sys_role r ON r.role_id = ur.role_id AND r.status = '0' AND r.del_flag = '0'
 LEFT JOIN sys_role_menu rm ON rm.role_id = r.role_id
 LEFT JOIN sys_menu m ON m.menu_id = rm.menu_id AND m.status = '0'
-WHERE u.user_id = ? AND u.status = '0' AND u.del_flag = '0' AND (r.role_id = 1 OR m.perms = ?)`, userID, perm).Scan(&n)
+WHERE u.user_id = ? AND u.status = '0' AND u.del_flag = '0'
+  AND (r.role_id = 1 OR LOWER(TRIM(r.role_key)) = 'admin' OR m.perms = '*:*:*' OR m.perms = ?)`, userID, perm).Scan(&n)
 	if err != nil {
 		return false, err
 	}

@@ -21,6 +21,44 @@ let downloadLoadingInstance;
 // 是否显示重新登录
 export let isRelogin = { show: false };
 
+/**
+ * 统一处理 401 未授权/会话失效跳转，避免 PC 端与移动端重复弹窗或跳转死循环。
+ *
+ * @returns {Promise<never>} 固定返回被拒绝的 Promise
+ */
+function handleUnauthorized() {
+  if (isMobileLocation()) {
+    if (!isRelogin.show) {
+      isRelogin.show = true
+      useUserStore().logOut().finally(() => {
+        isRelogin.show = false
+        const back = `${location.pathname}${location.search}${location.hash}`
+        const loginPath = mobileLoginPath(location.pathname)
+        const home = mobileHomePath(location.pathname)
+        const okBack = back.startsWith(home) ? back : home
+        location.href = `${loginPath}?redirect=${encodeURIComponent(okBack)}`
+      })
+    }
+    return Promise.reject('无效的会话，或者会话已过期，请重新登录。')
+  }
+  if (!isRelogin.show) {
+    isRelogin.show = true
+    ElMessageBox.confirm('登录状态已过期，您可以继续留在该页面，或者重新登录', '系统提示', {
+      confirmButtonText: '重新登录',
+      cancelButtonText: '取消',
+      type: 'warning'
+    }).then(() => {
+      useUserStore().logOut().finally(() => {
+        isRelogin.show = false
+        location.href = '/login'
+      })
+    }).catch(() => {
+      isRelogin.show = false
+    })
+  }
+  return Promise.reject('无效的会话，或者会话已过期，请重新登录。')
+}
+
 axios.defaults.headers['Content-Type'] = 'application/json;charset=utf-8'
 // 创建axios实例
 const service = axios.create({
@@ -53,7 +91,8 @@ service.interceptors.request.use(async config => {
       data: typeof config.data === 'object' ? JSON.stringify(config.data) : config.data,
       time: new Date().getTime()
     }
-    const requestSize = Object.keys(JSON.stringify(requestObj)).length; // 请求数据大小
+    const requestRaw = JSON.stringify(requestObj); // 请求数据大小
+    const requestSize = requestRaw.length;
     const limitSize = 5 * 1024 * 1024; // 限制存放数据5M
     if (requestSize >= limitSize) {
       console.warn(`[${config.url}]: ` + '请求数据大小超出允许的5M限制，无法进行防重复提交验证。')
@@ -110,41 +149,31 @@ service.interceptors.response.use(async res => {
     }
     // 响应若命中了传输层加密，这里先还原为原始业务 JSON。
     res = await decryptTransportResponse(res)
+    // 二进制数据则直接返回；若响应实为 JSON 错误体（如 blob 接口返回 401/500 JSON），先解包交由统一错误处理
+    if (res.request.responseType === 'blob' || res.request.responseType === 'arraybuffer') {
+      const contentType = String(res.headers?.['content-type'] || '').toLowerCase()
+      if (res.request.responseType === 'blob' && contentType.includes('application/json') && res.data instanceof Blob) {
+        try {
+          const text = await res.data.text()
+          const parsed = JSON.parse(text)
+          if (parsed && typeof parsed === 'object' && typeof parsed.code === 'number') {
+            res.data = parsed
+          } else {
+            return res.data
+          }
+        } catch {
+          return res.data
+        }
+      } else {
+        return res.data
+      }
+    }
     // 未设置状态码则默认成功状态
     const code = res.data.code || 200;
     // 获取错误信息
     const msg = errorCode[code] || res.data.msg || errorCode['default']
-    // 二进制数据则直接返回
-    if (res.request.responseType ===  'blob' || res.request.responseType ===  'arraybuffer') {
-      return res.data
-    }
     if (code === 401) {
-      if (isMobileLocation()) {
-        if (!isRelogin.show) {
-          isRelogin.show = true
-          useUserStore().logOut().finally(() => {
-            isRelogin.show = false
-            const back = `${location.pathname}${location.search}${location.hash}`
-            const loginPath = mobileLoginPath(location.pathname)
-            const home = mobileHomePath(location.pathname)
-            const okBack = back.startsWith(home) ? back : home
-            location.href = `${loginPath}?redirect=${encodeURIComponent(okBack)}`
-          })
-        }
-        return Promise.reject('无效的会话，或者会话已过期，请重新登录。')
-      }
-      if (!isRelogin.show) {
-        isRelogin.show = true;
-        ElMessageBox.confirm('登录状态已过期，您可以继续留在该页面，或者重新登录', '系统提示', { confirmButtonText: '重新登录', cancelButtonText: '取消', type: 'warning' }).then(() => {
-          isRelogin.show = false;
-          useUserStore().logOut().then(() => {
-            location.href = '/index';
-          })
-      }).catch(() => {
-        isRelogin.show = false;
-      });
-    }
-      return Promise.reject('无效的会话，或者会话已过期，请重新登录。')
+      return handleUnauthorized()
     } else if (code === 500) {
       if (!res.config?.silent) {
         ElMessage({ message: msg, type: 'error' })
@@ -184,6 +213,9 @@ service.interceptors.response.use(async res => {
     const response = error.response
     const responseStatus = response?.status
     const responseCode = response?.data?.code
+    if (responseStatus === 401 || responseCode === 401) {
+      return handleUnauthorized()
+    }
     const responseMsg = response?.data?.msg
     if (responseMsg) {
       if (!error.config?.silent) {

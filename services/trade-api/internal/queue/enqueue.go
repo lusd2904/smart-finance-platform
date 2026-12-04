@@ -73,6 +73,16 @@ func (e *Enqueuer) Submit(ctx context.Context, jobType string, payload map[strin
 	}
 	pipe := e.redis.TxPipeline()
 	pipe.LPush(ctx, queueKey, string(raw))
+	if idxKey := jobspec.ActiveIndexKey(qName); idxKey != "" {
+		pipe.HSet(ctx, idxKey, jobID, jobType)
+		pipe.Expire(ctx, idxKey, 48*time.Hour)
+	}
+	if jobspec.SlowLLMJobTypes[jobType] {
+		if slowKey := jobspec.SlowIndexKey(qName); slowKey != "" {
+			pipe.HSet(ctx, slowKey, jobID, string(raw))
+			pipe.Expire(ctx, slowKey, 48*time.Hour)
+		}
+	}
 	pipe.Set(ctx, fmt.Sprintf(ticketKeyFmt, jobID), ticketRaw, ticketTTLSeconds*time.Second)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return nil, err

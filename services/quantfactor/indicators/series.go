@@ -4,7 +4,12 @@ package indicators
 
 import "math"
 
-// RollingMean computes O(N) simple moving average via prefix sums.
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+// RollingMean computes O(N) simple moving average via sliding sums,
+// breaking and recovering cleanly across non-finite (NaN/Inf) points.
 func RollingMean(xs []float64, length int) []*float64 {
 	n := len(xs)
 	out := make([]*float64, n)
@@ -12,19 +17,27 @@ func RollingMean(xs []float64, length int) []*float64 {
 		return out
 	}
 	sum := 0.0
+	validRun := 0
 	for i := 0; i < n; i++ {
+		if !isFinite(xs[i]) {
+			sum = 0
+			validRun = 0
+			continue
+		}
 		sum += xs[i]
-		if i >= length {
+		validRun++
+		if validRun > length {
 			sum -= xs[i-length]
 		}
-		if i+1 >= length {
+		if validRun >= length {
 			out[i] = ptr(round4(sum / float64(length)))
 		}
 	}
 	return out
 }
 
-// EMA computes O(N) exponential moving average (alpha = 2/(length+1)).
+// EMA computes O(N) exponential moving average (alpha = 2/(length+1)),
+// resetting cleanly if a non-finite value appears.
 func EMA(xs []float64, length int) []*float64 {
 	n := len(xs)
 	out := make([]*float64, n)
@@ -32,10 +45,19 @@ func EMA(xs []float64, length int) []*float64 {
 		return out
 	}
 	alpha := 2.0 / (float64(length) + 1)
-	cur := xs[0]
-	out[0] = ptr(round4(cur))
-	for i := 1; i < n; i++ {
-		cur = alpha*xs[i] + (1-alpha)*cur
+	cur := 0.0
+	hasCur := false
+	for i := 0; i < n; i++ {
+		if !isFinite(xs[i]) {
+			hasCur = false
+			continue
+		}
+		if !hasCur {
+			cur = xs[i]
+			hasCur = true
+		} else {
+			cur = alpha*xs[i] + (1-alpha)*cur
+		}
 		out[i] = ptr(round4(cur))
 	}
 	return out
@@ -49,25 +71,42 @@ func RSI(close []float64, length int) []*float64 {
 	if length <= 0 || n <= length {
 		return out
 	}
-	var sumG, sumL float64
-	for i := 1; i <= length; i++ {
-		d := close[i] - close[i-1]
-		if d > 0 {
-			sumG += d
-		} else if d < 0 {
-			sumL -= d
-		}
+	run := 0
+	if isFinite(close[0]) {
+		run = 1
 	}
-	avgG := sumG / float64(length)
-	avgL := sumL / float64(length)
-	out[length] = ptr(round2(rsiVal(avgG, avgL)))
-	for i := length + 1; i < n; i++ {
+	var sumG, sumL, avgG, avgL float64
+	seeded := false
+	for i := 1; i < n; i++ {
+		if !isFinite(close[i]) {
+			run = 0
+			seeded = false
+			sumG = 0
+			sumL = 0
+			continue
+		}
+		if run == 0 {
+			run = 1
+			continue
+		}
 		d := close[i] - close[i-1]
 		g, l := 0.0, 0.0
 		if d > 0 {
 			g = d
 		} else if d < 0 {
 			l = -d
+		}
+		run++
+		if !seeded {
+			sumG += g
+			sumL += l
+			if run == length+1 {
+				avgG = sumG / float64(length)
+				avgL = sumL / float64(length)
+				seeded = true
+				out[i] = ptr(round2(rsiVal(avgG, avgL)))
+			}
+			continue
 		}
 		avgG = (avgG*float64(length-1) + g) / float64(length)
 		avgL = (avgL*float64(length-1) + l) / float64(length)
@@ -99,18 +138,25 @@ func MACD(close []float64, fast, slow, signal int) (dif, dea, hist []*float64) {
 	eSlow := emaRaw(close, slow)
 	difRaw := make([]float64, n)
 	for i := 0; i < n; i++ {
-		difRaw[i] = eFast[i] - eSlow[i]
-		dif[i] = ptr(round4(difRaw[i]))
+		if isFinite(eFast[i]) && isFinite(eSlow[i]) {
+			difRaw[i] = eFast[i] - eSlow[i]
+			dif[i] = ptr(round4(difRaw[i]))
+		} else {
+			difRaw[i] = math.NaN()
+		}
 	}
 	deaRaw := emaRaw(difRaw, signal)
 	for i := 0; i < n; i++ {
-		dea[i] = ptr(round4(deaRaw[i]))
-		hist[i] = ptr(round4(difRaw[i] - deaRaw[i]))
+		if isFinite(difRaw[i]) && isFinite(deaRaw[i]) {
+			dea[i] = ptr(round4(deaRaw[i]))
+			hist[i] = ptr(round4(difRaw[i] - deaRaw[i]))
+		}
 	}
 	return
 }
 
-// BOLL computes O(N) Bollinger Bands (using sample std N-1, consistent with quantfactor).
+// BOLL computes Bollinger Bands (using sample std N-1, consistent with quantfactor)
+// directly per window close[i-length+1 : i+1] to eliminate sliding cancellation/drift.
 func BOLL(close []float64, length int, mult float64) (mid, upper, lower []*float64) {
 	n := len(close)
 	mid = make([]*float64, n)
@@ -119,31 +165,30 @@ func BOLL(close []float64, length int, mult float64) (mid, upper, lower []*float
 	if length <= 1 || n < length {
 		return
 	}
-	// FIX 2026-11-22 (Q4b): 以首个价格为偏移量做"平移求和"，避免 sumSq − sum²/n 在价格量级大、
-	// 波动小时的灾难性抵消（结果与原公式数学等价）。
-	shift := close[0]
-	var sum, sumSq float64
-	for i := 0; i < n; i++ {
-		x := close[i] - shift
-		sum += x
-		sumSq += x * x
-		if i >= length {
-			old := close[i-length] - shift
-			sum -= old
-			sumSq -= old * old
-		}
-		if i+1 >= length {
-			m := shift + sum/float64(length)
-			// Numerically safe variance with sample denominator (length-1)
-			v := (sumSq - sum*sum/float64(length)) / float64(length-1)
-			if v < 0 {
-				v = 0
+	for i := length - 1; i < n; i++ {
+		win := close[i-length+1 : i+1]
+		sum := 0.0
+		valid := true
+		for _, v := range win {
+			if !isFinite(v) {
+				valid = false
+				break
 			}
-			sd := math.Sqrt(v)
-			mid[i] = ptr(round4(m))
-			upper[i] = ptr(round4(m + mult*sd))
-			lower[i] = ptr(round4(m - mult*sd))
+			sum += v
 		}
+		if !valid {
+			continue
+		}
+		m := sum / float64(length)
+		var sq float64
+		for _, v := range win {
+			d := v - m
+			sq += d * d
+		}
+		sd := math.Sqrt(sq / float64(length-1))
+		mid[i] = ptr(round4(m))
+		upper[i] = ptr(round4(m + mult*sd))
+		lower[i] = ptr(round4(m - mult*sd))
 	}
 	return
 }
@@ -157,20 +202,46 @@ func ATR(high, low, close []float64, length int) []*float64 {
 		return out
 	}
 	tr := make([]float64, n)
-	tr[0] = high[0] - low[0]
-	for i := 1; i < n; i++ {
+	trValid := make([]bool, n)
+	for i := 0; i < n; i++ {
+		if !isFinite(high[i]) || !isFinite(low[i]) || !isFinite(close[i]) {
+			continue
+		}
+		if i == 0 {
+			tr[0] = high[0] - low[0]
+			trValid[0] = true
+			continue
+		}
+		if !isFinite(close[i-1]) {
+			continue
+		}
 		hl := high[i] - low[i]
 		hc := math.Abs(high[i] - close[i-1])
 		lc := math.Abs(low[i] - close[i-1])
 		tr[i] = math.Max(hl, math.Max(hc, lc))
+		trValid[i] = true
 	}
 	sum := 0.0
-	for i := 0; i < length; i++ {
-		sum += tr[i]
-	}
-	cur := sum / float64(length)
-	out[length-1] = ptr(round4(cur))
-	for i := length; i < n; i++ {
+	validRun := 0
+	seeded := false
+	cur := 0.0
+	for i := 0; i < n; i++ {
+		if !trValid[i] {
+			sum = 0
+			validRun = 0
+			seeded = false
+			continue
+		}
+		validRun++
+		if !seeded {
+			sum += tr[i]
+			if validRun == length {
+				cur = sum / float64(length)
+				seeded = true
+				out[i] = ptr(round4(cur))
+			}
+			continue
+		}
 		cur = (cur*float64(length-1) + tr[i]) / float64(length)
 		out[i] = ptr(round4(cur))
 	}
@@ -195,7 +266,8 @@ func KDJ(high, low, close []float64, length, signal int) (kOut, dOut, jOut []*fl
 	alpha := 1.0 / float64(signal)
 	k, d := 50.0, 50.0
 	for i := 0; i < n; i++ {
-		if i+1 < length {
+		if i+1 < length || !isFinite(close[i]) || !isFinite(rMax[i]) || !isFinite(rMin[i]) {
+			k, d = 50.0, 50.0
 			continue
 		}
 		rsv := 50.0
@@ -222,6 +294,9 @@ func WilliamsR(high, low, close []float64, length int) []*float64 {
 	rMax := rollingMaxSeries(high, length)
 	rMin := rollingMinSeries(low, length)
 	for i := length - 1; i < n; i++ {
+		if !isFinite(close[i]) || !isFinite(rMax[i]) || !isFinite(rMin[i]) {
+			continue
+		}
 		if span := rMax[i] - rMin[i]; span > 0 {
 			out[i] = ptr(round2(-100 * (rMax[i] - close[i]) / span))
 		} else {
@@ -239,17 +314,29 @@ func OBV(close, volume []float64) []*float64 {
 		return out
 	}
 	acc := 0.0
-	out[0] = ptr(0)
-	for i := 1; i < n; i++ {
+	prevClose := 0.0
+	hasPrev := false
+	for i := 0; i < n; i++ {
+		if !isFinite(close[i]) {
+			hasPrev = false
+			continue
+		}
+		if !hasPrev {
+			prevClose = close[i]
+			hasPrev = true
+			out[i] = ptr(round2(acc))
+			continue
+		}
 		v := 0.0
-		if i < len(volume) && volume[i] > 0 {
+		if i < len(volume) && isFinite(volume[i]) && volume[i] > 0 {
 			v = volume[i]
 		}
-		if close[i] > close[i-1] {
+		if close[i] > prevClose {
 			acc += v
-		} else if close[i] < close[i-1] {
+		} else if close[i] < prevClose {
 			acc -= v
 		}
+		prevClose = close[i]
 		out[i] = ptr(round2(acc))
 	}
 	return out
@@ -259,7 +346,14 @@ func rollingMaxSeries(xs []float64, w int) []float64 {
 	n := len(xs)
 	out := make([]float64, n)
 	dq := make([]int, 0, w)
+	badUntil := -1
 	for i := 0; i < n; i++ {
+		if !isFinite(xs[i]) {
+			dq = dq[:0]
+			badUntil = i + w
+			out[i] = math.NaN()
+			continue
+		}
 		for len(dq) > 0 && dq[0] <= i-w {
 			dq = dq[1:]
 		}
@@ -267,7 +361,11 @@ func rollingMaxSeries(xs []float64, w int) []float64 {
 			dq = dq[:len(dq)-1]
 		}
 		dq = append(dq, i)
-		out[i] = xs[dq[0]]
+		if i < badUntil || i+1 < w {
+			out[i] = math.NaN()
+		} else {
+			out[i] = xs[dq[0]]
+		}
 	}
 	return out
 }
@@ -276,7 +374,14 @@ func rollingMinSeries(xs []float64, w int) []float64 {
 	n := len(xs)
 	out := make([]float64, n)
 	dq := make([]int, 0, w)
+	badUntil := -1
 	for i := 0; i < n; i++ {
+		if !isFinite(xs[i]) {
+			dq = dq[:0]
+			badUntil = i + w
+			out[i] = math.NaN()
+			continue
+		}
 		for len(dq) > 0 && dq[0] <= i-w {
 			dq = dq[1:]
 		}
@@ -284,7 +389,11 @@ func rollingMinSeries(xs []float64, w int) []float64 {
 			dq = dq[:len(dq)-1]
 		}
 		dq = append(dq, i)
-		out[i] = xs[dq[0]]
+		if i < badUntil || i+1 < w {
+			out[i] = math.NaN()
+		} else {
+			out[i] = xs[dq[0]]
+		}
 	}
 	return out
 }
@@ -295,9 +404,21 @@ func emaRaw(xs []float64, length int) []float64 {
 		return out
 	}
 	alpha := 2.0 / (float64(length) + 1)
-	out[0] = xs[0]
-	for i := 1; i < len(xs); i++ {
-		out[i] = alpha*xs[i] + (1-alpha)*out[i-1]
+	cur := 0.0
+	hasCur := false
+	for i := 0; i < len(xs); i++ {
+		if !isFinite(xs[i]) {
+			out[i] = math.NaN()
+			hasCur = false
+			continue
+		}
+		if !hasCur {
+			cur = xs[i]
+			hasCur = true
+		} else {
+			cur = alpha*xs[i] + (1-alpha)*cur
+		}
+		out[i] = cur
 	}
 	return out
 }

@@ -200,12 +200,15 @@ func TestIssueTokenRateLimitUniformErrorsAndRandomSession(t *testing.T) {
 		}
 	}
 
-	// 10 failures on same username triggers lockout.
+	// 10 failures on same (username, IP) triggers lockout on that IP without locking out other IPs.
 	for i := 0; i < 10; i++ {
-		_, _ = svc.IssueTokenFromIP(context.Background(), "bruteuser", "wrong", "10.0.0.9")
+		_, _ = svc.IssueTokenFromIP(context.Background(), "admin", "wrong", "10.0.0.9")
 	}
-	if _, err := svc.IssueTokenFromIP(context.Background(), "bruteuser", "good-pass", "10.0.0.99"); err == nil || !strings.Contains(err.Error(), "15分钟") {
-		t.Fatalf("expected user lockout after 10 failures, got %v", err)
+	if _, err := svc.IssueTokenFromIP(context.Background(), "admin", "good-pass", "10.0.0.9"); err == nil || !strings.Contains(err.Error(), "15分钟") {
+		t.Fatalf("expected user+IP lockout after 10 failures on same IP, got %v", err)
+	}
+	if _, err := svc.IssueTokenFromIP(context.Background(), "admin", "good-pass", "10.0.0.99"); err != nil {
+		t.Fatalf("distinct IP must not be locked out by attacker failures, got %v", err)
 	}
 
 	// IP lockout across distinct usernames.

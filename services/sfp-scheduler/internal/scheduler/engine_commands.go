@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -29,7 +31,7 @@ func (e *Engine) RunOnce(ctx context.Context, jobID int64) error {
 		tmp.schedule = cur.schedule
 	}
 	e.mu.Unlock()
-	e.enqueueJob(ctx, tmp, "run")
+	_ = e.enqueueJob(ctx, tmp, "run")
 	return nil
 }
 
@@ -61,8 +63,10 @@ func (e *Engine) listenCommands(ctx context.Context) {
 }
 
 func (e *Engine) handleCommand(ctx context.Context, channel, raw string) {
+	cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	if channel == SyncChannel {
-		if err := e.Sync(ctx); err != nil && ctx.Err() == nil {
+		if err := e.Sync(cmdCtx); err != nil && cmdCtx.Err() == nil {
 			e.logger.Warn("sync command failed", "err", err)
 		}
 		return
@@ -75,17 +79,21 @@ func (e *Engine) handleCommand(ctx context.Context, channel, raw string) {
 	action, _ := payload["action"].(string)
 	switch action {
 	case "sync":
-		if err := e.Sync(ctx); err != nil && ctx.Err() == nil {
+		if err := e.Sync(cmdCtx); err != nil && cmdCtx.Err() == nil {
 			e.logger.Warn("sync command failed", "err", err)
 		}
 	case "run":
 		id, err := asInt64(payload["jobId"])
-		if err != nil {
-			e.logger.Warn("run command missing jobId")
+		if err != nil || id <= 0 {
+			e.logger.Warn("run command invalid jobId", "raw", truncate(raw, 120))
+			return
+		}
+		if !e.IsLeader() || !e.ensureLeaseFresh(cmdCtx) {
+			e.logger.Warn("ignore run command without active leader lease", "jobId", id)
 			return
 		}
 		e.logger.Info("immediate run command", "jobId", id)
-		if err := e.RunOnce(ctx, id); err != nil {
+		if err := e.RunOnce(cmdCtx, id); err != nil {
 			e.logger.Warn("immediate run failed", "jobId", id, "err", err)
 		}
 	}
@@ -134,9 +142,11 @@ func asInt64(v any) (int64, error) {
 	case json.Number:
 		return n.Int64()
 	case string:
-		var out int64
-		_, err := fmt.Sscan(n, &out)
-		return out, err
+		s := strings.TrimSpace(n)
+		if s == "" {
+			return 0, fmt.Errorf("empty id")
+		}
+		return strconv.ParseInt(s, 10, 64)
 	default:
 		return 0, fmt.Errorf("not an id")
 	}

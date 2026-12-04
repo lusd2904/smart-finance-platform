@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 
@@ -39,8 +41,21 @@ func (s *Server) Health(w http.ResponseWriter, _ *http.Request) {
 	response.Success(w, map[string]string{"status": "ok"})
 }
 
+var captchaRateScript = redis.NewScript(httpx.FixedWindowLuaScript)
+
+const captchaIPMaxPerMin = 30
+
 func (s *Server) CaptchaImage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if s.Redis != nil {
+		if ip := loginClientIP(r); ip != "" {
+			key := httpx.FixedWindowKey("captcha_ip_limit", ip, time.Minute, time.Now())
+			if n, err := captchaRateScript.Run(ctx, s.Redis, []string{key}, int64(time.Minute/time.Millisecond)).Int64(); err == nil && n > captchaIPMaxPerMin {
+				response.Warn(w, "请求过于频繁，请稍后再试")
+				return
+			}
+		}
+	}
 	captchaEnabled := s.Auth.ConfigFlag(ctx, "sys.account.captchaEnabled", true)
 	registerEnabled := s.Auth.ConfigFlag(ctx, "sys.account.registerUser", false)
 	uuid := generateUUID()
@@ -149,10 +164,13 @@ func loginClientIP(r *http.Request) string {
 	}
 	peer := net.ParseIP(host)
 	if peer != nil && (peer.IsLoopback() || peer.IsPrivate()) {
-		for _, h := range []string{"CF-Connecting-IP", "X-Real-IP"} {
-			if v := strings.TrimSpace(r.Header.Get(h)); net.ParseIP(v) != nil {
+		if strings.TrimSpace(os.Getenv("TRUST_CF_HEADERS")) == "1" {
+			if v := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); net.ParseIP(v) != nil {
 				return v
 			}
+		}
+		if v := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(v) != nil {
+			return v
 		}
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			if v := strings.TrimSpace(strings.Split(xff, ",")[0]); net.ParseIP(v) != nil {

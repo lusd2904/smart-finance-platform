@@ -1,11 +1,24 @@
 package quantfactor
 
 import (
+	"encoding/json"
 	"math"
+	"sort"
 	"strings"
 )
 
 const SchemaVersion = "quant-factor-v3"
+
+var canonicalFactorSet = map[string]bool{
+	"trend":       true,
+	"priceAction": true,
+	"momentum":    true,
+	"breakout":    true,
+	"volumeFlow":  true,
+	"reversion":   true,
+	"volatility":  true,
+	"liquidity":   true,
+}
 
 // All profile weights are strictly normalized to sum to 1.00.
 var profileWeights = map[string]map[string]float64{
@@ -62,18 +75,39 @@ func MarketWeights(market string) map[string]float64 {
 }
 
 // NormalizeWeights ensures non-negative factor weights sum strictly to 1.0.
+// It resolves weightAliases deterministically before canonical keys and drops unknown keys.
 // This eliminates scale drift between legacy sum=1.14 configs and sum=1.00 learned weights.
 func NormalizeWeights(weights map[string]float64) map[string]float64 {
 	if len(weights) == 0 {
 		return nil
 	}
-	out := make(map[string]float64, len(weights))
-	sum := 0.0
-	for k, v := range weights {
+	cleanVal := func(v float64) float64 {
 		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
-			v = 0
+			return 0
 		}
-		out[k] = v
+		return v
+	}
+	keys := make([]string, 0, len(weights))
+	for k := range weights {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	out := make(map[string]float64, len(canonicalFactorSet))
+	// Apply aliases first, then canonical keys so canonical names deterministically win.
+	for _, k := range keys {
+		if mapped, ok := weightAliases[k]; ok && canonicalFactorSet[mapped] {
+			out[mapped] = cleanVal(weights[k])
+		}
+	}
+	for _, k := range keys {
+		if canonicalFactorSet[k] {
+			out[k] = cleanVal(weights[k])
+		}
+	}
+
+	sum := 0.0
+	for _, v := range out {
 		sum += v
 	}
 	if sum <= 0 {
@@ -137,17 +171,42 @@ func MergeWeights(profile string, custom map[string]float64) map[string]float64 
 	for k, v := range profileWeights[key] {
 		out[k] = v
 	}
-	for name, value := range custom {
-		mapped := name
-		if a, ok := weightAliases[name]; ok {
-			mapped = a
+	if len(custom) > 0 {
+		keys := make([]string, 0, len(custom))
+		for k := range custom {
+			keys = append(keys, k)
 		}
-		if _, ok := out[mapped]; !ok {
-			continue
+		sort.Strings(keys)
+		for _, name := range keys {
+			if mapped, ok := weightAliases[name]; ok {
+				if _, exists := out[mapped]; exists {
+					out[mapped] = custom[name]
+				}
+			}
 		}
-		out[mapped] = value
+		for _, name := range keys {
+			if _, exists := out[name]; exists {
+				out[name] = custom[name]
+			}
+		}
 	}
 	return NormalizeWeights(out)
+}
+
+func floatFromProfileVal(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil
+	default:
+		return 0, false
+	}
 }
 
 // MergeProfileConfig accepts the plat_strategy_profile JSON shape
@@ -165,19 +224,27 @@ func MergeProfileConfig(profile string, cfg map[string]any) map[string]float64 {
 	if nested, ok := cfg["weights"].(map[string]any); ok {
 		raw = nested
 	}
-	for name, value := range raw {
-		mapped := name
-		if a, ok := weightAliases[name]; ok {
-			mapped = a
+	if len(raw) > 0 {
+		keys := make([]string, 0, len(raw))
+		for k := range raw {
+			keys = append(keys, k)
 		}
-		if _, exists := out[mapped]; !exists {
-			continue
+		sort.Strings(keys)
+		for _, name := range keys {
+			if mapped, ok := weightAliases[name]; ok {
+				if _, exists := out[mapped]; exists {
+					if fv, okF := floatFromProfileVal(raw[name]); okF {
+						out[mapped] = fv
+					}
+				}
+			}
 		}
-		switch x := value.(type) {
-		case float64:
-			out[mapped] = x
-		case int:
-			out[mapped] = float64(x)
+		for _, name := range keys {
+			if _, exists := out[name]; exists {
+				if fv, okF := floatFromProfileVal(raw[name]); okF {
+					out[name] = fv
+				}
+			}
 		}
 	}
 	return NormalizeWeights(out)
@@ -313,14 +380,17 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 	brk := 0.0
 	dh20, dh60 := g("distanceHigh20", 0), g("distanceHigh60", 0)
 	vr20 := g("volumeRatio20", 0)
-	brk += smoothRamp(dh20, -12, 2, -10, 14)
-	if dh20 >= 0 {
+	bollBW := g("bollBandwidth20", 0)
+	if vr20 > 0 && bollBW > 0 {
+		brk += smoothRamp(dh20, -12, 2, -10, 14)
+		brk += smoothRamp(dh60, -18, 2, -6, 10)
+	}
+	if dh20 > 0 && vr20 > 0 && bollBW > 0 {
 		tags = append(tags, "20日突破")
-	} else if dh20 >= -2 {
+	} else if dh20 >= -2 && dh20 < 0 && vr20 > 0 && bollBW > 0 {
 		tags = append(tags, "接近20日高点")
 	}
-	brk += smoothRamp(dh60, -18, 2, -6, 10)
-	if dh60 >= 0 {
+	if dh60 > 0 && vr20 > 0 && bollBW > 0 {
 		tags = append(tags, "60日突破")
 	}
 	brk += smoothRamp(vr20, 0.5, 2.0, -5, 10)
@@ -330,10 +400,10 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 		tags = append(tags, "温和放量")
 	}
 	brk += smoothRamp(g("volumeRatio60", 0), 0.6, 1.8, -2, 4)
-	if g("dayChangePercent", 0) > 0 && dh20 >= -3 {
+	if g("dayChangePercent", 0) > 0 && dh20 >= -3 && vr20 > 0 && bollBW > 0 {
 		brk += smoothRamp(g("dayChangePercent", 0), 0, 5, 0, 4)
 	}
-	if g("bollBandwidth20", 0) <= 10 && dh20 >= -4 {
+	if dh20 > 0 && vr20 > 0 && bollBW > 0 && bollBW <= 10 {
 		brk += 4
 	}
 	breakout := clamp(brk*1.15, -50, 50)
@@ -418,7 +488,9 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 			vol += smoothRamp(bandwidth, 16, 35, 6, -8)
 		}
 	}
-	vol += smoothRamp(g("downsideVol20", 0), 1.0, 4.5, 6, -10)
+	if vol20 > 0 {
+		vol += smoothRamp(g("downsideVol20", 0), 1.0, 4.5, 6, -10)
+	}
 	volatility := clamp(vol*1.3, -50, 50)
 
 	// 8. Liquidity (currency-normalized to USD before log-scoring, standardized to [-50, +50])

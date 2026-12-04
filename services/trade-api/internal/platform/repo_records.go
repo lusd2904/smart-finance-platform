@@ -8,12 +8,25 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 func (r *Repo) ListRiskRules(ctx context.Context) ([]RiskRule, error) {
-	rows, err := r.DB.QueryContext(ctx, `
-SELECT rule_id, rule_name, rule_type, IFNULL(symbol,''), threshold, enabled, IFNULL(remark,''), create_time
-FROM plat_risk_rule ORDER BY rule_id DESC`)
+	return r.ListRiskRulesForUser(ctx, 0, true)
+}
+
+func (r *Repo) ListRiskRulesForUser(ctx context.Context, userID int, isAdmin bool) ([]RiskRule, error) {
+	q := `
+SELECT rule_id, IFNULL(user_id,0), rule_name, rule_type, IFNULL(symbol,''), threshold, enabled, IFNULL(remark,''), create_time
+FROM plat_risk_rule`
+	var args []interface{}
+	if !isAdmin {
+		q += ` WHERE user_id = 0 OR user_id = ?`
+		args = append(args, userID)
+	}
+	q += ` ORDER BY rule_id DESC`
+	rows, err := r.DB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -22,7 +35,7 @@ FROM plat_risk_rule ORDER BY rule_id DESC`)
 	for rows.Next() {
 		var rr RiskRule
 		var ct sql.NullTime
-		if err := rows.Scan(&rr.ID, &rr.Name, &rr.Type, &rr.Symbol, &rr.Threshold, &rr.Enabled, &rr.Remark, &ct); err != nil {
+		if err := rows.Scan(&rr.ID, &rr.UserID, &rr.Name, &rr.Type, &rr.Symbol, &rr.Threshold, &rr.Enabled, &rr.Remark, &ct); err != nil {
 			return nil, err
 		}
 		rr.CreateTime = formatTime(ct)
@@ -31,33 +44,81 @@ FROM plat_risk_rule ORDER BY rule_id DESC`)
 	return out, rows.Err()
 }
 
-func (r *Repo) AddRiskRule(ctx context.Context, name, typ, symbol string, threshold float64, enabled, remark string) (int64, error) {
+func (r *Repo) AddRiskRule(ctx context.Context, userID int, name, typ, symbol string, threshold float64, enabled, remark string) (int64, error) {
 	res, err := r.DB.ExecContext(ctx, `
-INSERT INTO plat_risk_rule (rule_name, rule_type, symbol, threshold, enabled, remark, create_time, update_time)
-VALUES (?,?,?,?,?,?,NOW(),NOW())`, name, typ, nullStr(symbol), threshold, enabled, nullStr(remark))
+INSERT INTO plat_risk_rule (user_id, rule_name, rule_type, symbol, threshold, enabled, remark, create_time, update_time)
+VALUES (?,?,?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())`, userID, name, typ, nullStr(symbol), threshold, enabled, nullStr(remark))
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
 }
 
-func (r *Repo) UpdateRiskRule(ctx context.Context, id int, name, typ, symbol string, threshold float64, enabled, remark string) error {
-	_, err := r.DB.ExecContext(ctx, `
-UPDATE plat_risk_rule SET rule_name=?, rule_type=?, symbol=?, threshold=?, enabled=?, remark=?, update_time=NOW()
+func (r *Repo) UpdateRiskRule(ctx context.Context, id, userID int, isAdmin bool, name, typ, symbol string, threshold float64, enabled, remark string) error {
+	if id <= 0 {
+		return httpx.NewPublicError("规则ID无效")
+	}
+	var (
+		res sql.Result
+		err error
+	)
+	if isAdmin {
+		res, err = r.DB.ExecContext(ctx, `
+UPDATE plat_risk_rule SET rule_name=?, rule_type=?, symbol=?, threshold=?, enabled=?, remark=?, update_time=UTC_TIMESTAMP()
 WHERE rule_id=?`, name, typ, nullStr(symbol), threshold, enabled, nullStr(remark), id)
-	return err
+	} else {
+		res, err = r.DB.ExecContext(ctx, `
+UPDATE plat_risk_rule SET rule_name=?, rule_type=?, symbol=?, threshold=?, enabled=?, remark=?, update_time=UTC_TIMESTAMP()
+WHERE rule_id=? AND user_id=?`, name, typ, nullStr(symbol), threshold, enabled, nullStr(remark), id, userID)
+	}
+	if err != nil {
+		return err
+	}
+	if !isAdmin {
+		if n, _ := res.RowsAffected(); n == 0 {
+			var owner int
+			if qerr := r.DB.QueryRowContext(ctx, `SELECT IFNULL(user_id,0) FROM plat_risk_rule WHERE rule_id=?`, id).Scan(&owner); qerr == sql.ErrNoRows {
+				return httpx.NewPublicError("风控规则不存在")
+			} else if qerr == nil && owner != userID {
+				return httpx.NewPublicError("无权限修改全局或他人风控规则")
+			}
+		}
+	}
+	return nil
 }
 
-func (r *Repo) DeleteRiskRule(ctx context.Context, id int) error {
-	_, err := r.DB.ExecContext(ctx, `DELETE FROM plat_risk_rule WHERE rule_id = ?`, id)
-	return err
+func (r *Repo) DeleteRiskRule(ctx context.Context, id, userID int, isAdmin bool) error {
+	if id <= 0 {
+		return httpx.NewPublicError("规则ID无效")
+	}
+	var (
+		res sql.Result
+		err error
+	)
+	if isAdmin {
+		res, err = r.DB.ExecContext(ctx, `DELETE FROM plat_risk_rule WHERE rule_id = ?`, id)
+	} else {
+		res, err = r.DB.ExecContext(ctx, `DELETE FROM plat_risk_rule WHERE rule_id = ? AND user_id = ?`, id, userID)
+	}
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var owner int
+		if qerr := r.DB.QueryRowContext(ctx, `SELECT IFNULL(user_id,0) FROM plat_risk_rule WHERE rule_id=?`, id).Scan(&owner); qerr == sql.ErrNoRows {
+			return httpx.NewPublicError("风控规则不存在")
+		} else if qerr == nil && !isAdmin && owner != userID {
+			return httpx.NewPublicError("无权限删除全局或他人风控规则")
+		}
+	}
+	return nil
 }
 
 func (r *Repo) ExpireOverdueRiskEvents(ctx context.Context, userID int, hours int) (int, error) {
 	res, err := r.DB.ExecContext(ctx, `
 UPDATE plat_risk_event SET review_status = 'overdue'
 WHERE user_id = ? AND review_status IN ('pending_review','need_review')
-  AND create_time <= DATE_SUB(NOW(), INTERVAL ? HOUR)`, userID, hours)
+  AND create_time <= DATE_SUB(UTC_TIMESTAMP(), INTERVAL ? HOUR)`, userID, hours)
 	if err != nil {
 		return 0, err
 	}
@@ -114,7 +175,7 @@ FROM plat_risk_event WHERE event_id = ? AND user_id = ?`, eventID, userID).Scan(
 func (r *Repo) AddRiskEvent(ctx context.Context, userID int, ruleID *int, level, title, content, symbol, review, handled string) error {
 	_, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_risk_event (user_id, rule_id, event_level, title, content, symbol, handled, review_status, create_time)
-VALUES (?,?,?,?,?,?,?,?,NOW())`, userID, nullIntPtr(ruleID), level, title, content, nullStr(symbol), handled, review)
+VALUES (?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`, userID, nullIntPtr(ruleID), level, title, content, nullStr(symbol), handled, review)
 	return err
 }
 
@@ -183,33 +244,20 @@ FROM plat_strategy_profile_user WHERE user_id = ? ORDER BY profile_code`, userID
 }
 
 func (r *Repo) UpsertUserStrategyProfile(ctx context.Context, userID int, code, name, configJSON string) error {
-	var id sql.NullInt64
-	_ = r.DB.QueryRowContext(ctx, `
-SELECT id FROM plat_strategy_profile_user WHERE user_id = ? AND profile_code = ?`, userID, code).Scan(&id)
-	if id.Valid {
-		_, err := r.DB.ExecContext(ctx, `
-UPDATE plat_strategy_profile_user SET profile_name=?, config_json=?, update_time=NOW()
-WHERE user_id=? AND profile_code=?`, name, configJSON, userID, code)
-		return err
-	}
 	_, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_strategy_profile_user (user_id, profile_code, profile_name, config_json, update_time)
-VALUES (?,?,?,?,NOW())`, userID, code, name, configJSON)
+VALUES (?,?,?,?,UTC_TIMESTAMP())
+ON DUPLICATE KEY UPDATE profile_name=VALUES(profile_name), config_json=VALUES(config_json), update_time=UTC_TIMESTAMP()`,
+		userID, code, name, configJSON)
 	return err
 }
 
 func (r *Repo) UpsertGlobalStrategyProfile(ctx context.Context, code, name, configJSON string) error {
-	var id sql.NullInt64
-	_ = r.DB.QueryRowContext(ctx, `SELECT profile_id FROM plat_strategy_profile WHERE profile_code = ?`, code).Scan(&id)
-	if id.Valid {
-		_, err := r.DB.ExecContext(ctx, `
-UPDATE plat_strategy_profile SET profile_name=?, config_json=?, update_time=NOW() WHERE profile_code=?`,
-			name, configJSON, code)
-		return err
-	}
 	_, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_strategy_profile (profile_code, profile_name, config_json, update_time)
-VALUES (?,?,?,NOW())`, code, name, configJSON)
+VALUES (?,?,?,UTC_TIMESTAMP())
+ON DUPLICATE KEY UPDATE profile_name=VALUES(profile_name), config_json=VALUES(config_json), update_time=UTC_TIMESTAMP()`,
+		code, name, configJSON)
 	return err
 }
 
@@ -250,32 +298,38 @@ func (r *Repo) GetBoundProfile(ctx context.Context, userID int) string {
 }
 
 func (r *Repo) BindUserStrategy(ctx context.Context, userID int, code string) error {
-	var id sql.NullInt64
-	_ = r.DB.QueryRowContext(ctx, `SELECT bind_id FROM plat_user_strategy_bind WHERE user_id = ?`, userID).Scan(&id)
-	if id.Valid {
-		_, err := r.DB.ExecContext(ctx, `
-UPDATE plat_user_strategy_bind SET profile_code=?, update_time=NOW() WHERE user_id=?`, code, userID)
-		return err
-	}
 	_, err := r.DB.ExecContext(ctx, `
-INSERT INTO plat_user_strategy_bind (user_id, profile_code, update_time) VALUES (?,?,NOW())`, userID, code)
+INSERT INTO plat_user_strategy_bind (user_id, profile_code, update_time)
+VALUES (?,?,UTC_TIMESTAMP())
+ON DUPLICATE KEY UPDATE profile_code=VALUES(profile_code), update_time=UTC_TIMESTAMP()`, userID, code)
 	return err
 }
 
-func (r *Repo) AddAiBatchRun(ctx context.Context, cycleID string, symbolsCount int, summary string) (int64, error) {
+func (r *Repo) AddAiBatchRun(ctx context.Context, userID int, cycleID string, symbolsCount int, summary string) (int64, error) {
 	res, err := r.DB.ExecContext(ctx, `
-INSERT INTO plat_ai_batch_run (cycle_id, symbols_count, success_count, status, summary, create_time)
-VALUES (?, ?, 0, '0', ?, NOW())`, cycleID, symbolsCount, summary)
+INSERT INTO plat_ai_batch_run (user_id, cycle_id, symbols_count, success_count, status, summary, create_time)
+VALUES (?, ?, ?, 0, '0', ?, UTC_TIMESTAMP())`, userID, cycleID, symbolsCount, summary)
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
 }
 
-func (r *Repo) ListAiBatches(ctx context.Context, limit int) ([]AiBatchRun, error) {
-	rows, err := r.DB.QueryContext(ctx, `
-SELECT batch_id, cycle_id, symbols_count, success_count, status, summary, create_time
-FROM plat_ai_batch_run ORDER BY create_time DESC LIMIT ?`, limit)
+func (r *Repo) ListAiBatches(ctx context.Context, userID int, isAdmin bool, limit int) ([]AiBatchRun, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 20
+	}
+	q := `
+SELECT batch_id, IFNULL(user_id,0), cycle_id, symbols_count, success_count, status, summary, create_time
+FROM plat_ai_batch_run`
+	var args []interface{}
+	if !isAdmin {
+		q += ` WHERE user_id = ?`
+		args = append(args, userID)
+	}
+	q += ` ORDER BY create_time DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := r.DB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -284,7 +338,7 @@ FROM plat_ai_batch_run ORDER BY create_time DESC LIMIT ?`, limit)
 	for rows.Next() {
 		var b AiBatchRun
 		var ct sql.NullTime
-		if err := rows.Scan(&b.ID, &b.CycleID, &b.SymbolsCount, &b.SuccessCount, &b.Status, &b.Summary, &ct); err != nil {
+		if err := rows.Scan(&b.ID, &b.UserID, &b.CycleID, &b.SymbolsCount, &b.SuccessCount, &b.Status, &b.Summary, &ct); err != nil {
 			return nil, err
 		}
 		b.CreateTime = formatTime(ct)
@@ -293,7 +347,21 @@ FROM plat_ai_batch_run ORDER BY create_time DESC LIMIT ?`, limit)
 	return out, rows.Err()
 }
 
-func (r *Repo) ListAiBatchItems(ctx context.Context, batchID int) ([]AiBatchItem, error) {
+func (r *Repo) ListAiBatchItems(ctx context.Context, batchID, userID int, isAdmin bool) ([]AiBatchItem, error) {
+	if batchID <= 0 {
+		return nil, httpx.NewPublicError("批次ID无效")
+	}
+	var owner int
+	err := r.DB.QueryRowContext(ctx, `SELECT IFNULL(user_id,0) FROM plat_ai_batch_run WHERE batch_id = ?`, batchID).Scan(&owner)
+	if err == sql.ErrNoRows {
+		return nil, httpx.NewPublicError("研判批次不存在")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !isAdmin && owner != userID {
+		return nil, httpx.NewPublicError("无权限查看该研判批次")
+	}
 	rows, err := r.DB.QueryContext(ctx, `
 SELECT item_id, symbol, market, decision, confidence, summary, status, create_time
 FROM plat_ai_batch_item WHERE batch_id = ? ORDER BY item_id`, batchID)
@@ -390,21 +458,18 @@ FROM plat_feishu_subscription WHERE user_id = ?`, userID).Scan(
 }
 
 func (r *Repo) UpsertFeishuSub(ctx context.Context, userID int, personal, group, personalWH, groupWH, pushTime, tz string) (*FeishuSub, error) {
-	existing, _ := r.GetFeishuSub(ctx, userID)
-	if existing != nil {
-		_, err := r.DB.ExecContext(ctx, `
-UPDATE plat_feishu_subscription SET personal_enabled=?, group_enabled=?, personal_webhook=?, group_webhook=?,
-       push_time=?, timezone=?, update_time=NOW() WHERE user_id=?`,
-			personal, group, nullStr(personalWH), nullStr(groupWH), pushTime, tz, userID)
-		if err != nil {
-			return nil, err
-		}
-		return r.GetFeishuSub(ctx, userID)
-	}
 	_, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_feishu_subscription
 (user_id, personal_enabled, group_enabled, personal_webhook, group_webhook, push_time, timezone, create_time, update_time)
-VALUES (?,?,?,?,?,?,?,NOW(),NOW())`, userID, personal, group, nullStr(personalWH), nullStr(groupWH), pushTime, tz)
+VALUES (?,?,?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())
+ON DUPLICATE KEY UPDATE
+  personal_enabled=VALUES(personal_enabled),
+  group_enabled=VALUES(group_enabled),
+  personal_webhook=VALUES(personal_webhook),
+  group_webhook=VALUES(group_webhook),
+  push_time=VALUES(push_time),
+  timezone=VALUES(timezone),
+  update_time=UTC_TIMESTAMP()`, userID, personal, group, nullStr(personalWH), nullStr(groupWH), pushTime, tz)
 	if err != nil {
 		return nil, err
 	}

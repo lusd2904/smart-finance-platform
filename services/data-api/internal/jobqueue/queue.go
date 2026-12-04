@@ -116,13 +116,33 @@ func TicketView(job *Job, status string) map[string]interface{} {
 	if job == nil {
 		return nil
 	}
-	return map[string]interface{}{
+	view := map[string]interface{}{
 		"accepted":   true,
 		"jobId":      job.JobID,
 		"type":       job.Type,
 		"queue":      firstNonEmpty(job.Queue, GroupFor(job.Type)),
 		"status":     status,
 		"enqueuedAt": job.EnqueuedAt,
+	}
+	for _, key := range []string{"userId", "ownerUserId"} {
+		if uid := ticketUserID(job.Payload[key]); uid > 0 {
+			view["userId"] = uid
+			break
+		}
+	}
+	return view
+}
+
+func ticketUserID(v interface{}) int64 {
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case float64:
+		return int64(x)
+	default:
+		return 0
 	}
 }
 

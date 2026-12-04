@@ -58,3 +58,15 @@ func TestJobsGatewayCheckOrigin(t *testing.T) {
 		t.Fatal("expected unlisted origin to be rejected under WS_ALLOWED_ORIGINS")
 	}
 }
+
+func TestNormalizeIntervalClampsBounds(t *testing.T) {
+	if got := normalizeInterval(""); got != defaultIntervalSeconds {
+		t.Fatalf("empty interval=%d, want %d", got, defaultIntervalSeconds)
+	}
+	if got := normalizeInterval("1"); got != minIntervalSeconds {
+		t.Fatalf("low interval=%d, want %d", got, minIntervalSeconds)
+	}
+	if got := normalizeInterval("999"); got != maxIntervalSeconds {
+		t.Fatalf("high interval=%d, want %d", got, maxIntervalSeconds)
+	}
+}

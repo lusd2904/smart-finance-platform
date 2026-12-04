@@ -29,7 +29,7 @@ const (
 	minParts  = 33
 )
 
-var codeRE = regexp.MustCompile(`v_(\w+)="([^"]*)"`)
+var codeRE = regexp.MustCompile(`v_([A-Za-z0-9_.-]+)="([^"]*)"`)
 
 var defaultUA = http.Header{
 	"User-Agent": []string{"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
@@ -103,8 +103,20 @@ func Symbol(symbol, market string) string {
 func cnSymbol(symbol string) string {
 	code := strings.TrimSpace(symbol)
 	lower := strings.ToLower(code)
-	if strings.HasPrefix(lower, "sh") || strings.HasPrefix(lower, "sz") {
+	if strings.HasPrefix(lower, "sh") || strings.HasPrefix(lower, "sz") || strings.HasPrefix(lower, "bj") {
 		return lower
+	}
+	if strings.HasSuffix(lower, ".sh") || strings.HasSuffix(lower, ".ss") {
+		return "sh" + strings.TrimSuffix(strings.TrimSuffix(lower, ".sh"), ".ss")
+	}
+	if strings.HasSuffix(lower, ".sz") {
+		return "sz" + strings.TrimSuffix(lower, ".sz")
+	}
+	if strings.HasSuffix(lower, ".bj") {
+		return "bj" + strings.TrimSuffix(lower, ".bj")
+	}
+	if strings.HasPrefix(code, "920") || strings.HasPrefix(code, "8") || strings.HasPrefix(code, "4") {
+		return "bj" + code
 	}
 	if strings.HasPrefix(code, "6") || strings.HasPrefix(code, "9") {
 		return "sh" + code

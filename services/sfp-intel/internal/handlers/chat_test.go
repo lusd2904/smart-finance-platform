@@ -112,13 +112,17 @@ func TestOpenTokenRateLimitAndUniformErrors(t *testing.T) {
 		t.Fatalf("expected uniform %q, got %v / %v", openLoginFail, r1["msg"], r2["msg"])
 	}
 
-	// 10 failures on same username triggers lockout even from new IP.
+	// 10 failures on same (username, IP) locks out that IP without DoS-locking other IPs.
 	for i := 0; i < 10; i++ {
-		_ = callToken("alice", "bad", "10.0.1."+strconv.Itoa(i)+":1111")
+		_ = callToken("alice", "bad", "10.0.1.5:1111")
 	}
-	lockedUserResp := callToken("alice", "good-pass", "10.0.9.9:1111")
+	lockedUserResp := callToken("alice", "good-pass", "10.0.1.5:2222")
 	if msg, _ := lockedUserResp["msg"].(string); !strings.Contains(msg, "15分钟") {
-		t.Fatalf("expected user lockout after 10 failures, got %v", lockedUserResp)
+		t.Fatalf("expected user+IP lockout after 10 failures on same IP, got %v", lockedUserResp)
+	}
+	distinctIPResp := callToken("alice", "good-pass", "10.0.9.9:1111")
+	if code, _ := distinctIPResp["code"].(float64); code != 200 {
+		t.Fatalf("distinct IP must not be locked out by attacker failures, got %v", distinctIPResp)
 	}
 
 	// 10 failures from same IP across distinct usernames locks out IP.

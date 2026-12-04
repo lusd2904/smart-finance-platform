@@ -118,6 +118,7 @@ func SlowIndexKey(q QueueName) string {
 // SlowLLMJobTypes identifies slow jobs eligible for fast-lane bypass promotion.
 var SlowLLMJobTypes = map[string]bool{
 	"stock_pick_run": true,
+	"learner_run":    true,
 }
 
 func GroupFor(jobType string) QueueName {

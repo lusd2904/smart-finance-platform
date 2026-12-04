@@ -157,28 +157,51 @@ func (db *DB) ListJobLogs(ctx context.Context, jobName string, pageNum, pageSize
 
 func (db *DB) LatestJobLogsByNames(ctx context.Context, names []string) (map[string]JobLogRow, error) {
 	out := map[string]JobLogRow{}
+	unique := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
 	for _, name := range names {
-		if strings.TrimSpace(name) == "" {
-			continue
+		n := strings.TrimSpace(name)
+		if n != "" && !seen[n] {
+			seen[n] = true
+			unique = append(unique, n)
 		}
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(unique)), ",")
+	args := make([]interface{}, len(unique))
+	for i, n := range unique {
+		args[i] = n
+	}
+	rows, err := db.QueryContext(ctx, `
+		SELECT job_name, create_time, status, job_msg, exc_info
+		FROM (
+			SELECT job_name, create_time, status,
+			       IFNULL(job_message,'') AS job_msg,
+			       IFNULL(exception_info,'') AS exc_info,
+			       ROW_NUMBER() OVER (PARTITION BY job_name ORDER BY create_time DESC, job_log_id DESC) AS rn
+			FROM sys_job_log
+			WHERE job_name IN (`+placeholders+`)
+		) ranked
+		WHERE rn = 1`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var jobName string
 		var row JobLogRow
 		var createTime sql.NullTime
-		err := db.QueryRowContext(ctx, `
-			SELECT create_time, status, IFNULL(job_message,''), IFNULL(exception_info,'')
-			FROM sys_job_log WHERE job_name = ? ORDER BY create_time DESC LIMIT 1`, name).Scan(
-			&createTime, &row.Status, &row.JobMessage, &row.ExceptionInfo)
-		if err == sql.ErrNoRows {
-			continue
-		}
-		if err != nil {
+		if err := rows.Scan(&jobName, &createTime, &row.Status, &row.JobMessage, &row.ExceptionInfo); err != nil {
 			return nil, err
 		}
 		if createTime.Valid {
 			row.CreateTime = timeutil.FormatBeijing(createTime.Time)
 		}
-		out[name] = row
+		out[jobName] = row
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func (db *DB) CountTodayJobLogs(ctx context.Context, names []string) (success int, failed int, err error) {
@@ -194,8 +217,8 @@ func (db *DB) CountTodayJobLogs(ctx context.Context, names []string) (success in
 	var okCount, failCount int
 	err = db.QueryRowContext(ctx, `
 		SELECT
-			SUM(CASE WHEN status = '0' THEN 1 ELSE 0 END),
-			SUM(CASE WHEN status = '1' THEN 1 ELSE 0 END)
+			COALESCE(SUM(CASE WHEN status = '0' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = '1' THEN 1 ELSE 0 END), 0)
 		FROM sys_job_log
 		WHERE job_name IN (`+placeholders+`) AND create_time >= ?`, append(args, start)...).Scan(&okCount, &failCount)
 	if err != nil {
@@ -206,7 +229,7 @@ func (db *DB) CountTodayJobLogs(ctx context.Context, names []string) (success in
 
 func (db *DB) CountJobLogsSince(ctx context.Context, since time.Time) (total int, failed int, err error) {
 	err = db.QueryRowContext(ctx, `
-		SELECT COUNT(*), SUM(CASE WHEN status = '1' THEN 1 ELSE 0 END)
+		SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = '1' THEN 1 ELSE 0 END), 0)
 		FROM sys_job_log WHERE create_time >= ?`, since).Scan(&total, &failed)
 	return total, failed, err
 }
@@ -565,10 +588,14 @@ func heatNullInt(v sql.NullInt64) interface{} {
 }
 
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	if n <= 0 {
+		return ""
+	}
+	rs := []rune(s)
+	if len(rs) <= n {
 		return s
 	}
-	return s[:n]
+	return string(rs[:n])
 }
 
 func IsAnalysisTarget(target string) bool { return isAnalysisTarget(target) }

@@ -114,7 +114,8 @@ class CliBackend:
         if stdin:
             cmd.append("-i")
         return cmd + [
-            self.container, "mysql", "-uroot", f"-p{self.password}", self.database,
+            "-e", f"MYSQL_PWD={self.password}",
+            self.container, "mysql", "-uroot", self.database,
         ]
 
     def query(self, sql: str) -> list[list[str]]:
@@ -179,16 +180,17 @@ class PymysqlBackend:
 
 
 def split_mysql_statements(text: str) -> list[str]:
-    """按分隔符切分 SQL 语句；处理 DELIMITER 指令、引号与三种注释。跨行块注释有状态。"""
+    """按分隔符切分 SQL 语句；处理 DELIMITER 指令、跨行引号与三种注释。"""
     stmts: list[str] = []
     buf: list[str] = []
     delim = ";"
     in_block_comment = False
+    in_quote: str | None = None
 
     for raw_line in text.splitlines(keepends=True):
         stripped = raw_line.strip()
         low = stripped.lower()
-        if not in_block_comment and (low.startswith("delimiter ") or low.startswith("delimiter\t")):
+        if not in_block_comment and in_quote is None and (low.startswith("delimiter ") or low.startswith("delimiter\t")):
             parts = stripped.split()
             if len(parts) == 2:
                 if "".join(buf).strip():
@@ -207,21 +209,26 @@ def split_mysql_statements(text: str) -> list[str]:
                     in_block_comment = False
                     j = end + 2
                 continue
-            c = raw_line[j]
-            if c in ("'", '"', "`"):
-                quote = c
+            if in_quote is not None:
+                c = raw_line[j]
                 buf.append(c)
-                j += 1
-                while j < n:
-                    buf.append(raw_line[j])
-                    if quote != "`" and raw_line[j] == "\\" and j + 1 < n:
+                if in_quote != "`" and c == "\\" and j + 1 < n:
+                    buf.append(raw_line[j + 1])
+                    j += 2
+                    continue
+                if c == in_quote:
+                    if j + 1 < n and raw_line[j + 1] == in_quote:
                         buf.append(raw_line[j + 1])
                         j += 2
                         continue
-                    if raw_line[j] == quote:
-                        j += 1
-                        break
-                    j += 1
+                    in_quote = None
+                j += 1
+                continue
+            c = raw_line[j]
+            if c in ("'", '"', "`"):
+                in_quote = c
+                buf.append(c)
+                j += 1
                 continue
             if c == "/" and raw_line[j:j + 2] == "/*":
                 end = raw_line.find("*/", j + 2)
@@ -313,12 +320,15 @@ def cmd_apply(args: argparse.Namespace) -> int:
         path = Path(args.file)
         if not path.is_absolute():
             path = Path.cwd() / path
+        path = path.resolve()
         if not path.is_file():
             print(f"!! 文件不存在: {path}", file=sys.stderr)
             return 1
         names = [path.name]
+        file_map: dict[str, Path] = {path.name: path}
     else:
         names = discover_files()
+        file_map = {n: SQL_DIR / n for n in names}
 
     if args.dry_run:
         print_plan(names, args, single_file=bool(args.file))
@@ -338,7 +348,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
     for name in pending:
         print(f"--> 执行 {name}")
         try:
-            backend.run_script((SQL_DIR / name).read_bytes())
+            backend.run_script(file_map[name].read_bytes())
             record_applied(backend, name)
             print(f"    OK 已登记 schema_version ← {name}（{datetime.now():%Y-%m-%d %H:%M:%S}）")
         except Exception as e:  # noqa: BLE001 —— 单文件失败不影响 --keep-going 续传

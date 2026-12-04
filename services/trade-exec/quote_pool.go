@@ -1,6 +1,7 @@
 package tradeexec
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -69,6 +70,7 @@ type quotePool struct {
 	maxBackoff  time.Duration
 	maxFails    int
 	circuitHold time.Duration
+	closed      bool
 }
 
 func newQuotePool(factory quoteFactory) *quotePool {
@@ -103,20 +105,38 @@ func CloseQuoteSessions() {
 
 func (p *quotePool) CloseAll() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, e := range p.entries {
-		if e == nil || e.sess == nil {
-			continue
+	p.closed = true
+	toClose := make([]quoteSession, 0, len(p.entries))
+	for k, e := range p.entries {
+		if e != nil && e.sess != nil {
+			toClose = append(toClose, e.sess)
+			e.sess = nil
 		}
-		old := e.sess
-		e.sess = nil
-		_ = old.Close()
+		delete(p.entries, k)
+	}
+	p.mu.Unlock()
+	for _, s := range toClose {
+		_ = s.Close()
 	}
 }
 
 func (p *quotePool) acquire(creds Creds) (quoteSession, error) {
+	return p.acquireCtx(context.Background(), creds)
+}
+
+func (p *quotePool) acquireCtx(ctx context.Context, creds Creds) (quoteSession, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	key := creds.Signature()
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, errors.New("quote session pool closed")
+	}
 	e := p.entries[key]
 	if e == nil {
 		e = &quoteEntry{}
@@ -146,8 +166,12 @@ func (p *quotePool) acquire(creds Creds) (quoteSession, error) {
 	if e.create != nil {
 		call := e.create
 		p.mu.Unlock()
-		<-call.done
-		return call.sess, call.err
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-call.done:
+			return call.sess, call.err
+		}
 	}
 
 	call := &quoteCreate{done: make(chan struct{})}
@@ -170,6 +194,16 @@ func (p *quotePool) acquire(creds Creds) (quoteSession, error) {
 		p.mu.Unlock()
 		return nil, err
 	}
+	if p.closed {
+		delete(p.entries, key)
+		call.err = errors.New("quote session pool closed")
+		close(call.done)
+		p.mu.Unlock()
+		if sess != nil {
+			_ = sess.Close()
+		}
+		return nil, call.err
+	}
 	e.sess = sess
 	e.failures = 0
 	e.nextTry = time.Time{}
@@ -186,13 +220,18 @@ func (p *quotePool) evictStaleLocked(userID int, keepKey string) {
 	}
 	prefix := itoa(userID) + ":"
 	for k, e := range p.entries {
-		if k == keepKey || e == nil || e.sess == nil {
+		if k == keepKey || e == nil {
 			continue
 		}
 		if strings.HasPrefix(k, prefix) {
-			old := e.sess
-			e.sess = nil
-			go func(s quoteSession) { _ = s.Close() }(old)
+			if e.sess != nil {
+				old := e.sess
+				e.sess = nil
+				go func(s quoteSession) { _ = s.Close() }(old)
+			}
+			if e.create == nil {
+				delete(p.entries, k)
+			}
 		}
 	}
 }
@@ -201,13 +240,16 @@ func (p *quotePool) evictStaleLocked(userID int, keepKey string) {
 func (p *quotePool) evictIdleLocked(keepKey string) {
 	now := p.now()
 	for k, e := range p.entries {
-		if k == keepKey || e == nil || e.sess == nil || e.create != nil || e.lastUsed.IsZero() {
+		if k == keepKey || e == nil || e.create != nil {
 			continue
 		}
-		if now.Sub(e.lastUsed) > quoteIdleTTL {
+		if e.sess != nil && !e.lastUsed.IsZero() && now.Sub(e.lastUsed) > quoteIdleTTL {
 			old := e.sess
 			e.sess = nil
+			delete(p.entries, k)
 			go func(s quoteSession) { _ = s.Close() }(old)
+		} else if e.sess == nil && e.failures > 0 && !e.nextTry.IsZero() && now.Sub(e.nextTry) > quoteIdleTTL {
+			delete(p.entries, k)
 		}
 	}
 }

@@ -86,35 +86,9 @@ func (s *Service) runStrategyForUser(ctx context.Context, userID int, override s
 		}
 	}
 
-	cycleID := strings.ReplaceAll(uuid.NewString(), "-", "")
-	res, err := s.db.ExecContext(ctx, `
-INSERT INTO quant_strategy_run (cycle_id, user_id, strategy_profile, symbols_count, signal_count, create_time)
-VALUES (?, ?, ?, ?, ?, NOW())`, cycleID, userID, profile, len(signals), actionable)
+	runID, cycleID, err := s.persistStrategyRun(ctx, userID, profile, actionable, signals)
 	if err != nil {
 		return nil, err
-	}
-	runID, _ := res.LastInsertId()
-	for _, sig := range signals {
-		summary := map[string]any{
-			"score":         sig.ScoreDetail,
-			"latestClose":   sig.Metrics.Get("latestClose", 0),
-			"tradeDate":     sig.Metrics.TradeDate,
-			"alpha101Count": sig.Metrics.Alpha101N,
-			"alpha158Count": sig.Metrics.Alpha158N,
-		}
-		if _, err := s.db.ExecContext(ctx, `
-INSERT INTO quant_strategy_signal
-(run_id, user_id, symbol, signal, score, confidence, reason, factor_json, create_time)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
-			runID, userID, sig.Symbol, sig.Signal, sig.Score, sig.Confidence,
-			truncate(sig.Reason, 500), mustJSON(summary)); err != nil {
-			return nil, err
-		}
-		if sig.OK {
-			if err := s.replaceAlphaForSignal(ctx, sig.Symbol, sig.Market, sig.Metrics.TradeDate, sig.Metrics.Alpha101, sig.Metrics.Alpha158); err != nil {
-				return nil, err
-			}
-		}
 	}
 
 	outSignals := []map[string]any{}
@@ -133,4 +107,47 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
 		"symbolsCount": len(signals), "signalCount": actionable,
 		"signals": outSignals, "message": "策略执行完成",
 	}, nil
+}
+
+func (s *Service) persistStrategyRun(ctx context.Context, userID int, profile string, actionable int, signals []quantfactor.Signal) (int64, string, error) {
+	cycleID := strings.ReplaceAll(uuid.NewString(), "-", "")
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `
+INSERT INTO quant_strategy_run (cycle_id, user_id, strategy_profile, symbols_count, signal_count, create_time)
+VALUES (?, ?, ?, ?, ?, NOW())`, cycleID, userID, profile, len(signals), actionable)
+	if err != nil {
+		return 0, "", err
+	}
+	runID, _ := res.LastInsertId()
+	for _, sig := range signals {
+		summary := map[string]any{
+			"market":        sig.Market,
+			"score":         sig.ScoreDetail,
+			"latestClose":   sig.Metrics.Get("latestClose", 0),
+			"tradeDate":     sig.Metrics.TradeDate,
+			"alpha101Count": sig.Metrics.Alpha101N,
+			"alpha158Count": sig.Metrics.Alpha158N,
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO quant_strategy_signal
+(run_id, user_id, symbol, signal, score, confidence, reason, factor_json, create_time)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+			runID, userID, sig.Symbol, sig.Signal, sig.Score, sig.Confidence,
+			truncate(sig.Reason, 500), mustJSON(summary)); err != nil {
+			return 0, "", err
+		}
+		if sig.OK {
+			if err := replaceAlphaForSignalExec(ctx, tx, sig.Symbol, sig.Market, sig.Metrics.TradeDate, sig.Metrics.Alpha101, sig.Metrics.Alpha158); err != nil {
+				return 0, "", err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, "", err
+	}
+	return runID, cycleID, nil
 }

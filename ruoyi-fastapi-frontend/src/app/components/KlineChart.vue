@@ -13,9 +13,16 @@ const props = defineProps({
 const el = ref(null)
 let chart
 
+function handleResize() {
+  chart && chart.resize()
+}
+
 function paint() {
   if (!el.value) return
-  if (!chart) chart = echarts.init(el.value)
+  if (!chart || chart.isDisposed?.() || chart.getDom?.() !== el.value) {
+    if (chart && !chart.isDisposed?.()) chart.dispose()
+    chart = echarts.init(el.value)
+  }
   const bars = props.bars || []
   const dates = bars.map((b) => b.date || b.time || '')
   const up = '#E5484D'
@@ -63,11 +70,14 @@ function paint() {
 
 onMounted(() => {
   paint()
-  window.addEventListener('resize', paint)
+  window.addEventListener('resize', handleResize)
 })
-watch(() => [props.bars, props.period], paint, { deep: true })
+watch(
+  [() => props.bars, () => props.bars?.length, () => props.period],
+  paint
+)
 onBeforeUnmount(() => {
-  window.removeEventListener('resize', paint)
+  window.removeEventListener('resize', handleResize)
   chart?.dispose()
   chart = null
 })

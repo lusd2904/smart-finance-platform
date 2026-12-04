@@ -11,18 +11,19 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"net/http"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 const rrPromptKey = "earnings_reanalyze"
 
-var rrHTTP = &http.Client{Timeout: 40 * time.Second}
+var rrHTTP = httpx.NewSafePublicHTTPClient(40 * time.Second)
 
 func rrSecUA() string {
 	if v := strings.TrimSpace(os.Getenv("SEC_USER_AGENT")); v != "" {
@@ -118,15 +119,32 @@ WHERE status='running' AND started_at < UTC_TIMESTAMP() - INTERVAL 30 MINUTE`)
 	}
 	deadline := time.Now().Add(8 * time.Minute)
 	conc := rrInt(payload["concurrency"], 3)
+	if conc < 1 {
+		conc = 1
+	} else if conc > 10 {
+		conc = 10
+	}
 	sem := make(chan struct{}, conc)
 	var mu sync.Mutex
 	results := []map[string]interface{}{}
 	var wg sync.WaitGroup
 	for _, id := range ids {
-		if time.Now().After(deadline) {
+		if ctx.Err() != nil || time.Now().After(deadline) {
 			break
 		}
-		sem <- struct{}{}
+		acquired := false
+		select {
+		case sem <- struct{}{}:
+			acquired = true
+		case <-ctx.Done():
+		}
+		if !acquired {
+			break
+		}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
 		wg.Add(1)
 		go func(id int64) {
 			defer func() { <-sem; wg.Done() }()
@@ -137,6 +155,9 @@ WHERE status='running' AND started_at < UTC_TIMESTAMP() - INTERVAL 30 MINUTE`)
 		}(id)
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return map[string]interface{}{"ok": false, "picked": len(ids), "results": results}, err
+	}
 	return map[string]interface{}{"ok": true, "picked": len(ids), "results": results}, nil
 }
 
@@ -167,14 +188,16 @@ WHERE id=? AND (status='pending' OR (status='failed' AND attempts<?))`, id, maxA
 	out, usage, model, perr := s.rrProcess(ctx, t)
 	dur := time.Since(start).Milliseconds()
 	cost := rrCost(usage, out)
+	finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer finCancel()
 	if perr != nil {
-		_, _ = s.db.ExecContext(ctx, `UPDATE research_reanalysis_task SET status='failed', last_error=?, prompt_tokens=?, completion_tokens=?, cost_usd=?, duration_ms=?, model=?, finished_at=UTC_TIMESTAMP() WHERE id=?`,
+		_, _ = s.db.ExecContext(finCtx, `UPDATE research_reanalysis_task SET status='failed', last_error=?, prompt_tokens=?, completion_tokens=?, cost_usd=?, duration_ms=?, model=?, finished_at=UTC_TIMESTAMP() WHERE id=?`,
 			rrTrunc(perr.Error(), 4000), usage.Prompt, usage.Completion, cost, dur, nullStr(model), id)
-		_, _ = s.db.ExecContext(ctx, `UPDATE research_earnings_calendar SET status='failed' WHERE accession_no=? AND symbol=? AND status='released' AND ?>=3`, t.Acc, t.Symbol, t.Attempts)
+		_, _ = s.db.ExecContext(finCtx, `UPDATE research_earnings_calendar SET status='failed' WHERE accession_no=? AND symbol=? AND status='released' AND ?>=3`, t.Acc, t.Symbol, t.Attempts)
 		logger.Error("research_reanalyze task failed", "task_id", id, "symbol", t.Symbol, "accession", t.Acc, "attempt", t.Attempts, "error", rrTrunc(perr.Error(), 500))
 		return map[string]interface{}{"task_id": id, "symbol": t.Symbol, "ok": false, "error": rrTrunc(perr.Error(), 500), "attempt": t.Attempts}
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE research_reanalysis_task SET status='done', prompt_tokens=?, completion_tokens=?, cost_usd=?, duration_ms=?, model=?, finished_at=UTC_TIMESTAMP() WHERE id=?`,
+	_, _ = s.db.ExecContext(finCtx, `UPDATE research_reanalysis_task SET status='done', prompt_tokens=?, completion_tokens=?, cost_usd=?, duration_ms=?, model=?, finished_at=UTC_TIMESTAMP() WHERE id=?`,
 		usage.Prompt, usage.Completion, cost, dur, model, id)
 	logger.Info("research_reanalyze task done", "task_id", id, "symbol", t.Symbol, "rating", out["rating"], "prompt_tokens", usage.Prompt, "completion_tokens", usage.Completion, "cost_usd", cost)
 	out["task_id"], out["ok"], out["prompt_tokens"], out["completion_tokens"], out["cost_usd"], out["duration_ms"] = id, true, usage.Prompt, usage.Completion, cost, dur
@@ -423,9 +446,11 @@ func rrRender(tpl string, vars map[string]string) string {
 }
 
 func (s *Service) rrPriceBlock(ctx context.Context, sym string, r rrRating) string {
-	rows, err := s.db.QueryContext(ctx, `SELECT trade_date, close FROM market_price_history_daily WHERE symbol=? ORDER BY trade_date DESC LIMIT 5`, sym)
+	rows, err := s.db.QueryContext(ctx, `SELECT trade_date, close_price FROM market_price_history_daily WHERE market='US' AND symbol=? ORDER BY trade_date DESC LIMIT 5`, sym)
 	var b strings.Builder
-	if err == nil {
+	if err != nil {
+		slog.Warn("research_reanalyze price lookup failed", "symbol", sym, "err", err)
+	} else {
 		defer rows.Close()
 		for rows.Next() {
 			var d string

@@ -172,6 +172,12 @@ func (s *Store) SaveChatConfig(ctx context.Context, userID int64, body map[strin
 	}
 	addHist := strField(body, "addHistoryToContext", existing.AddHistoryToContext)
 	numHist := intField(body, "numHistoryRuns", existing.NumHistoryRuns)
+	if numHist < 1 {
+		numHist = 1
+	}
+	if numHist > 50 {
+		numHist = 50
+	}
 	sysPrompt := strField(body, "systemPrompt", strPtr(existing.SystemPrompt))
 	metricsVis := strField(body, "metricsDefaultVisible", existing.MetricsDefaultVisible)
 	vision := strField(body, "visionEnabled", existing.VisionEnabled)
@@ -375,6 +381,9 @@ func (s *Store) ChatHistoryMessages(ctx context.Context, sessionID string, maxRu
 	if maxRuns <= 0 {
 		maxRuns = 3
 	}
+	if maxRuns > 50 {
+		maxRuns = 50
+	}
 	limit := maxRuns * 2
 	rows, err := s.db.QueryContext(ctx, `
 SELECT message_id, role, content, reasoning_content, images, metrics, from_history, created_at
@@ -422,10 +431,10 @@ func (s *Store) ResolveChatModel(ctx context.Context, modelID int64) (*AiModelDe
 SELECT model_id, model_code, model_name, provider, model_sort, scope, api_key, base_url,
        model_type, max_tokens, temperature, support_reasoning, support_images, status,
        user_id, dept_id, create_by, create_time, update_by, update_time, remark
-FROM ai_models WHERE model_id = ?`, modelID)
+FROM ai_models WHERE model_id = ? AND status = '0'`, modelID)
 	detail, err := scanAiModelRow(row)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("模型不存在")
+		return nil, fmt.Errorf("模型不存在或已停用")
 	}
 	if err != nil {
 		return nil, err

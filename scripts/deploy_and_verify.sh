@@ -32,6 +32,21 @@ for port in 19098 19096 19095; do
   curl -sf "http://127.0.0.1:${port}/readyz" >/dev/null 2>&1 && echo "go service ${port} ready" || echo "!! go service ${port} 未就绪"
 done
 
+for item in "sentiment-trade-api:8080" "sfp-intel:8080" "sentiment-market-read:8080" "sentiment-data-api:8081"; do
+  svc="${item%%:*}"
+  cport="${item##*:}"
+  svc_ok=""
+  for i in $(seq 1 20); do
+    if docker exec "$svc" wget -q --spider "http://127.0.0.1:${cport}/readyz" >/dev/null 2>&1; then
+      svc_ok=1
+      echo "${svc} ready"
+      break
+    fi
+    sleep 3
+  done
+  [ -n "$svc_ok" ] || echo "!! ${svc} 未就绪，查看: docker logs --tail 30 ${svc}"
+done
+
 $COMPOSE up -d --no-deps --build sentiment-frontend
 front_ok=""
 for i in $(seq 1 20); do
@@ -51,7 +66,7 @@ if [ -z "$MYSQL_PWD_VAL" ]; then
 fi
 if [ -n "$MYSQL_PWD_VAL" ]; then
   # 迁移器按文件名序扫描 sql/ 全部增量，stderr 透传可见；--keep-going 保持旧的容忍度
-  if python3 scripts/sql_migrate.py apply --keep-going --password "$MYSQL_PWD_VAL"; then
+  if MYSQL_ROOT_PASSWORD="$MYSQL_PWD_VAL" python3 scripts/sql_migrate.py apply --keep-going; then
     echo "增量 SQL 同步完成"
   else
     echo "!! 增量 SQL 存在失败项（错误见上方输出，不再被吞掉）。修复后重跑本脚本可续传"
@@ -72,9 +87,10 @@ if [ -z "$ADMIN_PWD_VAL" ]; then
 fi
 TOKEN=""
 if [ -n "$ADMIN_PWD_VAL" ]; then
-TOKEN=$(curl -s -X POST http://127.0.0.1:12580/prod-api/login \
-  -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"'"$ADMIN_PWD_VAL"'","code":"","uuid":""}' \
+TOKEN=$(ADMIN_PWD_VAL="$ADMIN_PWD_VAL" python3 -c 'import json,os; print(json.dumps({"username":"admin","password":os.environ["ADMIN_PWD_VAL"],"code":"","uuid":""}))' \
+  | curl -s -X POST http://127.0.0.1:12580/prod-api/login \
+    -H 'Content-Type: application/json' \
+    -d @- \
   | python3 -c "import sys,json;d=json.load(sys.stdin);print((d.get('data') or {}).get('access_token') or (d.get('data') or {}).get('token') or '')" 2>/dev/null || true)
 fi
 if [ -z "$TOKEN" ]; then

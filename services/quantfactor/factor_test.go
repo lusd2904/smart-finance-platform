@@ -206,3 +206,87 @@ func TestMetricWarmupStrict(t *testing.T) {
 		t.Fatalf("ma120 should be valid on full bar slice, got v=%v ok=%v", v, ok)
 	}
 }
+
+func TestAuditHardeningQuantFactor(t *testing.T) {
+	// 1. Causal Alpha101 independence from earlier history length (beyond nested 123-bar receptive field)
+	bars := make([]quantfactor.Bar, 220)
+	p := 100.0
+	for i := range bars {
+		delta := math.Sin(float64(i)*0.45)*3 + 0.25
+		o := p
+		c := math.Max(10, p+delta)
+		bars[i] = quantfactor.Bar{
+			Date:   fmt.Sprintf("2026-%02d-%02d", (i/25)%12+1, (i%25)+1),
+			Open:   o,
+			High:   math.Max(o, c) + 1.4,
+			Low:    math.Min(o, c) - 1.1,
+			Close:  c,
+			Volume: 1_000_000 + float64((i*53)%400_000),
+		}
+		p = c
+	}
+	mLong := quantfactor.ComputeMetrics(bars)
+	mShort := quantfactor.ComputeMetrics(bars[90:]) // 130 bars tail (> 60+5+60 nested receptive field)
+	if !mLong.OK || !mShort.OK {
+		t.Fatalf("ComputeMetrics failed: long=%v short=%v", mLong.OK, mShort.OK)
+	}
+	for _, k := range []string{"alpha003", "alpha004", "alpha013", "alpha016", "alpha044"} {
+		if math.Abs(mLong.Alpha101[k]-mShort.Alpha101[k]) > 1e-6 {
+			t.Fatalf("alpha %s leaks full-history state: long=%v short=%v", k, mLong.Alpha101[k], mShort.Alpha101[k])
+		}
+	}
+
+	// 2. Alpha158 zero-volume/suspended safety (must remain finite without NaN/Inf)
+	flat := make([]quantfactor.Bar, 65)
+	for i := range flat {
+		flat[i] = quantfactor.Bar{Date: fmt.Sprintf("2026-02-%02d", (i%28)+1), Open: 50, High: 50, Low: 50, Close: 50, Volume: 0}
+	}
+	resFlat := quantfactor.ComputeFromKlines(flat, "balanced", nil, "CN")
+	if !resFlat.OK {
+		t.Fatalf("flat stock ComputeFromKlines failed: %s", resFlat.Reason)
+	}
+	for k, v := range resFlat.Metrics.Alpha158 {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			t.Fatalf("Alpha158[%s] non-finite on flat/suspended stock: %v", k, v)
+		}
+	}
+	for _, tag := range resFlat.Score.Tags {
+		if tag == "20日突破" || tag == "60日突破" || tag == "接近20日高点" {
+			t.Fatalf("flat/suspended stock must not receive breakout tag %q", tag)
+		}
+	}
+	if resFlat.Score.Breakout > 0 {
+		t.Fatalf("flat/suspended stock breakout score should be <= 0, got %v", resFlat.Score.Breakout)
+	}
+
+	// 3. CombineFamilies / NormalizeWeights drops unknown keys and prefers canonical keys deterministically
+	comp := quantfactor.FamilyScore{
+		Profile:     "balanced",
+		Trend:       40,
+		Momentum:    20,
+		RiskPenalty: 0,
+		RiskLevel:   "low",
+	}
+	// Passing huge unknown key "buyThreshold" must not dilute canonical "trend" weight.
+	sFiltered := quantfactor.CombineFamilies(comp, map[string]float64{"trend": 1.0, "buyThreshold": 999.0})
+	if sFiltered.Total != 90.0 {
+		t.Fatalf("CombineFamilies should ignore unknown keys and score 90.0, got %v", sFiltered.Total)
+	}
+	for iter := 0; iter < 20; iter++ {
+		w := quantfactor.NormalizeWeights(map[string]float64{"volume": 0.1, "volumeFlow": 0.9, "trend": 0.1})
+		if math.Abs(w["volumeFlow"]-0.9) > 1e-6 || math.Abs(w["trend"]-0.1) > 1e-6 {
+			t.Fatalf("NormalizeWeights non-deterministic or alias overwrote canonical: %+v", w)
+		}
+	}
+
+	// 4. Unknown RiskLevel must fail-closed as high (risk=2), blocking BUY on conservative (MaxRisk="medium")
+	decUnknownRisk := quantfactor.DecideSignal(quantfactor.Score{
+		Total:          85,
+		RiskLevel:      "extreme",
+		TrendDirection: "up",
+	}, "conservative", nil)
+	if decUnknownRisk.Signal == "BUY" {
+		t.Fatalf("unknown RiskLevel must fail-closed and block BUY for conservative profile, got %+v", decUnknownRisk)
+	}
+}
+

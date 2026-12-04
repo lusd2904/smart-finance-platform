@@ -168,8 +168,9 @@ async function handleLogin() {
   try {
     Cookies.set('username', form.username, { expires: 30 })
     await userStore.login(form)
-    const redirect = typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/app')
-      ? route.query.redirect
+    const rawRedirect = route.query.redirect
+    const redirect = typeof rawRedirect === 'string' && rawRedirect.startsWith('/app') && !rawRedirect.startsWith('//') && !rawRedirect.includes('\\')
+      ? rawRedirect
       : '/app'
     overlayText.value = '正在进入…'
     await router.replace(redirect)

@@ -18,8 +18,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/longbridge"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
+
+var contentHTTPClient = httpx.NewSafePublicHTTPClient(15 * time.Second)
 
 var contentTTL = map[string]time.Duration{
 	"announcement": 240 * time.Minute,
@@ -172,13 +175,12 @@ func (d *DB) refreshSymbolContent(ctx context.Context, symbol, market, contentTy
 		}
 		return lastErr
 	}
-	httpClient := safeContentHTTPClient(15 * time.Second)
 	now := time.Now()
 	for _, item := range bundle[contentType] {
 		summary := stripHTML(item.Description)
 		link := strings.TrimSpace(item.URL)
 		if link != "" && len(summary) < 80 {
-			if fetched := fetchPageText(httpClient, link); len(fetched) > len(summary) {
+			if fetched := fetchPageText(contentHTTPClient, link); len(fetched) > len(summary) {
 				summary = fetched
 			}
 		}
@@ -319,49 +321,6 @@ func validatePublicURL(rawURL string) error {
 		return fmt.Errorf("disallowed non-public ip")
 	}
 	return nil
-}
-
-func safeContentHTTPClient(timeout time.Duration) *http.Client {
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	tr := &http.Transport{
-		Proxy: nil,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, fmt.Errorf("resolve failed: %w", err)
-			}
-			if len(ips) == 0 {
-				return nil, fmt.Errorf("resolve failed: no addresses returned")
-			}
-			var allowedIP string
-			for _, ipAddr := range ips {
-				if !isPublicHostIP(ipAddr.IP) {
-					return nil, fmt.Errorf("ssrf blocked non-public ip: %s", ipAddr.IP.String())
-				}
-				if allowedIP == "" {
-					allowedIP = ipAddr.IP.String()
-				}
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(allowedIP, port))
-		},
-	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 || req == nil || req.URL == nil {
-				return http.ErrUseLastResponse
-			}
-			if err := validatePublicURL(req.URL.String()); err != nil {
-				return http.ErrUseLastResponse
-			}
-			return nil
-		},
-	}
 }
 
 func fetchPageText(client *http.Client, rawURL string) string {

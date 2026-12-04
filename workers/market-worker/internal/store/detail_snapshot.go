@@ -163,14 +163,16 @@ WHERE trade_date>=? AND market=? GROUP BY trade_date HAVING COUNT(*)>=? ORDER BY
 		}
 	}
 	status := "done"
-	if lastErr != "" && runID > 0 {
-		_, _ = s.db.ExecContext(ctx, `UPDATE market_symbol_detail_run SET note=? WHERE id=?`, truncateNote(lastErr), runID)
-	}
 	if ctx.Err() != nil {
 		status = "interrupted"
 	}
 	if runID > 0 {
-		_, _ = s.db.ExecContext(ctx, `UPDATE market_symbol_detail_run SET status=?,done=?,failed=?,finished_at=NOW() WHERE id=?`, status, done, failed, runID)
+		finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if lastErr != "" {
+			_, _ = s.db.ExecContext(finCtx, `UPDATE market_symbol_detail_run SET note=? WHERE id=?`, truncateNote(lastErr), runID)
+		}
+		_, _ = s.db.ExecContext(finCtx, `UPDATE market_symbol_detail_run SET status=?,done=?,failed=?,finished_at=NOW() WHERE id=?`, status, done, failed, runID)
+		finCancel()
 	}
 	out := map[string]any{"market": market, "session": session, "total": len(symbols), "computed": done,
 		"skipped": skipped, "failed": failed, "elapsedSec": int(time.Since(started).Seconds())}
@@ -517,8 +519,12 @@ calc_session=VALUES(calc_session),updated_at=VALUES(updated_at)`
 }
 
 func truncateNote(s string) string {
-	if len(s) > 1000 {
-		return s[:1000]
+	count := 0
+	for i := range s {
+		if count == 1000 {
+			return s[:i]
+		}
+		count++
 	}
 	return s
 }

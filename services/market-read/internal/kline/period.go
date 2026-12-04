@@ -105,6 +105,8 @@ func ResampleMinuteBars(bars []Bar, how string) []Bar {
 	if len(bars) == 0 {
 		return bars
 	}
+	sorted := append([]Bar(nil), bars...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Date < sorted[j].Date })
 	minutes := 5
 	if how == "15min" {
 		minutes = 15
@@ -116,7 +118,7 @@ func ResampleMinuteBars(bars []Bar, how string) []Bar {
 	}
 	buckets := make(map[int64]*bucket)
 	keys := make([]int64, 0)
-	for _, bar := range bars {
+	for _, bar := range sorted {
 		t, err := time.Parse("2006-01-02 15:04", bar.Date)
 		if err != nil {
 			continue
@@ -145,8 +147,10 @@ func ResampleMinuteBars(bars []Bar, how string) []Bar {
 		if b.open <= 0 && o > 0 {
 			b.open = o
 		}
-		b.close = c
-		b.hasClose = true
+		if c > 0 {
+			b.close = c
+			b.hasClose = true
+		}
 		b.volume += v
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
@@ -167,6 +171,8 @@ func ResampleDailyBars(bars []Bar, how string) []Bar {
 	if len(bars) == 0 || how == "D" {
 		return bars
 	}
+	sorted := append([]Bar(nil), bars...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Date < sorted[j].Date })
 	type bucket struct {
 		open, high, low, close, volume float64
 		hasOpen, hasClose              bool
@@ -174,7 +180,7 @@ func ResampleDailyBars(bars []Bar, how string) []Bar {
 	}
 	buckets := make(map[string]*bucket)
 	keys := make([]string, 0)
-	for _, bar := range bars {
+	for _, bar := range sorted {
 		t, err := time.Parse("2006-01-02", bar.Date)
 		if err != nil {
 			continue
@@ -210,8 +216,10 @@ func ResampleDailyBars(bars []Bar, how string) []Bar {
 		if b.open <= 0 && o > 0 {
 			b.open = o
 		}
-		b.close = c
-		b.hasClose = true
+		if c > 0 {
+			b.close = c
+			b.hasClose = true
+		}
 		b.volume += v
 	}
 	sort.Strings(keys)

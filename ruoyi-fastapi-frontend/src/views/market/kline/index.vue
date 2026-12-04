@@ -354,10 +354,11 @@ function selectInstrument(item) {
   current.value = item;
   klineData.value = [];
   indicators.value = {};
+  chartIndCache = { list: null, len: 0, lastKey: '', ind: null };
   klineEmptyMsg.value = '';
   if (chart) chart.clear();
   loadKline();
-  loadIndicators();
+  if (period.value === 'daily') loadIndicators();
   syncQuoteSub();
 }
 
@@ -393,10 +394,15 @@ function loadKline() {
 /** 加载技术指标 */
 function loadIndicators() {
   if (!current.value) return;
+  const seq = klineSeq;
   getIndicators({ symbol: current.value.symbol, market: current.value.market }).then(response => {
+    if (seq !== klineSeq) return;
     indicators.value = response.data || {};
-    renderChart();
+    if (period.value === 'daily' && klineData.value.length) {
+      renderChart();
+    }
   }).catch(() => {
+    if (seq !== klineSeq) return;
     indicators.value = {};
   });
 }
@@ -462,10 +468,14 @@ function effectiveIndicators() {
   const aligned = period.value === 'daily' && Array.isArray(dates) && dates.length === list.length &&
     list.length > 0 && String(dates[dates.length - 1]).slice(0, 10) === String(list[list.length - 1].date).slice(0, 10);
   if (aligned) return srv;
-  if (chartIndCache.list !== list) chartIndCache = { list, ind: calcIndicators(list) };
+  const lastRow = list.length ? list[list.length - 1] : null;
+  const lastKey = lastRow ? `${lastRow.date || ''}:${lastRow.close ?? ''}:${lastRow.high ?? ''}:${lastRow.low ?? ''}` : '';
+  if (chartIndCache.list !== list || chartIndCache.len !== list.length || chartIndCache.lastKey !== lastKey) {
+    chartIndCache = { list, len: list.length, lastKey, ind: calcIndicators(list) };
+  }
   return chartIndCache.ind;
 }
-let chartIndCache = { list: null, ind: null };
+let chartIndCache = { list: null, len: 0, lastKey: '', ind: null };
 
 /** 取指标序列（兼容不同命名） */
 function indSeries(...keys) {
@@ -479,8 +489,9 @@ function indSeries(...keys) {
 /** 渲染K线图 */
 function renderChart() {
   if (!chartRef.value || !current.value) return;
-  if (!(klineData.value || []).length) { if (chart) chart.clear(); return; }
-  if (!chart) {
+  if (!(klineData.value || []).length) { if (chart && !chart.isDisposed?.()) chart.clear(); return; }
+  if (!chart || chart.isDisposed?.() || chart.getDom?.() !== chartRef.value) {
+    if (chart && !chart.isDisposed?.()) chart.dispose();
     chart = echarts.init(chartRef.value);
   }
   const list = klineData.value || [];

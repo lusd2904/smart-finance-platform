@@ -118,13 +118,17 @@ func (s *Server) WatchlistOverview(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "自选总览查询失败")
 		return
 	}
+	latestBatch, _ := s.DB.LatestWatchlistAnalysisBatch(r.Context(), userID)
 	rows := []map[string]interface{}{}
 	stanceCount := map[string]int{"偏多": 0, "偏空": 0, "中性": 0}
 	var lastTime interface{}
 	for _, row := range enabled {
-		symbol := fmt.Sprint(row["symbol"])
-		market := fmt.Sprint(row["market"])
-		analysis, _ := s.DB.LatestWatchlistAnalysis(r.Context(), userID, symbol, market)
+		symbol := strings.ToUpper(jsonString(row["symbol"]))
+		market := strings.ToUpper(jsonString(row["market"]))
+		var analysis map[string]interface{}
+		if latestBatch != nil {
+			analysis = latestBatch[symbol+"|"+market]
+		}
 		if analysis != nil {
 			if st, ok := analysis["stance"].(string); ok {
 				stanceCount[st]++
@@ -183,8 +187,8 @@ func (s *Server) WatchlistAdd(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "请求体无效")
 		return
 	}
-	if err := s.DB.AddWatchlist(r.Context(), userID, fmt.Sprint(body["symbol"]), fmt.Sprint(body["market"]),
-		fmt.Sprint(body["name"]), fmt.Sprint(body["note"])); err != nil {
+	if err := s.DB.AddWatchlist(r.Context(), userID, jsonString(body["symbol"]), jsonString(body["market"]),
+		jsonString(body["name"]), jsonString(body["note"])); err != nil {
 		response.Error(w, "新增自选失败")
 		return
 	}
@@ -251,16 +255,37 @@ var (
 
 const overviewTTL = 20 * time.Second
 
+func overviewCacheParams(r *http.Request) (symbol, market, include string, limit int, key string) {
+	symbol = strings.ToUpper(pathParam(r.URL.Path, "/market/symbols/", "/overview"))
+	q := r.URL.Query()
+	market = strings.ToUpper(defaultStr(q.Get("market"), "US"))
+	include = strings.ToLower(defaultStr(q.Get("include"), "core"))
+	if include != "all" {
+		include = "core"
+	}
+	limit = clampInt(intQuery(q.Get("historyLimit"), 120), 1, 1000)
+	key = fmt.Sprintf("%s|%s|%s|%d", symbol, market, include, limit)
+	return symbol, market, include, limit, key
+}
+
 func (s *Server) SymbolOverview(w http.ResponseWriter, r *http.Request) {
-	key := r.URL.Path + "?" + r.URL.RawQuery
+	_, _, _, _, key := overviewCacheParams(r)
+	now := time.Now()
 	overviewMu.Lock()
-	if e, ok := overviewCache[key]; ok && time.Since(e.at) < overviewTTL {
+	if e, ok := overviewCache[key]; ok && now.Sub(e.at) < overviewTTL {
 		overviewMu.Unlock()
 		Success(w, e.raw)
 		return
 	}
 	if len(overviewCache) > 2000 {
-		overviewCache = map[string]overviewEntry{}
+		for k, entry := range overviewCache {
+			if now.Sub(entry.at) >= overviewTTL {
+				delete(overviewCache, k)
+			}
+		}
+		if len(overviewCache) > 2000 {
+			overviewCache = map[string]overviewEntry{}
+		}
 	}
 	overviewMu.Unlock()
 	data := s.symbolOverviewData(r)
@@ -275,11 +300,7 @@ func (s *Server) SymbolOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) symbolOverviewData(r *http.Request) map[string]interface{} {
-	symbol := pathParam(r.URL.Path, "/market/symbols/", "/overview")
-	q := r.URL.Query()
-	market := defaultStr(q.Get("market"), "US")
-	include := strings.ToLower(defaultStr(q.Get("include"), "core"))
-	limit := intQuery(q.Get("historyLimit"), 120)
+	symbol, market, include, limit, _ := overviewCacheParams(r)
 	var (
 		instrument map[string]interface{}
 		bars       []kline.Bar

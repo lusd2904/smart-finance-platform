@@ -8,6 +8,7 @@ import {
   shouldEncryptResponse
 } from '@/utils/transportCryptoPolicy'
 import cache from '@/plugins/cache'
+import { canonicalizeAad, buildBoundRequestAad, encodeCanonicalAad } from './transportCryptoAad'
 
 const TRANSPORT_BASE_URL = import.meta.env.VITE_APP_BASE_API
 const TRANSPORT_ENABLE_HEADER = 'X-Transport-Encrypt'
@@ -539,9 +540,17 @@ async function buildTransportContext() {
 async function encryptPayloadText(context, plainText, aad) {
   const browserCrypto = getBrowserCrypto()
   const iv = browserCrypto.getRandomValues(new Uint8Array(12))
+  const ts = Math.floor(Date.now() / 1000)
+  const nonce = browserCrypto.randomUUID()
+  const boundAad = buildBoundRequestAad({
+    method: aad?.method,
+    nonce,
+    path: aad?.path,
+    ts
+  })
   const ciphertext = new Uint8Array(
     await browserCrypto.subtle.encrypt(
-      { name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(JSON.stringify(aad)) },
+      { name: 'AES-GCM', iv, additionalData: encodeCanonicalAad(boundAad) },
       context.aesKey,
       new TextEncoder().encode(plainText)
     )
@@ -550,10 +559,10 @@ async function encryptPayloadText(context, plainText, aad) {
     v: context.envelopeVersion || DEFAULT_TRANSPORT_ENVELOPE_VERSION,
     kid: context.kid,
     alg: context.alg,
-    ts: Math.floor(Date.now() / 1000),
-    nonce: browserCrypto.randomUUID(),
+    ts,
+    nonce,
     ek: context.ek,
-    aad,
+    aad: boundAad,
     iv: toBase64Url(iv),
     ct: toBase64Url(ciphertext)
   }
@@ -572,13 +581,15 @@ async function decryptEnvelope(envelope, context) {
     {
       name: 'AES-GCM',
       iv: fromBase64Url(envelope.iv),
-      additionalData: new TextEncoder().encode(JSON.stringify(envelope.aad || {}))
+      additionalData: encodeCanonicalAad(envelope.aad || {})
     },
     context.aesKey,
     fromBase64Url(envelope.ct)
   )
   return new TextDecoder().decode(decryptedBytes)
 }
+
+export { canonicalizeAad }
 
 /**
  * 复用同一次请求内的传输上下文，避免重复生成密钥。

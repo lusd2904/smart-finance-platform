@@ -128,7 +128,7 @@ func main() {
 			"GET /trade/halt":                     wrap([]string{"trade:order:submit", "trade:account:list", "trade:aitrade:list"}, srv.GetHalt),
 			"PUT /trade/halt":                     wrap([]string{"trade:aitrade:run", "trade:risk:edit", "trade:halt:global"}, srv.PutHalt),
 			"GET /trade/auto/status":              wrap([]string{"trade:aitrade:list", "quant:strategy:list", "quant:dailylist:list"}, srv.AutoStatus),
-			"PUT /trade/auto/settings":            wrap([]string{"trade:aitrade:run", "quant:strategy:list"}, srv.AutoSettings),
+			"PUT /trade/auto/settings":            wrap([]string{"trade:aitrade:run"}, srv.AutoSettings),
 			"POST /trade/auto/run":                wrap([]string{"trade:aitrade:run"}, srv.AutoRun),
 			"GET /trade/notifications":            wrap([]string{"trade:notice:list"}, srv.Notifications),
 			"POST /trade/notifications/read":      wrap([]string{"trade:notice:list"}, srv.NotificationsRead),
@@ -139,8 +139,8 @@ func main() {
 			"GET /trade/auto/decisions":           wrap([]string{"trade:aitrade:list"}, srv.AutoDecisions),
 			"GET /trade/coverage":                 wrap([]string{"market:kline:list"}, srv.Coverage),
 			"GET /trade/strategy-profiles":        wrap([]string{"quant:strategy:list"}, srv.StrategyProfiles),
-			"PUT /trade/strategy-profiles/{code}": wrap([]string{"quant:strategy:list"}, srv.SaveStrategyProfile),
-			"PUT /trade/strategy-bind":            wrap([]string{"quant:strategy:list"}, srv.BindStrategy),
+			"PUT /trade/strategy-profiles/{code}": wrap([]string{"quant:strategy:edit", "quant:strategy:run", "trade:aitrade:run"}, srv.SaveStrategyProfile),
+			"PUT /trade/strategy-bind":            wrap([]string{"quant:strategy:edit", "quant:strategy:run", "trade:aitrade:run"}, srv.BindStrategy),
 			"GET /trade/risk/tearsheet":           wrap([]string{"trade:risk:list", "trade:position:list"}, srv.RiskTearsheet),
 			"GET /trade/risk/rules":               wrap([]string{"trade:risk:list"}, srv.RiskRules),
 			"POST /trade/risk/rules":              wrap([]string{"trade:risk:edit"}, srv.RiskRules),
@@ -166,6 +166,10 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", srv.Health)
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if !reg.Authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		mCtx, mCancel := context.WithTimeout(r.Context(), time.Second)
 		st := tradeSvc.ReadHalt(mCtx)
 		mCancel()

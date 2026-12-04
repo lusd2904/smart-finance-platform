@@ -13,6 +13,9 @@ func (d *DB) ListFactorSnapshots(ctx context.Context, limit int) ([]map[string]i
 	if limit < 1 {
 		limit = 80
 	}
+	if limit > 500 {
+		limit = 500
+	}
 	rows, err := d.sql.QueryContext(ctx, `
 SELECT symbol, market, as_of, score_total, risk_level, trend_direction, alpha101_count,
        alpha158_count, alpha_json, create_time
@@ -363,40 +366,77 @@ FROM quant_strategy_signal WHERE run_id = ?`
 }
 
 func (d *DB) SymbolLatestScan(ctx context.Context, userID int64, symbol, market string) (map[string]interface{}, error) {
-	var runID int64
-	var cycleID sql.NullString
-	var profile sql.NullString
-	var signalVal string
-	var score sql.NullFloat64
-	var confidence sql.NullInt64
-	var reason, factorJSON sql.NullString
-	var createTime sql.NullTime
-	err := d.sql.QueryRowContext(ctx, `
-SELECT s.run_id, r.cycle_id, r.strategy_profile, s.signal, s.score, s.confidence, s.reason, s.factor_json, s.create_time
+	symUp := strings.ToUpper(strings.TrimSpace(symbol))
+	mktUp := strings.ToUpper(strings.TrimSpace(market))
+	candidates := []string{symUp}
+	if norm := NormalizeDetailSymbol(symUp, mktUp); norm != "" && norm != symUp {
+		candidates = append(candidates, norm)
+	}
+	ph := strings.Repeat("?,", len(candidates))
+	ph = ph[:len(ph)-1]
+	args := make([]interface{}, 0, len(candidates)+1)
+	args = append(args, userID)
+	for _, c := range candidates {
+		args = append(args, c)
+	}
+	rows, err := d.sql.QueryContext(ctx, `
+SELECT s.run_id, r.cycle_id, r.strategy_profile, s.symbol, s.signal, s.score, s.confidence, s.reason, s.factor_json, s.create_time
 FROM quant_strategy_signal s
 JOIN quant_strategy_run r ON r.run_id = s.run_id
-WHERE s.user_id = ? AND s.symbol = ? AND r.strategy_profile IS NOT NULL
-ORDER BY s.create_time DESC LIMIT 1`, userID, strings.ToUpper(symbol)).Scan(
-		&runID, &cycleID, &profile, &signalVal, &score, &confidence, &reason, &factorJSON, &createTime)
-	if err == sql.ErrNoRows {
-		return map[string]interface{}{
-			"symbol": strings.ToUpper(symbol), "market": strings.ToUpper(market),
-			"empty": true, "message": "暂无扫描记录",
-		}, nil
-	}
+WHERE s.user_id = ? AND s.symbol IN (`+ph+`) AND r.strategy_profile IS NOT NULL
+ORDER BY s.create_time DESC, s.signal_id DESC LIMIT 10`, args...)
 	if err != nil {
 		return nil, err
 	}
-	factor := map[string]interface{}{}
-	if factorJSON.Valid && factorJSON.String != "" {
-		_ = json.Unmarshal([]byte(factorJSON.String), &factor)
+	defer rows.Close()
+	for rows.Next() {
+		var runID int64
+		var cycleID, profile sql.NullString
+		var rowSym, signalVal string
+		var score sql.NullFloat64
+		var confidence sql.NullInt64
+		var reason, factorJSON sql.NullString
+		var createTime sql.NullTime
+		if err := rows.Scan(&runID, &cycleID, &profile, &rowSym, &signalVal, &score, &confidence, &reason, &factorJSON, &createTime); err != nil {
+			return nil, err
+		}
+		factor := map[string]interface{}{}
+		if factorJSON.Valid && factorJSON.String != "" {
+			_ = json.Unmarshal([]byte(factorJSON.String), &factor)
+		}
+		if mktUp != "" && !signalMatchesMarket(rowSym, factor, mktUp) {
+			continue
+		}
+		return map[string]interface{}{
+			"symbol": symUp, "market": mktUp,
+			"runId": runID, "cycleId": nullStr(cycleID), "strategyProfile": nullStr(profile),
+			"signal": signalVal, "score": nullFloat(score), "confidence": nullInt(confidence),
+			"reason": nullStr(reason), "factor": factor, "createTime": fmtTime(createTime),
+		}, rows.Err()
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return map[string]interface{}{
-		"symbol": strings.ToUpper(symbol), "market": strings.ToUpper(market),
-		"runId": runID, "cycleId": nullStr(cycleID), "strategyProfile": nullStr(profile),
-		"signal": signalVal, "score": nullFloat(score), "confidence": nullInt(confidence),
-		"reason": nullStr(reason), "factor": factor, "createTime": fmtTime(createTime),
+		"symbol": symUp, "market": mktUp,
+		"empty": true, "message": "暂无扫描记录",
 	}, nil
+}
+
+func signalMatchesMarket(rowSym string, factor map[string]interface{}, wantMarket string) bool {
+	if fm, ok := factor["market"].(string); ok && strings.TrimSpace(fm) != "" {
+		return strings.EqualFold(strings.TrimSpace(fm), wantMarket)
+	}
+	sym := strings.ToUpper(strings.TrimSpace(rowSym))
+	switch {
+	case strings.HasSuffix(sym, ".HK"):
+		return wantMarket == "HK"
+	case strings.HasSuffix(sym, ".SH"), strings.HasSuffix(sym, ".SZ"), strings.HasSuffix(sym, ".BJ"):
+		return wantMarket == "CN"
+	case strings.HasSuffix(sym, ".US"):
+		return wantMarket == "US"
+	}
+	return true
 }
 
 func (d *DB) DailyListLatest(ctx context.Context, userID int64) (map[string]interface{}, error) {

@@ -71,6 +71,17 @@ for i in $(seq 1 20); do
 done
 [ -n "$da_ok" ] || echo "!! sentiment-data-api 尚未 ready"
 
+trade_ok=""
+for i in $(seq 1 20); do
+  if docker exec sentiment-trade-api wget -q --spider http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
+    trade_ok=1
+    echo "sentiment-trade-api ready"
+    break
+  fi
+  sleep 3
+done
+[ -n "$trade_ok" ] || echo "!! sentiment-trade-api 尚未 ready"
+
 $COMPOSE up -d --no-deps --build sentiment-frontend
 front_ok=""
 for i in $(seq 1 20); do
@@ -88,7 +99,7 @@ if [ -z "$MYSQL_PWD_VAL" ]; then
   MYSQL_PWD_VAL="$(docker exec sentiment-mysql printenv MYSQL_ROOT_PASSWORD 2>/dev/null || true)"
 fi
 if [ -n "$MYSQL_PWD_VAL" ]; then
-  python3 scripts/sql_migrate.py apply --keep-going --password "$MYSQL_PWD_VAL" || true
+  MYSQL_ROOT_PASSWORD="$MYSQL_PWD_VAL" python3 scripts/sql_migrate.py apply --keep-going || true
 fi
 
 echo "==> [4/5] 冒烟验证"
@@ -98,9 +109,10 @@ if [ -z "$ADMIN_PWD_VAL" ] && [ -f .env ]; then
 fi
 TOKEN=""
 if [ -n "$ADMIN_PWD_VAL" ]; then
-TOKEN=$(curl -s -X POST http://127.0.0.1:12580/prod-api/login \
-  -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"'"$ADMIN_PWD_VAL"'","code":"","uuid":""}' \
+TOKEN=$(ADMIN_PWD_VAL="$ADMIN_PWD_VAL" python3 -c 'import json,os; print(json.dumps({"username":"admin","password":os.environ["ADMIN_PWD_VAL"],"code":"","uuid":""}))' \
+  | curl -s -X POST http://127.0.0.1:12580/prod-api/login \
+    -H 'Content-Type: application/json' \
+    -d @- \
   | python3 -c "import sys,json;d=json.load(sys.stdin);print((d.get('data') or {}).get('access_token') or (d.get('data') or {}).get('token') or '')" 2>/dev/null || true)
 fi
 if [ -n "$TOKEN" ]; then

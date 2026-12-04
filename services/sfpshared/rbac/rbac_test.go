@@ -94,10 +94,11 @@ func TestLoadPermissionsDBFallbackAndEpochHealing(t *testing.T) {
 	}
 	defer db.Close()
 
-	// 1. Stale epoch in Redis triggers DB fallback and re-warms Redis with current epoch.
+	// 1. Stale epoch in Redis triggers DB fallback and writes ONLY to rbac_perms:<uid> (never overwrites current_user:<uid>).
+	staleCurrent := `{"epoch":"4","user":{"user":{"userId":9,"userName":"stale"},"permissions":["old"]}}`
 	kv := &memKV{data: map[string]string{
 		currentUserEpochKey: "5",
-		"current_user:9":    `{"epoch":"4","user":{"userName":"stale","permissions":["old"]}}`,
+		"current_user:9":    staleCurrent,
 	}}
 	*sharedStub = stubResult{
 		userFound: true,
@@ -112,8 +113,21 @@ func TestLoadPermissionsDBFallbackAndEpochHealing(t *testing.T) {
 	if name != "alice" || len(perms) != 2 || !HasPerm(perms, "trade:order:add") {
 		t.Fatalf("unexpected fallback result name=%q perms=%v", name, perms)
 	}
-	if !strings.Contains(kv.data["current_user:9"], `"epoch":"5"`) {
-		t.Fatalf("expected re-warmed cache with epoch 5, got %s", kv.data["current_user:9"])
+	if !strings.Contains(kv.data[PermsCacheKey(9)], `"epoch":"5"`) {
+		t.Fatalf("expected re-warmed rbac_perms cache with epoch 5, got %s", kv.data[PermsCacheKey(9)])
+	}
+	if kv.data["current_user:9"] != staleCurrent {
+		t.Fatalf("must not overwrite current_user:9, got %s", kv.data["current_user:9"])
+	}
+
+	// 1b. Nested sfp-backend 3-layer payload extracts userName properly.
+	kv3 := &memKV{data: map[string]string{
+		currentUserEpochKey: "5",
+		"current_user:9":    `{"epoch":"5","user":{"user":{"userId":9,"userName":"bob"},"permissions":["trade:order:list"]}}`,
+	}}
+	perms, name, err = LoadPermissions(context.Background(), kv3, nil, 9, time.Hour)
+	if err != nil || name != "bob" || !HasPerm(perms, "trade:order:list") {
+		t.Fatalf("3-layer cache parse failed: name=%q perms=%v err=%v", name, perms, err)
 	}
 
 	// 2. Transient DB error returns ErrUserLoadFailed (5xx), not 401.
@@ -127,5 +141,15 @@ func TestLoadPermissionsDBFallbackAndEpochHealing(t *testing.T) {
 	*sharedStub = stubResult{userFound: false}
 	if _, _, err := LoadPermissions(context.Background(), kvMiss, db, 9, time.Hour); !errors.Is(err, ErrUserInvalid) {
 		t.Fatalf("expected ErrUserInvalid, got %v", err)
+	}
+
+	// 4. ParsePositiveInt64 rejects overflow values that would wrap around to 1.
+	for _, bad := range []string{"", "0", "-1", "abc", "9223372036854775808", "18446744073709551617"} {
+		if _, err := ParsePositiveInt64(bad); err == nil {
+			t.Fatalf("ParsePositiveInt64(%q) should fail", bad)
+		}
+	}
+	if n, err := ParsePositiveInt64("42"); err != nil || n != 42 {
+		t.Fatalf("ParsePositiveInt64(42) = %d, %v", n, err)
 	}
 }

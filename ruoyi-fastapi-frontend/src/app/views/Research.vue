@@ -250,8 +250,8 @@ onMounted(async () => {
   await loadBatches()
   await reloadAll()
 })
-onActivated(() => {
-  if (!rows.value.length) reloadAll()
+watch(() => route.meta?.tab, (tab) => {
+  if (tab === 'research' && !rows.value.length) reloadAll()
 })
 </script>
 

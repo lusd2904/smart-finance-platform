@@ -105,7 +105,7 @@ type StrategyRunner interface {
 
 type CycleStore interface {
 	BoundProfile(ctx context.Context, userID int, override string) string
-	LoadSettings(ctx context.Context, userID int) tradeexec.UserSettings
+	LoadSettings(ctx context.Context, userID int) (tradeexec.UserSettings, error)
 	LoadCreds(ctx context.Context, userID int, credentialKey, jwtSecret, appEnv string) (tradeexec.Creds, error)
 	HeatUniverse(ctx context.Context) ([]platform.Target, error)
 	EnabledWatchlist(ctx context.Context, userID int) ([]platform.Target, error)
@@ -230,20 +230,30 @@ type RunInput struct {
 }
 
 func RunWatchlistCycle(ctx context.Context, repo *platform.Repo, broker tradeexec.Broker, strategy *StrategyEvaluator, rdb *redis.Client, keys Keys, in RunInput) (map[string]interface{}, error) {
-	if strategy != nil && strategy.Profiles == nil && repo != nil {
-		strategy.Profiles = repo
+	var runner StrategyRunner
+	if strategy != nil {
+		if strategy.Profiles == nil && repo != nil {
+			cp := *strategy
+			cp.Profiles = repo
+			runner = &cp
+		} else {
+			runner = strategy
+		}
 	}
-	return runWatchlistCycle(ctx, repo, broker, strategy, rdb, keys, in)
+	return runWatchlistCycle(ctx, repo, broker, runner, rdb, keys, in)
 }
 
 func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.Broker, strategy StrategyRunner, rdb *redis.Client, keys Keys, in RunInput) (map[string]interface{}, error) {
-	started := time.Now()
+	started := time.Now().UTC()
 	userID := in.UserID
 	if userID <= 0 {
-		userID = 1
+		return nil, fmt.Errorf("无法识别用户，禁止执行自动扫描")
 	}
 	profile := store.BoundProfile(ctx, userID, in.Profile)
-	settings := store.LoadSettings(ctx, userID)
+	settings, setErr := store.LoadSettings(ctx, userID)
+	if setErr != nil {
+		return nil, fmt.Errorf("加载自动交易配置失败(Fail-Closed): %w", setErr)
+	}
 	cycleID := fmt.Sprintf("cycle_%s_%s", started.Format("20060102_150405"), uuid.NewString()[:6])
 	cfg := tradeexec.MergeRuntimeConfig(in.CustomConfig)
 	cfg["strategy_profile"] = profile
@@ -381,8 +391,46 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 		}
 	}
 
-	totalMV := tradeexec.TotalPositionMarketValue(positions, &fx, nil)
+	posPriceMap := map[string]float64{}
+	if configured && len(positions) > 0 {
+		posByMkt := map[string][]string{}
+		seenPos := map[string]struct{}{}
+		for _, pos := range positions {
+			if pos.Symbol == "" {
+				continue
+			}
+			code, mkt := tradeexec.ParseSymbolMarket(pos.Symbol, "US")
+			lb := tradeexec.ToLongbridgeSymbol(code, mkt)
+			key := mkt + "|" + lb
+			if _, ok := seenPos[key]; ok {
+				continue
+			}
+			seenPos[key] = struct{}{}
+			posByMkt[mkt] = append(posByMkt[mkt], lb)
+		}
+		for mkt, syms := range posByMkt {
+			if qs, qerr := broker.RealtimeQuotes(ctx, creds, syms, mkt); qerr == nil {
+				for _, q := range qs {
+					px := q.LastDone
+					if px <= 0 {
+						px = q.Last
+					}
+					if px <= 0 {
+						continue
+					}
+					posPriceMap[strings.ToUpper(strings.TrimSpace(q.Symbol))] = px
+					qCode, qMkt := tradeexec.ParseSymbolMarket(q.Symbol, mkt)
+					if qCode != "" {
+						posPriceMap[strings.ToUpper(qCode)] = px
+						posPriceMap[strings.ToUpper(tradeexec.ToLongbridgeSymbol(qCode, qMkt))] = px
+					}
+				}
+			}
+		}
+	}
+	totalMV := tradeexec.TotalPositionMarketValue(positions, &fx, posPriceMap)
 	grossRoom := tradeexec.RemainingGrossRoom(netAssets, totalMV, tradeexec.MaxGrossExposurePct)
+	maxDailyOrders := tradeexec.MaxDailyOrdersFromConfig(cfg)
 
 	// Separate buy-only blocks from SELL so full exposure / low cash never prevents SELL exits.
 	buyBlockReason := ""
@@ -416,9 +464,9 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 			side := strings.ToUpper(fmt.Sprint(opp["signal"]))
 			if side == "SELL" {
 				pos := tradeexec.MatchPosition(positions, symbol, market)
-				availSell := tradeexec.PositionQuantity(pos) - tradeexec.OpenSellQuantity(todayOrdersList, symbol, market)
+				availSell := tradeexec.SellableQuantity(pos) - tradeexec.OpenSellQuantity(todayOrdersList, symbol, market)
 				if int(availSell) <= 0 {
-					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "无可用持仓或已有在途卖单，跳过卖出"})
+					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "无可卖可用持仓或已有在途卖单，跳过卖出"})
 					continue
 				}
 				actionable = append(actionable, opp)
@@ -482,8 +530,8 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 			side := strings.ToUpper(fmt.Sprint(opp["signal"]))
 			signalPrice, _ := opp["price"].(float64)
 
-			if todayOrders >= tradeexec.DefaultMaxDailyOrders {
-				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": fmt.Sprintf("已达日内最大订单数限制 (%d/%d)", todayOrders, tradeexec.DefaultMaxDailyOrders)})
+			if todayOrders >= maxDailyOrders {
+				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": fmt.Sprintf("已达日内最大订单数限制 (%d/%d)", todayOrders, maxDailyOrders)})
 				continue
 			}
 			rt := priceMap[symbol+"|"+market]
@@ -505,14 +553,14 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 			quantity := 0
 			if side == "SELL" {
 				pos := tradeexec.MatchPosition(positions, symbol, market)
-				availSell := tradeexec.PositionQuantity(pos) - tradeexec.OpenSellQuantity(todayOrdersList, symbol, market)
+				availSell := tradeexec.SellableQuantity(pos) - tradeexec.OpenSellQuantity(todayOrdersList, symbol, market)
 				quantity = int(availSell)
 				if quantity <= 0 {
-					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "无可用持仓或已有在途卖单，跳过卖出"})
+					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "无可卖可用持仓或已有在途卖单，跳过卖出"})
 					continue
 				}
 			} else {
-				if reason := tradeexec.CheckDailyLimits(todayOrders, tradeexec.DefaultMaxDailyOrders, todayNotional, maxDaily); reason != "" {
+				if reason := tradeexec.CheckDailyLimits(todayOrders, maxDailyOrders, todayNotional, maxDaily); reason != "" {
 					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": reason})
 					continue
 				}
@@ -561,7 +609,14 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 			reasonStr := fmt.Sprint(opp["reason"])
 			var decisionID int64
 			if pstore, ok := store.(pendingDecisionStore); ok {
-				decisionID, _ = pstore.InsertPendingDecision(ctx, userID, cycleID, symbol, market, side, quantity, orderPrice, conf, reasonStr, source, "cid="+clientOrderID)
+				var derr error
+				decisionID, derr = pstore.InsertPendingDecision(ctx, userID, cycleID, symbol, market, side, quantity, orderPrice, conf, reasonStr, source, "cid="+clientOrderID)
+				if derr != nil {
+					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "委托意向落库失败(Fail-Closed)，已终止自动下单"})
+					submitBlock = "委托意向落库失败(Fail-Closed)，已阻断本轮后续下单"
+					canSubmit = false
+					break
+				}
 			}
 			submitCtx, submitCancel := context.WithTimeout(context.WithoutCancel(tradeexec.WithHaltUserID(ctx, int64(userID))), 30*time.Second)
 			res := broker.SubmitOrder(submitCtx, creds, tradeexec.SubmitReq{
@@ -580,8 +635,7 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 				todayOrders++
 				notionalUSD := fx.OrderNotionalUSD(float64(quantity), orderPrice, market)
 				if side == "SELL" {
-					totalMV = math.Max(0, totalMV-notionalUSD)
-					availableCash += notionalUSD
+					// 卖出委托尚未成交/交割，不预先虚增可用现金或扣减总持仓市值，仅登记在途卖单。
 					todayOrdersList = append(todayOrdersList, tradeexec.Order{
 						OrderID: orderID, Symbol: tradeexec.ToLongbridgeSymbol(symbol, market),
 						Side: "Sell", Status: "Submitted", Quantity: float64(quantity), Price: orderPrice,
@@ -600,13 +654,13 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 				status = "unknown"
 				errText = fmt.Sprintf("cid=%s 下单结果未知，待对账: %s", clientOrderID, res.Message)
 				notionalUSD := fx.OrderNotionalUSD(float64(quantity), orderPrice, market)
+				todayOrders++
 				if side == "SELL" {
 					todayOrdersList = append(todayOrdersList, tradeexec.Order{
 						Symbol: tradeexec.ToLongbridgeSymbol(symbol, market),
 						Side:   "Sell", Status: "Submitted", Quantity: float64(quantity), Price: orderPrice,
 					})
 				} else {
-					todayOrders++
 					todayNotional += notionalUSD
 					totalMV += notionalUSD
 					availableCash -= notionalUSD
@@ -626,9 +680,9 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 		}
 	}
 
-	finished := time.Now()
+	finished := time.Now().UTC()
 	guard := map[string]interface{}{
-		"todayOrdersCount": todayOrders, "maxDailyOrders": tradeexec.DefaultMaxDailyOrders,
+		"todayOrdersCount": todayOrders, "maxDailyOrders": maxDailyOrders,
 		"todayNotionalAmount": todayNotional, "maxDailyNotionalAmount": maxDaily,
 		"maxSymbols": maxSymbols, "maxAmountPerSymbol": maxPerSymbol,
 		"netAssets": netAssets, "availableCash": availableCash,

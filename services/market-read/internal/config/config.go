@@ -85,7 +85,7 @@ func Load() (*Config, error) {
 }
 
 func (c *Config) MySQLDSN() string {
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=Local&charset=utf8mb4&interpolateParams=true&timeout=5s&readTimeout=120s&writeTimeout=60s",
+	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=Asia%%2FShanghai&charset=utf8mb4&interpolateParams=true&timeout=5s&readTimeout=120s&writeTimeout=60s",
 		c.MySQLUser, c.MySQLPassword, c.MySQLHost, c.MySQLPort, c.MySQLDatabase)
 }
 

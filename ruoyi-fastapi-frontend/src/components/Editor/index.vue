@@ -37,9 +37,9 @@ defineEmits(['update:modelValue']);
 
 const quillEditorRef = ref();
 const uploadUrl = ref(import.meta.env.VITE_APP_BASE_API + "/common/upload"); // 上传的图片服务器地址
-const headers = ref({
+const headers = computed(() => ({
   Authorization: "Bearer " + getToken()
-});
+}));
 
 const props = defineProps({
   /* 编辑器的内容 */
@@ -115,9 +115,10 @@ watch(() => props.modelValue, (v) => {
   }
 }, { immediate: true });
 
+let pasteTarget = null;
 // 如果设置了上传地址则自定义图片上传事件
 onMounted(() => {
-  if (props.type == 'url') {
+  if (props.type == 'url' && quillEditorRef.value) {
     let quill = quillEditorRef.value.getQuill();
     let toolbar = quill.getModule("toolbar");
     toolbar.addHandler("image", (value) => {
@@ -127,7 +128,15 @@ onMounted(() => {
         quill.format("image", false);
       }
     });
-    quill.root.addEventListener('paste', handlePasteCapture, true);
+    pasteTarget = quill.root;
+    pasteTarget.addEventListener('paste', handlePasteCapture, true);
+  }
+});
+
+onBeforeUnmount(() => {
+  if (pasteTarget) {
+    pasteTarget.removeEventListener('paste', handlePasteCapture, true);
+    pasteTarget = null;
   }
 });
 
@@ -193,6 +202,8 @@ function insertImage(file) {
   formData.append("file", file);
   axios.post(uploadUrl.value, formData, { headers: { "Content-Type": "multipart/form-data", Authorization: headers.value.Authorization } }).then(res => {
     handleUploadSuccess(res.data);
+  }).catch(() => {
+    handleUploadError();
   })
 }
 </script>

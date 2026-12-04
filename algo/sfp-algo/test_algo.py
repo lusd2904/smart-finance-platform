@@ -629,8 +629,8 @@ class TestAnomaly(unittest.TestCase):
             # BIG 每天在 95~105 亿波动
             big_t = 1e10 * (0.95 + 0.005 * i)
             hist_rows.append(("BIG", d, 100.0, 1e8, big_t))
-            # SMALL 日线 turnover=0，依赖 close * volume 近似（4500万~5500万）
-            sm_vol = 5e6 * (0.9 + 0.01 * i)
+            # SMALL 日线 turnover=0，依赖 close * volume * 100（CN 单位为手=100股）近似（4500万~5500万）
+            sm_vol = 5e4 * (0.9 + 0.01 * i)
             hist_rows.append(("SMALL", d, 10.0, sm_vol, 0.0))
 
         latest_sqls = []
@@ -696,11 +696,13 @@ class TestAnomaly(unittest.TestCase):
         algo.anomaly(c)
         out = c.executed_many[0][1]
         self.assertEqual([r[2] for r in out], ["NEWIPO"])
-        # 确认 60 天清理使用参数化 YYYY-MM-DD，避免 PyMySQL args=None 时 %%Y 未转义的 Bug
+        # 确认 60 天清理使用参数化 YYYY-MM-DD，且同事务内清理同日残留幽灵异动
         del_calls = [(sql, args) for sql, args in c.executed if "DELETE FROM algo_heat_anomaly" in sql]
-        self.assertEqual(len(del_calls), 1)
-        self.assertIsNotNone(del_calls[0][1])
-        self.assertRegex(del_calls[0][1][0], r"^\d{4}-\d{2}-\d{2}$")
+        self.assertEqual(len(del_calls), 2)
+        del_60d = [call for call in del_calls if "trade_date <" in call[0]]
+        self.assertEqual(len(del_60d), 1)
+        self.assertIsNotNone(del_60d[0][1])
+        self.assertRegex(del_60d[0][1][0], r"^\d{4}-\d{2}-\d{2}$")
 
 
 # ==============================================================================
@@ -784,6 +786,91 @@ class TestOpsAndEngineering(unittest.TestCase):
 
         dockerfile_txt = (base / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("tzdata", dockerfile_txt)
+
+
+class TestAuditHardening20261204(unittest.TestCase):
+    def test_load_adj_factors_prefers_total_adj_factor(self):
+        seen_sql = []
+
+        def handler(sql, args, many):
+            seen_sql.append(sql)
+            if sql.startswith("SHOW COLUMNS FROM `market_adj_factor`"):
+                return [("symbol",), ("trade_date",), ("market",), ("split_factor",), ("total_adj_factor",)]
+            return [("AAPL", "2020-08-28", 0.25)]
+
+        c = MockConn(handler)
+        got = algo.load_adj_factors_batch(c, "US", ["AAPL"], "2020-01-01")
+        self.assertEqual(got, {"AAPL": [("2020-08-28", 0.25)]})
+        self.assertTrue(any("total_adj_factor" in s for s in seen_sql[1:]))
+
+    def test_load_symbol_turnover_history_cn_multiplies_100(self):
+        def handler(sql, args, many):
+            if "FROM market_price_history_daily" in sql:
+                # close=10, volume=500 (CN: 500 lots = 50000 shares -> 500000; US: 500 shares -> 5000)
+                sym = args[3] if args and len(args) > 3 else "600519"
+                return [(sym, "2026-12-03", 10.0, 500.0, 0.0)]
+            return []
+
+        c = MockConn(handler)
+        cn_hist = algo._load_symbol_turnover_history(c, "CN", "2026-12-04", ["600519"])
+        us_hist = algo._load_symbol_turnover_history(c, "US", "2026-12-04", ["AAPL"])
+        self.assertAlmostEqual(cn_hist["600519"][0], math.log10(500000.0), places=6)
+        self.assertAlmostEqual(us_hist["AAPL"][0], math.log10(5000.0), places=6)
+
+    def test_ex_batches_500_rows(self):
+        c = MockConn(lambda _s, _a, _m: [])
+        rows = [(i,) for i in range(1205)]
+        algo.ex(c, "INSERT INTO t VALUES (%s)", rows)
+        self.assertEqual([len(b[1]) for b in c.executed_many], [500, 500, 205])
+
+    def test_corr_does_not_fallback_to_failed_rows(self):
+        queries = []
+
+        def handler(sql, args, many):
+            queries.append(sql)
+            return []
+
+        c = MockConn(handler)
+        algo.corr(c)
+        sent_queries = [s for s in queries if "FROM sentiment_analysis" in s]
+        self.assertEqual(len(sent_queries), 1)
+        self.assertIn("status IN", sent_queries[0])
+
+    def test_anomaly_cleans_same_day_ghosts_in_tx_and_handles_nan(self):
+        deleted_day = []
+
+        def handler(sql, args, many):
+            if "JOIN (SELECT market, MAX(snap_time)" in sql:
+                return [("US", "2026-12-04", dt.datetime(2026, 12, 4, 15, 0))]
+            if "FROM market_heat_snapshot WHERE market=%s" in sql:
+                return [("BAD1", "bad", 1.0, float("nan"), 1e8), ("BAD2", "bad2", 1.0, 3.0, 1e8)]
+            if sql.startswith("DELETE FROM algo_heat_anomaly WHERE market=%s AND trade_date=%s"):
+                deleted_day.append(args)
+            return []
+
+        c = MockConn(handler)
+        res = algo.anomaly(c)
+        self.assertEqual(res, "anomaly rows=0")
+        self.assertEqual(c.tx_events, ["begin", "commit"])
+        self.assertEqual(deleted_day, [("US", "2026-12-04")])
+
+    def test_rating_unmapped_uses_score_and_updates_direction(self):
+        t1 = dt.datetime(2026, 11, 1, 0, 0)
+        t2 = dt.datetime(2026, 11, 2, 0, 0)
+
+        def handler(sql, args, many):
+            if "FROM research_company_rating_version" in sql:
+                return [
+                    (1, "NVDA", 1, "强烈推荐", 90.0, "auto", t1),
+                    (2, "NVDA", 2, "观望", 55.0, "earnings", t2),
+                ]
+            return []
+
+        c = MockConn(handler)
+        algo.rating(c)
+        sql, rows = c.executed_many[0]
+        self.assertEqual(rows[0][7], "down")
+        self.assertIn("direction=VALUES(direction)", sql)
 
 
 if __name__ == "__main__":

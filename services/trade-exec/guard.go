@@ -45,11 +45,15 @@ func NormalizeOrderStatus(status string) string {
 }
 
 func IsCancelledLikeStatus(status string) bool {
+	if IsOpenOrderStatus(status) {
+		return false
+	}
 	s := NormalizeOrderStatus(status)
 	switch s {
-	case "cancelled", "canceled", "rejected", "expired", "failed",
-		"partialwithdrawal", "pendingreplace", "replaced":
+	case "cancelled", "canceled", "rejected", "expired", "failed", "partialwithdrawal":
 		return true
+	case "pendingreplace", "replaced":
+		return false
 	}
 	return strings.Contains(s, "cancel") || strings.Contains(s, "reject") ||
 		strings.Contains(s, "expire") || strings.Contains(s, "fail")
@@ -114,13 +118,19 @@ func TodayBuyNotionalFromOrdersUSD(orders []Order, fx FxRates) (count int, notio
 // OpenSellQuantity sums remaining unfilled shares on open sell orders for the
 // target symbol so stop-loss and manual sells cannot over-sell / open shorts.
 func OpenSellQuantity(orders []Order, symbol, market string) float64 {
-	target := ToLongbridgeSymbol(symbol, market)
+	_, targetMkt := ParseSymbolMarket(symbol, market)
+	targetLB := ToLongbridgeSymbol(symbol, targetMkt)
+	targetKeys := SymbolMatchKeys(targetLB)
 	var sum float64
 	for _, row := range orders {
 		if !IsOpenOrderStatus(row.Status) || NormalizeSide(row.Side) != "sell" {
 			continue
 		}
-		if ToLongbridgeSymbol(row.Symbol, market) != target {
+		_, rowMkt := ParseSymbolMarket(row.Symbol, targetMkt)
+		if rowMkt != targetMkt {
+			continue
+		}
+		if !keysIntersect(targetKeys, SymbolMatchKeys(row.Symbol)) {
 			continue
 		}
 		rem := row.Quantity - row.ExecutedQuantity
@@ -187,6 +197,7 @@ func RemainingGrossRoom(netAssets, totalMV, maxPct float64) float64 {
 }
 
 func BuyBlockedReason(notional, netAssets, availableCash, totalMV, existingMV, todayNotional, dailyBuyRatio, maxSymbolPct float64) string {
+	dailyBuyRatio = ClampDailyBuyRatio(dailyBuyRatio)
 	if notional <= 0 {
 		return "无法估算买入金额（需要有效价格与数量）"
 	}
@@ -226,16 +237,26 @@ func SellBlockedReason(quantity, availableQty float64) string {
 	return ""
 }
 
+// PositionQuantity returns total held quantity (for market value / exposure checks),
+// preferring Quantity and falling back to AvailableQuantity.
 func PositionQuantity(pos *Position) float64 {
 	if pos == nil {
 		return 0
 	}
-	for _, qty := range []float64{pos.AvailableQuantity, pos.Quantity} {
+	for _, qty := range []float64{pos.Quantity, pos.AvailableQuantity} {
 		if qty > 0 {
 			return qty
 		}
 	}
 	return 0
+}
+
+// SellableQuantity strictly returns AvailableQuantity without falling back to locked Quantity.
+func SellableQuantity(pos *Position) float64 {
+	if pos == nil || pos.AvailableQuantity <= 0 {
+		return 0
+	}
+	return pos.AvailableQuantity
 }
 
 func ExistingPositionMarketValue(pos *Position, lastPrice float64, fx *FxRates) float64 {
@@ -270,13 +291,34 @@ func ExistingPositionMarketValue(pos *Position, lastPrice float64, fx *FxRates) 
 	return math.Round(fx.ToUSD(localMV, currency)*100) / 100
 }
 
+func lookupLastPrice(lastPrices map[string]float64, symbol string) float64 {
+	if len(lastPrices) == 0 {
+		return 0
+	}
+	if p := lastPrices[symbol]; p > 0 {
+		return p
+	}
+	_, posMkt := ParseSymbolMarket(symbol, "US")
+	posKeys := SymbolMatchKeys(symbol)
+	for k, p := range lastPrices {
+		if p <= 0 {
+			continue
+		}
+		_, kMkt := ParseSymbolMarket(k, posMkt)
+		if kMkt != posMkt {
+			continue
+		}
+		if keysIntersect(posKeys, SymbolMatchKeys(k)) {
+			return p
+		}
+	}
+	return 0
+}
+
 func TotalPositionMarketValue(positions []Position, fx *FxRates, lastPrices map[string]float64) float64 {
 	var total float64
 	for i := range positions {
-		last := 0.0
-		if lastPrices != nil {
-			last = lastPrices[positions[i].Symbol]
-		}
+		last := lookupLastPrice(lastPrices, positions[i].Symbol)
 		total += ExistingPositionMarketValue(&positions[i], last, fx)
 	}
 	return math.Round(total*100) / 100

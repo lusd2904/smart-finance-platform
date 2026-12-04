@@ -86,6 +86,7 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 			}
 			symbol, market := tradeexec.ParseSymbolMarket(raw, "US")
 			qty := tradeexec.PositionQuantity(&pos)
+			sellable := tradeexec.SellableQuantity(&pos)
 			cost := pos.CostPrice
 			last := pos.LastPrice
 			if last <= 0 {
@@ -128,9 +129,11 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 				alert["content"] = alert["content"].(string) + "；非交易时段，暂不自动卖出"
 			} else if ordErr != nil {
 				alert["content"] = alert["content"].(string) + "；当日委托查询失败，暂不自动卖出以防超卖"
+			} else if sellable <= 0 {
+				alert["content"] = alert["content"].(string) + "；当前无可卖持仓(T+1冻结或不足)，跳过自动卖出"
 			} else {
 				openSell := tradeexec.OpenSellQuantity(todayOrders, symbol, market)
-				sellQty := int(math.Floor(qty - openSell))
+				sellQty := int(math.Floor(sellable - openSell))
 				if sellQty <= 0 {
 					alert["content"] = alert["content"].(string) + "；已有在途卖单，跳过重复止损"
 				} else if kv == nil {
@@ -165,46 +168,51 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 								Source:   "stop_loss",
 								Error:    "cid=" + clientOrderID,
 							}
-							decisionID, _ := repo.InsertPendingDecision(ctx, decision)
-							res := broker.SubmitOrder(tradeexec.WithHaltUserID(ctx, int64(uid)), creds, tradeexec.SubmitReq{
-								Symbol:        symbol,
-								Side:          "SELL",
-								Quantity:      float64(sellQty),
-								OrderType:     "LO",
-								Price:         limitPrice,
-								Market:        market,
-								ClientOrderID: clientOrderID,
-							})
-							orderOK = res.OK
-							status := "rejected"
-							orderID := ""
-							errText := res.Message
-							if orderOK {
-								status = "submitted"
-								orderID = res.OrderID
-								errText = ""
-								sold++
-								alert["content"] = alert["content"].(string) + fmt.Sprintf("；已限价(LO %.4f)提交止损卖出 %d 股", limitPrice, sellQty)
+							decisionID, derr := repo.InsertPendingDecision(ctx, decision)
+							if derr != nil {
+								_ = kv.Set(ctx, coolKey, "db_error", time.Minute).Err()
+								alert["content"] = alert["content"].(string) + "；决策落库失败(Fail-Closed)，跳过自动卖出"
 							} else {
-								if !res.Unknown {
-									// Explicit rejection: shorten cooldown to 1m so next poll can recover without spamming.
-									_ = kv.Set(ctx, coolKey, "rejected", time.Minute).Err()
+								res := broker.SubmitOrder(tradeexec.WithHaltUserID(ctx, int64(uid)), creds, tradeexec.SubmitReq{
+									Symbol:        symbol,
+									Side:          "SELL",
+									Quantity:      float64(sellQty),
+									OrderType:     "LO",
+									Price:         limitPrice,
+									Market:        market,
+									ClientOrderID: clientOrderID,
+								})
+								orderOK = res.OK
+								status := "rejected"
+								orderID := ""
+								errText := res.Message
+								if orderOK {
+									status = "submitted"
+									orderID = res.OrderID
+									errText = ""
+									sold++
+									alert["content"] = alert["content"].(string) + fmt.Sprintf("；已限价(LO %.4f)提交止损卖出 %d 股", limitPrice, sellQty)
 								} else {
-									status = "unknown" // T3: 结果未知，保留冷却锁与 cid 供对账
-									errText = fmt.Sprintf("cid=%s 止损下单结果未知，待对账: %s", clientOrderID, res.Message)
+									if !res.Unknown {
+										// Explicit rejection: shorten cooldown to 1m so next poll can recover without spamming.
+										_ = kv.Set(ctx, coolKey, "rejected", time.Minute).Err()
+									} else {
+										status = "unknown" // T3: 结果未知，保留冷却锁与 cid 供对账
+										errText = fmt.Sprintf("cid=%s 止损下单结果未知，待对账: %s", clientOrderID, res.Message)
+									}
+									if errText == "" {
+										errText = "止损下单失败"
+									}
+									alert["content"] = alert["content"].(string) + "；下单失败 " + res.Message
 								}
-								if errText == "" {
-									errText = "止损下单失败"
-								}
-								alert["content"] = alert["content"].(string) + "；下单失败 " + res.Message
+								decision.Status = status
+								decision.Reason = alert["content"].(string)
+								decision.OrderID = orderID
+								decision.Error = truncate(errText, 500)
+								finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+								_ = repo.FinalizeDecision(finCtx, decisionID, decision)
+								finCancel()
 							}
-							decision.Status = status
-							decision.Reason = alert["content"].(string)
-							decision.OrderID = orderID
-							decision.Error = truncate(errText, 500)
-							finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-							_ = repo.FinalizeDecision(finCtx, decisionID, decision)
-							finCancel()
 						}
 					}
 				}

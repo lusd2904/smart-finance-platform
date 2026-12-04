@@ -64,13 +64,33 @@ func TestLimitRequestBody(t *testing.T) {
 		t.Fatalf("override route 32B expected 200, got %d", rec.Code)
 	}
 
-	// WebSocket upgrade bypasses body wrapper
+	// WebSocket upgrade bypasses body wrapper ONLY on GET /ws/* with Connection: Upgrade
 	req = httptest.NewRequest(http.MethodGet, "/ws/jobs", bytes.NewReader(make([]byte, 32)))
 	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Connection", "Upgrade")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("websocket upgrade should bypass body limit, got %d", rec.Code)
+	}
+
+	// Spoofed Upgrade header on POST or non-ws routes must NOT bypass body limit
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/test"},
+		{http.MethodPost, "/ws/jobs"},
+		{http.MethodGet, "/api/test"},
+	} {
+		req = httptest.NewRequest(tc.method, tc.path, bytes.NewReader(make([]byte, 32)))
+		req.Header.Set("Upgrade", "websocket")
+		req.Header.Set("Connection", "Upgrade")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("%s %s with spoofed Upgrade header must get 413, got %d", tc.method, tc.path, rec.Code)
+		}
 	}
 }
 

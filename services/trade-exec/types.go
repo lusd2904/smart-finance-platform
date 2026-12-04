@@ -1,6 +1,11 @@
 package tradeexec
 
-import "strings"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"strings"
+)
 
 // Position is the flattened Longbridge stock_positions row used by Python.
 type Position struct {
@@ -48,6 +53,7 @@ type Order struct {
 	SubmittedAt      string
 	UpdatedAt        string
 	Remark           string
+	Msg              string
 	Filled           bool
 	Open             bool
 }
@@ -116,7 +122,15 @@ func (c Creds) Configured() bool {
 }
 
 func (c Creds) Signature() string {
-	return itoa(c.UserID) + ":" + c.AppKey + ":" + c.AppSecret + ":" + c.AccessToken + ":" + c.Region
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%t",
+		strings.TrimSpace(c.AppKey),
+		strings.TrimSpace(c.AppSecret),
+		strings.TrimSpace(c.AccessToken),
+		strings.ToLower(strings.TrimSpace(c.Region)),
+		c.Paper,
+	)
+	return itoa(c.UserID) + ":" + hex.EncodeToString(h.Sum(nil))
 }
 
 func itoa(n int) string {

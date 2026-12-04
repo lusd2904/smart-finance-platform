@@ -76,7 +76,7 @@ def _b64url_decode(text: str) -> bytes:
 
 
 def _aad_bytes(aad: dict[str, str]) -> bytes:
-    return json.dumps(aad, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return json.dumps(aad, ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
 
 
 def encrypt_json_envelope(
@@ -87,7 +87,7 @@ def encrypt_json_envelope(
     path: str,
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any], bytes]:
-    """RSA-OAEP-SHA256 wrap AES-256-GCM; AAD binds {method, path}."""
+    """RSA-OAEP-SHA256 wrap AES-256-GCM; AAD binds {method, nonce, path, ts}."""
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import padding
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -98,7 +98,9 @@ def encrypt_json_envelope(
         aes_key,
         padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
     )
-    aad = {'method': method.upper(), 'path': path}
+    ts = int(time.time())
+    nonce = str(uuid.uuid4())
+    aad = {'method': method.upper(), 'nonce': nonce, 'path': path, 'ts': str(ts)}
     iv = os.urandom(12)
     plaintext = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     ciphertext = AESGCM(aes_key).encrypt(iv, plaintext, _aad_bytes(aad))
@@ -106,8 +108,8 @@ def encrypt_json_envelope(
         'v': '1',
         'kid': kid,
         'alg': alg,
-        'ts': int(time.time()),
-        'nonce': str(uuid.uuid4()),
+        'ts': ts,
+        'nonce': nonce,
         'ek': _b64url(encrypted_key),
         'iv': _b64url(iv),
         'ct': _b64url(ciphertext),

@@ -35,7 +35,7 @@ func LimitRequestBody(defaultMax int64, overrides map[string]int64, next http.Ha
 			http.NotFound(w, r)
 			return
 		}
-		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		if isWebSocketUpgrade(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -60,4 +60,22 @@ func matchBodyLimit(path string, defaultMax int64, routes []routeBodyLimit) int6
 		}
 	}
 	return defaultMax
+}
+
+func isWebSocketUpgrade(r *http.Request) bool {
+	if r == nil || r.Method != http.MethodGet {
+		return false
+	}
+	if !strings.HasPrefix(r.URL.Path, "/ws/") {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+		return false
+	}
+	for _, tok := range strings.Split(r.Header.Get("Connection"), ",") {
+		if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+			return true
+		}
+	}
+	return false
 }

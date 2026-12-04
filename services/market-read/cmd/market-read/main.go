@@ -57,10 +57,12 @@ func main() {
 		Cache:  cacheClient,
 		Quotes: quoteSvc,
 	}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	wsGateway := &ws.Gateway{
 		Auth:           authn,
 		Quotes:         quoteSvc,
 		AllowedOrigins: cfg.WSAllowedOrigins,
+		ShutdownCtx:    shutdownCtx,
 	}
 
 	reg := metrics.New("market-read")
@@ -117,6 +119,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
+	shutdownCancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = server.Shutdown(ctx)

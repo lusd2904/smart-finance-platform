@@ -173,17 +173,24 @@
     <el-drawer v-model="drawerOpen" :size="isPhone ? '85%' : '50%'" :direction="isPhone ? 'btt' : 'rtl'" :title="drawerTitle || '内容详情'">
       <div v-if="drawerContent" class="drawer-body">{{ drawerContent }}</div>
       <el-empty v-else-if="!drawerUrl" description="暂无正文" :image-size="60" />
-      <div v-if="drawerUrl" class="drawer-link">
-        <el-link type="primary" :href="drawerUrl" target="_blank">打开原文链接</el-link>
+      <div v-if="safeDrawerUrl" class="drawer-link">
+        <el-link type="primary" :href="safeDrawerUrl" target="_blank" rel="noopener noreferrer">打开原文链接</el-link>
       </div>
       <!-- 有正文时不强制 iframe（很多站点禁止嵌入）；仅无正文时尝试预览 -->
-      <iframe v-if="drawerUrl && !drawerContent" :src="drawerUrl" class="iframe-box" />
+      <iframe
+        v-if="safeDrawerUrl && !drawerContent"
+        :src="safeDrawerUrl"
+        sandbox="allow-same-origin allow-scripts allow-popups"
+        referrerpolicy="no-referrer"
+        class="iframe-box"
+      />
     </el-drawer>
   </div>
 </template>
 
 <script setup name="MarketSymbolIndex">
 import echarts from '@/utils/echarts'
+import { sanitizeHttpUrl } from '@/utils/validate'
 import { listInstrument, getSymbolOverview, symbolAiAnalyze, getSymbolContent, getLatestAi, pollMarketJob } from '@/api/market'
 import { getQuotesHub } from '@/composables/useMarketQuotesWs'
 import { useIsPhone } from '@/composables/useIsPhone'
@@ -214,6 +221,7 @@ const contentMsg = ref('')
 const contentLoading = ref(false)
 const drawerOpen = ref(false)
 const drawerUrl = ref('')
+const safeDrawerUrl = computed(() => sanitizeHttpUrl(drawerUrl.value))
 const drawerTitle = ref('')
 const drawerContent = ref('')
 const chartRef = ref(null)

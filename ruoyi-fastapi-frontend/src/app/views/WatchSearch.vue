@@ -1,6 +1,6 @@
 <template>
   <div class="ws">
-    <PageBar fallback="/app/heat">
+    <PageBar fallback="/app">
       <input ref="inputEl" v-model="keyword" class="ws__inp" type="search" enterkeyhint="search" placeholder="代码 / 名称" />
     </PageBar>
     <div v-if="error && !rows.length" class="ws__state"><button type="button" @click="searchNow">搜索失败 · 重试</button></div>

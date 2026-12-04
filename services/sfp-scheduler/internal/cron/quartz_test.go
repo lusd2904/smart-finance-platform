@@ -145,3 +145,32 @@ func TestPrevOrEqual(t *testing.T) {
 		t.Fatalf("prev=%s want=%s", prev, want)
 	}
 }
+
+func TestNamedMonthsAndWeekdays(t *testing.T) {
+	loc := shanghai(t)
+	s := mustParse(t, "0 0 9 ? JAN-MAR MON-FRI", loc)
+	// 2026-01-03 is Saturday -> next match is Monday 2026-01-05 09:00
+	from := time.Date(2026, 1, 3, 12, 0, 0, 0, loc)
+	got := s.Next(from)
+	want := time.Date(2026, 1, 5, 9, 0, 0, 0, loc)
+	if !got.Equal(want) {
+		t.Fatalf("got=%s want=%s", got, want)
+	}
+}
+
+func TestDSTFallBackStrictlyAfterFrom(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip(err)
+	}
+	s := mustParse(t, "0 0/15 * * * ?", ny)
+	// 2026-11-01 01:30 EST (-05:00) is the second occurrence of 01:30.
+	from := time.Date(2026, 11, 1, 1, 30, 0, 0, time.FixedZone("EST", -5*3600)).In(ny)
+	for i := 0; i < 6; i++ {
+		next := s.Next(from)
+		if !next.After(from) {
+			t.Fatalf("Next did not strictly advance across DST fall-back: from=%s next=%s", from, next)
+		}
+		from = next
+	}
+}

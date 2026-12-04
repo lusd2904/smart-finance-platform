@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -32,8 +31,10 @@ func (s *Server) TradingViewSymbols(w http.ResponseWriter, r *http.Request) {
 	if i := strings.LastIndex(symbol, "."); i > 0 {
 		base = symbol[:i]
 	}
-	if inst, _ := s.DB.GetInstrumentBySymbol(r.Context(), base); inst != nil && inst["name"] != nil {
-		name = fmt.Sprint(inst["name"])
+	if inst, _ := s.DB.GetInstrumentBySymbol(r.Context(), base); inst != nil {
+		if n := jsonString(inst["name"]); n != "" {
+			name = n
+		}
 	}
 	writeRawJSON(w, map[string]interface{}{
 		"name": symbol, "ticker": symbol, "description": name + " (" + symbol + ")",

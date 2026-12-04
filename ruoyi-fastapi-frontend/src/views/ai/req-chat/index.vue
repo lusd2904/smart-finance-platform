@@ -100,7 +100,9 @@ function startTimer() {
     if (!pendingJobs.size) stopTimer()
   }, 2500)
 }
+let pageActive = true
 function handleVisibility() {
+  if (!pageActive) return
   if (document.visibilityState === 'visible') {
     if (!timer && pendingJobs.size) {
       pollPendingJobs()
@@ -186,15 +188,21 @@ async function handleSummarize() {
 }
 
 onMounted(async () => {
+  pageActive = true
   await loadRoom()
   await loadMessages()
   document.addEventListener('visibilitychange', handleVisibility)
 })
 onActivated(() => {
+  pageActive = true
   if (pendingJobs.size) startTimer()
 })
-onDeactivated(() => stopTimer())
+onDeactivated(() => {
+  pageActive = false
+  stopTimer()
+})
 onBeforeUnmount(() => {
+  pageActive = false
   document.removeEventListener('visibilitychange', handleVisibility)
   stopTimer()
 })

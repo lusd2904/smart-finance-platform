@@ -86,7 +86,7 @@ func (s *Server) QuantWatchlistAdd(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "请求体无效")
 		return
 	}
-	if err := s.DB.AddQuantWatchlist(r.Context(), userID, fmt.Sprint(body["symbol"]), fmt.Sprint(body["market"]), fmt.Sprint(body["note"])); err != nil {
+	if err := s.DB.AddQuantWatchlist(r.Context(), userID, jsonString(body["symbol"]), jsonString(body["market"]), jsonString(body["note"])); err != nil {
 		response.Error(w, "新增量化自选失败")
 		return
 	}
@@ -186,7 +186,18 @@ func (s *Server) DailyList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ReadmodelOverview(w http.ResponseWriter, r *http.Request) {
-	snapshot, err := s.Cache.GetJSON(r.Context(), "readmodel:scheduled:overview")
+	userID, err := requireUser(r.Context())
+	if err != nil {
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
+		return
+	}
+	var snapshot map[string]interface{}
+	if s.Cache != nil {
+		snapshot, err = s.Cache.GetJSON(r.Context(), fmt.Sprintf("readmodel:scheduled:overview:user:%d", userID))
+		if (err != nil || snapshot == nil) && userID <= 1 {
+			snapshot, err = s.Cache.GetJSON(r.Context(), "readmodel:scheduled:overview")
+		}
+	}
 	if err != nil || snapshot == nil {
 		Success(w, map[string]interface{}{
 			"configured": false,

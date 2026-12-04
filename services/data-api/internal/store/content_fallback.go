@@ -57,6 +57,9 @@ ORDER BY COALESCE(filed_at, expected_date) DESC LIMIT ?`, strings.ToUpper(symbol
 				"publishedAt": fmtTime(filed),
 			})
 		}
+		if err := rows.Err(); err != nil {
+			return nil, ""
+		}
 		return out, "sec_edgar"
 	case "news":
 		keys := []string{}
@@ -105,6 +108,9 @@ ORDER BY pub_time DESC LIMIT ?`, args...)
 				"sourceLink": nullStr(url), "sourceName": nullStr(src), "bind": "sentiment",
 				"publishedAt": fmtTime(pub),
 			})
+		}
+		if err := rows.Err(); err != nil {
+			return nil, ""
 		}
 		return out, "sentiment_news"
 	}

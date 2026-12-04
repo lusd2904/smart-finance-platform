@@ -47,6 +47,10 @@ func (s *Service) ListStrategyProfiles(ctx context.Context, userID int) ([]Strat
 }
 
 func (s *Service) SaveStrategyProfile(ctx context.Context, userID int, code, name string, config map[string]interface{}) error {
+	code = strings.ToLower(strings.TrimSpace(code))
+	if code != "conservative" && code != "balanced" && code != "aggressive" {
+		return fmt.Errorf("策略档位无效，请选择 conservative / balanced / aggressive")
+	}
 	_ = s.Repo.EnsureSeedProfiles(ctx)
 	raw, _ := json.Marshal(config)
 	if userID > 0 {
@@ -70,23 +74,23 @@ func (s *Service) ResolveProfile(ctx context.Context, userID int, override strin
 	return s.Repo.BoundProfile(ctx, userID, override)
 }
 
-func (s *Service) ListRiskRules(ctx context.Context) ([]RiskRuleView, error) {
+func (s *Service) ListRiskRules(ctx context.Context, userID int, isAdmin bool) ([]RiskRuleView, error) {
 	_ = s.Repo.EnsureSeedProfiles(ctx)
-	rows, err := s.Repo.ListRiskRules(ctx)
+	rows, err := s.Repo.ListRiskRulesForUser(ctx, userID, isAdmin)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]RiskRuleView, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, RiskRuleView{
-			RuleID: r.ID, RuleName: r.Name, RuleType: r.Type, Symbol: r.Symbol,
+			RuleID: r.ID, UserID: r.UserID, RuleName: r.Name, RuleType: r.Type, Symbol: r.Symbol,
 			Threshold: r.Threshold, Enabled: r.Enabled, Remark: r.Remark, CreateTime: r.CreateTime,
 		})
 	}
 	return out, nil
 }
 
-func (s *Service) SaveRiskRule(ctx context.Context, payload map[string]interface{}) (int64, error) {
+func (s *Service) SaveRiskRule(ctx context.Context, userID int, isAdmin bool, payload map[string]interface{}) (int64, error) {
 	_ = s.Repo.EnsureSeedProfiles(ctx)
 	name := str(payload["ruleName"])
 	if name == "" {
@@ -98,16 +102,20 @@ func (s *Service) SaveRiskRule(ctx context.Context, payload map[string]interface
 	enabled := strOr(payload["enabled"], "1")
 	remark := str(payload["remark"])
 	if id := intNum(payload["ruleId"]); id > 0 {
-		if err := s.Repo.UpdateRiskRule(ctx, id, name, typ, symbol, thr, enabled, remark); err != nil {
+		if err := s.Repo.UpdateRiskRule(ctx, id, userID, isAdmin, name, typ, symbol, thr, enabled, remark); err != nil {
 			return 0, err
 		}
 		return int64(id), nil
 	}
-	return s.Repo.AddRiskRule(ctx, name, typ, symbol, thr, enabled, remark)
+	ownerID := userID
+	if isAdmin {
+		ownerID = 0
+	}
+	return s.Repo.AddRiskRule(ctx, ownerID, name, typ, symbol, thr, enabled, remark)
 }
 
-func (s *Service) DeleteRiskRule(ctx context.Context, id int) error {
-	return s.Repo.DeleteRiskRule(ctx, id)
+func (s *Service) DeleteRiskRule(ctx context.Context, id, userID int, isAdmin bool) error {
+	return s.Repo.DeleteRiskRule(ctx, id, userID, isAdmin)
 }
 
 func (s *Service) ListRiskEvents(ctx context.Context, userID, limit int, status string) ([]map[string]interface{}, error) {
@@ -119,7 +127,7 @@ func (s *Service) ListRiskEvents(ctx context.Context, userID, limit int, status 
 	if err != nil {
 		return []map[string]interface{}{}, nil //nolint:nilerr // 列表降级返回空切片，保持接口 200 契约
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	out := make([]map[string]interface{}, 0, len(rows))
 	for _, e := range rows {
 		st := effectiveStatus(e.ReviewStatus, e.Handled, e.CreateTime, now)
@@ -138,7 +146,7 @@ func (s *Service) EvaluateRisk(ctx context.Context, userID int) (*EvaluateRiskRe
 	if userID <= 0 {
 		return &EvaluateRiskResult{Message: "无法识别当前用户"}, nil
 	}
-	rules, err := s.ListRiskRules(ctx)
+	rules, err := s.ListRiskRules(ctx, userID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +211,8 @@ func (s *Service) UpdateRiskEventStatus(ctx context.Context, userID, eventID int
 	if event == nil {
 		return nil, fmt.Errorf("风控事件不存在")
 	}
-	current := effectiveStatus(event.ReviewStatus, event.Handled, event.CreateTime, time.Now())
+	now := time.Now().UTC()
+	current := effectiveStatus(event.ReviewStatus, event.Handled, event.CreateTime, now)
 	target := str(payload["reviewStatus"])
 	if target == "" {
 		target = str(payload["status"])
@@ -219,7 +228,7 @@ func (s *Service) UpdateRiskEventStatus(ctx context.Context, userID, eventID int
 	if remark == "" {
 		remark = str(payload["remark"])
 	}
-	change, err := applyStatusChange(current, target, remark, operator, time.Now())
+	change, err := applyStatusChange(current, target, remark, operator, now)
 	if err != nil {
 		return nil, err
 	}
@@ -284,6 +293,7 @@ func (s *Service) fetchPositionQuotesAndFx(ctx context.Context, creds tradeexec.
 func (s *Service) computePortfolioDrawdown(ctx context.Context, positions []tradeexec.Position, quotes []tradeexec.Quote, fx tradeexec.FxRates, window int) *float64 {
 	weights := map[string]float64{}
 	markets := map[string]string{}
+	symByKey := map[string]string{}
 	for i, pos := range positions {
 		if i >= maxPositionsTearsheet {
 			break
@@ -297,17 +307,19 @@ func (s *Service) computePortfolioDrawdown(ctx context.Context, positions []trad
 		if mvUSD <= 0 {
 			continue
 		}
-		weights[code] += mvUSD
-		markets[code] = mkt
+		key := mkt + "|" + code
+		weights[key] += mvUSD
+		markets[key] = mkt
+		symByKey[key] = code
 	}
 	series := map[string]map[string]float64{}
-	for sym, mkt := range markets {
-		bars, err := s.Influx.QueryKlines(ctx, mkt, sym, fmt.Sprintf("-%dd", window+45), "now()", nil)
+	for key, mkt := range markets {
+		bars, err := s.Influx.QueryKlines(ctx, mkt, symByKey[key], fmt.Sprintf("-%dd", window+45), "now()", nil)
 		if err != nil || len(bars) == 0 {
 			continue
 		}
 		if dm := dailyReturnsByDate(bars); len(dm) >= minReturns {
-			series[sym] = dm
+			series[key] = dm
 		}
 	}
 	port := weightedReturns(series, weights)

@@ -205,3 +205,14 @@ func TestOpenSentimentConcurrentNoRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCanonicalQueryWhitelistsParameters(t *testing.T) {
+	reqMarket := httptest.NewRequest(http.MethodGet, "/open/sentiment/market?evil=1&page=2", nil)
+	if got := canonicalQuery("/open/sentiment/market", reqMarket); got != "" {
+		t.Fatalf("market should ignore query params, got %q", got)
+	}
+	reqSym := httptest.NewRequest(http.MethodGet, "/open/sentiment/symbols?junk=99&symbols=AAPL&limit=10", nil)
+	if got := canonicalQuery("/open/sentiment/symbols", reqSym); got != "limit=10&symbols=AAPL&" {
+		t.Fatalf("expected whitelisted symbols query, got %q", got)
+	}
+}

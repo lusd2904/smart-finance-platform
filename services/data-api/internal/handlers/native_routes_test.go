@@ -100,13 +100,17 @@ func (m *memRedis) serveConn(conn net.Conn) {
 			}
 		case "EVAL":
 			m.mu.Lock()
-			deleted := 0
+			res := 0
 			if len(args) >= 5 && m.kv[args[3]] == args[4] {
-				delete(m.kv, args[3])
-				deleted = 1
+				if strings.Contains(args[1], "PEXPIRE") {
+					res = 1
+				} else {
+					delete(m.kv, args[3])
+					res = 1
+				}
 			}
 			m.mu.Unlock()
-			_, _ = fmt.Fprintf(conn, ":%d\r\n", deleted)
+			_, _ = fmt.Fprintf(conn, ":%d\r\n", res)
 		default:
 			_, _ = conn.Write([]byte("+OK\r\n"))
 		}
@@ -437,7 +441,7 @@ func TestRunPositionMonitor_OrdErrBlocksSellAndUnknownKeepsCooldown(t *testing.T
 		credsByUser: map[int64]tradeexec.Creds{7: testCreds(7)},
 		settings:    tradeexec.UserSettings{UserID: 7, AutoTradeEnabled: true},
 	}
-	pos := tradeexec.Position{Symbol: "AAPL.US", Quantity: 10, CostPrice: 100, LastPrice: 80}
+	pos := tradeexec.Position{Symbol: "AAPL.US", Quantity: 10, AvailableQuantity: 10, CostPrice: 100, LastPrice: 80}
 
 	// 1) TodayOrders error must fail-closed (no blind sell)
 	brokerErr := &fakeTradeBroker{
@@ -476,6 +480,31 @@ func TestRunPositionMonitor_OrdErrBlocksSellAndUnknownKeepsCooldown(t *testing.T
 	}
 	if len(brokerUnk.submitted) != 1 {
 		t.Fatalf("expected cooldown to suppress duplicate sell on second poll, got %d submits", len(brokerUnk.submitted))
+	}
+
+	// 3) Locked position (Quantity > 0, AvailableQuantity == 0) must not trigger sell
+	lockedPos := tradeexec.Position{Symbol: "600519.SH", Quantity: 100, AvailableQuantity: 0, CostPrice: 100, LastPrice: 80}
+	brokerLocked := &fakeTradeBroker{positions: []tradeexec.Position{lockedPos}}
+	srv.Broker = brokerLocked
+	resLocked, err := srv.runPositionMonitorWithStore(ctx, db)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if resLocked["soldCount"] != 0 || len(brokerLocked.submitted) != 0 {
+		t.Fatalf("locked T+1 shares must not trigger sell, got res=%+v submitted=%+v", resLocked, brokerLocked.submitted)
+	}
+}
+
+func TestBrokerHaltCheckReadsHaltUserIDFromContext(t *testing.T) {
+	c, r := newTestCache(t)
+	r.mu.Lock()
+	r.kv["sfp:trade:halt:user:42"] = `{"halted":true,"reason":"风控停机"}`
+	r.mu.Unlock()
+	srv := &Server{Cache: c}
+	ctx := tradeexec.WithHaltUserID(context.Background(), 42)
+	st, err := srv.BrokerHaltCheck(ctx)
+	if err != nil || !st.Halted || !strings.Contains(st.Reason, "风控停机") {
+		t.Fatalf("expected user halt state from HaltUserID context, got st=%+v err=%v", st, err)
 	}
 }
 

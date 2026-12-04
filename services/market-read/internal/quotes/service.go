@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/cache"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/internal/tencent"
@@ -36,8 +37,8 @@ type JSONCache interface {
 }
 
 type sfCall struct {
-	wg  sync.WaitGroup
-	val map[string]interface{}
+	done chan struct{}
+	val  map[string]interface{}
 }
 
 type Service struct {
@@ -59,30 +60,42 @@ func (s *Service) store() JSONCache {
 	return nil
 }
 
-func (s *Service) singleflight(key string, fn func() map[string]interface{}) (map[string]interface{}, bool) {
+func (s *Service) singleflight(ctx context.Context, key string, fn func(context.Context) map[string]interface{}) (map[string]interface{}, bool) {
 	s.sfMu.Lock()
 	if s.inflight == nil {
 		s.inflight = map[string]*sfCall{}
 	}
 	if c, ok := s.inflight[key]; ok {
 		s.sfMu.Unlock()
-		c.wg.Wait()
-		return cloneMap(c.val), true
+		select {
+		case <-c.done:
+			return cloneMap(c.val), true
+		case <-ctx.Done():
+			return nil, true
+		}
 	}
-	c := &sfCall{}
-	c.wg.Add(1)
+	c := &sfCall{done: make(chan struct{})}
 	s.inflight[key] = c
 	s.sfMu.Unlock()
 
-	defer func() {
-		s.sfMu.Lock()
-		delete(s.inflight, key)
-		s.sfMu.Unlock()
-		c.wg.Done()
+	go func() {
+		defer func() {
+			s.sfMu.Lock()
+			delete(s.inflight, key)
+			s.sfMu.Unlock()
+			close(c.done)
+		}()
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		c.val = fn(sfCtx)
 	}()
 
-	c.val = fn()
-	return cloneMap(c.val), false
+	select {
+	case <-c.done:
+		return cloneMap(c.val), false
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 func cloneMap(src map[string]interface{}) map[string]interface{} {
@@ -122,15 +135,15 @@ func (s *Service) IndexQuotes(ctx context.Context) map[string]interface{} {
 			return out
 		}
 	}
-	payload, shared := s.singleflight("index:"+cache.IndexQuotesKey, func() map[string]interface{} {
+	payload, shared := s.singleflight(ctx, "index:"+cache.IndexQuotesKey, func(sfCtx context.Context) map[string]interface{} {
 		if st != nil {
-			if cached, err := st.GetJSON(ctx, cache.IndexQuotesKey); err == nil && cached != nil {
+			if cached, err := st.GetJSON(sfCtx, cache.IndexQuotesKey); err == nil && cached != nil {
 				out := cloneMap(cached)
 				out["cached"] = true
 				return out
 			}
 		}
-		items := s.fetchIndexItems(ctx)
+		items := s.fetchIndexItems(sfCtx)
 		res := map[string]interface{}{
 			"items": items,
 			"asOf":  timeutil.NowBeijingRFC(),
@@ -140,11 +153,14 @@ func (s *Service) IndexQuotes(ctx context.Context) map[string]interface{} {
 			if len(items) == 0 {
 				ttl = IndexEmptyTTLSeconds
 			}
-			_ = st.SetJSON(ctx, cache.IndexQuotesKey, res, ttl)
+			_ = st.SetJSON(sfCtx, cache.IndexQuotesKey, res, ttl)
 		}
 		res["cached"] = false
 		return res
 	})
+	if payload == nil {
+		return map[string]interface{}{"items": []map[string]interface{}{}, "asOf": timeutil.NowBeijingRFC(), "cached": false}
+	}
 	if shared {
 		payload["cached"] = true
 	}
@@ -224,9 +240,9 @@ func (s *Service) LiveQuotes(ctx context.Context, pairs []Pair) map[string]inter
 			}
 		}
 	}
-	payload, shared := s.singleflight("live:"+cacheKey, func() map[string]interface{} {
+	payload, shared := s.singleflight(ctx, "live:"+cacheKey, func(sfCtx context.Context) map[string]interface{} {
 		if st != nil {
-			if cached, err := st.GetJSON(ctx, cacheKey); err == nil && cached != nil {
+			if cached, err := st.GetJSON(sfCtx, cacheKey); err == nil && cached != nil {
 				if _, ok := cached["items"]; ok {
 					out := cloneMap(cached)
 					out["cached"] = true
@@ -234,7 +250,7 @@ func (s *Service) LiveQuotes(ctx context.Context, pairs []Pair) map[string]inter
 				}
 			}
 		}
-		items := s.fetchLiveItems(ctx, normalized)
+		items := s.fetchLiveItems(sfCtx, normalized)
 		res := map[string]interface{}{
 			"items":  items,
 			"asOf":   timeutil.NowBeijingRFC(),
@@ -246,11 +262,14 @@ func (s *Service) LiveQuotes(ctx context.Context, pairs []Pair) map[string]inter
 				// Short negative cache prevents thundering herd on Tencent API when symbols return empty.
 				ttl = LiveEmptyTTLSeconds
 			}
-			_ = st.SetJSON(ctx, cacheKey, res, ttl)
+			_ = st.SetJSON(sfCtx, cacheKey, res, ttl)
 		}
 		res["cached"] = false
 		return res
 	})
+	if payload == nil {
+		return map[string]interface{}{"items": []map[string]interface{}{}, "asOf": timeutil.NowBeijingRFC(), "source": "tencent", "cached": false}
+	}
 	if shared {
 		payload["cached"] = true
 	}

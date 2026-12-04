@@ -37,7 +37,7 @@ const cards = computed(() => [
     value: fmtAmount(d.value.netAssets),
     icon: 'Wallet',
     cls: '',
-    path: '/quant/overview'
+    path: '/trade/terminal'
   },
   {
     key: 'cash',
@@ -45,7 +45,7 @@ const cards = computed(() => [
     value: fmtAmount(d.value.availableCash),
     icon: 'Coin',
     cls: '',
-    path: '/quant/overview'
+    path: '/trade/terminal'
   },
   {
     key: 'pos',

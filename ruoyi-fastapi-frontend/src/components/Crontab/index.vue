@@ -134,6 +134,7 @@ import CrontabWeek from "./week.vue"
 import CrontabYear from "./year.vue"
 import CrontabResult from "./result.vue"
 const emit = defineEmits(['hide', 'fill'])
+const tabTitles = ['秒', '分钟', '小时', '日', '月', '周', '年']
 const props = defineProps({
     hideComponent: {
         type: Array,

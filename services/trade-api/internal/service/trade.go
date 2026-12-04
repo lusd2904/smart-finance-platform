@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
@@ -19,9 +21,18 @@ import (
 
 type TradeRepo interface {
 	LoadCreds(ctx context.Context, userID int) (tradeexec.Creds, error)
-	LoadSettings(ctx context.Context, userID int) tradeexec.UserSettings
+	LoadSettings(ctx context.Context, userID int) (tradeexec.UserSettings, error)
 	SaveAutoSettings(ctx context.Context, userID int, enabled bool, dailyBuyRatio, maxSymbolPct float64) error
-	RecordOrderIntent(ctx context.Context, clientOrderID string, userID int, market, symbol, side, orderType string, qty, price float64, status, brokerOrderID, message string) error
+	CreatePendingOrderIntent(ctx context.Context, clientOrderID string, userID int, market, symbol, side, orderType string, qty, price float64, message string) error
+	UpdateOrderIntent(ctx context.Context, clientOrderID string, userID int, status, brokerOrderID, message string) error
+}
+
+var orderRateScript = redis.NewScript(httpx.FixedWindowLuaScript)
+
+type tradeRateCounter struct{ rdb *redis.Client }
+
+func (c tradeRateCounter) IncrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error) {
+	return orderRateScript.Run(ctx, c.rdb, []string{key}, ttl.Milliseconds()).Int64()
 }
 
 const (
@@ -357,7 +368,7 @@ func (s *Trade) SubmitOrder(ctx context.Context, userID int, in SubmitInput) (ma
 		_, _ = s.Redis.Eval(uCtx, unlockLuaScript, []string{lockKey}, lockToken).Result()
 		uCancel()
 	}()
-	stopRenew := s.startLockRenewal(lockKey, lockToken)
+	renewCtx, stopRenew := s.startLockRenewal(ctx, lockKey, lockToken)
 	defer stopRenew()
 
 	// FIX 2026-11-22 (T2a/T2b): 幂等键强制化 + SETNX 预占 pending。
@@ -373,12 +384,12 @@ func (s *Trade) SubmitOrder(ctx context.Context, userID int, in SubmitInput) (ma
 		idemKey = fmt.Sprintf("sfp:trade:idem:user:%d:fp:%s", userID, orderFingerprint(in))
 		idemTTL = keylessDedupeTTL
 	}
-	reserved, rerr := s.Redis.SetNX(ctx, idemKey, idemPendingMarker, idemTTL).Result()
+	reserved, rerr := s.Redis.SetNX(renewCtx, idemKey, idemPendingMarker, idemTTL).Result()
 	if rerr != nil {
 		return nil, fmt.Errorf("幂等校验失败: %w", rerr)
 	}
 	if !reserved {
-		return s.idempotentReplay(ctx, idemKey)
+		return s.idempotentReplay(renewCtx, idemKey)
 	}
 	// 未真正提交到券商（被停机 / 风控拦截 / 出错）时释放预占，允许用同一个键重试。
 	keepReservation := false
@@ -390,7 +401,7 @@ func (s *Trade) SubmitOrder(ctx context.Context, userID int, in SubmitInput) (ma
 		}
 	}()
 
-	halt := s.ReadHalt(ctx, userID)
+	halt := s.ReadHalt(renewCtx, userID)
 	if block := tradeexec.HaltBlockReason(halt); block != "" {
 		return map[string]interface{}{
 			"configured": true,
@@ -401,24 +412,27 @@ func (s *Trade) SubmitOrder(ctx context.Context, userID int, in SubmitInput) (ma
 		}, nil
 	}
 
-	creds, err := s.creds(ctx, userID)
+	creds, err := s.creds(renewCtx, userID)
 	if err != nil {
 		return nil, err
 	}
-	settings := s.Repo.LoadSettings(ctx, userID)
-	snap, err := tradeexec.LoadBrokerSnapshot(ctx, s.Broker, creds)
+	settings, err := s.Repo.LoadSettings(renewCtx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("加载账户风控配置失败: %w", err)
+	}
+	snap, err := tradeexec.LoadBrokerSnapshot(renewCtx, s.Broker, creds)
 	if err != nil {
 		return nil, err
 	}
 
 	fx := tradeexec.NewFxRates()
-	if fxQuotes, qerr := s.Broker.RealtimeQuotes(ctx, creds, []string{"USDHKD", "USDCNH"}, "US"); qerr == nil {
+	if fxQuotes, qerr := s.Broker.RealtimeQuotes(renewCtx, creds, []string{"USDHKD", "USDCNH"}, "US"); qerr == nil {
 		fx.USDHKD, fx.Sources["USDHKD"] = tradeexec.PickRateFromQuotes(fxQuotes, "USDHKD", tradeexec.FallbackUSDHKD)
 		fx.USDCNY, fx.Sources["USDCNH"] = tradeexec.PickRateFromQuotes(fxQuotes, "USDCNH", tradeexec.FallbackUSDCNY)
 	}
 
 	// Always query live reference quote to enforce the 15% fat-finger collar even when limit price is specified.
-	quotes, _ := s.Broker.RealtimeQuotes(ctx, creds, []string{in.Symbol}, in.Market)
+	quotes, _ := s.Broker.RealtimeQuotes(renewCtx, creds, []string{in.Symbol}, in.Market)
 	last := tradeexec.QuoteLastForSymbol(quotes, in.Symbol, in.Market, 1)
 	if last <= 0 {
 		if pos := tradeexec.MatchPosition(snap.Positions, in.Symbol, in.Market); pos != nil && pos.LastPrice > 0 {
@@ -456,13 +470,19 @@ func (s *Trade) SubmitOrder(ctx context.Context, userID int, in SubmitInput) (ma
 	if reqPrice <= 0 && last > 0 && strings.EqualFold(strings.TrimSpace(in.OrderType), "MO") {
 		reqPrice = last
 	}
-	// T2d: 先落 pending 意向，失败则不下单（DB 唯一键 (user_id, client_order_id) 兜底防重）。
-	if ierr := s.Repo.RecordOrderIntent(ctx, clientOrderID, userID, in.Market, in.Symbol, in.Side, in.OrderType, in.Quantity, reqPrice, "pending", "", ""); ierr != nil {
+	if renewCtx.Err() != nil {
+		return nil, fmt.Errorf("账户交易锁已失效或请求已取消，请重试")
+	}
+	// T2d: 先严格 INSERT pending 意向，冲突或落库失败则不下单（不再 ON DUPLICATE OVERWRITE）。
+	if ierr := s.Repo.CreatePendingOrderIntent(renewCtx, clientOrderID, userID, in.Market, in.Symbol, in.Side, in.OrderType, in.Quantity, reqPrice, ""); ierr != nil {
 		return nil, fmt.Errorf("委托意向落库失败，已取消下单: %w", ierr)
+	}
+	if renewCtx.Err() != nil {
+		return nil, fmt.Errorf("账户交易锁已失效，请确认委托状态后重试")
 	}
 	keepReservation = true
 	// T2b: 提交与结果写回不随客户端断开而取消（保留 ctx 中的用户信息用于停机校验）。
-	submitCtx, submitCancel := context.WithTimeout(context.WithoutCancel(WithHaltUser(ctx, userID)), 30*time.Second)
+	submitCtx, submitCancel := context.WithTimeout(context.WithoutCancel(WithHaltUser(renewCtx, userID)), 30*time.Second)
 	defer submitCancel()
 	res := s.Broker.SubmitOrder(submitCtx, creds, tradeexec.SubmitReq{
 		Symbol: in.Symbol, Side: in.Side, Quantity: in.Quantity,
@@ -496,8 +516,8 @@ func (s *Trade) SubmitOrder(ctx context.Context, userID int, in SubmitInput) (ma
 	}
 	s.Metrics.IncCounter("sfp_orders_total", "outcome", status)
 	// T2d: 所有结果（含被拒绝）都写回意向表，错误不再被吞掉。
-	if ierr := s.Repo.RecordOrderIntent(submitCtx, clientOrderID, userID, in.Market, in.Symbol, in.Side, in.OrderType, in.Quantity, reqPrice, status, res.OrderID, res.Message); ierr != nil {
-		log.Printf("trade: record order intent user=%d cid=%s status=%s failed: %v", userID, clientOrderID, status, ierr)
+	if ierr := s.Repo.UpdateOrderIntent(submitCtx, clientOrderID, userID, status, res.OrderID, res.Message); ierr != nil {
+		log.Printf("trade: update order intent user=%d cid=%s status=%s failed: %v", userID, clientOrderID, status, ierr)
 		out["intentWarning"] = "委托意向记录写入失败，请以券商委托列表为准"
 	}
 	if res.OK || res.Unknown {
@@ -517,18 +537,18 @@ func (s *Trade) SubmitOrder(ctx context.Context, userID int, in SubmitInput) (ma
 // orderRateLimitPerMin 是单用户每分钟手动下单请求上限（S13e，应用层限流）。
 const orderRateLimitPerMin = 20
 
-// orderRateLimited 基于 Redis 固定窗口计数；限流不是风控底线，Redis 异常时放行
+// orderRateLimited 基于 Redis Lua 原子固定窗口计数；限流不是风控底线，Redis 异常时放行
 // （停机校验、幂等预占仍为 Fail-Closed）。
 func (s *Trade) orderRateLimited(ctx context.Context, userID int) bool {
-	key := fmt.Sprintf("sfp:trade:rl:order:%d:%d", userID, time.Now().Unix()/60)
-	n, err := s.Redis.Incr(ctx, key).Result()
+	if s == nil || s.Redis == nil || userID <= 0 {
+		return false
+	}
+	key := httpx.FixedWindowKey("sfp:trade:rl:order", userID, time.Minute, time.Now())
+	allowed, _, err := httpx.AllowFixedWindow(ctx, tradeRateCounter{rdb: s.Redis}, key, orderRateLimitPerMin, time.Minute)
 	if err != nil {
 		return false
 	}
-	if n == 1 {
-		_ = s.Redis.Expire(ctx, key, 2*time.Minute).Err()
-	}
-	return n > orderRateLimitPerMin
+	return !allowed
 }
 
 // idempotentReplay 返回已预占幂等键的结果：pending 表示同一委托仍在处理中。
@@ -569,24 +589,49 @@ func orderFingerprint(in SubmitInput) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// startLockRenewal 在下单期间定期续期用户交易锁（T2c），返回的函数用于停止续期。
-func (s *Trade) startLockRenewal(lockKey, lockToken string) func() {
+// startLockRenewal 在下单期间定期续期用户交易锁（T2c）；若锁丢失或连续续期失败立即取消派生 ctx。
+func (s *Trade) startLockRenewal(parent context.Context, lockKey, lockToken string) (context.Context, func()) {
+	renewCtx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		ticker := time.NewTicker(userTradeLockTTL / 3)
 		defer ticker.Stop()
+		failCount := 0
 		for {
 			select {
 			case <-done:
 				return
 			case <-ticker.C:
 				rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = s.Redis.Eval(rctx, renewLuaScript, []string{lockKey}, lockToken, userTradeLockTTL.Milliseconds()).Err()
+				val, err := s.Redis.Eval(rctx, renewLuaScript, []string{lockKey}, lockToken, userTradeLockTTL.Milliseconds()).Int64()
 				rcancel()
+				if err == nil && val == 0 {
+					cancel()
+					return
+				}
+				if err != nil {
+					failCount++
+					if failCount >= 2 {
+						cancel()
+						return
+					}
+					continue
+				}
+				failCount = 0
 			}
 		}
 	}()
-	return func() { close(done) }
+	var once sync.Once
+	return renewCtx, func() {
+		once.Do(func() {
+			close(done)
+			wg.Wait()
+			cancel()
+		})
+	}
 }
 
 func (s *Trade) CancelOrder(ctx context.Context, userID int, orderID string) (map[string]interface{}, error) {
@@ -599,7 +644,10 @@ func (s *Trade) CancelOrder(ctx context.Context, userID int, orderID string) (ma
 }
 
 func (s *Trade) AutoStatus(ctx context.Context, userID int) (map[string]interface{}, error) {
-	settings := s.Repo.LoadSettings(ctx, userID)
+	settings, err := s.Repo.LoadSettings(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
 	creds, err := s.creds(ctx, userID)
 	if err != nil {
 		return nil, err

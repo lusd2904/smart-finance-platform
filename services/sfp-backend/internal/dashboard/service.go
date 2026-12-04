@@ -117,7 +117,7 @@ func (s *Service) collect(ctx context.Context, userID int64, has func(string) bo
 		perm string
 		fn   func(context.Context) map[string]interface{}
 	}{
-		{"asset", sectionPerms["asset"], func(ctx context.Context) map[string]interface{} { return s.assetBlock(ctx) }},
+		{"asset", sectionPerms["asset"], func(ctx context.Context) map[string]interface{} { return s.assetBlock(ctx, userID) }},
 		{"quotes", sectionPerms["quotes"], func(ctx context.Context) map[string]interface{} { return s.quotesBlock(ctx) }},
 		{"heat", sectionPerms["heat"], func(ctx context.Context) map[string]interface{} { return s.heatBlock(ctx) }},
 		{"watchSignals", sectionPerms["watchSignals"], func(ctx context.Context) map[string]interface{} {
@@ -202,8 +202,14 @@ func marketSessions() []map[string]interface{} {
 	return sessions
 }
 
-func (s *Service) assetBlock(ctx context.Context) map[string]interface{} {
-	overview, _ := s.getJSON(ctx, "readmodel:scheduled:overview")
+func (s *Service) assetBlock(ctx context.Context, userID int64) map[string]interface{} {
+	var overview map[string]interface{}
+	if userID > 0 {
+		overview, _ = s.getJSON(ctx, fmt.Sprintf("readmodel:scheduled:overview:user:%d", userID))
+	}
+	if overview == nil && userID <= 1 {
+		overview, _ = s.getJSON(ctx, "readmodel:scheduled:overview")
+	}
 	asset, positions := map[string]interface{}(nil), map[string]interface{}(nil)
 	if overview != nil {
 		if a, ok := overview["asset"].(map[string]interface{}); ok {

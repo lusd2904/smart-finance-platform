@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 type Creds struct {
@@ -93,9 +95,11 @@ type Client struct {
 	Now   func() time.Time
 }
 
+var defaultLBHTTPClient = httpx.NewLLMHTTPClient(20 * time.Second)
+
 func NewClient(creds Creds) *Client {
 	return &Client{
-		HTTP:  &http.Client{Timeout: 20 * time.Second},
+		HTTP:  defaultLBHTTPClient,
 		Creds: creds,
 		Now:   time.Now,
 	}
@@ -160,7 +164,7 @@ func (c *Client) getItems(ctx context.Context, path string, query url.Values, fi
 		}
 		if filings {
 			if item.URL == "" {
-				if urls := asList(m["file_urls"]); len(urls) > 0 {
+				if urls := asList(m["file_urls"]); len(urls) > 0 && urls[0] != nil {
 					item.URL = fmt.Sprint(urls[0])
 				}
 			}

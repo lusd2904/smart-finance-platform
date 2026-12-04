@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -100,21 +101,34 @@ func (r *Registry) IncCounter(name, labelName, labelVal string) {
 	r.mu.Unlock()
 }
 
+func normalizeMethod(method string) string {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return strings.ToUpper(strings.TrimSpace(method))
+	default:
+		return "OTHER"
+	}
+}
+
 func (r *Registry) ObserveHTTP(method, path string, status int, dur time.Duration) {
+	normMethod := normalizeMethod(method)
 	normPath := NormalizePath(path)
-	// FIX 2026-11-22 (P8): 未匹配路由（404 扫描请求等）统一归为一个标签，避免基数膨胀。
-	if status == http.StatusNotFound {
+	// FIX 2026-11-22 (P8): 未匹配路由（404 扫描请求等）或被拒绝请求统一归类，避免基数膨胀与槽位耗尽。
+	switch status {
+	case http.StatusNotFound:
 		normPath = "/:unmatched"
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge:
+		normPath = "/:rejected"
 	}
 	st := strconv.Itoa(status)
 	sec := dur.Seconds()
-	dk := method + "|" + normPath
+	dk := normMethod + "|" + normPath
 	r.mu.Lock()
 	if _, exists := r.durs[dk]; !exists && len(r.durs) >= maxPathSeries {
 		normPath = "/:other"
-		dk = method + "|" + normPath
+		dk = normMethod + "|" + normPath
 	}
-	k := reqKey{service: r.service, method: method, path: normPath, status: st}
+	k := reqKey{service: r.service, method: normMethod, path: normPath, status: st}
 	r.reqs[k]++
 	h := r.durs[dk]
 	if h == nil {
@@ -131,6 +145,18 @@ func (r *Registry) ObserveHTTP(method, path string, status int, dur time.Duratio
 	r.mu.Unlock()
 }
 
+func validRequestID(rid string) bool {
+	if rid == "" || len(rid) > 128 {
+		return false
+	}
+	for _, ch := range rid {
+		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') && ch != '.' && ch != '_' && ch != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // Middleware records http_requests_total and http_request_duration_seconds
 // while preserving http.Hijacker / http.Flusher for WebSocket and SSE routes.
 func (r *Registry) Middleware(next http.Handler) http.Handler {
@@ -139,10 +165,10 @@ func (r *Registry) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, req)
 			return
 		}
-		// FIX 2026-11-22 (E3c): 统一 request-id——沿用上游（nginx / 网关）传入的 X-Request-ID，缺失时生成，
+		// FIX 2026-11-22 (E3c): 统一 request-id——沿用上游（nginx / 网关）传入的合法 X-Request-ID，缺失或非法时生成，
 		// 并回写到响应头，便于跨服务日志关联。
 		rid := strings.TrimSpace(req.Header.Get("X-Request-ID"))
-		if rid == "" || len(rid) > 128 {
+		if !validRequestID(rid) {
 			rid = newRequestID()
 			req.Header.Set("X-Request-ID", rid)
 		}
@@ -155,16 +181,30 @@ func (r *Registry) Middleware(next http.Handler) http.Handler {
 	})
 }
 
+// Authorized checks whether req satisfies METRICS_TOKEN authentication when configured.
+func (r *Registry) Authorized(req *http.Request) bool {
+	tok := strings.TrimSpace(os.Getenv("METRICS_TOKEN"))
+	if tok == "" {
+		return true
+	}
+	if req == nil {
+		return false
+	}
+	auth := strings.TrimSpace(req.Header.Get("Authorization"))
+	if len(auth) <= len("Bearer ") || !strings.EqualFold(auth[:len("Bearer ")], "Bearer ") {
+		return false
+	}
+	got := strings.TrimSpace(auth[len("Bearer "):])
+	return subtle.ConstantTimeCompare([]byte(got), []byte(tok)) == 1
+}
+
 func (r *Registry) Handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		// FIX 2026-11-22 (S13d): 设置 METRICS_TOKEN 后，/metrics 需携带 Authorization: Bearer <token>
 		// （Prometheus 侧配置 authorization.credentials）；未设置时保持兼容（仅建议内网访问）。
-		if tok := strings.TrimSpace(os.Getenv("METRICS_TOKEN")); tok != "" {
-			got := strings.TrimSpace(strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
-			if subtle.ConstantTimeCompare([]byte(got), []byte(tok)) != 1 {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
+		if !r.Authorized(req) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		r.WritePrometheus(w)
@@ -255,11 +295,14 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 		fmt.Fprintln(w, "# HELP sfp_db_open_connections Current open database connections.")
 		fmt.Fprintln(w, "# TYPE sfp_db_open_connections gauge")
 		fmt.Fprintf(w, "sfp_db_open_connections{service=%q} %d\n", r.service, st.OpenConnections)
+		fmt.Fprintln(w, "# TYPE sfp_db_in_use_connections gauge")
 		fmt.Fprintf(w, "sfp_db_in_use_connections{service=%q} %d\n", r.service, st.InUse)
+		fmt.Fprintln(w, "# TYPE sfp_db_idle_connections gauge")
 		fmt.Fprintf(w, "sfp_db_idle_connections{service=%q} %d\n", r.service, st.Idle)
 	}
 
 	for _, k := range gKeys {
+		fmt.Fprintf(w, "# TYPE %s gauge\n", k)
 		fmt.Fprintf(w, "%s{service=%q} %g\n", k, r.service, gVals[k])
 	}
 	sort.Slice(cKeys, func(i, j int) bool {
@@ -271,7 +314,12 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 		}
 		return cKeys[i].val < cKeys[j].val
 	})
+	lastCounterType := ""
 	for _, k := range cKeys {
+		if k.name != lastCounterType {
+			fmt.Fprintf(w, "# TYPE %s counter\n", k.name)
+			lastCounterType = k.name
+		}
 		if k.label != "" {
 			fmt.Fprintf(w, "%s{service=%q,%s=%q} %d\n", k.name, r.service, k.label, k.val, cVals[k])
 		} else {
@@ -334,12 +382,27 @@ func isHexID(s string) bool {
 
 type statusWriter struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (w *statusWriter) WriteHeader(code int) {
-	w.status = code
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
+	}
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (w *statusWriter) Flush() {
@@ -373,7 +436,8 @@ func ReadyzHandler(service string, checks ...Check) http.HandlerFunc {
 			}
 			if err := chk.Fn(ctx); err != nil {
 				okAll = false
-				results[chk.Name] = "error: " + err.Error()
+				slog.Warn("readyz dependency check failed", "service", service, "check", chk.Name, "err", err)
+				results[chk.Name] = "unhealthy"
 			} else {
 				results[chk.Name] = "ok"
 			}

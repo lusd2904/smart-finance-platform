@@ -170,17 +170,46 @@ func nullStr(v sql.NullString) interface{} {
 	return nil
 }
 
+const maxMenuTreeDepth = 32
+
 func BuildMenuTree(flat []map[string]interface{}, parentID int64) []map[string]interface{} {
+	return buildMenuTreeSafe(flat, parentID, map[int64]bool{}, 0)
+}
+
+func buildMenuTreeSafe(flat []map[string]interface{}, parentID int64, visited map[int64]bool, depth int) []map[string]interface{} {
+	if depth >= maxMenuTreeDepth {
+		return nil
+	}
 	var tree []map[string]interface{}
 	for _, m := range flat {
-		pid, _ := m["parentId"].(int64)
-		if pid == parentID {
-			children := BuildMenuTree(flat, m["menuId"].(int64))
-			if len(children) > 0 {
-				m["children"] = children
-			}
-			tree = append(tree, m)
+		pid := menuInt64(m["parentId"])
+		if pid != parentID {
+			continue
 		}
+		id := menuInt64(m["menuId"])
+		if id > 0 {
+			if visited[id] {
+				continue
+			}
+			visited[id] = true
+		}
+		children := buildMenuTreeSafe(flat, id, visited, depth+1)
+		if len(children) > 0 {
+			m["children"] = children
+		}
+		tree = append(tree, m)
 	}
 	return tree
+}
+
+func menuInt64(v interface{}) int64 {
+	switch t := v.(type) {
+	case int64:
+		return t
+	case int:
+		return int64(t)
+	case float64:
+		return int64(t)
+	}
+	return 0
 }

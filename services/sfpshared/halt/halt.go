@@ -3,10 +3,12 @@
 package halt
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -49,7 +51,12 @@ func Parse(raw string) State {
 		return State{}
 	}
 	var st State
-	if err := json.Unmarshal([]byte(trimmed), &st); err != nil {
+	dec := json.NewDecoder(bytes.NewReader([]byte(trimmed)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&st); err != nil {
+		return State{Halted: true, Reason: "紧急停机状态解析异常(Fail-Closed)"}
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return State{Halted: true, Reason: "紧急停机状态解析异常(Fail-Closed)"}
 	}
 	return st

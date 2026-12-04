@@ -26,6 +26,12 @@ func TestPublicErrorMsg(t *testing.T) {
 	if got := PublicErrorMsg("svc", errors.New("用户名或密码错误")); got != "用户名或密码错误" {
 		t.Fatalf("cjk business message must be preserved, got %q", got)
 	}
+	if got := PublicErrorMsg("svc", errors.New("Error 1062 (23000): Duplicate entry '张三' for key 'uk'")); got != "服务内部错误，请稍后重试" {
+		t.Fatalf("driver error containing CJK user payload must be redacted, got %q", got)
+	}
+	if got := PublicErrorMsg("svc", NewPublicError("自定义安全提示")); got != "自定义安全提示" {
+		t.Fatalf("PublicError must pass through, got %q", got)
+	}
 }
 
 func TestAllowFixedWindow(t *testing.T) {
@@ -53,5 +59,17 @@ func TestAllowFixedWindow(t *testing.T) {
 	}
 	if ok, _, err := AllowFixedWindow(ctx, errCounter{}, key, 3, time.Minute); !ok || err == nil {
 		t.Fatalf("failing counter should fail open with err, got ok=%v err=%v", ok, err)
+	}
+
+	// MemoryWindowCounter stays bounded and purges expired keys.
+	bounded := &MemoryWindowCounter{buckets: map[string]memBucket{}, maxBuckets: 50}
+	for i := 0; i < 120; i++ {
+		k := FixedWindowKey("bounded", i, time.Millisecond, time.Now())
+		if _, err := bounded.IncrWithTTL(ctx, k, time.Nanosecond); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(bounded.buckets) > 50 {
+		t.Fatalf("MemoryWindowCounter exceeded maxBuckets=50: len=%d", len(bounded.buckets))
 	}
 }

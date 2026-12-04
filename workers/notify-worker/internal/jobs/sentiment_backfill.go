@@ -138,8 +138,12 @@ func (s *Service) StartSentimentBackfillLane(ctx context.Context, logger *slog.L
 	}
 	logger.Info("sentiment backfill lane started", "concurrency", b.conc, "maxAgeDays", b.maxAgeDays, "batch", b.batchSize, "span", b.span.String())
 	ch := make(chan backfillBatch)
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for i := 0; i < b.conc; i++ {
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			for {
 				select {
 				case <-ctx.Done():
@@ -150,7 +154,11 @@ func (s *Service) StartSentimentBackfillLane(ctx context.Context, logger *slog.L
 			}
 		}()
 	}
-	go b.statsLoop(ctx)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		b.statsLoop(ctx)
+	}()
 	// small delay so a fresh deploy does not stampede together with queued jobs
 	_ = ctxutil.Sleep(ctx, 20*time.Second)
 	for ctx.Err() == nil {

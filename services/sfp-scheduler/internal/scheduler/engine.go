@@ -193,10 +193,17 @@ type Engine struct {
 	leader  atomic.Bool
 	running atomic.Bool
 
+	renewMu      sync.Mutex
+	leadCancelMu sync.Mutex
+	leadCancelFn context.CancelFunc
+	monoOnce     sync.Once
+	monoOrigin   time.Time
+	lastRenewSet atomic.Bool
+
 	// enqueued 记录本进程为 concurrent=1 任务写入的 running marker（sysJobID -> 队列 jobId），
 	// 用于 ticket 缺失时判断 marker 是否由本调度器写入（R8b）。
 	enqueued sync.Map
-	// lastRenewNano 记录最近一次成功获取/续租调度器分布式锁的时间戳（UnixNano），
+	// lastRenewNano 记录最近一次成功获取/续租调度器锁相对 monoOrigin 的单调纳秒偏移，
 	// 用于 fireDue 在进程休眠/长 STW 恢复时先同步校验租约再派发任务（T1.3）。
 	lastRenewNano atomic.Int64
 	// misfireSkipped 统计因超过宽限被跳过的触发次数（R8a），可暴露为 sfp_scheduler_misfire_total。
@@ -392,31 +399,59 @@ func misfireGrace(policy string) time.Duration {
 	}
 }
 
+func (e *Engine) monoBase() time.Time {
+	e.monoOnce.Do(func() {
+		e.monoOrigin = time.Now()
+	})
+	return e.monoOrigin
+}
+
+func (e *Engine) setLeadCancel(fn context.CancelFunc) {
+	e.leadCancelMu.Lock()
+	e.leadCancelFn = fn
+	e.leadCancelMu.Unlock()
+}
+
+func (e *Engine) cancelLeaderSession() {
+	e.leadCancelMu.Lock()
+	fn := e.leadCancelFn
+	e.leadCancelMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (e *Engine) markRenewed(t time.Time) {
-	e.lastRenewNano.Store(t.UnixNano())
+	origin := e.monoBase()
+	e.lastRenewNano.Store(int64(t.Sub(origin)))
+	e.lastRenewSet.Store(true)
 }
 
 func (e *Engine) ensureLeaseFresh(ctx context.Context) bool {
 	if !e.IsLeader() {
 		return false
 	}
-	last := e.lastRenewNano.Load()
-	if last <= 0 {
+	if !e.lastRenewSet.Load() {
 		return true
 	}
-	if time.Since(time.Unix(0, last)) < e.lockTTL()/2 {
+	origin := e.monoBase()
+	lastOffset := time.Duration(e.lastRenewNano.Load())
+	elapsed := time.Since(origin) - lastOffset
+	if elapsed < e.lockTTL()/2 {
 		return true
 	}
+	attemptAt := time.Now()
 	rCtx, cancel := context.WithTimeout(ctx, e.renewTimeout())
 	err := e.renewLock(rCtx)
 	cancel()
 	if err != nil {
-		e.logger.Warn("scheduler lease fence blocked stale dispatch", "err", err, "staleFor", time.Since(time.Unix(0, last)).String())
+		e.logger.Warn("scheduler lease fence blocked stale dispatch", "err", err, "staleFor", elapsed.String())
 		e.setLeader(false)
 		e.setRunning(false)
+		e.cancelLeaderSession()
 		return false
 	}
-	e.markRenewed(time.Now())
+	e.markRenewed(attemptAt)
 	return true
 }
 
@@ -438,10 +473,11 @@ func (e *Engine) fireDue(ctx context.Context, now time.Time) {
 		if late > grace {
 			n := e.misfireSkipped.Add(1)
 			e.logger.Warn("misfire skipped", "jobId", job.row.JobID, "late", late.String(), "policy", job.row.MisfirePolicy, "misfireTotal", n)
+			job.next = job.schedule.Next(now)
 		} else {
 			due = append(due, *job)
+			job.next = job.schedule.Next(now)
 		}
-		job.next = job.schedule.Next(now)
 	}
 	e.mu.Unlock()
 
@@ -450,30 +486,70 @@ func (e *Engine) fireDue(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil || !e.IsLeader() {
 			return
 		}
-		e.enqueueJob(ctx, &due[i], "cron")
+		if enqErr := e.enqueueJob(ctx, &due[i], "cron"); enqErr != nil && ctx.Err() == nil {
+			// Roll back failed trigger within misfire grace with a 10s cooldown to avoid silent daily skips.
+			if time.Since(due[i].next) < misfireGrace(due[i].row.MisfirePolicy) {
+				retryAt := now.Add(10 * time.Second)
+				e.mu.Lock()
+				if cur, ok := e.jobs[due[i].row.JobID]; ok && (cur.next.IsZero() || retryAt.Before(cur.next)) {
+					cur.next = retryAt
+				}
+				e.mu.Unlock()
+			}
+		}
 	}
 }
 
-func (e *Engine) enqueueJob(ctx context.Context, job *scheduledJob, reason string) {
-	if ctx.Err() != nil {
-		return
+func (e *Engine) runningMarkerTTL(job *scheduledJob) time.Duration {
+	if job != nil && jobspec.SlowLLMJobTypes[job.spec.JobType] {
+		return 2 * time.Hour
 	}
-	if job.row.Concurrent == "1" && e.isJobRunning(ctx, job) {
-		e.logger.Info("skip duplicate concurrent=1 job", "sysJobId", job.row.JobID, "type", job.spec.JobType, "reason", reason)
-		return
+	return runningKeyTTL
+}
+
+func (e *Engine) enqueueJob(ctx context.Context, job *scheduledJob, reason string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	runKey := fmt.Sprintf(runningKeyFmt, job.row.JobID)
+	claimedPending := false
+	markerTTL := e.runningMarkerTTL(job)
+	if job.row.Concurrent == "1" {
+		if e.isJobRunning(ctx, job) {
+			e.logger.Info("skip duplicate concurrent=1 job", "sysJobId", job.row.JobID, "type", job.spec.JobType, "reason", reason)
+			return nil
+		}
+		if e.ops != nil && job.row.JobID > 0 {
+			pending := "pending:" + e.workerID
+			ok, perr := e.ops.SetNX(ctx, runKey, pending, markerTTL)
+			if perr != nil {
+				e.logger.Warn("claim running marker failed (fail-closed)", "sysJobId", job.row.JobID, "err", perr)
+				return nil
+			}
+			if !ok {
+				e.logger.Info("skip concurrent=1 job (atomic pre-claim exists)", "sysJobId", job.row.JobID, "type", job.spec.JobType, "reason", reason)
+				return nil
+			}
+			claimedPending = true
+		}
 	}
 	queued, err := e.enqueuer.Enqueue(ctx, job.spec)
 	if err != nil {
+		if claimedPending && e.ops != nil {
+			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			_ = e.ops.Del(cleanCtx, runKey)
+			cleanCancel()
+		}
 		e.logger.Error("enqueue failed", "jobId", job.row.JobID, "type", job.spec.JobType, "err", err)
 		if e.store != nil {
 			_ = e.store.InsertJobLog(ctx, job.row, job.row.CronExpression,
 				fmt.Sprintf("事件类型: Enqueue, 任务ID: %d, 任务名称: %s, 执行于%s", job.row.JobID, job.row.JobName, time.Now().In(e.loc).Format(TimeLayout)),
 				"1", err.Error())
 		}
-		return
+		return err
 	}
 	if job.row.Concurrent == "1" && e.ops != nil && job.row.JobID > 0 {
-		if rerr := e.ops.Set(ctx, fmt.Sprintf(runningKeyFmt, job.row.JobID), queued.JobID, runningKeyTTL); rerr != nil {
+		if rerr := e.ops.Set(ctx, runKey, queued.JobID, markerTTL); rerr != nil {
 			e.logger.Warn("set running marker failed", "sysJobId", job.row.JobID, "err", rerr)
 		} else {
 			e.enqueued.Store(job.row.JobID, queued.JobID)
@@ -492,6 +568,7 @@ func (e *Engine) enqueueJob(ctx context.Context, job *scheduledJob, reason strin
 				job.row.JobID, job.row.JobName, time.Now().In(e.loc).Format(TimeLayout), queued.Queue, queued.Type, queued.JobID),
 			"0", "")
 	}
+	return nil
 }
 
 func (e *Engine) isJobRunning(ctx context.Context, job *scheduledJob) bool {
@@ -501,8 +578,8 @@ func (e *Engine) isJobRunning(ctx context.Context, job *scheduledJob) bool {
 	runKey := fmt.Sprintf(runningKeyFmt, job.row.JobID)
 	prevJobID, ok, err := e.ops.Get(ctx, runKey)
 	if err != nil {
-		e.logger.Warn("check running key failed", "sysJobId", job.row.JobID, "err", err)
-		return false
+		e.logger.Warn("check running key failed (fail-closed)", "sysJobId", job.row.JobID, "err", err)
+		return true
 	}
 	if !ok || strings.TrimSpace(prevJobID) == "" {
 		return false

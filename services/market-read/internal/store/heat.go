@@ -24,8 +24,10 @@ func NewHeatStore(cfg *config.Config) (*HeatStore, error) {
 	}
 	db.SetMaxOpenConns(8)
 	db.SetMaxIdleConns(4)
+	db.SetConnMaxIdleTime(5 * time.Minute)
 	db.SetConnMaxLifetime(30 * time.Minute)
 	if err := db.Ping(); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	return &HeatStore{db: db}, nil
@@ -148,6 +150,34 @@ FROM market_heat_daily WHERE market = ? ORDER BY trade_date DESC LIMIT ?`,
 	return out, rows.Err()
 }
 
+func (s *HeatStore) ListHeatDates(ctx context.Context, market string, limit int) ([]string, error) {
+	if limit < 1 {
+		limit = 30
+	}
+	if limit > 120 {
+		limit = 120
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT trade_date FROM market_heat_daily WHERE market = ? ORDER BY trade_date DESC LIMIT ?`,
+		strings.ToUpper(market), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0)
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, rows.Err()
+}
+
 func (s *HeatStore) ListTop50(ctx context.Context, market, tradeDate string) ([]Top50Row, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT rank_no, symbol, name, market_cap, turnover, change_pct, last,
@@ -227,15 +257,15 @@ func (s *HeatStore) closesOnTradeDate(ctx context.Context, symbols []string, mar
 		lookbackStart = parsed.AddDate(0, 0, -7).Format("2006-01-02")
 	}
 	placeholders := make([]string, len(aliases))
-	args := make([]any, 0, len(aliases)+2)
-	args = append(args, lookbackStart, tradeDate)
+	args := make([]any, 0, len(aliases)+3)
+	args = append(args, strings.ToUpper(market), lookbackStart, tradeDate)
 	for i, alias := range aliases {
 		placeholders[i] = "?"
 		args = append(args, alias)
 	}
 	q := fmt.Sprintf(`
 SELECT symbol, close_price FROM market_price_history_daily
-WHERE trade_date >= ? AND trade_date <= ? AND symbol IN (%s)
+WHERE market = ? AND trade_date >= ? AND trade_date <= ? AND symbol IN (%s)
 ORDER BY trade_date DESC`, strings.Join(placeholders, ","))
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {

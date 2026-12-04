@@ -47,13 +47,22 @@ func (s *Server) guardRoleGrant(w http.ResponseWriter, r *http.Request, roleIDs 
 			response.Forbidden(w, "非管理员不可授予管理员角色")
 			return false
 		}
+		hasAllScope, err := s.DB.RoleIDsHaveAllDataScope(r.Context(), roleIDs)
+		if err != nil {
+			response.Error(w, "角色权限校验失败")
+			return false
+		}
+		if hasAllScope {
+			response.Forbidden(w, "非管理员不可授予全部数据权限角色")
+			return false
+		}
 	}
 	return true
 }
 
 // guardRoleManage 校验非管理员对角色的新增/修改/删除权限边界：
 // 1) 禁止操作管理员角色（role_id=1 或 role_key='admin'）或把 roleKey 设为 admin；
-// 2) 禁止将 dataScope 设为全部数据权限("1")；
+// 2) 禁止将 dataScope 设为全部数据权限("1")或非法值（仅允许空值或 "2"-"5"），且禁止修改已有 data_scope='1' 的角色；
 // 3) 禁止授予操作者自身未持有的菜单权限（防水平/垂直越权提权）。
 func (s *Server) guardRoleManage(w http.ResponseWriter, r *http.Request, targetRoleIDs []int64, roleKey, dataScope string, menuIDs []int64) bool {
 	op := auth.UserFrom(r.Context())
@@ -68,8 +77,8 @@ func (s *Server) guardRoleManage(w http.ResponseWriter, r *http.Request, targetR
 		response.Forbidden(w, "非管理员不可创建或修改管理员角色")
 		return false
 	}
-	if strings.TrimSpace(dataScope) == "1" {
-		response.Forbidden(w, "非管理员不可设置全部数据权限")
+	if ds := strings.TrimSpace(dataScope); ds != "" && ds != "2" && ds != "3" && ds != "4" && ds != "5" {
+		response.Forbidden(w, "非管理员仅允许设置受限的数据权限范围")
 		return false
 	}
 	if len(targetRoleIDs) > 0 {
@@ -87,6 +96,15 @@ func (s *Server) guardRoleManage(w http.ResponseWriter, r *http.Request, targetR
 			}
 			if hasAdmin {
 				response.Forbidden(w, "非管理员不可操作管理员角色")
+				return false
+			}
+			hasAllScope, err := s.DB.RoleIDsHaveAllDataScope(r.Context(), targetRoleIDs)
+			if err != nil {
+				response.Error(w, "角色权限校验失败")
+				return false
+			}
+			if hasAllScope {
+				response.Forbidden(w, "非管理员不可操作全部数据权限角色")
 				return false
 			}
 		}
@@ -149,6 +167,28 @@ func (s *Server) guardTargetUsers(w http.ResponseWriter, r *http.Request, target
 			response.Forbidden(w, "没有权限访问该用户数据")
 			return false
 		}
+	}
+	return true
+}
+
+// guardDeptScope 校验非管理员在指定部门下新增或转移用户的数据权限边界。
+func (s *Server) guardDeptScope(w http.ResponseWriter, r *http.Request, deptID int64) bool {
+	op := auth.UserFrom(r.Context())
+	if op == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
+		return false
+	}
+	if operatorIsAdmin(op) || s == nil || s.DB == nil {
+		return true
+	}
+	ok, err := s.DB.DeptInDataScope(r.Context(), op.UserID, deptID)
+	if err != nil {
+		response.Error(w, "部门数据权限校验失败")
+		return false
+	}
+	if !ok {
+		response.Forbidden(w, "没有权限在该部门下操作用户")
+		return false
 	}
 	return true
 }

@@ -58,7 +58,16 @@ func (s *Server) AnalysisJobLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pageNum := queryInt(r, "pageNum", 1)
+	if pageNum < 1 {
+		pageNum = 1
+	}
 	pageSize := queryInt(r, "pageSize", 20)
+	if pageSize < 1 {
+		pageSize = 20
+	}
+	if pageSize > maxPageSize {
+		pageSize = maxPageSize
+	}
 	model, err := s.Analysis.Logs(r.Context(), jobID, pageNum, pageSize)
 	if err != nil {
 		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))

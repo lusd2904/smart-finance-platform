@@ -71,11 +71,28 @@ func (s *Service) HistoryCoverage(ctx context.Context) (map[string]interface{}, 
 	if err != nil {
 		return nil, err
 	}
+	var latestMap map[string]string
+	if s.Repo != nil && s.Repo.DB != nil {
+		latestMap, err = s.Repo.LatestDailyDatesMap(ctx)
+		if err != nil {
+			latestMap = nil
+		}
+	}
 	items := make([]map[string]interface{}, 0, len(instruments))
 	covered := 0
 	for _, inst := range instruments {
 		latest := ""
-		if s.Influx != nil {
+		if latestMap != nil {
+			mkt := strings.ToUpper(strings.TrimSpace(inst.Market))
+			sym := strings.ToUpper(strings.TrimSpace(inst.Symbol))
+			latest = latestMap[mkt+"|"+sym]
+			if latest == "" {
+				code, parsedMkt := tradeexec.ParseSymbolMarket(sym, mkt)
+				if code != "" {
+					latest = latestMap[parsedMkt+"|"+strings.ToUpper(code)]
+				}
+			}
+		} else if s.Influx != nil {
 			latest, _ = s.Influx.LatestDate(ctx, inst.Market, inst.Symbol)
 		}
 		ok := latest != ""

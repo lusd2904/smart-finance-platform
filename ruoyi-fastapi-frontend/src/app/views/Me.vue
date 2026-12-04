@@ -9,7 +9,7 @@
         </div>
       </header>
       <section class="m-card">
-        <a class="a-me__link" href="/portal">打开电脑版</a>
+        <a class="a-me__link" href="/portal?m=0">打开电脑版</a>
       </section>
       <EmptyState v-if="error" :message="error" retry @retry="refresh" />
       <button type="button" class="a-me__out" @click="askLogout = true">退出登录</button>
@@ -26,7 +26,6 @@
 
 <script setup name="AppMe">
 import useUserStore from '@/store/modules/user'
-import { removeToken } from '@/utils/auth'
 import PullRefresh from '@/app/components/PullRefresh.vue'
 import EmptyState from '@/app/components/EmptyState.vue'
 
@@ -59,12 +58,8 @@ async function handleLogout() {
   try {
     await userStore.logOut()
   } catch {
-    /* API may fail; local token must still go */
+    /* logOut 内部 finally 已确保清理本地状态 */
   }
-  userStore.token = ''
-  userStore.roles = []
-  userStore.permissions = []
-  removeToken()
   router.replace('/app/login')
 }
 

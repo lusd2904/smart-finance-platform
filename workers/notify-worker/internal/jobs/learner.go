@@ -19,6 +19,10 @@ import (
 	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
 )
 
+func tryUnmarshalJSON(raw []byte, dst interface{}) bool {
+	return len(raw) > 0 && json.Unmarshal(raw, dst) == nil
+}
+
 const (
 	lrnWindow             = 120    // trading days evaluated
 	lrnMinDays            = 80     // min sample (days) for a decision
@@ -90,7 +94,23 @@ func (s *Service) RunLearner(ctx context.Context, payload map[string]interface{}
 		mkts = []string{m}
 	}
 	out := map[string]interface{}{"learner": learner, "mode": mode, "dryRun": dry}
+	failedMkts := 0
+	var firstErr error
 	for _, m := range mkts {
+		unlock, locked, lerr := s.acquireMarketLock(ctx, "sfp_learner_"+m, 10)
+		if lerr != nil {
+			slog.Error("learner lock failed", "market", m, "mode", mode, "err", lerr)
+			out[m] = map[string]interface{}{"error": lerr.Error()}
+			if firstErr == nil {
+				firstErr = lerr
+			}
+			failedMkts++
+			continue
+		}
+		if !locked {
+			out[m] = map[string]interface{}{"skipped": true, "reason": "learner_locked"}
+			continue
+		}
 		var res map[string]interface{}
 		var err error
 		if mode == "monitor" {
@@ -98,25 +118,61 @@ func (s *Service) RunLearner(ctx context.Context, payload map[string]interface{}
 		} else {
 			res, err = s.learnerTune(ctx, m, dry)
 		}
+		unlock()
 		if err != nil {
 			slog.Error("learner failed", "market", m, "mode", mode, "err", err)
 			res = map[string]interface{}{"error": err.Error()}
+			if firstErr == nil {
+				firstErr = err
+			}
+			failedMkts++
 		}
 		out[m] = res
 	}
+	if len(mkts) > 0 && failedMkts == len(mkts) {
+		return out, firstErr
+	}
 	return out, nil
+}
+
+func (s *Service) acquireMarketLock(ctx context.Context, name string, waitSec int) (func(), bool, error) {
+	if s == nil || s.db == nil {
+		return func() {}, true, nil
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	var got sql.NullInt64
+	if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK(?, ?)`, name, waitSec).Scan(&got); err != nil {
+		_ = conn.Close()
+		return nil, false, err
+	}
+	if !got.Valid || got.Int64 != 1 {
+		_ = conn.Close()
+		return nil, false, nil
+	}
+	return func() {
+		relCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _ = conn.ExecContext(relCtx, `SELECT RELEASE_LOCK(?)`, name)
+		cancel()
+		_ = conn.Close()
+	}, true, nil
 }
 
 func (s *Service) lrnLoad(ctx context.Context, mkt string) (*lrnData, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT p.symbol, DATE_FORMAT(p.trade_date,'%Y-%m-%d'), p.open_price, p.high_price, p.low_price, p.close_price, p.volume, COALESCE(p.turnover, 0)
 FROM market_price_history_daily p
-JOIN (SELECT symbol FROM (
-      SELECT symbol, AVG(IF(turnover>0, turnover, close_price*volume)) t
-      FROM market_price_history_daily
-      WHERE market=? AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) AND symbol NOT LIKE '^%'
-      GROUP BY symbol ORDER BY t DESC LIMIT 240
-) a) u ON u.symbol=p.symbol
+JOIN (
+  SELECT DISTINCT symbol FROM (
+    SELECT symbol, DATE_FORMAT(trade_date,'%Y-%m') ym,
+      ROW_NUMBER() OVER (PARTITION BY DATE_FORMAT(trade_date,'%Y-%m') ORDER BY AVG(IF(turnover>0, turnover, close_price*volume)) DESC) rn
+    FROM market_price_history_daily
+    WHERE market=? AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) AND symbol NOT LIKE '^%'
+    GROUP BY symbol, DATE_FORMAT(trade_date,'%Y-%m')
+  ) m WHERE rn <= 240
+) u ON u.symbol=p.symbol
 WHERE p.market=? AND p.trade_date >= DATE_SUB(CURDATE(), INTERVAL 330 DAY)
 ORDER BY p.symbol, p.trade_date`, mkt, mkt)
 	if err != nil {
@@ -152,7 +208,7 @@ ORDER BY p.symbol, p.trade_date`, mkt, mkt)
 			d.idx[s2][x.Date] = i
 		}
 	}
-	// symbol sentiment history (as-of, no look-ahead: as_of <= decision date)
+	// symbol sentiment history (as-of, no look-ahead: CN/HK strictly as_of < decision date)
 	srows, err := s.db.QueryContext(ctx, `SELECT symbol, DATE_FORMAT(as_of,'%Y-%m-%d'), score FROM algo_symbol_sentiment
 WHERE market=? AND as_of >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY as_of`, mkt)
 	if err == nil {
@@ -170,15 +226,22 @@ WHERE market=? AND as_of >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY as_of
 			}
 		}
 		srows.Close()
+		strictLT := !strings.EqualFold(mkt, "US")
+		left := 0
 		for _, dt := range d.dates {
 			lo := shiftDate(dt, -2)
-			for _, x := range all {
-				if x.d >= lo && x.d <= dt {
-					if d.sent[dt] == nil {
-						d.sent[dt] = map[string]float64{}
-					}
-					d.sent[dt][x.s] = x.v
+			for left < len(all) && all[left].d < lo {
+				left++
+			}
+			for j := left; j < len(all); j++ {
+				xd := all[j].d
+				if (!strictLT && xd > dt) || (strictLT && xd >= dt) {
+					break
 				}
+				if d.sent[dt] == nil {
+					d.sent[dt] = map[string]float64{}
+				}
+				d.sent[dt][all[j].s] = all[j].v
 			}
 		}
 	}
@@ -202,11 +265,17 @@ func stepToward(active, target map[string]float64) map[string]float64 {
 		o[f] = math.Max(0.02, a+d)
 	}
 	norm := factor.NormalizeWeights(o)
-	if md := maxDiff(norm, act); md > lrnStepCap {
-		alpha := lrnStepCap / md
+	for iter := 0; iter < 6; iter++ {
+		if md := maxDiff(norm, act); md <= lrnStepCap+1e-9 {
+			break
+		}
 		scaled := make(map[string]float64, len(lrnFactors))
 		for _, f := range lrnFactors {
-			scaled[f] = math.Max(0.02, act[f]+alpha*(norm[f]-act[f]))
+			delta := norm[f] - act[f]
+			if math.Abs(delta) > lrnStepCap*0.95 {
+				delta = math.Copysign(lrnStepCap*0.95, delta)
+			}
+			scaled[f] = math.Max(0.02, act[f]+delta)
 		}
 		norm = factor.NormalizeWeights(scaled)
 	}
@@ -344,9 +413,10 @@ VALUES('pick_weights',?,'tune',?,?,?,?,?,?,?)`, mkt, dry, nullID(act.ID), decisi
 }
 
 // evaluateCandidates gates each candidate against base (recomputing both on sentiment-covered days
-// when c.Rule != base.Rule) and returns the highest-excess passing candidate.
+// when c.Rule != base.Rule) and returns the candidate with highest relative excess gain.
 func evaluateCandidates(d *lrnData, cache *lrnCache, mkt string, base *lrnCand, others []*lrnCand) *lrnCand {
 	var best *lrnCand
+	bestDelta := math.Inf(-1)
 	for _, c := range others {
 		ref := base
 		minDays := lrnMinDays
@@ -369,6 +439,7 @@ func evaluateCandidates(d *lrnData, cache *lrnCache, mkt string, base *lrnCand, 
 			minDays = lrnMinRule
 		}
 		c.TStat = pairedNeweyWestTStat(c.series, ref.series, lrnHoldDays-1)
+		delta := c.All.Ex - ref.All.Ex
 		switch {
 		case c.All.Days < minDays:
 			c.Why = fmt.Sprintf("样本 %d 天 < %d", c.All.Days, minDays)
@@ -384,8 +455,9 @@ func evaluateCandidates(d *lrnData, cache *lrnCache, mkt string, base *lrnCand, 
 			c.Why = fmt.Sprintf("统计检验不显著 t=%.2f < %.2f", c.TStat, lrnMinTStat)
 		default:
 			c.Pass = true
-			if best == nil || c.All.Ex > best.All.Ex || (c.All.Ex == best.All.Ex && c.TStat > best.TStat) {
+			if best == nil || delta > bestDelta || (delta == bestDelta && c.TStat > best.TStat) {
 				best = c
+				bestDelta = delta
 			}
 		}
 	}
@@ -450,13 +522,37 @@ WHERE a.learner='pick_weights' AND a.market=? AND a.active=1 ORDER BY a.id DESC 
 VALUES('pick_weights',?,'monitor',?,?,?,?,?,?,?)`, mkt, dry, id, decision, prevID, reason, days, string(cj))
 		slog.Info("learner monitor", "market", mkt, "decision", decision, "reason", reason)
 	}
-	if !prevID.Valid || !activated.Valid {
-		logRun("ok", "无上一版本（种子版本），无需监控回退", nil, 0)
-		return map[string]interface{}{"decision": "ok", "reason": "no previous version"}, nil
+	if !prevID.Valid || !activated.Valid || len(prevParams) == 0 {
+		logRun("ok", "无有效上一版本，无需监控回退", nil, 0)
+		return map[string]interface{}{"decision": "ok", "reason": "no valid previous version"}, nil
 	}
 	var a, p PickModel
-	_ = json.Unmarshal(params, &a)
-	_ = json.Unmarshal(prevParams, &p)
+	if err := json.Unmarshal(params, &a); err != nil {
+		return nil, fmt.Errorf("decode active params: %w", err)
+	}
+	if !tryUnmarshalJSON(prevParams, &p) {
+		logRun("ok", "上一版本参数损坏，跳过自动回退", nil, 0)
+		return map[string]interface{}{"decision": "ok", "reason": "invalid previous params"}, nil
+	}
+	a.Weights = factor.NormalizeWeights(a.Weights)
+	p.Weights = factor.NormalizeWeights(p.Weights)
+	if len(p.Weights) == 0 {
+		logRun("ok", "上一版本权重为空，跳过自动回退", nil, 0)
+		return map[string]interface{}{"decision": "ok", "reason": "empty previous weights"}, nil
+	}
+	if a.ScoringRule != "legacy" {
+		a.ScoringRule = "item2"
+	}
+	if p.ScoringRule != "legacy" {
+		p.ScoringRule = "item2"
+	}
+	var pb struct {
+		All lrnStat `json:"all"`
+	}
+	if !tryUnmarshalJSON(prevBM, &pb) || pb.All.Days <= 0 {
+		logRun("ok", "上一版本回测基准缺失或无效，跳过自动降级", nil, 0)
+		return map[string]interface{}{"decision": "ok", "reason": "invalid previous bt_metrics"}, nil
+	}
 	d, err := s.lrnLoad(ctx, mkt)
 	if err != nil {
 		return nil, err
@@ -483,10 +579,6 @@ VALUES('pick_weights',?,'monitor',?,?,?,?,?,?,?)`, mkt, dry, id, decision, prevI
 		am += ca.series[k] / lrnMonitorWin
 		pm += cp.series[k] / lrnMonitorWin
 	}
-	var pb struct {
-		All lrnStat `json:"all"`
-	}
-	_ = json.Unmarshal(prevBM, &pb)
 	expect := pb.All.Ex / 100
 	reason := fmt.Sprintf("近20日 现版本 %.3f%%/日，上一版本回放 %.3f%%/日，上一版本回测期望 %.3f%%/日", am*100, pm*100, expect*100)
 	if am < expect-lrnDemoteGap && am < pm {
@@ -498,11 +590,17 @@ VALUES('pick_weights',?,'monitor',?,?,?,?,?,?,?)`, mkt, dry, id, decision, prevI
 		if err != nil {
 			return nil, err
 		}
-		_, e1 := tx.ExecContext(ctx, `UPDATE algo_model_versions SET active=0, demoted_at=NOW() WHERE id=?`, id.Int64)
-		_, e2 := tx.ExecContext(ctx, `UPDATE algo_model_versions SET active=1, activated_at=NOW() WHERE id=?`, prevID.Int64)
+		r1, e1 := tx.ExecContext(ctx, `UPDATE algo_model_versions SET active=0, demoted_at=NOW() WHERE id=? AND active=1`, id.Int64)
+		r2, e2 := tx.ExecContext(ctx, `UPDATE algo_model_versions SET active=1, activated_at=NOW() WHERE id=?`, prevID.Int64)
 		if e1 != nil || e2 != nil {
-			tx.Rollback()
+			_ = tx.Rollback()
 			return nil, fmt.Errorf("demote failed: %w", errors.Join(e1, e2))
+		}
+		n1, _ := r1.RowsAffected()
+		n2, _ := r2.RowsAffected()
+		if n1 != 1 || n2 != 1 {
+			_ = tx.Rollback()
+			return nil, fmt.Errorf("demote affected unexpected rows: active=%d prev=%d", n1, n2)
 		}
 		if err := tx.Commit(); err != nil {
 			return nil, err

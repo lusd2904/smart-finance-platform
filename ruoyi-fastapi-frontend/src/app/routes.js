@@ -21,6 +21,10 @@ export const appRoutes = [
         meta: { title: '热度', tab: 'heat', mobile: true, app: true }
       },
       {
+        path: 'heat',
+        redirect: '/app'
+      },
+      {
         path: 'picks',
         name: 'AppPicks',
         component: () => import('@/app/views/Picks.vue'),

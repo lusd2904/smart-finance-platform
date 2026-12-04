@@ -75,6 +75,10 @@ func clampLimit(limit *int) int {
 }
 
 func parseBound(value string, now time.Time) (time.Time, bool) {
+	return parseBoundEdge(value, now, false)
+}
+
+func parseBoundEdge(value string, now time.Time, isStop bool) (time.Time, bool) {
 	text := strings.TrimSpace(value)
 	if text == "" || text == "now()" || text == "0" {
 		return now, true
@@ -117,6 +121,9 @@ func parseBound(value string, now time.Time) (time.Time, bool) {
 	}
 	for _, layout := range layouts {
 		if t, err := time.ParseInLocation(layout, text, beijing); err == nil {
+			if isStop && layout == "2006-01-02" {
+				return time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, 0, beijing), true
+			}
 			return t, true
 		}
 	}
@@ -124,8 +131,8 @@ func parseBound(value string, now time.Time) (time.Time, bool) {
 }
 
 func resolveRange(start, stop string, now time.Time) (from, to time.Time, ok bool) {
-	from, ok1 := parseBound(start, now)
-	to, ok2 := parseBound(stop, now)
+	from, ok1 := parseBoundEdge(start, now, false)
+	to, ok2 := parseBoundEdge(stop, now, true)
 	if !ok1 || !ok2 {
 		return time.Time{}, time.Time{}, false
 	}

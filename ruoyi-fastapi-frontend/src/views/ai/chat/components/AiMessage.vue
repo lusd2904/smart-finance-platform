@@ -21,18 +21,22 @@
   </div>
 </template>
 
-<script setup>
-import { computed, ref } from 'vue'
-import { MarkdownRender } from 'markstream-vue'
-import { useDark } from '@vueuse/core'
+<script>
 import { enableKatex, enableMermaid } from 'markstream-vue'
 import 'markstream-vue/index.css'
 import 'katex/dist/katex.min.css'
 
 enableMermaid()
 enableKatex()
+</script>
 
-const isDark = useDark()
+<script setup>
+import { computed, ref } from 'vue'
+import { MarkdownRender } from 'markstream-vue'
+import useSettingsStore from '@/store/modules/settings'
+
+const settingsStore = useSettingsStore()
+const isDark = computed(() => settingsStore.isDark)
 
 const props = defineProps({
   content: {

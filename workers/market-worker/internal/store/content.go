@@ -9,7 +9,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/longbridge"
 )
 
@@ -52,7 +54,7 @@ func (s *Service) RefreshSymbolContent(ctx context.Context) (map[string]interfac
 		return map[string]interface{}{"skipped": true, "reason": "unconfigured", "total": 0}, nil
 	}
 	cli := longbridge.NewClient(creds)
-	httpClient := &http.Client{Timeout: 15 * time.Second}
+	httpClient := httpx.NewSafePublicHTTPClient(15 * time.Second)
 	total := 0
 	for _, hot := range hotSymbols {
 		n, err := s.refreshOneSymbol(ctx, cli, httpClient, hot.Symbol, hot.Market)
@@ -82,29 +84,26 @@ func (s *Service) refreshOneSymbol(ctx context.Context, cli *longbridge.Client, 
 		for _, item := range items {
 			summary := stripHTML(item.Description)
 			link := strings.TrimSpace(item.URL)
-			if link != "" && len(summary) < minSummaryFetch {
-				if fetched := fetchPageText(httpClient, link); len(fetched) > len(summary) {
+			if link != "" && utf8.RuneCountInString(summary) < minSummaryFetch {
+				if fetched := fetchPageText(ctx, httpClient, link); utf8.RuneCountInString(fetched) > utf8.RuneCountInString(summary) {
 					summary = fetched
 				}
 			}
-			if len(summary) > bodyMaxLen {
-				summary = summary[:bodyMaxLen]
+			summary = truncateRunesContent(summary, bodyMaxLen)
+			payload, merr := json.Marshal(item.Raw)
+			if merr != nil || len(payload) == 0 {
+				payload = []byte("{}")
+			} else if len(payload) > 60000 {
+				payload, _ = json.Marshal(map[string]any{
+					"_truncated": true,
+					"id":         truncateRunesContent(item.ID, 128),
+					"title":      truncateRunesContent(item.Title, 255),
+					"preview":    truncateRunesContent(string(payload), 8000),
+				})
 			}
-			payload, _ := json.Marshal(item.Raw)
-			if len(payload) > 60000 {
-				payload = payload[:60000]
-			}
-			title := item.Title
-			if len(title) > 255 {
-				title = title[:255]
-			}
-			id := item.ID
-			if len(id) > 128 {
-				id = id[:128]
-			}
-			if link != "" && len(link) > 1000 {
-				link = link[:1000]
-			}
+			title := truncateRunesContent(item.Title, 255)
+			id := truncateRunesContent(item.ID, 128)
+			link = truncateRunesContent(link, 1000)
 			if _, err := s.db.ExecContext(ctx, `
 INSERT INTO symbol_content_cache (
   symbol, market, content_type, source_name, source_item_id, title, summary,
@@ -125,8 +124,8 @@ ON DUPLICATE KEY UPDATE
 	return saved, nil
 }
 
-func fetchPageText(client *http.Client, rawURL string) string {
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+func fetchPageText(ctx context.Context, client *http.Client, rawURL string) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return ""
 	}
@@ -149,13 +148,24 @@ func fetchPageText(client *http.Client, rawURL string) string {
 	}
 	text := stripHTML(string(body))
 	text = strings.TrimSpace(spaceRe.ReplaceAllString(text, " "))
-	if len(text) < minBodyLen {
+	if utf8.RuneCountInString(text) < minBodyLen {
 		return ""
 	}
-	if len(text) > bodyMaxLen {
-		text = text[:bodyMaxLen]
+	return truncateRunesContent(text, bodyMaxLen)
+}
+
+func truncateRunesContent(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
 	}
-	return text
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }
 
 func stripHTML(text string) string {

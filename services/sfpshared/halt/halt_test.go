@@ -48,4 +48,8 @@ func TestReadFailClosedAndContext(t *testing.T) {
 	if st, err := halt.ReadFailClosed(ctx, mapReader(map[string]string{}, ""), isMiss, 42); err != nil || st.Halted {
 		t.Fatalf("expected unhalted, got st=%+v err=%v", st, err)
 	}
+
+	if st := halt.Parse(`{"halt":true}`); !st.Halted {
+		t.Fatalf("unknown JSON field must fail closed, got %+v", st)
+	}
 }

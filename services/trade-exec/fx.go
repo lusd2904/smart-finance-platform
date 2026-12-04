@@ -3,6 +3,8 @@ package tradeexec
 import (
 	"math"
 	"strings"
+
+	"github.com/shopspring/decimal"
 )
 
 const (
@@ -80,17 +82,17 @@ func (f FxRates) ToUSD(amount float64, currency string) float64 {
 	switch cur {
 	case "USD", "US":
 		return amount
-	case "HKD":
+	case "HKD", "HK":
 		rateD, rok := decFromFloatSafe(f.USDHKD)
-		if !rok || rateD.IsZero() {
-			return amount
+		if !rok || rateD.Sign() <= 0 {
+			rateD = decimal.NewFromFloat(FallbackUSDHKD)
 		}
 		v, _ := amtD.Div(rateD).Float64()
 		return v
 	case "CNY", "CNH", "CN":
 		rateD, rok := decFromFloatSafe(f.USDCNY)
-		if !rok || rateD.IsZero() {
-			return amount
+		if !rok || rateD.Sign() <= 0 {
+			rateD = decimal.NewFromFloat(FallbackUSDCNY)
 		}
 		v, _ := amtD.Div(rateD).Float64()
 		return v
@@ -111,17 +113,17 @@ func (f FxRates) FromUSD(amountUSD float64, currency string) float64 {
 	switch cur {
 	case "USD", "US":
 		return amountUSD
-	case "HKD":
+	case "HKD", "HK":
 		rateD, rok := decFromFloatSafe(f.USDHKD)
-		if !rok {
-			return amountUSD
+		if !rok || rateD.Sign() <= 0 {
+			rateD = decimal.NewFromFloat(FallbackUSDHKD)
 		}
 		v, _ := amtD.Mul(rateD).Float64()
 		return v
 	case "CNY", "CNH", "CN":
 		rateD, rok := decFromFloatSafe(f.USDCNY)
-		if !rok {
-			return amountUSD
+		if !rok || rateD.Sign() <= 0 {
+			rateD = decimal.NewFromFloat(FallbackUSDCNY)
 		}
 		v, _ := amtD.Mul(rateD).Float64()
 		return v
@@ -147,12 +149,23 @@ func (f FxRates) OrderNotionalUSD(quantity, price float64, market string) float6
 	if !qok || !pok || qD.Sign() <= 0 || pD.Sign() <= 0 {
 		return 0
 	}
-	local, _ := qD.Mul(pD).Float64()
-	usdD, ok := decFromFloatSafe(f.ToUSD(local, f.OrderCurrency(market)))
-	if !ok {
-		return 0
+	localD := qD.Mul(pD)
+	switch f.OrderCurrency(market) {
+	case "HKD":
+		rateD, rok := decFromFloatSafe(f.USDHKD)
+		if !rok || rateD.Sign() <= 0 {
+			rateD = decimal.NewFromFloat(FallbackUSDHKD)
+		}
+		return decRoundFloat(localD.Div(rateD), 2)
+	case "CNY":
+		rateD, rok := decFromFloatSafe(f.USDCNY)
+		if !rok || rateD.Sign() <= 0 {
+			rateD = decimal.NewFromFloat(FallbackUSDCNY)
+		}
+		return decRoundFloat(localD.Div(rateD), 2)
+	default:
+		return decRoundFloat(localD, 2)
 	}
-	return decRoundFloat(usdD, 2)
 }
 
 func (f FxRates) Snapshot() map[string]interface{} {
@@ -207,19 +220,16 @@ func PickNetAssets(account Account, fx FxRates) float64 {
 }
 
 func PickAvailableCash(account Account, fx FxRates) float64 {
-	return SumBalanceFieldUSD(account, "availableCash", fx, true)
+	return SumBalanceFieldUSD(account, "availableCash", fx, false)
 }
 
 func RawBalanceRows(account Account) []map[string]interface{} {
 	out := make([]map[string]interface{}, 0, len(account.Balances))
 	for _, row := range account.Balances {
 		avail := row.AvailableCash
-		if avail == 0 {
-			avail = row.TotalCash
-		}
 		net := row.NetAssets
 		if net == 0 {
-			net = avail
+			net = row.TotalCash
 		}
 		out = append(out, map[string]interface{}{
 			"currency":      row.Currency,

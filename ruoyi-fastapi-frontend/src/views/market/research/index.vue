@@ -421,7 +421,10 @@ function textColor() {
 }
 function renderPie() {
   if (!pieRef.value) return
-  pieChart = pieChart || echarts.init(pieRef.value)
+  if (!pieChart || pieChart.isDisposed?.() || pieChart.getDom?.() !== pieRef.value) {
+    if (pieChart && !pieChart.isDisposed?.()) pieChart.dispose()
+    pieChart = echarts.init(pieRef.value)
+  }
   pieChart.setOption({
     tooltip: { trigger: 'item', formatter: '{b}: {c} 家 ({d}%)' },
     legend: { bottom: 0, textStyle: { color: textColor() } },
@@ -436,7 +439,10 @@ function renderPie() {
 }
 function renderBar() {
   if (!barRef.value) return
-  barChart = barChart || echarts.init(barRef.value)
+  if (!barChart || barChart.isDisposed?.() || barChart.getDom?.() !== barRef.value) {
+    if (barChart && !barChart.isDisposed?.()) barChart.dispose()
+    barChart = echarts.init(barRef.value)
+  }
   const sectors = sectorStat.value.sectors || []
   barChart.setOption({
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
@@ -486,7 +492,10 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
-  ;[pieChart, barChart, radarChart].forEach(c => c && c.dispose())
+  ;[pieChart, barChart, radarChart].forEach(c => c && !c.isDisposed?.() && c.dispose())
+  pieChart = null
+  barChart = null
+  radarChart = null
 })
 </script>
 

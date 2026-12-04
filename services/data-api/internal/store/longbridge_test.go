@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	sharedcrypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
@@ -58,11 +59,11 @@ func TestSaveLongbridgeConfigRefusesPlaintextInProd(t *testing.T) {
 }
 
 func TestEncryptCredentialDevEncryptsAsFernet(t *testing.T) {
-	enc, err := encryptCredential("secret-123", "", "dev-jwt-key", "dev")
+	enc, err := sharedcrypto.EncryptCredentialStrictForEnv("secret-123", "", "dev-jwt-key", "dev")
 	if err != nil {
 		t.Fatalf("unexpected dev encrypt err: %v", err)
 	}
-	if enc == "secret-123" || !strings.HasPrefix(enc, "gAAAA") {
-		t.Fatalf("expected Fernet ciphertext, got %q", enc)
+	if enc == "secret-123" || !strings.HasPrefix(enc, "v1:gAAAA") {
+		t.Fatalf("expected versioned Fernet ciphertext, got %q", enc)
 	}
 }

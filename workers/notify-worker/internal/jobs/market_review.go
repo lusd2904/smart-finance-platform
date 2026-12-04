@@ -170,10 +170,7 @@ WHERE market = ? ORDER BY publish_time DESC LIMIT ?`, marketName, limit)
 		if err := rows.Scan(&headline, &summary, &source); err != nil {
 			return out
 		}
-		text := summary.String
-		if len(text) > 200 {
-			text = text[:200]
-		}
+		text := llm.TruncateRunes(summary.String, 200)
 		out = append(out, map[string]interface{}{
 			"headline": headline.String, "summary": text, "source": source.String,
 		})
@@ -208,10 +205,7 @@ SELECT title, source, content FROM sentiment_news WHERE skip_analysis = 0 ORDER 
 				continue
 			}
 		}
-		text := content.String
-		if len(text) > 160 {
-			text = text[:160]
-		}
+		text := llm.TruncateRunes(content.String, 160)
 		out = append(out, map[string]interface{}{"title": title.String, "source": source.String, "content": text})
 		if len(out) >= limit {
 			break

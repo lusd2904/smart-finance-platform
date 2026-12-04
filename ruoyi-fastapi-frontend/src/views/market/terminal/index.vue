@@ -705,7 +705,8 @@
 </template>
 
 <script setup name="MarketTerminal">
-import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onActivated, onDeactivated, onBeforeUnmount, nextTick, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElNotification, ElMessageBox } from 'element-plus'
 import {
   Search, Refresh, FullScreen, StarFilled, ArrowDown, ArrowUp,
@@ -771,6 +772,7 @@ import {
 } from '@/api/trade'
 
 const settingsStore = useSettingsStore()
+const route = useRoute()
 
 // ====================== 状态定义 ======================
 const isFullscreen = ref(false)
@@ -828,9 +830,24 @@ let bookTimer = null
 let unsubWatchQuotes = null
 let snapshotTimer = null
 let newsTimer = null
+let selectDepthTimer = null
+let selectNewsTimer = null
+let selectSeq = 0
+let pageActive = true
 let searchTimer = null
 let searchSeq = 0
 let watchlistInitDone = false
+
+function clearSelectTimers() {
+  if (selectDepthTimer) {
+    clearTimeout(selectDepthTimer)
+    selectDepthTimer = null
+  }
+  if (selectNewsTimer) {
+    clearTimeout(selectNewsTimer)
+    selectNewsTimer = null
+  }
+}
 
 // ====================== 计算属性 ======================
 const activeStock = computed(() => {
@@ -891,22 +908,58 @@ function toggleSort(field) {
 }
 
 function selectStock(item) {
+  if (!item?.symbol) return
+  const seq = ++selectSeq
+  clearSelectTimers()
   activeSymbol.value = item.symbol
   tradeForm.value.price = item.price || tradeForm.value.price
-  loadLiveKline().then(() => renderECharts())
-  loadBrokerSnapshot()
+  loadLiveKline(seq).then(() => {
+    if (seq === selectSeq) renderECharts()
+  })
+  loadBrokerSnapshot(seq)
+  loadSymbolOverview(seq)
+  loadRangeStats(seq)
   if (rightTopTab.value === 'depth' || rightTopTab.value === 'trades') {
-    loadLiveDepth()
+    loadLiveDepth(seq)
   } else {
-    window.setTimeout(() => loadLiveDepth(), 400)
+    selectDepthTimer = window.setTimeout(() => {
+      selectDepthTimer = null
+      if (seq === selectSeq && pageActive) loadLiveDepth(seq)
+    }, 400)
   }
-  window.setTimeout(() => loadSymbolNews(), 600)
+  selectNewsTimer = window.setTimeout(() => {
+    selectNewsTimer = null
+    if (seq === selectSeq && pageActive) loadSymbolNews(seq)
+  }, 600)
 }
 
-function selectStockBySymbol(sym) {
-  const parsed = splitBrokerSymbol(sym)
-  const target = stockUniverse.value.find(s => s.symbol === parsed.symbol || s.symbol === sym)
-  if (target) selectStock(target)
+function selectStockBySymbol(sym, mktHint) {
+  if (!sym) return false
+  const parsed = splitBrokerSymbol(String(sym))
+  const mkt = String(mktHint || parsed.market || '').toUpperCase()
+  const target = stockUniverse.value.find(
+    (s) => (s.symbol === parsed.symbol || s.symbol === sym)
+      && (!mkt || String(s.market || 'US').toUpperCase() === mkt)
+  ) || stockUniverse.value.find((s) => s.symbol === parsed.symbol || s.symbol === sym)
+  if (target) {
+    selectStock(target)
+    return true
+  }
+  return false
+}
+
+function applyRouteSymbol(rawSym, rawMkt) {
+  const symText = String(rawSym || '').trim()
+  if (!symText) return false
+  if (selectStockBySymbol(symText, rawMkt)) return true
+  const parsed = splitBrokerSymbol(symText)
+  const sym = parsed.symbol || symText
+  const mkt = String(rawMkt || parsed.market || 'US').toUpperCase()
+  const target = mapWatchRow({ symbol: sym, market: mkt, name: sym })
+  stockUniverse.value = [...stockUniverse.value, target]
+  selectStock(target)
+  syncWatchQuotes()
+  return true
 }
 
 function querySearchStocks(queryString, cb) {
@@ -981,14 +1034,32 @@ function fillOrderPrice(p) {
 }
 
 function applyRatio(ratio) {
-  const price = tradeForm.value.price || activeStock.value.price
+  const price = Number(tradeForm.value.price || activeStock.value.price)
+  if (!Number.isFinite(price) || price <= 0) {
+    tradeForm.value.quantity = 0
+    ElMessage.warning('当前暂无有效价格，请先填写委托价')
+    return
+  }
+  const mkt = String(activeStock.value?.market || 'US').toUpperCase()
+  const lot = mkt === 'CN' ? 100 : 1
   if (tradeForm.value.side === 'BUY') {
-    const maxAfford = Math.floor((accountCash.value * ratio) / price)
-    tradeForm.value.quantity = Math.max(1, maxAfford)
+    const raw = Math.floor((Number(accountCash.value || 0) * ratio) / price)
+    const qty = Math.floor(raw / lot) * lot
+    tradeForm.value.quantity = qty
+    if (qty <= 0) {
+      ElMessage.warning('可用资金不足以购入最小交易单位')
+    }
   } else {
     const pos = mockPositions.value.find(p => splitBrokerSymbol(p.symbol).symbol === activeStock.value.symbol)
-    const hold = pos ? pos.quantity : 100
-    tradeForm.value.quantity = Math.max(1, Math.floor(hold * ratio))
+    const hold = Number(pos?.availableQuantity ?? pos?.quantity ?? 0)
+    if (!Number.isFinite(hold) || hold <= 0) {
+      tradeForm.value.quantity = 0
+      ElMessage.warning('当前暂无可卖持仓')
+      return
+    }
+    const raw = Math.floor(hold * ratio)
+    const qty = Math.floor(raw / lot) * lot
+    tradeForm.value.quantity = qty
   }
 }
 
@@ -1116,19 +1187,32 @@ function applyWatchlistItems(items) {
   }
   const prev = activeStock.value
   stockUniverse.value = items.map(mapWatchRow)
-  const list = filteredStocks.value
-  const inFiltered = list.some((s) => s.symbol === activeSymbol.value)
-  if (!watchlistInitDone) {
-    watchlistInitDone = true
-    const first = list[0]
-    if (first && first.symbol !== activeSymbol.value) {
-      selectStock(first)
-    } else if (first) {
-      activeSymbol.value = first.symbol
-      tradeForm.value.price = first.price || tradeForm.value.price
+  const routeSym = String(route.query.symbol || '').trim()
+  if (routeSym && !selectStockBySymbol(routeSym, route.query.market)) {
+    const parsed = splitBrokerSymbol(routeSym)
+    const sym = parsed.symbol || routeSym
+    const mkt = String(route.query.market || parsed.market || 'US').toUpperCase()
+    const injected = mapWatchRow({ symbol: sym, market: mkt, name: sym })
+    stockUniverse.value = [...stockUniverse.value, injected]
+    if (!watchlistInitDone) {
+      watchlistInitDone = true
+      selectStock(injected)
     }
-  } else if (!inFiltered && list[0]) {
-    selectStock(list[0])
+  } else {
+    const list = filteredStocks.value
+    const inFiltered = list.some((s) => s.symbol === activeSymbol.value)
+    if (!watchlistInitDone) {
+      watchlistInitDone = true
+      const first = list[0]
+      if (!routeSym && first && first.symbol !== activeSymbol.value) {
+        selectStock(first)
+      } else if (!routeSym && first) {
+        activeSymbol.value = first.symbol
+        tradeForm.value.price = first.price || tradeForm.value.price
+      }
+    } else if (!inFiltered && list[0]) {
+      selectStock(list[0])
+    }
   }
   const cur = currentStock(prev?.symbol, prev?.market)
   if (cur && prev && cur.symbol === prev.symbol && Array.isArray(prev.liveBars) && prev.liveBars.length) {
@@ -1287,7 +1371,7 @@ function isMinuteMarketLive(market) {
   return session.isOpen === true
 }
 
-async function loadLiveKline() {
+async function loadLiveKline(expectedSeq = selectSeq) {
   const s0 = activeStock.value
   if (!s0?.symbol) return
   const symbol = s0.symbol
@@ -1329,6 +1413,7 @@ async function loadLiveKline() {
       })
       bars = k.data?.klines || k.data?.items || k.data?.bars || (Array.isArray(k.data) ? k.data : [])
     }
+    if (expectedSeq !== selectSeq) return
     const s = currentStock(symbol, market)
     if (s && Array.isArray(bars)) {
       s.liveBars = bars
@@ -1342,7 +1427,7 @@ async function loadLiveKline() {
   } catch { /* K 线可空 */ }
 }
 
-async function loadLiveDepth() {
+async function loadLiveDepth(expectedSeq = selectSeq) {
   const s0 = activeStock.value
   if (!s0?.symbol) return
   const symbol = s0.symbol
@@ -1352,6 +1437,7 @@ async function loadLiveDepth() {
       getTradeQuoteDepth({ symbol, market }),
       getTradeQuoteTrades({ symbol, market, count: 20 })
     ])
+    if (expectedSeq !== selectSeq) return
     const s = currentStock(symbol, market)
     if (!s) return
     const d = depth?.data || {}
@@ -1369,13 +1455,14 @@ async function loadLiveDepth() {
   } catch { /* 盘口可空 */ }
 }
 
-async function loadSymbolOverview() {
+async function loadSymbolOverview(expectedSeq = selectSeq) {
   const s0 = activeStock.value
   if (!s0?.symbol) return
   const symbol = s0.symbol
   const market = s0.market || 'US'
   try {
     const res = await getSymbolOverview(symbol, { market, include: 'core', history_limit: 80 })
+    if (expectedSeq !== selectSeq) return
     const s = currentStock(symbol, market)
     const data = res.data || {}
     fillIfEmpty(s, 'name', data.name)
@@ -1391,20 +1478,21 @@ async function loadSymbolOverview() {
   } catch { /* 概览可空 */ }
 }
 
-async function loadBrokerSnapshot() {
+async function loadBrokerSnapshot(expectedSeq = selectSeq) {
   const s0 = activeStock.value
   if (!s0?.symbol) return
   const symbol = s0.symbol
   const market = s0.market || 'US'
   try {
     const res = await getTradeQuoteSnapshot({ symbol, market })
+    if (expectedSeq !== selectSeq) return
     const s = currentStock(symbol, market)
     applyBrokerSnapshot(s, res.data || res)
     stockUniverse.value = stockUniverse.value.slice()
   } catch { /* 长桥快照可空 */ }
 }
 
-async function loadRangeStats() {
+async function loadRangeStats(expectedSeq = selectSeq) {
   const s0 = activeStock.value
   if (!s0?.symbol) return
   const symbol = s0.symbol
@@ -1418,6 +1506,7 @@ async function loadRangeStats() {
       stop: 'now()',
       limit: 270
     })
+    if (expectedSeq !== selectSeq) return
     const s = currentStock(symbol, market)
     const bars = k.data?.klines || k.data?.items || k.data?.bars || (Array.isArray(k.data) ? k.data : [])
     const highs = (bars || []).map((b) => Number(b.high)).filter((n) => n > 0)
@@ -1429,18 +1518,22 @@ async function loadRangeStats() {
   } catch { /* 52周可由长桥快照补 */ }
 }
 
-async function loadSymbolNews() {
-  const s = activeStock.value
-  if (!s?.symbol) return
+async function loadSymbolNews(expectedSeq = selectSeq) {
+  const s0 = activeStock.value
+  if (!s0?.symbol) return
+  const symbol = s0.symbol
+  const market = s0.market || 'US'
   try {
-    const res = await getSymbolContent(s.symbol, {
-      market: s.market || 'US',
+    const res = await getSymbolContent(symbol, {
+      market,
       type: 'news',
       limit: 12,
       related: true
     })
+    if (expectedSeq !== selectSeq) return
+    const s = currentStock(symbol, market)
     const items = res.data?.items || []
-    if (!items.length) return
+    if (!s || !items.length) return
     s.news = items.map((n) => ({
       id: n.id || n.sourceItemId || n.title,
       title: n.title,
@@ -1580,37 +1673,66 @@ const indexSocket = bindMarketQuotesSocket({
   intervalSec: 15
 })
 
-onMounted(() => {
-  window.addEventListener('resize', handleResize)
-  document.addEventListener('visibilitychange', handleTerminalVisibility)
+function startSessionTimer() {
+  stopSessionTimer()
   sessionTimer = setInterval(() => {
+    if (!pageActive || document.hidden) return
     sessionClock.value = Date.now()
   }, 30000)
+}
+
+function stopSessionTimer() {
+  if (sessionTimer) {
+    clearInterval(sessionTimer)
+    sessionTimer = null
+  }
+}
+
+onMounted(() => {
+  pageActive = true
+  window.addEventListener('resize', handleResize)
+  document.addEventListener('visibilitychange', handleTerminalVisibility)
+  startSessionTimer()
 
   indexSocket.start()
   loadLiveAccount()
   loadAutoTradeStatus()
-  const firstKline = loadLiveKline().then(() => {
-    renderECharts()
-    afterPaint(() => loadBrokerSnapshot(), 50)
-    afterPaint(() => loadLiveDepth(), 400)
-  })
+  const hasRouteSym = applyRouteSymbol(route.query.symbol, route.query.market)
+  const firstKline = hasRouteSym
+    ? Promise.resolve()
+    : loadLiveKline().then(() => {
+        renderECharts()
+        afterPaint(() => loadBrokerSnapshot(), 50)
+        afterPaint(() => loadLiveDepth(), 400)
+      })
   const firstWatch = loadLiveWatchlist()
 
   Promise.allSettled([firstKline, firstWatch]).then(() => {
+    if (!pageActive) return
     startLiveTimers()
     afterPaint(() => loadLiveBook(), 200)
-    afterPaint(() => loadSymbolNews(), 800)
+    if (!hasRouteSym) {
+      afterPaint(() => loadSymbolNews(), 800)
+    }
   })
 })
 
+watch(() => [route.query.symbol, route.query.market], ([sym, mkt]) => {
+  if (sym) applyRouteSymbol(sym, mkt)
+})
+
 onActivated(() => {
+  pageActive = true
+  startSessionTimer()
   indexSocket.start()
   startLiveTimers()
   syncWatchQuotes()
 })
 
 onDeactivated(() => {
+  pageActive = false
+  stopSessionTimer()
+  clearSelectTimers()
   indexSocket.stop()
   stopLiveTimers()
   if (unsubWatchQuotes) {
@@ -1620,11 +1742,15 @@ onDeactivated(() => {
 })
 
 function handleTerminalVisibility() {
+  if (!pageActive) return
   if (document.visibilityState === 'visible') {
+    startSessionTimer()
     indexSocket.start()
     startLiveTimers()
     loadLiveWatchlist()
   } else {
+    stopSessionTimer()
+    clearSelectTimers()
     indexSocket.stop()
     stopLiveTimers()
     if (unsubWatchQuotes) {
@@ -1639,12 +1765,17 @@ watch(rightTopTab, (tab) => {
 })
 
 onBeforeUnmount(() => {
+  pageActive = false
   window.removeEventListener('resize', handleResize)
   document.removeEventListener('visibilitychange', handleTerminalVisibility)
   indexSocket.stop()
   stopLiveTimers()
-  if (unsubWatchQuotes) unsubWatchQuotes()
-  if (sessionTimer) clearInterval(sessionTimer)
+  stopSessionTimer()
+  clearSelectTimers()
+  if (unsubWatchQuotes) {
+    unsubWatchQuotes()
+    unsubWatchQuotes = null
+  }
   if (searchTimer) {
     clearTimeout(searchTimer)
     searchTimer = null

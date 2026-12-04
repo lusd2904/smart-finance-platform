@@ -57,6 +57,12 @@ func (s *Server) ReqRoom(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ReqMessagesGet(w http.ResponseWriter, r *http.Request) {
 	afterID := queryInt(r, "afterId", 0)
 	limit := queryInt(r, "limit", 200)
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 500 {
+		limit = 500
+	}
 	rows, err := s.Store.ListReqMessages(r.Context(), afterID, limit)
 	if err != nil {
 		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
@@ -95,6 +101,10 @@ func (s *Server) ReqMessagesPost(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "admin / niangao 不在需求沟通群中")
 		return
 	}
+	if err := checkQueueSubmitRateLimit(r.Context(), s.openKVStore(), "req_send", user.UserID, loginClientIP(r)); err != nil {
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
+		return
+	}
 	msg, err := s.Store.AddReqMessage(r.Context(), user.UserID, user.UserName, user.UserName, "user", content)
 	if err != nil {
 		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
@@ -128,6 +138,10 @@ func (s *Server) ReqSummarize(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.Store.IsReqMember(user.UserName) {
 		response.Error(w, "admin / niangao 不在需求沟通群中")
+		return
+	}
+	if err := checkQueueSubmitRateLimit(r.Context(), s.openKVStore(), "req_summarize", user.UserID, loginClientIP(r)); err != nil {
+		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
 	count, err := s.Store.CountReqMessages(r.Context())

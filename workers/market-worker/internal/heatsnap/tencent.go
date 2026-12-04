@@ -1,6 +1,7 @@
 package heatsnap
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 )
 
 var httpClient = &http.Client{Timeout: 20 * time.Second}
@@ -42,17 +45,17 @@ func tencentCode(market, symbol string) string {
 	s := strings.ToUpper(strings.TrimSpace(symbol))
 	switch market {
 	case "CN":
-		s = strings.TrimSuffix(strings.TrimSuffix(s, ".SH"), ".SZ")
+		s = strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(s, ".SH"), ".SZ"), ".BJ")
 		if len(s) != 6 {
 			return ""
 		}
 		switch {
+		case strings.HasPrefix(s, "920") || strings.HasPrefix(s, "4") || strings.HasPrefix(s, "8"):
+			return "bj" + s
 		case strings.HasPrefix(s, "6") || strings.HasPrefix(s, "9"):
 			return "sh" + s
 		case strings.HasPrefix(s, "0") || strings.HasPrefix(s, "3") || strings.HasPrefix(s, "2"):
 			return "sz" + s
-		case strings.HasPrefix(s, "4") || strings.HasPrefix(s, "8"):
-			return "bj" + s
 		}
 		return ""
 	case "HK":
@@ -72,7 +75,7 @@ func tencentCode(market, symbol string) string {
 	}
 }
 
-func fetchQuotes(codes []string) map[string]Quote {
+func fetchQuotes(ctx context.Context, codes []string) map[string]Quote {
 	out := map[string]Quote{}
 	var mu sync.Mutex
 	batches := [][]string{}
@@ -86,6 +89,9 @@ func fetchQuotes(codes []string) map[string]Quote {
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
 	for _, b := range batches {
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(b []string) {
@@ -94,11 +100,13 @@ func fetchQuotes(codes []string) map[string]Quote {
 			var text string
 			var err error
 			for attempt := 0; attempt < 3; attempt++ {
-				text, err = getTencent(b)
+				text, err = getTencent(ctx, b)
 				if err == nil {
 					break
 				}
-				time.Sleep(time.Duration(500*(attempt+1)) * time.Millisecond)
+				if ctxutil.Sleep(ctx, time.Duration(500*(attempt+1))*time.Millisecond) != nil {
+					return
+				}
 			}
 			if err != nil {
 				return
@@ -115,8 +123,8 @@ func fetchQuotes(codes []string) map[string]Quote {
 	return out
 }
 
-func getTencent(codes []string) (string, error) {
-	req, err := http.NewRequest(http.MethodGet, "https://qt.gtimg.cn/utf8/q="+strings.Join(codes, ","), nil)
+func getTencent(ctx context.Context, codes []string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://qt.gtimg.cn/utf8/q="+strings.Join(codes, ","), nil)
 	if err != nil {
 		return "", err
 	}
@@ -130,7 +138,7 @@ func getTencent(codes []string) (string, error) {
 	if resp.StatusCode != 200 {
 		return "", fmt.Errorf("tencent status %d", resp.StatusCode)
 	}
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return "", err
 	}

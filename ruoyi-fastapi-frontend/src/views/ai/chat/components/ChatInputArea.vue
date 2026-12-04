@@ -98,7 +98,7 @@ function triggerImageUpload() {
 async function handleImageInputChange(event) {
   const files = Array.from(event.target.files || [])
   if (!files.length) return
-  if (files.length + props.inputImages.length > 10) {
+  if (files.length + inputImages.value.length > 10) {
     proxy.$modal.msgError('最多只能上传 10 张图片')
     return
   }
@@ -122,7 +122,16 @@ async function handleImageInputChange(event) {
         },
         body: form
       })
-      const data = await resp.json()
+      const ct = String(resp.headers.get('content-type') || '').toLowerCase()
+      const data = ct.includes('application/json') ? await resp.json().catch(() => ({})) : {}
+      if (resp.status === 401 || data?.code === 401) {
+        proxy.$modal.msgError('登录状态已过期，请重新登录')
+        location.href = '/login'
+        return
+      }
+      if (!resp.ok) {
+        throw new Error(data?.msg || `上传图片失败 (${resp.status})`)
+      }
       if (data.code === 200 && data.fileName) {
         uploaded.push(data.fileName)
       } else {
@@ -134,7 +143,7 @@ async function handleImageInputChange(event) {
     }
   } catch (e) {
     console.error('上传图片失败', e)
-    proxy.$modal.msgError('上传图片失败')
+    proxy.$modal.msgError(e?.message || '上传图片失败')
   } finally {
     proxy.$modal.closeLoading()
   }

@@ -11,6 +11,7 @@ import (
 // 避免每笔港股买单按固定 100 股取整导致腾讯/比亚迪等大/小手数标的被券商拒单。
 const (
 	lotCacheTTL        = 24 * time.Hour
+	lotFailCacheTTL    = 30 * time.Second
 	maxLotCacheEntries = 4096
 )
 
@@ -36,27 +37,44 @@ var sharedLotCache = &lotCache{
 	now:     time.Now,
 }
 
+func canonicalLotKey(lbSymbol string) string {
+	raw := strings.ToUpper(strings.TrimSpace(lbSymbol))
+	if strings.HasSuffix(raw, ".HK") {
+		code := strings.TrimSuffix(raw, ".HK")
+		if isDigits(code) {
+			stripped := strings.TrimLeft(code, "0")
+			if stripped == "" {
+				stripped = "0"
+			}
+			return stripped + ".HK"
+		}
+	}
+	return raw
+}
+
 func (c *lotCache) get(lbSymbol string) (int, bool) {
 	if c == nil || lbSymbol == "" {
 		return 0, false
 	}
+	key := canonicalLotKey(lbSymbol)
 	c.mu.RLock()
-	e, ok := c.entries[lbSymbol]
+	e, ok := c.entries[key]
 	now := c.now()
 	c.mu.RUnlock()
-	if !ok || e.lotSize <= 0 || now.After(e.expiresAt) {
+	if !ok || now.After(e.expiresAt) {
 		return 0, false
 	}
 	return e.lotSize, true
 }
 
-func (c *lotCache) set(lbSymbol string, lot int) {
-	if c == nil || lbSymbol == "" || lot <= 0 {
+func (c *lotCache) setWithTTL(lbSymbol string, lot int, ttl time.Duration) {
+	if c == nil || lbSymbol == "" || ttl <= 0 {
 		return
 	}
+	key := canonicalLotKey(lbSymbol)
 	now := c.now()
 	c.mu.Lock()
-	if _, exists := c.entries[lbSymbol]; !exists && len(c.entries) >= maxLotCacheEntries {
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= maxLotCacheEntries {
 		for k, v := range c.entries {
 			if now.After(v.expiresAt) {
 				delete(c.entries, k)
@@ -69,8 +87,15 @@ func (c *lotCache) set(lbSymbol string, lot int) {
 			}
 		}
 	}
-	c.entries[lbSymbol] = lotCacheEntry{lotSize: lot, expiresAt: now.Add(lotCacheTTL)}
+	c.entries[key] = lotCacheEntry{lotSize: lot, expiresAt: now.Add(ttl)}
 	c.mu.Unlock()
+}
+
+func (c *lotCache) set(lbSymbol string, lot int) {
+	if lot <= 0 {
+		return
+	}
+	c.setWithTTL(lbSymbol, lot, lotCacheTTL)
 }
 
 // ResolveLotSize returns the board lot size for symbol/market, querying LotSizer
@@ -99,13 +124,17 @@ func (s *SDKBroker) LotSize(ctx context.Context, creds Creds, symbol, market str
 		return LotForMarket(mkt)
 	}
 	if lot, ok := sharedLotCache.get(lb); ok {
-		return lot
+		if lot > 0 {
+			return lot
+		}
+		return LotForMarket(mkt)
 	}
 	if !creds.Configured() {
 		return LotForMarket(mkt)
 	}
 	qctx, err := quoteCtx(creds)
 	if err != nil {
+		sharedLotCache.setWithTTL(lb, -1, lotFailCacheTTL)
 		return LotForMarket(mkt)
 	}
 	qTimeoutCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -116,5 +145,6 @@ func (s *SDKBroker) LotSize(ctx context.Context, creds Creds, symbol, market str
 		sharedLotCache.set(lb, lot)
 		return lot
 	}
+	sharedLotCache.setWithTTL(lb, -1, lotFailCacheTTL)
 	return LotForMarket(mkt)
 }

@@ -132,3 +132,50 @@ func TestEmptyMySQLIsNotInfluxFallback(t *testing.T) {
 		t.Fatal("influx fallback is forbidden")
 	}
 }
+
+type limitCapturingSource struct {
+	lastDailyLimit  int
+	lastMinuteLimit int
+}
+
+func (l *limitCapturingSource) QueryDaily(_ context.Context, _, _, _, _ string, limit *int) ([]klineread.Bar, error) {
+	if limit != nil {
+		l.lastDailyLimit = *limit
+	}
+	v := 10.0
+	out := make([]klineread.Bar, 0, 15)
+	base := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 15; i++ {
+		c := v + float64(i)
+		out = append(out, klineread.Bar{Date: base.AddDate(0, 0, i*7).Format("2006-01-02"), Open: &c, High: &c, Low: &c, Close: &c, Volume: &v})
+	}
+	return out, nil
+}
+
+func (l *limitCapturingSource) QueryMinute(_ context.Context, _, _, _, _ string, limit *int) ([]klineread.Bar, error) {
+	if limit != nil {
+		l.lastMinuteLimit = *limit
+	}
+	return nil, nil
+}
+
+func TestGetKlineSeriesScalesRawLimitAndTrimsResampled(t *testing.T) {
+	src := &limitCapturingSource{}
+	c := NewWithSource(src)
+	reqLim := 5
+	bars, err := c.GetKlineSeries(context.Background(), "US", "AAPL", "weekly", "-3y", "now()", &reqLim)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if src.lastDailyLimit != 35 {
+		t.Fatalf("weekly rawLimit=%d, want 35 (5*5+10)", src.lastDailyLimit)
+	}
+	if len(bars) != reqLim {
+		t.Fatalf("expected trimmed len=%d, got %d", reqLim, len(bars))
+	}
+	minLim := 10
+	_, _ = c.GetKlineSeries(context.Background(), "US", "AAPL", "5min", "-5d", "now()", &minLim)
+	if src.lastMinuteLimit != 55 {
+		t.Fatalf("5min rawLimit=%d, want 55 (10*5+5)", src.lastMinuteLimit)
+	}
+}

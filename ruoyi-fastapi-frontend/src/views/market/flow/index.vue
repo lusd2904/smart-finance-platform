@@ -114,6 +114,7 @@ import echarts from '@/utils/echarts'
 import { getMarketFlowBoard } from '@/api/market'
 import { applyChartTheme } from '@/utils/echartsTheme'
 import { changeClass, fmtAmount, fmtPct } from '@/utils/format'
+import { escapeHtml } from '@/utils/validate'
 import { useIsPhone } from '@/composables/useIsPhone'
 const isPhone = useIsPhone()
 
@@ -150,7 +151,10 @@ function openUs(row) {
 
 function renderTree() {
   if (!treeRef.value) return
-  if (!chart) chart = echarts.init(treeRef.value)
+  if (!chart || chart.isDisposed?.() || chart.getDom?.() !== treeRef.value) {
+    if (chart && !chart.isDisposed?.()) chart.dispose()
+    chart = echarts.init(treeRef.value)
+  }
   const data = sectors.value.map((r) => ({
     name: r.name,
     value: Math.abs(Number(r.netInflow) || 0),
@@ -162,7 +166,7 @@ function renderTree() {
     tooltip: {
       formatter: (p) => {
         const d = p.data || {}
-        return `${p.name}<br/>净流入 ${fmtAmount(d.netInflow)}<br/>涨跌 ${fmtPct(d.changePct)}`
+        return `${escapeHtml(p.name)}<br/>净流入 ${escapeHtml(fmtAmount(d.netInflow))}<br/>涨跌 ${escapeHtml(fmtPct(d.changePct))}`
       }
     },
     series: [{ type: 'treemap', roam: false, breadcrumb: { show: false }, data, nodeClick: false, width: '100%', height: '100%' }]
@@ -183,11 +187,21 @@ async function load() {
   }
 }
 
+function handleResize() {
+  chart && chart.resize()
+}
+
 onMounted(() => {
   load()
-  window.addEventListener('resize', () => chart && chart.resize())
+  window.addEventListener('resize', handleResize)
 })
-onBeforeUnmount(() => { chart && chart.dispose() })
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', handleResize)
+  if (chart) {
+    chart.dispose()
+    chart = null
+  }
+})
 </script>
 
 <style scoped lang="scss">

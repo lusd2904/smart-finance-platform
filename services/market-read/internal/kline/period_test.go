@@ -50,4 +50,15 @@ func TestResampleDailyWeeklyOrderAndLow(t *testing.T) {
 	if len(m) != 3 || *m[0].Low != 8 || m[2].Date != "2026-10-01" || *m[2].Low != 18 {
 		t.Fatalf("monthly wrong")
 	}
+
+	// Unsorted input & zero close protection
+	unsorted := []Bar{
+		mk("2026-02-25", 12, 13, 11, 0),
+		mk("2026-02-24", 11, 14, 9, 13),
+		mk("2026-02-23", 10, 12, 10, 11),
+	}
+	w2 := ResampleDailyBars(unsorted, "W")
+	if len(w2) != 1 || *w2[0].Open != 10 || *w2[0].Close != 13 {
+		t.Fatalf("expected sorted open=10 and non-zero close=13, got open=%v close=%v", *w2[0].Open, *w2[0].Close)
+	}
 }

@@ -115,6 +115,7 @@ type StrategyProfileView struct {
 
 type RiskRuleView struct {
 	RuleID     int     `json:"ruleId"`
+	UserID     int     `json:"userId,omitempty"`
 	RuleName   string  `json:"ruleName"`
 	RuleType   string  `json:"ruleType"`
 	Symbol     string  `json:"symbol"`

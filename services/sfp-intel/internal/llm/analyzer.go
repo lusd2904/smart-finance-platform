@@ -22,6 +22,7 @@ const (
 	defaultAnalyzeMaxTokens = 4096
 	titleMaxRunes           = 200
 	contentMaxRunes         = 600
+	maxLLMResponseBytes     = 4 << 20
 )
 
 var (
@@ -110,7 +111,10 @@ func (c *Client) Analyze(ctx context.Context, baseURL, apiKey, model string, new
 		return AnalyzeResponse{OK: false, Error: err.Error()}
 	}
 	defer resp.Body.Close()
-	rawBytes, _ := io.ReadAll(resp.Body)
+	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMResponseBytes))
+	if err != nil {
+		return AnalyzeResponse{OK: false, Error: err.Error()}
+	}
 	raw := string(rawBytes)
 	if resp.StatusCode == 429 {
 		retry := 60

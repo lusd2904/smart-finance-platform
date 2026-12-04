@@ -63,6 +63,5 @@ func (s *Server) Register(w http.ResponseWriter, r *http.Request) {
 		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
-	s.Auth.InvalidateAllUsers(ctx)
 	response.SuccessModel(w, "注册成功", map[string]interface{}{"isSuccess": true, "message": "注册成功"})
 }

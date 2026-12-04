@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,8 +22,16 @@ var ErrUserInvalid = errors.New("用户token已失效，请重新登录")
 
 const (
 	currentUserKeyPrefix = "current_user:"
+	rbacPermsKeyPrefix   = "rbac_perms:"
 	currentUserEpochKey  = "current_user_epoch"
+	maxDownstreamTTL     = 5 * time.Minute
 )
+
+// PermsCacheKey returns the dedicated Redis key used by downstream Go services for
+// DB-fallback permission caching without mutating sfp-backend's current_user:<uid>.
+func PermsCacheKey(userID int64) string {
+	return fmt.Sprintf("%s%d", rbacPermsKeyPrefix, userID)
+}
 
 // RedisKV abstracts string get/set operations so services/sfpshared/rbac needs no external Redis dependency.
 type RedisKV interface {
@@ -37,7 +46,18 @@ type cachedPayload struct {
 		UserName    string   `json:"userName,omitempty"`
 		Permissions []string `json:"permissions"`
 		Roles       []string `json:"roles,omitempty"`
+		NestedUser  *struct {
+			UserID   int64  `json:"userId,omitempty"`
+			UserName string `json:"userName,omitempty"`
+		} `json:"user,omitempty"`
 	} `json:"user"`
+}
+
+func (p cachedPayload) resolvedUserName() string {
+	if p.User.NestedUser != nil && strings.TrimSpace(p.User.NestedUser.UserName) != "" {
+		return p.User.NestedUser.UserName
+	}
+	return p.User.UserName
 }
 
 // LoadPermissions resolves permissions and userName for userID via Redis cache first
@@ -48,17 +68,27 @@ func LoadPermissions(ctx context.Context, kv RedisKV, db *sql.DB, userID int64, 
 		return nil, "", ErrUserInvalid
 	}
 	epoch := "0"
+	epochKnown := true
 	if kv != nil {
-		if ep, ok, err := kv.Get(ctx, currentUserEpochKey); err == nil && ok && ep != "" {
+		if ep, ok, err := kv.Get(ctx, currentUserEpochKey); err != nil {
+			if db == nil {
+				return nil, "", ErrUserInvalid
+			}
+			// Epoch 状态未知时禁止读/写缓存，直接走 DB 回源，避免伪造 epoch="0" 污染缓存。
+			epochKnown = false
+		} else if ok && ep != "" {
 			epoch = ep
-		} else if err != nil && db == nil {
-			return nil, "", ErrUserInvalid
 		}
-		if raw, ok, err := kv.Get(ctx, fmt.Sprintf("%s%d", currentUserKeyPrefix, userID)); err == nil && ok {
-			var p cachedPayload
-			if json.Unmarshal([]byte(raw), &p) == nil {
-				if p.Epoch == epoch {
-					return p.User.Permissions, p.User.UserName, nil
+		if epochKnown {
+			for _, key := range []string{
+				fmt.Sprintf("%s%d", currentUserKeyPrefix, userID),
+				PermsCacheKey(userID),
+			} {
+				if raw, ok, err := kv.Get(ctx, key); err == nil && ok {
+					var p cachedPayload
+					if json.Unmarshal([]byte(raw), &p) == nil && p.Epoch == epoch && p.User.Permissions != nil {
+						return p.User.Permissions, p.resolvedUserName(), nil
+					}
 				}
 			}
 		}
@@ -73,7 +103,11 @@ func LoadPermissions(ctx context.Context, kv RedisKV, db *sql.DB, userID int64, 
 		return nil, "", err
 	}
 
-	if kv != nil && cacheTTL > 0 {
+	if kv != nil && epochKnown && cacheTTL > 0 {
+		ttl := cacheTTL
+		if ttl > maxDownstreamTTL {
+			ttl = maxDownstreamTTL
+		}
 		var p cachedPayload
 		p.Epoch = epoch
 		p.User.UserID = userID
@@ -81,7 +115,7 @@ func LoadPermissions(ctx context.Context, kv RedisKV, db *sql.DB, userID int64, 
 		p.User.Permissions = perms
 		p.User.Roles = roles
 		if b, merr := json.Marshal(p); merr == nil {
-			_ = kv.Set(ctx, fmt.Sprintf("%s%d", currentUserKeyPrefix, userID), string(b), cacheTTL)
+			_ = kv.Set(ctx, PermsCacheKey(userID), string(b), ttl)
 		}
 	}
 	return perms, userName, nil
@@ -207,17 +241,19 @@ func HasPerm(perms []string, required ...string) bool {
 	return false
 }
 
-// ParsePositiveInt64 strictly parses an ASCII base-10 non-negative integer > 0.
+// ParsePositiveInt64 strictly parses an ASCII base-10 non-negative integer > 0 without overflow.
 func ParsePositiveInt64(s string) (int64, error) {
 	if s == "" {
 		return 0, fmt.Errorf("empty int")
 	}
-	var n int64
 	for _, ch := range s {
 		if ch < '0' || ch > '9' {
 			return 0, fmt.Errorf("invalid int")
 		}
-		n = n*10 + int64(ch-'0')
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid int: %w", err)
 	}
 	if n <= 0 {
 		return 0, fmt.Errorf("non-positive int")

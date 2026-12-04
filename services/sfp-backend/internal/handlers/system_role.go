@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/response"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/store"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
@@ -43,8 +44,14 @@ func (s *Server) RoleAdd(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "参数错误")
 		return
 	}
+	dataScope := strings.TrimSpace(strField(body, "dataScope"))
+	if op := auth.UserFrom(r.Context()); !operatorIsAdmin(op) && dataScope == "" {
+		// 非管理员新增角色若未传 dataScope，默认限制为“仅本人(5)”，避免落为全数据权限。
+		dataScope = "5"
+		body["dataScope"] = dataScope
+	}
 	menuIDs := intSliceFromJSON(body["menuIds"])
-	if !s.guardRoleManage(w, r, nil, strField(body, "roleKey"), strField(body, "dataScope"), menuIDs) {
+	if !s.guardRoleManage(w, r, nil, strField(body, "roleKey"), dataScope, menuIDs) {
 		return
 	}
 	if err := s.DB.InsertRole(r.Context(), body, menuIDs, operatorName(r)); err != nil {
@@ -88,6 +95,7 @@ func (s *Server) RoleChangeStatus(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
+	s.Auth.InvalidateAllUsers(r.Context())
 	response.SuccessMsg(w, "操作成功")
 }
 
@@ -98,7 +106,11 @@ func (s *Server) RoleDataScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	roleID := intField(body, "roleId")
-	dataScope := strField(body, "dataScope")
+	dataScope := strings.TrimSpace(strField(body, "dataScope"))
+	if op := auth.UserFrom(r.Context()); !operatorIsAdmin(op) && dataScope == "" {
+		response.Forbidden(w, "非管理员必须指定受限的数据权限范围")
+		return
+	}
 	if !s.guardRoleManage(w, r, []int64{roleID}, "", dataScope, nil) {
 		return
 	}
@@ -149,8 +161,14 @@ func (s *Server) RoleAuthUserUnallocated(w http.ResponseWriter, r *http.Request)
 func (s *Server) roleAuthUserList(w http.ResponseWriter, r *http.Request, allocated bool) {
 	roleID := queryInt64(r, "roleId")
 	pageNum, pageSize := queryPage(r)
+	var opID int64
+	var opAdmin bool
+	if op := auth.UserFrom(r.Context()); op != nil {
+		opID = op.UserID
+		opAdmin = operatorIsAdmin(op)
+	}
 	rows, total, err := s.DB.ListRoleUsers(r.Context(), roleID, allocated, pageNum, pageSize,
-		r.URL.Query().Get("userName"), r.URL.Query().Get("phonenumber"))
+		r.URL.Query().Get("userName"), r.URL.Query().Get("phonenumber"), opID, opAdmin)
 	if err != nil {
 		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return

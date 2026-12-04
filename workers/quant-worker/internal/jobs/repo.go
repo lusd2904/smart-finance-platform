@@ -339,7 +339,15 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())`,
 // pending / unknown 会被 TodayStats、TodayBought 计入（宁可少买），写入失败时调用方必须放弃下单。
 // mock / 无 DB 模式返回 0，此时 FinalizeDecision 退化为 InsertDecision。
 func (r *Repo) InsertPendingDecision(ctx context.Context, d DecisionRow) (int64, error) {
-	if r == nil || r.mock != nil || r.DB == nil {
+	if r != nil && r.mock != nil {
+		if hook, ok := r.mock.(interface {
+			InsertPendingDecision(context.Context, DecisionRow) (int64, error)
+		}); ok {
+			return hook.InsertPendingDecision(ctx, d)
+		}
+		return 0, nil
+	}
+	if r == nil || r.DB == nil {
 		return 0, nil
 	}
 	res, err := r.DB.ExecContext(ctx, `

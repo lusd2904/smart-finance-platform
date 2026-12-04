@@ -7,7 +7,12 @@ export function useEChart(elRef) {
   function getChart() {
     const el = elRef && elRef.value
     if (!el) return null
-    if (!chart.value) chart.value = echarts.init(el)
+    if (!chart.value || chart.value.isDisposed?.() || chart.value.getDom?.() !== el) {
+      if (chart.value && !chart.value.isDisposed?.()) {
+        chart.value.dispose()
+      }
+      chart.value = echarts.init(el)
+    }
     return chart.value
   }
 

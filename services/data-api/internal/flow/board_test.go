@@ -127,3 +127,30 @@ func TestFetchSectorsKeepsPush2WhenPopulated(t *testing.T) {
 		t.Fatalf("delay host hit %d times, want 0 when push2 succeeds", delayHits)
 	}
 }
+
+func TestGetBoardSeparatesConceptAndIndustryAndUsesSafeStr(t *testing.T) {
+	push2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"diff":[{"f12":null,"f14":"算力","f2":10.5,"f3":2.3,"f62":100,"f184":1.2,"f204":null,"f205":null}]}}`))
+	}))
+	defer push2.Close()
+
+	prevPush, prevDelay := eastmoneyPush2Base, eastmoneyDelayBase
+	eastmoneyPush2Base, eastmoneyDelayBase = push2.URL, push2.URL
+	t.Cleanup(func() {
+		eastmoneyPush2Base, eastmoneyDelayBase = prevPush, prevDelay
+	})
+
+	svc := &Service{Client: http.DefaultClient}
+	got := svc.GetBoard(t.Context(), "concept", 5)
+	concepts, ok := got["concept"].([]map[string]interface{})
+	if !ok || len(concepts) != 1 {
+		t.Fatalf("concept = %#v, want 1 item", got["concept"])
+	}
+	if concepts[0]["code"] != "" || concepts[0]["leaderName"] != "" {
+		t.Fatalf("nil fields leaked as %#v", concepts[0])
+	}
+	if ind, _ := got["industry"].([]map[string]interface{}); len(ind) != 0 {
+		t.Fatalf("industry should be empty when kind=concept, got %#v", ind)
+	}
+}

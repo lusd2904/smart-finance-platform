@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 type Config struct {
@@ -86,8 +88,19 @@ func Load() (*Config, error) {
 }
 
 func (c *Config) MySQLDSN() string {
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=Local&charset=utf8mb4&timeout=5s&readTimeout=120s&writeTimeout=60s",
-		c.MySQLUser, c.MySQLPassword, c.MySQLHost, c.MySQLPort, c.MySQLDatabase)
+	mc := mysql.NewConfig()
+	mc.User = c.MySQLUser
+	mc.Passwd = c.MySQLPassword
+	mc.Net = "tcp"
+	mc.Addr = fmt.Sprintf("%s:%d", c.MySQLHost, c.MySQLPort)
+	mc.DBName = c.MySQLDatabase
+	mc.ParseTime = true
+	mc.Loc = time.UTC
+	mc.Timeout = 5 * time.Second
+	mc.ReadTimeout = 120 * time.Second
+	mc.WriteTimeout = 60 * time.Second
+	mc.Params = map[string]string{"charset": "utf8mb4"}
+	return mc.FormatDSN()
 }
 
 func env(key, fallback string) string {

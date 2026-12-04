@@ -62,6 +62,7 @@
 </template>
 
 <script setup name="AiChat">
+import { onBeforeUnmount } from 'vue'
 import { listModelAll } from '@/api/ai/model'
 import {
   listChatSession,
@@ -72,6 +73,7 @@ import {
   cancelChatRun
 } from '@/api/ai/chat'
 import { getToken } from '@/utils/auth'
+import useUserStore from '@/store/modules/user'
 import { v4 as uuidv4 } from 'uuid'
 import SessionSidebar from './components/SessionSidebar.vue'
 import MessageStream from './components/MessageStream.vue'
@@ -79,6 +81,16 @@ import ChatInputArea from './components/ChatInputArea.vue'
 import UserConfigDialog from './components/UserConfigDialog.vue'
 
 const { proxy } = getCurrentInstance()
+const userStore = useUserStore()
+
+function abortActiveStream() {
+  if (abortController.value) {
+    const ctrl = abortController.value
+    abortController.value = null
+    ctrl.abort()
+  }
+  loading.value = false
+}
 
 const modelOptions = ref([])
 const currentModelId = ref(undefined)
@@ -181,31 +193,41 @@ watch(currentModelId, (newVal) => {
 
 function getSessions() {
   sessionLoading.value = true
-  listChatSession().then((res) => {
-    sessionList.value = res.data
-    // 按创建时间倒序排序
-    if (sessionList.value && sessionList.value.length > 0) {
-      sessionList.value.sort((a, b) => {
-        const dateA = new Date(a.createdAt).getTime()
-        const dateB = new Date(b.createdAt).getTime()
-        return dateB - dateA
-      })
-    }
-    sessionLoading.value = false
-  })
+  listChatSession()
+    .then((res) => {
+      sessionList.value = res.data
+      // 按创建时间倒序排序
+      if (sessionList.value && sessionList.value.length > 0) {
+        sessionList.value.sort((a, b) => {
+          const dateA = new Date(a.createdAt).getTime()
+          const dateB = new Date(b.createdAt).getTime()
+          return dateB - dateA
+        })
+      }
+    })
+    .finally(() => {
+      sessionLoading.value = false
+    })
 }
 
 function loadSession(sessionId) {
   if (currentSessionId.value === sessionId) return
+  abortActiveStream()
   currentSessionId.value = sessionId
   messageList.value = []
   loading.value = true
-  getChatSession(sessionId).then((res) => {
-    messageList.value = res.data.messages
-    currentSessionAgentData.value = res.data.agentData
-    loading.value = false
-    streamRef.value?.resetAutoScroll()
-  })
+  getChatSession(sessionId)
+    .then((res) => {
+      messageList.value = res.data.messages
+      currentSessionAgentData.value = res.data.agentData
+      streamRef.value?.resetAutoScroll()
+    })
+    .catch((err) => {
+      console.error('加载会话失败', err)
+    })
+    .finally(() => {
+      loading.value = false
+    })
 }
 
 function handleDeleteSession(sessionId) {
@@ -262,12 +284,63 @@ async function sendRequest(text, images) {
       })
     })
 
+    const respCt = String(response.headers.get('content-type') || '').toLowerCase()
+    if (!response.ok || respCt.includes('application/json')) {
+      const errBody = respCt.includes('application/json') ? await response.json().catch(() => ({})) : {}
+      if (response.status === 401 || errBody?.code === 401) {
+        await userStore.logOut().catch(() => {})
+        proxy.$modal.msgError('登录状态已过期，请重新登录')
+        location.href = '/login'
+        return
+      }
+      if (!response.ok || (errBody?.code && errBody.code !== 200)) {
+        throw new Error(errBody?.msg || errBody?.detail || `HTTP ${response.status}`)
+      }
+    }
+    if (!response.body) {
+      throw new Error('响应流为空')
+    }
+
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
     let aiContent = ''
     let aiReasoning = ''
     let buffer = ''
     let needRefreshSessions = false
+
+    const handleStreamLine = (line) => {
+      if (!line || !line.trim()) return
+      try {
+        const data = JSON.parse(line)
+        if (data.type === 'content') {
+          aiContent += data.content
+          if (messageList.value[aiMsgIndex]) {
+            messageList.value[aiMsgIndex].content = aiContent
+          }
+        } else if (data.type === 'reasoning') {
+          aiReasoning += data.content
+          if (messageList.value[aiMsgIndex]) {
+            messageList.value[aiMsgIndex].reasoningContent = aiReasoning
+          }
+        } else if (data.type === 'meta') {
+          currentSessionId.value = data.session_id
+          // 如果是新会话，标记需要刷新列表
+          if (!sessionList.value.find((s) => s.sessionId === data.session_id)) {
+            needRefreshSessions = true
+          }
+        } else if (data.type === 'run_info') {
+          currentRunId.value = data.run_id
+        } else if (data.type === 'metrics') {
+          if (messageList.value[aiMsgIndex]) {
+            messageList.value[aiMsgIndex].metrics = data.metrics
+          }
+        } else if (data.type === 'error') {
+          proxy.$modal.msgError(data.error)
+        }
+      } catch (e) {
+        console.error('Parse error', e)
+      }
+    }
 
     while (true) {
       if (!abortController.value) break
@@ -279,31 +352,14 @@ async function sendRequest(text, images) {
       buffer = lines.pop() // 保留最后一个可能不完整的行
 
       for (const line of lines) {
-        if (!line.trim()) continue
-        try {
-          const data = JSON.parse(line)
-          if (data.type === 'content') {
-            aiContent += data.content
-            messageList.value[aiMsgIndex].content = aiContent
-          } else if (data.type === 'reasoning') {
-            aiReasoning += data.content
-            messageList.value[aiMsgIndex].reasoningContent = aiReasoning
-          } else if (data.type === 'meta') {
-            currentSessionId.value = data.session_id
-            // 如果是新会话，标记需要刷新列表
-            if (!sessionList.value.find((s) => s.sessionId === data.session_id)) {
-              needRefreshSessions = true
-            }
-          } else if (data.type === 'run_info') {
-            currentRunId.value = data.run_id
-          } else if (data.type === 'metrics') {
-            messageList.value[aiMsgIndex].metrics = data.metrics
-          } else if (data.type === 'error') {
-            proxy.$modal.msgError(data.error)
-          }
-        } catch (e) {
-          console.error('Parse error', e)
-        }
+        handleStreamLine(line)
+      }
+    }
+
+    const tail = buffer + decoder.decode()
+    if (tail.trim()) {
+      for (const line of tail.split('\n')) {
+        handleStreamLine(line)
       }
     }
 
@@ -324,6 +380,7 @@ async function sendRequest(text, images) {
 }
 
 function clearChat() {
+  abortActiveStream()
   messageList.value = []
   currentSessionId.value = generateSessionId()
   currentSessionAgentData.value = null
@@ -398,6 +455,10 @@ onMounted(() => {
   getModels()
   getSessions()
   loadUserConfig()
+})
+
+onBeforeUnmount(() => {
+  abortActiveStream()
 })
 </script>
 

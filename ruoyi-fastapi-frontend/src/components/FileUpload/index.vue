@@ -97,7 +97,7 @@ const number = ref(0);
 const uploadList = ref([]);
 const baseUrl = import.meta.env.VITE_APP_BASE_API;
 const uploadFileUrl = ref(import.meta.env.VITE_APP_BASE_API + props.action); // 上传文件服务器地址
-const headers = ref({ Authorization: "Bearer " + getToken() });
+const headers = computed(() => ({ Authorization: "Bearer " + getToken() }));
 const fileList = ref([]);
 const showTip = computed(
   () => props.isShowTip && (props.fileType || props.fileSize)
@@ -159,8 +159,10 @@ function handleExceed() {
 
 // 上传失败
 function handleUploadError(_err) {
+  if (number.value > 0) number.value--;
   proxy.$modal.msgError("上传文件失败");
-  proxy.$modal.closeLoading();
+  uploadedSuccessfully();
+  if (number.value === 0) proxy.$modal.closeLoading();
 }
 
 // 上传成功回调
@@ -217,11 +219,13 @@ function listToString(list, separator) {
 }
 
 // 初始化拖拽排序
+let sortableInstance = null;
 onMounted(() => {
   if (props.drag && !props.disabled) {
     nextTick(() => {
       const element = proxy.$refs.uploadFileList?.$el || proxy.$refs.uploadFileList
-      Sortable.create(element, {
+      if (!element) return
+      sortableInstance = Sortable.create(element, {
         ghostClass: 'file-upload-darg',
         onEnd: (evt) => {
           const movedItem = fileList.value.splice(evt.oldIndex, 1)[0]
@@ -230,6 +234,12 @@ onMounted(() => {
         }
       })
     })
+  }
+})
+onBeforeUnmount(() => {
+  if (sortableInstance) {
+    sortableInstance.destroy()
+    sortableInstance = null
   }
 })
 </script>

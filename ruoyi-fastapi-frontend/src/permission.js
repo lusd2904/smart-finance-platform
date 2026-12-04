@@ -44,8 +44,12 @@ async function ensureSession(to, onFailPath) {
     return { ...to, replace: true }
   } catch (err) {
     isRelogin.show = false
-    await useUserStore().logOut()
-    ElMessage.error(err)
+    try {
+      await useUserStore().logOut()
+    } catch {
+      // 忽略登出清理阶段的二次异常，确保路由跳转不中断
+    }
+    ElMessage.error(err?.message || (typeof err === 'string' && err) || '登录状态已失效，请重新登录')
     if (isMobilePath(to.path) && to.path !== '/app/login') {
       return { path: onFailPath, query: { redirect: to.fullPath } }
     }
@@ -89,7 +93,7 @@ router.beforeEach(async (to) => {
   if (isWhiteList(to.path)) {
     return true
   }
-  return `/login?redirect=${to.fullPath}`
+  return `/login?redirect=${encodeURIComponent(to.fullPath)}`
 })
 
 router.afterEach(() => {

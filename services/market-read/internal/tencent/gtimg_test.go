@@ -56,11 +56,25 @@ func TestSymbolMapping(t *testing.T) {
 		{"600519", "CN", "sh600519"},
 		{"000001", "CN", "sz000001"},
 		{"sh600519", "CN", "sh600519"},
+		{"bj830799", "CN", "bj830799"},
+		{"830799", "CN", "bj830799"},
+		{"920001", "CN", "bj920001"},
+		{"430047", "CN", "bj430047"},
 		{"^GSPC", "US", "usGSPC"},
+		{"BRK.B", "US", "usBRK.B"},
 	}
 	for _, tc := range cases {
 		if got := Symbol(tc.symbol, tc.market); got != tc.want {
 			t.Fatalf("Symbol(%q,%q)=%q want %q", tc.symbol, tc.market, got, tc.want)
 		}
+	}
+}
+
+func TestParseGtimgSupportsDottedCode(t *testing.T) {
+	text := gtimgLine("usBRK.B", "伯克希尔", "450.5", "448.0", "0.56", "2026-12-04 10:00:00")
+	quotes := ParseGtimgText(text)
+	q, ok := quotes["usBRK.B"]
+	if !ok || q.Last == nil || *q.Last != 450.5 {
+		t.Fatalf("missing or wrong usBRK.B quote: %+v", quotes)
 	}
 }

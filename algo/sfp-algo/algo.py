@@ -12,6 +12,7 @@ import re
 import statistics
 import sys
 import time
+import traceback
 from zoneinfo import ZoneInfo
 
 import pymysql
@@ -38,6 +39,9 @@ def conn():
             database=os.getenv("DB_NAME", "sentiment-ai"),
             charset="utf8mb4",
             autocommit=True,
+            connect_timeout=10,
+            read_timeout=120,
+            write_timeout=120,
         )
     return pymysql.connect(
         host=os.getenv("DB_HOST", "127.0.0.1"),
@@ -47,6 +51,9 @@ def conn():
         database=os.getenv("DB_NAME", "sentiment-ai"),
         charset="utf8mb4",
         autocommit=True,
+        connect_timeout=10,
+        read_timeout=120,
+        write_timeout=120,
     )
 
 
@@ -59,8 +66,11 @@ def q(c, sql, args=None):
 def ex(c, sql, rows):
     if not rows:
         return 0
+    total = 0
     with c.cursor() as cur:
-        return cur.executemany(sql, rows)
+        for batch in _chunks(list(rows), 500):
+            total += cur.executemany(sql, batch) or 0
+    return total
 
 
 def table_columns(c, table_name):
@@ -193,7 +203,8 @@ def load_adj_factors_batch(c, market, symbols, min_td):
     if not symbols:
         return {}
     cols = table_columns(c, "market_adj_factor")
-    if not {"symbol", "trade_date", "adj_factor"}.issubset(cols):
+    factor_col = next((col for col in ("total_adj_factor", "adj_factor", "split_factor") if col in cols), None)
+    if not {"symbol", "trade_date"}.issubset(cols) or not factor_col:
         return {}
     has_mkt = "market" in cols
     adj = {}
@@ -201,15 +212,15 @@ def load_adj_factors_batch(c, market, symbols, min_td):
         ph = ",".join(["%s"] * len(batch))
         if has_mkt:
             sql = (
-                "SELECT symbol, trade_date, adj_factor FROM market_adj_factor "
-                f"WHERE market=%s AND trade_date>=%s AND symbol IN ({ph}) AND adj_factor>0 "
+                f"SELECT symbol, trade_date, {factor_col} FROM market_adj_factor "
+                f"WHERE market=%s AND trade_date>=%s AND symbol IN ({ph}) AND {factor_col}>0 "
                 "ORDER BY symbol, trade_date"
             )
             args = [market, min_td, *batch]
         else:
             sql = (
-                "SELECT symbol, trade_date, adj_factor FROM market_adj_factor "
-                f"WHERE trade_date>=%s AND symbol IN ({ph}) AND adj_factor>0 "
+                f"SELECT symbol, trade_date, {factor_col} FROM market_adj_factor "
+                f"WHERE trade_date>=%s AND symbol IN ({ph}) AND {factor_col}>0 "
                 "ORDER BY symbol, trade_date"
             )
             args = [min_td, *batch]
@@ -1449,12 +1460,6 @@ def corr(c):
         "SELECT create_time, us_score, hk_score, a_score FROM sentiment_analysis "
         "WHERE status IN ('0','success','ok') AND create_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 150 DAY)",
     )
-    if not raw_sent:
-        raw_sent = q(
-            c,
-            "SELECT create_time, us_score, hk_score, a_score FROM sentiment_analysis "
-            "WHERE create_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 150 DAY)",
-        )
 
     corr_cols = table_columns(c, "algo_sentiment_price_corr")
     has_ext_cols = {"spearman_same", "spearman_next", "t_stat_same", "t_stat_next"}.issubset(corr_cols)
@@ -1558,12 +1563,12 @@ def _load_symbol_turnover_history(c, market, trade_date, symbols):
             arr = hist.setdefault(sym, [])
             if len(arr) >= ANOMALY_HIST_DAYS:
                 continue
-            amt = float(turn) if turn is not None and float(turn) > 0 else 0.0
+            amt = float(turn) if turn is not None and math.isfinite(float(turn)) and float(turn) > 0 else 0.0
             if amt <= 0 and cl is not None and vol is not None:
                 cl_f, vol_f = float(cl), float(vol)
-                if cl_f > 0 and vol_f > 0:
-                    amt = cl_f * vol_f
-            if amt > 0:
+                if math.isfinite(cl_f) and math.isfinite(vol_f) and cl_f > 0 and vol_f > 0:
+                    amt = cl_f * vol_f * (100.0 if str(market).upper() == "CN" else 1.0)
+            if math.isfinite(amt) and amt > 0:
                 arr.append(math.log10(amt))
     return hist
 
@@ -1604,6 +1609,7 @@ def score_anomaly_candidates(cands):
 def anomaly(c):
     now = NOW()
     rows = []
+    touched_days = []
     # 修复：取每个市场最新 snap_time 对应的同一行 trade_date
     latest_snaps = q(
         c,
@@ -1615,6 +1621,7 @@ def anomaly(c):
     )
     for mkt, td, t in latest_snaps:
         td_s = str(td)
+        touched_days.append((mkt, td_s))
         snap = q(
             c,
             "SELECT symbol, name, change_pct, volume_ratio, turnover "
@@ -1625,7 +1632,14 @@ def anomaly(c):
             continue
 
         # 横截面统计仅作无足够历史标的的回退
-        tv = [math.log10(float(r[4])) for r in snap]
+        tv = []
+        for r in snap:
+            try:
+                tf = float(r[4])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(tf) and tf > 0:
+                tv.append(math.log10(tf))
         has_cs = len(tv) >= 30
         cs_mu = statistics.mean(tv) if has_cs else None
         cs_sd = (statistics.pstdev(tv) or 1.0) if has_cs else None
@@ -1634,9 +1648,22 @@ def anomaly(c):
 
         cands = []
         for sym, name, chg, vr, turn in snap:
-            if vr is None or float(vr) < 2.5:
+            try:
+                vr_f = float(vr)
+                turn_f = float(turn)
+            except (TypeError, ValueError):
                 continue
-            log_turn = math.log10(float(turn))
+            if not (math.isfinite(vr_f) and math.isfinite(turn_f)) or vr_f < 2.5 or turn_f <= 0:
+                continue
+            chg_f = 0.0
+            if chg is not None:
+                try:
+                    tmp_chg = float(chg)
+                    if math.isfinite(tmp_chg):
+                        chg_f = tmp_chg
+                except (TypeError, ValueError):
+                    chg_f = 0.0
+            log_turn = math.log10(turn_f)
             h_logs = hist_map.get(sym, [])
             if len(h_logs) >= ANOMALY_MIN_HIST_DAYS:
                 mu_i = statistics.mean(h_logs)
@@ -1647,22 +1674,35 @@ def anomaly(c):
             else:
                 continue
 
-            if z >= 2.0:
-                cands.append((sym, name, chg, vr, turn, z))
+            if math.isfinite(z) and z >= 2.0:
+                cands.append((sym, name, chg_f, vr_f, turn_f, z))
 
         scores = score_anomaly_candidates(cands)
-        for (sym, name, chg, vr, turn, z), sc in zip(cands, scores):
-            rows.append((mkt, td_s, sym, name, chg, vr, turn, round(z, 2), sc, now))
+        for (sym, name, chg_f, vr_f, turn_f, z), sc in zip(cands, scores):
+            rows.append((mkt, td_s, sym, name, chg_f, vr_f, turn_f, round(z, 2), sc, now))
 
     cutoff_60d = (now.replace(tzinfo=TZ_UTC).astimezone(TZ_CN).date() - dt.timedelta(days=60)).isoformat()
-    q(c, "DELETE FROM algo_heat_anomaly WHERE trade_date < %s", (cutoff_60d,))
-    ex(
-        c,
-        "REPLACE INTO algo_heat_anomaly "
-        "(market,trade_date,symbol,name,change_pct,volume_ratio,turnover,turnover_z,score,update_time) "
-        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-        rows,
-    )
+    tx_active = False
+    try:
+        if hasattr(c, "begin"):
+            c.begin()
+            tx_active = True
+        q(c, "DELETE FROM algo_heat_anomaly WHERE trade_date < %s", (cutoff_60d,))
+        for mkt, td_s in touched_days:
+            q(c, "DELETE FROM algo_heat_anomaly WHERE market=%s AND trade_date=%s", (mkt, td_s))
+        ex(
+            c,
+            "REPLACE INTO algo_heat_anomaly "
+            "(market,trade_date,symbol,name,change_pct,volume_ratio,turnover,turnover_z,score,update_time) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            rows,
+        )
+        if tx_active and hasattr(c, "commit"):
+            c.commit()
+    except Exception:
+        if tx_active and hasattr(c, "rollback"):
+            c.rollback()
+        raise
     return f"anomaly rows={len(rows)}"
 
 
@@ -1675,13 +1715,20 @@ def rating(c):
         p = prev.get(sym)
         if p and (p[0] != r):
             o, n = order.get(p[0]), order.get(r)
-            dirn = "up" if (o is not None and n is not None and n > o) or (o == n and (sc or 0) > (p[1] or 0)) else "down"
+            if o is not None and n is not None and o != n:
+                dirn = "up" if n > o else "down"
+            else:
+                dirn = "up" if (sc or 0) > (p[1] or 0) else "down"
             rows.append((vid, sym, vno, p[0], r, p[1], sc, dirn, trig, ct, NOW()))
         prev[sym] = (r, sc)
     ex(
         c,
         """INSERT INTO algo_rating_change (id,symbol,version_no,old_rating,new_rating,old_score,new_score,direction,trigger_type,change_time,update_time)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE update_time=VALUES(update_time)""",
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+           ON DUPLICATE KEY UPDATE
+             old_rating=VALUES(old_rating), new_rating=VALUES(new_rating),
+             old_score=VALUES(old_score), new_score=VALUES(new_score),
+             direction=VALUES(direction), update_time=VALUES(update_time)""",
         rows,
     )
     return f"rating changes={len(rows)}"
@@ -1702,6 +1749,8 @@ def run(names, use_lock=None):
     c = conn()
     locked = False
     try:
+        if hasattr(c, "ping"):
+            c.ping(reconnect=True)
         if use_lock:
             locked = acquire_lock(c, lock_name, timeout=lock_timeout)
             if not locked:
@@ -1722,8 +1771,14 @@ def run(names, use_lock=None):
         return True
     finally:
         if locked:
-            release_lock(c, lock_name)
-        c.close()
+            try:
+                release_lock(c, lock_name)
+            except Exception as exc:
+                print(time.strftime("%F %T"), "RELEASE_LOCK_ERR", repr(exc)[:200], file=sys.stderr, flush=True)
+        try:
+            c.close()
+        except Exception as exc:
+            print(time.strftime("%F %T"), "CLOSE_CONN_ERR", repr(exc)[:200], file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":
@@ -1733,6 +1788,9 @@ if __name__ == "__main__":
         every = int(sys.argv[sys.argv.index("--loop") + 1]) if len(sys.argv) > sys.argv.index("--loop") + 1 else 30
         names = [n for n in names if not n.isdigit()]
         while True:
-            run(names)
+            try:
+                run(names)
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
             time.sleep(every * 60)
     run(names)

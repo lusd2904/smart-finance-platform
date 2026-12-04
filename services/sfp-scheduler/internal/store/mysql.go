@@ -35,6 +35,7 @@ func Open(dsn string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(2)
+	db.SetConnMaxIdleTime(5 * time.Minute)
 	db.SetConnMaxLifetime(30 * time.Minute)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
@@ -44,7 +45,7 @@ func Open(dsn string) (*Store, error) {
 }
 
 func DSN(host string, port int, user, password, database string) string {
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=Local&charset=utf8mb4&timeout=5s&readTimeout=120s&writeTimeout=60s",
+	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=Local&charset=utf8mb4&clientFoundRows=true&timeout=5s&readTimeout=120s&writeTimeout=60s",
 		user, password, host, port, database)
 }
 

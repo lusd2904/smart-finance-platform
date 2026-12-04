@@ -50,7 +50,7 @@ func (d *DB) ListInstruments(ctx context.Context, q InstrumentQuery) ([]map[stri
 		fallbackArgs := append(append([]interface{}{}, baseArgs...), likeArg(kw))
 		return d.queryInstruments(ctx, fallbackWhere, fallbackArgs, " LIMIT 200")
 	}
-	return d.queryInstruments(ctx, baseWhere, baseArgs, "")
+	return d.queryInstruments(ctx, baseWhere, baseArgs, " LIMIT 500")
 }
 
 func (d *DB) queryInstruments(ctx context.Context, where []string, args []interface{}, limit string) ([]map[string]interface{}, error) {
@@ -262,6 +262,9 @@ func (d *DB) ListReviewHistory(ctx context.Context, market string, limit int) ([
 	if limit < 1 {
 		limit = 60
 	}
+	if limit > 200 {
+		limit = 200
+	}
 	where := "1=1"
 	args := []interface{}{}
 	if market != "" {
@@ -426,6 +429,9 @@ func (d *DB) WatchlistAnalysisHistory(ctx context.Context, userID int64, symbol,
 	if limit < 1 {
 		limit = 24
 	}
+	if limit > 200 {
+		limit = 200
+	}
 	rows, err := d.sql.QueryContext(ctx, `
 SELECT analysis_id, symbol, market, price, change_percent, stance, recommendation, confidence,
        summary, analysis_time, source, model_name
@@ -472,6 +478,54 @@ func (d *DB) LatestWatchlistAnalysis(ctx context.Context, userID int64, symbol, 
 		return nil, err
 	}
 	return rows[0], nil
+}
+
+// LatestWatchlistAnalysisBatch fetches the latest analysis row per (symbol, market) for a user in a single query.
+func (d *DB) LatestWatchlistAnalysisBatch(ctx context.Context, userID int64) (map[string]map[string]interface{}, error) {
+	out := map[string]map[string]interface{}{}
+	rows, err := d.sql.QueryContext(ctx, `
+SELECT analysis_id, symbol, market, price, change_percent, stance, recommendation, confidence,
+       summary, analysis_time, source, model_name
+FROM (
+	SELECT analysis_id, symbol, market, price, change_percent, stance, recommendation, confidence,
+	       summary, analysis_time, source, model_name,
+	       ROW_NUMBER() OVER (PARTITION BY symbol, market ORDER BY analysis_time DESC, analysis_id DESC) AS rn
+	FROM market_watchlist_analysis
+	WHERE user_id = ?
+) ranked
+WHERE rn = 1`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var analysisID int64
+		var symbolVal, marketVal string
+		var price, changePct sql.NullFloat64
+		var stance, recommendation, summary, source, modelName sql.NullString
+		var confidence sql.NullInt64
+		var analysisTime sql.NullTime
+		if err := rows.Scan(&analysisID, &symbolVal, &marketVal, &price, &changePct, &stance, &recommendation,
+			&confidence, &summary, &analysisTime, &source, &modelName); err != nil {
+			return nil, err
+		}
+		key := strings.ToUpper(strings.TrimSpace(symbolVal)) + "|" + strings.ToUpper(strings.TrimSpace(marketVal))
+		out[key] = map[string]interface{}{
+			"analysisId":     analysisID,
+			"symbol":         symbolVal,
+			"market":         marketVal,
+			"price":          nullFloat(price),
+			"changePercent":  nullFloat(changePct),
+			"stance":         nullStr(stance),
+			"recommendation": nullStr(recommendation),
+			"confidence":     nullInt(confidence),
+			"summary":        nullStr(summary),
+			"analysisTime":   fmtTime(analysisTime),
+			"source":         nullStr(source),
+			"modelName":      nullStr(modelName),
+		}
+	}
+	return out, rows.Err()
 }
 
 func (d *DB) GetInstrumentBySymbol(ctx context.Context, symbol string) (map[string]interface{}, error) {

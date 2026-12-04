@@ -11,10 +11,23 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/autoscan"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/platform"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/response"
 )
+
+func isAdminUser(r *http.Request) bool {
+	u := auth.UserFrom(r.Context())
+	return u != nil && u.HasPerm("*:*:*")
+}
+
+func clampLimit(limit, def int) int {
+	if limit <= 0 || limit > 200 {
+		return def
+	}
+	return limit
+}
 
 var tradeRateScript = redis.NewScript(httpx.FixedWindowLuaScript)
 
@@ -37,9 +50,7 @@ func (s *Server) allowUserRateLimit(ctx context.Context, action string, uid int,
 
 func (s *Server) Notifications(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 {
-		limit = 50
-	}
+	limit = clampLimit(limit, 50)
 	data, err := s.Platform.ListNotifications(r.Context(), userID(r), limit)
 	if err != nil {
 		writeSafeErr(w, err)
@@ -107,7 +118,11 @@ func (s *Server) BacktestList(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) BacktestDetail(w http.ResponseWriter, r *http.Request) {
 	idStr := strings.TrimPrefix(r.URL.Path, "/trade/backtest/")
-	id, _ := strconv.Atoi(idStr)
+	id, err := strconv.Atoi(strings.TrimSpace(idStr))
+	if err != nil || id <= 0 {
+		response.Error(w, "回测ID无效")
+		return
+	}
 	data, err := s.Platform.GetBacktest(r.Context(), userID(r), id)
 	if err != nil {
 		writeSafeErr(w, err)
@@ -166,9 +181,7 @@ func (s *Server) AutoRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) AiTradeRuns(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 {
-		limit = 30
-	}
+	limit = clampLimit(limit, 30)
 	data, err := s.Platform.ListAiTradeRuns(r.Context(), userID(r), limit)
 	if err != nil {
 		writeSafeErr(w, err)
@@ -209,7 +222,11 @@ func (s *Server) StrategyProfiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) SaveStrategyProfile(w http.ResponseWriter, r *http.Request) {
-	code := strings.TrimPrefix(r.URL.Path, "/trade/strategy-profiles/")
+	code := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/trade/strategy-profiles/")))
+	if code != "conservative" && code != "balanced" && code != "aggressive" {
+		response.Error(w, "策略档位无效，请选择 conservative / balanced / aggressive")
+		return
+	}
 	body, err := readJSON(r)
 	if err != nil {
 		response.Error(w, "请求体无效")
@@ -259,9 +276,11 @@ func (s *Server) RiskTearsheet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) RiskRules(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	admin := isAdminUser(r)
 	switch r.Method {
 	case http.MethodGet:
-		data, err := s.Platform.ListRiskRules(r.Context())
+		data, err := s.Platform.ListRiskRules(r.Context(), uid, admin)
 		if err != nil {
 			writeSafeErr(w, err)
 			return
@@ -273,7 +292,7 @@ func (s *Server) RiskRules(w http.ResponseWriter, r *http.Request) {
 			response.Error(w, "请求体无效")
 			return
 		}
-		id, err := s.Platform.SaveRiskRule(r.Context(), body)
+		id, err := s.Platform.SaveRiskRule(r.Context(), uid, admin, body)
 		if err != nil {
 			writeSafeErr(w, err)
 			return
@@ -286,8 +305,12 @@ func (s *Server) RiskRules(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) DeleteRiskRule(w http.ResponseWriter, r *http.Request) {
 	idStr := strings.TrimPrefix(r.URL.Path, "/trade/risk/rules/")
-	id, _ := strconv.Atoi(idStr)
-	if err := s.Platform.DeleteRiskRule(r.Context(), id); err != nil {
+	id, err := strconv.Atoi(strings.TrimSpace(idStr))
+	if err != nil || id <= 0 {
+		response.Error(w, "规则ID无效")
+		return
+	}
+	if err := s.Platform.DeleteRiskRule(r.Context(), id, userID(r), isAdminUser(r)); err != nil {
 		writeSafeErr(w, err)
 		return
 	}
@@ -296,9 +319,7 @@ func (s *Server) DeleteRiskRule(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) RiskEvents(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 {
-		limit = 50
-	}
+	limit = clampLimit(limit, 50)
 	data, err := s.Platform.ListRiskEvents(r.Context(), userID(r), limit, r.URL.Query().Get("status"))
 	if err != nil {
 		writeSafeErr(w, err)
@@ -319,7 +340,11 @@ func (s *Server) RiskEvaluate(w http.ResponseWriter, r *http.Request) {
 func (s *Server) UpdateRiskEventStatus(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/trade/risk/events/")
 	idStr := strings.TrimSuffix(path, "/status")
-	id, _ := strconv.Atoi(idStr)
+	id, err := strconv.Atoi(strings.TrimSpace(idStr))
+	if err != nil || id <= 0 {
+		response.Error(w, "风控事件ID无效")
+		return
+	}
 	body, err := readJSON(r)
 	if err != nil {
 		response.Error(w, "请求体无效")
@@ -339,9 +364,7 @@ func (s *Server) UpdateRiskEventStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) Notices(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 {
-		limit = 50
-	}
+	limit = clampLimit(limit, 50)
 	data, err := s.Platform.ListNotices(r.Context(), userID(r), limit)
 	if err != nil {
 		writeSafeErr(w, err)
@@ -390,7 +413,7 @@ func (s *Server) SubmitAiBatch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	data, err := s.Platform.SubmitAiBatch(r.Context(), symbols, market, days)
+	data, err := s.Platform.SubmitAiBatch(r.Context(), userID(r), symbols, market, days)
 	if err != nil {
 		writeSafeErr(w, err)
 		return
@@ -399,7 +422,9 @@ func (s *Server) SubmitAiBatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) AiBatches(w http.ResponseWriter, r *http.Request) {
-	data, err := s.Platform.ListAiBatches(r.Context())
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	limit = clampLimit(limit, 20)
+	data, err := s.Platform.ListAiBatches(r.Context(), userID(r), isAdminUser(r), limit)
 	if err != nil {
 		writeSafeErr(w, err)
 		return
@@ -410,8 +435,12 @@ func (s *Server) AiBatches(w http.ResponseWriter, r *http.Request) {
 func (s *Server) AiBatchItems(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/trade/ai/batches/")
 	idStr := strings.TrimSuffix(path, "/items")
-	id, _ := strconv.Atoi(idStr)
-	data, err := s.Platform.ListAiBatchItems(r.Context(), id)
+	id, err := strconv.Atoi(strings.TrimSpace(idStr))
+	if err != nil || id <= 0 {
+		response.Error(w, "批次ID无效")
+		return
+	}
+	data, err := s.Platform.ListAiBatchItems(r.Context(), id, userID(r), isAdminUser(r))
 	if err != nil {
 		writeSafeErr(w, err)
 		return

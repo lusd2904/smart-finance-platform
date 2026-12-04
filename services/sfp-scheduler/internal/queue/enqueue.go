@@ -11,6 +11,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/jobs"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 )
 
@@ -116,23 +117,32 @@ func (e *Enqueuer) Enqueue(ctx context.Context, spec jobs.Spec) (Job, error) {
 		return Job{}, err
 	}
 	qGroup := jobs.GroupFor(job.Type)
-	pipe := e.redis.TxPipeline()
-	pipe.LPush(ctx, key, raw)
-	if idxKey := jobspec.ActiveIndexKey(qGroup); idxKey != "" {
-		pipe.HSet(ctx, idxKey, job.JobID, job.Type)
-		pipe.Expire(ctx, idxKey, 48*time.Hour)
-	}
-	if jobspec.SlowLLMJobTypes[job.Type] {
-		if slowKey := jobspec.SlowIndexKey(qGroup); slowKey != "" {
-			pipe.HSet(ctx, slowKey, job.JobID, string(raw))
-			pipe.Expire(ctx, slowKey, 48*time.Hour)
+	var execErr error
+	backoffs := []time.Duration{100 * time.Millisecond, 250 * time.Millisecond}
+	for attempt := 0; attempt < 3; attempt++ {
+		pipe := e.redis.TxPipeline()
+		pipe.LPush(ctx, key, raw)
+		if idxKey := jobspec.ActiveIndexKey(qGroup); idxKey != "" {
+			pipe.HSet(ctx, idxKey, job.JobID, job.Type)
+			pipe.Expire(ctx, idxKey, 48*time.Hour)
+		}
+		if jobspec.SlowLLMJobTypes[job.Type] {
+			if slowKey := jobspec.SlowIndexKey(qGroup); slowKey != "" {
+				pipe.HSet(ctx, slowKey, job.JobID, string(raw))
+				pipe.Expire(ctx, slowKey, 48*time.Hour)
+			}
+		}
+		pipe.Set(ctx, fmt.Sprintf(TicketKeyFmt, job.JobID), ticketRaw, time.Duration(TicketTTLSeconds)*time.Second)
+		if _, execErr = pipe.Exec(ctx); execErr == nil {
+			return job, nil
+		}
+		if attempt < len(backoffs) {
+			if err := ctxutil.Sleep(ctx, backoffs[attempt]); err != nil {
+				return Job{}, err
+			}
 		}
 	}
-	pipe.Set(ctx, fmt.Sprintf(TicketKeyFmt, job.JobID), ticketRaw, time.Duration(TicketTTLSeconds)*time.Second)
-	if _, err := pipe.Exec(ctx); err != nil {
-		return Job{}, err
-	}
-	return job, nil
+	return Job{}, execErr
 }
 
 func (e *Enqueuer) Depth(ctx context.Context) int64 {

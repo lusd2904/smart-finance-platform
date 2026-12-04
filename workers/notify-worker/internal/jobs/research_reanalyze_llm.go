@@ -13,9 +13,11 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
@@ -50,11 +52,17 @@ func rrChat(ctx context.Context, baseURL, apiKey, model string, messages []map[s
 	}
 	body, _ := json.Marshal(req)
 	var lastErr error
+	var waitNext time.Duration
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
-			time.Sleep(5 * time.Second)
+			if waitNext <= 0 {
+				waitNext = 5 * time.Second
+			}
+			if err := ctxutil.Sleep(ctx, waitNext); err != nil {
+				return "", rrUsage{}, err
+			}
 		}
-		content, u, retry, err := rrChatStream(ctx, url, apiKey, body)
+		content, u, retry, wait, err := rrChatStream(ctx, url, apiKey, body)
 		if err == nil {
 			if strings.TrimSpace(content) == "" {
 				return "", u, fmt.Errorf("empty model response")
@@ -62,6 +70,7 @@ func rrChat(ctx context.Context, baseURL, apiKey, model string, messages []map[s
 			return content, u, nil
 		}
 		lastErr = err
+		waitNext = wait
 		if !retry {
 			return "", u, err
 		}
@@ -69,36 +78,49 @@ func rrChat(ctx context.Context, baseURL, apiKey, model string, messages []map[s
 	return "", rrUsage{}, lastErr
 }
 
-func rrChatStream(ctx context.Context, url, apiKey string, body []byte) (string, rrUsage, bool, error) {
+func rrChatStream(ctx context.Context, url, apiKey string, body []byte) (string, rrUsage, bool, time.Duration, error) {
 	cctx, cancel := context.WithTimeout(ctx, 420*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(cctx, http.MethodPost, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return "", rrUsage{}, false, 0, err
+	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	resp, err := rrLLMHTTP.Do(req)
 	if err != nil {
-		return "", rrUsage{}, true, err
+		return "", rrUsage{}, true, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
 		e := fmt.Errorf("http %d: %s", resp.StatusCode, rrTrunc(string(raw), 300))
-		return "", rrUsage{}, resp.StatusCode == 429 || resp.StatusCode >= 500, e
+		var wait time.Duration
+		if ra, perr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); perr == nil && ra > 0 && ra <= 60 {
+			wait = time.Duration(ra) * time.Second
+		}
+		return "", rrUsage{}, resp.StatusCode == 429 || resp.StatusCode >= 500, wait, e
 	}
 	ct := resp.Header.Get("Content-Type")
 	if !strings.Contains(ct, "event-stream") {
 		// 网关不支持流式时退回整包 JSON
-		raw, _ := io.ReadAll(resp.Body)
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if rerr != nil {
+			return "", rrUsage{}, true, 0, fmt.Errorf("read response: %w", rerr)
+		}
 		var data rrChatResp
 		if err := json.Unmarshal(raw, &data); err != nil {
-			return "", rrUsage{}, false, err
+			return "", rrUsage{}, false, 0, err
 		}
 		u := rrUsage{Prompt: data.Usage.Prompt, Completion: data.Usage.Completion}
 		if len(data.Choices) == 0 {
-			return "", u, false, fmt.Errorf("empty model response")
+			return "", u, false, 0, fmt.Errorf("empty model response")
 		}
-		return data.Choices[0].Message.Content, u, false, nil
+		if data.Choices[0].FinishReason == "length" {
+			return data.Choices[0].Message.Content, u, false, 0, fmt.Errorf("输出被截断(finish_reason=length)")
+		}
+		return data.Choices[0].Message.Content, u, false, 0, nil
 	}
 	var sb strings.Builder
 	var u rrUsage
@@ -146,19 +168,19 @@ func rrChatStream(ctx context.Context, url, apiKey string, body []byte) (string,
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return sb.String(), u, true, fmt.Errorf("stream read: %w", err)
+		return sb.String(), u, true, 0, fmt.Errorf("stream read: %w", err)
 	}
 	diag := fmt.Sprintf("elapsed=%ds content=%d reasoning=%d finish=%q done=%v", int(time.Since(started).Seconds()), len([]rune(sb.String())), reasoning, finish, sawDone)
 	if !sawDone && finish == "" {
-		return sb.String(), u, true, fmt.Errorf("流中断(%s)", diag)
+		return sb.String(), u, true, 0, fmt.Errorf("流中断(%s)", diag)
 	}
 	if strings.TrimSpace(sb.String()) == "" {
-		return "", u, false, fmt.Errorf("模型无正文输出(%s)", diag)
+		return "", u, false, 0, fmt.Errorf("模型无正文输出(%s)", diag)
 	}
 	if finish == "length" {
-		return sb.String(), u, false, fmt.Errorf("输出被截断(%s)", diag)
+		return sb.String(), u, false, 0, fmt.Errorf("输出被截断(%s)", diag)
 	}
-	return sb.String(), u, false, nil
+	return sb.String(), u, false, 0, nil
 }
 
 var rrJSONBlockRe = regexp.MustCompile("(?s)```json\\s*(\\{.*?\\})\\s*```")

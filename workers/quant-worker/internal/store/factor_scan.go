@@ -242,23 +242,23 @@ func (s *Service) buildOverview(ctx context.Context, factorScan map[string]any) 
 	}
 }
 
-func (s *Service) replaceAlphaForSignal(ctx context.Context, symbol, market, asOf string, a101, a158 map[string]float64) error {
+func replaceAlphaForSignalExec(ctx context.Context, exec sqlExecer, symbol, market, asOf string, a101, a158 map[string]float64) error {
 	if len(asOf) > 16 {
 		asOf = asOf[:16]
 	}
 	if asOf == "" {
 		asOf = strings.Split(beijingNow(), " ")[0]
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM quant_alpha101_value WHERE symbol=? AND market=?`, symbol, market); err != nil {
+	if _, err := exec.ExecContext(ctx, `DELETE FROM quant_alpha101_value WHERE symbol=? AND market=?`, symbol, market); err != nil {
 		return err
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM quant_alpha158_value WHERE symbol=? AND market=?`, symbol, market); err != nil {
+	if _, err := exec.ExecContext(ctx, `DELETE FROM quant_alpha158_value WHERE symbol=? AND market=?`, symbol, market); err != nil {
 		return err
 	}
-	if err := batchInsertAlphaValues(ctx, s.db, "quant_alpha101_value", symbol, market, asOf, a101); err != nil {
+	if err := batchInsertAlphaValues(ctx, exec, "quant_alpha101_value", symbol, market, asOf, a101); err != nil {
 		return err
 	}
-	if err := batchInsertAlphaValues(ctx, s.db, "quant_alpha158_value", symbol, market, asOf, a158); err != nil {
+	if err := batchInsertAlphaValues(ctx, exec, "quant_alpha158_value", symbol, market, asOf, a158); err != nil {
 		return err
 	}
 	return nil

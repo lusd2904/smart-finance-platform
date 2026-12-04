@@ -48,6 +48,9 @@ func paginate(pageNum, pageSize, total int) Page {
 	if pageSize < 1 {
 		pageSize = 10
 	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
 	hasNext := pageNum*pageSize < total
 	return Page{PageNum: pageNum, PageSize: pageSize, Total: total, HasNext: hasNext}
 }

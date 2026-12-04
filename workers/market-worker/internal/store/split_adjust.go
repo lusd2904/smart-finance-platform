@@ -17,10 +17,12 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"net/http"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 const splitEventDDL = `CREATE TABLE IF NOT EXISTS market_split_event (
@@ -56,7 +58,7 @@ type splitBar struct {
 	Tagged              bool
 }
 
-var splitHTTP = &http.Client{Timeout: 25 * time.Second}
+var splitHTTP = httpx.NewSafePublicHTTPClient(25 * time.Second)
 
 const splitUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
@@ -79,6 +81,23 @@ func (s *Service) SplitAdjust(ctx context.Context, payload map[string]any) (map[
 		if _, err := s.db.ExecContext(ctx, ddl); err != nil {
 			return nil, fmt.Errorf("ddl: %w", err)
 		}
+	}
+	if !dry {
+		lockConn, lerr := s.db.Conn(ctx)
+		if lerr != nil {
+			return nil, fmt.Errorf("split adjust lock conn: %w", lerr)
+		}
+		defer lockConn.Close()
+		lockName := "sfp_split_adjust_" + market
+		var got sql.NullInt64
+		if err := lockConn.QueryRowContext(ctx, `SELECT GET_LOCK(?, 0)`, lockName).Scan(&got); err != nil || !got.Valid || got.Int64 != 1 {
+			return map[string]any{"market": market, "skipped": "locked", "reason": "split_adjust_locked"}, nil
+		}
+		defer func() {
+			relCtx, relCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _ = lockConn.ExecContext(relCtx, `SELECT RELEASE_LOCK(?)`, lockName)
+			relCancel()
+		}()
 	}
 	started := time.Now()
 	today := time.Now().In(nyLoc()).Format("2006-01-02")
@@ -194,7 +213,9 @@ func (s *Service) SplitAdjust(ctx context.Context, payload map[string]any) (map[
 			break
 		}
 		if i > 0 {
-			time.Sleep(700 * time.Millisecond) // Yahoo 限速
+			if ctxutil.Sleep(ctx, 700*time.Millisecond) != nil { // Yahoo 限速
+				break
+			}
 		}
 		ycl, yev, err := fetchYahooDaily(ctx, sym)
 		if err != nil {
@@ -251,21 +272,27 @@ func (s *Service) SplitAdjust(ctx context.Context, payload map[string]any) (map[
 					pending++
 				}
 				if !dry {
-					s.upsertSplitEvent(ctx, market, sym, e, st, "yahoo", note, 0)
+					if uerr := s.upsertSplitEvent(ctx, market, sym, e, st, "yahoo", note, 0); uerr != nil {
+						logf(sym, e.Ex, "event_upsert_error", 0, uerr.Error())
+					}
 				}
 				logf(sym, e.Ex, act, 0, note)
 				details = append(details, sym+" "+e.Ex+" "+e.Label+" "+act+": "+note)
 				continue
 			}
 			n := 0
+			var alreadyHandled bool
 			if !dry {
-				n, err = s.applySplit(ctx, runID, market, sym, e)
+				n, alreadyHandled, err = s.applySplitAndRecord(ctx, runID, market, sym, e, "yahoo+db", note)
 				if err != nil {
 					logf(sym, e.Ex, "apply_error", 0, err.Error())
 					continue
 				}
-				s.upsertSplitEvent(ctx, market, sym, e, "applied", "yahoo+db", note, n)
 				known[sym+"|"+e.Ex] = "applied"
+				if alreadyHandled {
+					logf(sym, e.Ex, "already_handled", 0, "事务内复核事件已处理，跳过重复复权")
+					continue
+				}
 			}
 			confirmed++
 			affected[sym] = true
@@ -280,9 +307,12 @@ func (s *Service) SplitAdjust(ctx context.Context, payload map[string]any) (map[
 				if w == "cliff" {
 					ex := cliffs[sym]
 					if !dry && ex != "" {
-						s.upsertSplitEvent(ctx, market, sym, splitEv{Ex: ex, Ratio: 1, Label: "cliff_no_yahoo"}, "rejected", "cliff_no_yahoo", "库内价格断崖但 Yahoo 无拆股事件(15日冷却)", 0)
-						known[sym+"|"+ex] = "rejected"
-						cliffCooldown[sym] = true
+						if uerr := s.upsertSplitEvent(ctx, market, sym, splitEv{Ex: ex, Ratio: 1, Label: "cliff_no_yahoo"}, "rejected", "cliff_no_yahoo", "库内价格断崖但 Yahoo 无拆股事件(15日冷却)", 0); uerr != nil {
+							logf(sym, ex, "event_upsert_error", 0, uerr.Error())
+						} else {
+							known[sym+"|"+ex] = "rejected"
+							cliffCooldown[sym] = true
+						}
 					}
 					rejected++
 					logf(sym, ex, "cliff_no_yahoo", 0, "库内价格断崖但 Yahoo 无拆股事件，已标记 rejected(15日冷却)")
@@ -385,8 +415,10 @@ ON DUPLICATE KEY UPDATE status=IF(status='running',status,'pending'), priority=L
 			status = "interrupted"
 		}
 		note, _ := json.Marshal(out)
-		_, _ = s.db.ExecContext(ctx, `UPDATE market_symbol_detail_run SET status=?,total=?,done=?,skipped=?,failed=0,note=?,finished_at=NOW() WHERE id=?`,
+		finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_, _ = s.db.ExecContext(finCtx, `UPDATE market_symbol_detail_run SET status=?,total=?,done=?,skipped=?,failed=0,note=?,finished_at=NOW() WHERE id=?`,
 			status, len(syms), confirmed, pending, truncateNote(string(note)), runID)
+		finCancel()
 	}
 	return out, nil
 }

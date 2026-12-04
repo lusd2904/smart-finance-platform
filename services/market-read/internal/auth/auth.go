@@ -92,6 +92,15 @@ func (a *Authenticator) AuthenticateToken(ctx context.Context, token string) (*U
 }
 
 func (a *Authenticator) VerifySession(ctx context.Context, token string) (int64, error) {
+	return a.verifySession(ctx, token, true, false)
+}
+
+// VerifySessionNoRefresh re-verifies session validity and active user status without extending Redis TTL.
+func (a *Authenticator) VerifySessionNoRefresh(ctx context.Context, token string) (int64, error) {
+	return a.verifySession(ctx, token, false, true)
+}
+
+func (a *Authenticator) verifySession(ctx context.Context, token string, refresh bool, checkUserActive bool) (int64, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return 0, errors.New("用户未登录，请先完成登录")
@@ -121,15 +130,38 @@ func (a *Authenticator) VerifySession(ctx context.Context, token string) (int64,
 		return 0, errors.New("用户token不合法")
 	}
 
+	if a.redis == nil {
+		return 0, fmt.Errorf("%w: session redis not initialized", ErrUserLoadFailed)
+	}
 	redisKey := fmt.Sprintf("access_token:%d", userID)
 	if a.cfg.AppSameTimeLogin && sessionID != "" {
 		redisKey = fmt.Sprintf("access_token:%s", sessionID)
 	}
 	stored, err := a.redis.Get(ctx, redisKey).Result()
-	if err != nil || !rbac.ConstantTimeTokenEqual(stored, token) {
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return 0, errors.New("用户token已失效，请重新登录")
+		}
+		return 0, fmt.Errorf("%w: %w", ErrUserLoadFailed, err)
+	}
+	if !rbac.ConstantTimeTokenEqual(stored, token) {
 		return 0, errors.New("用户token已失效，请重新登录")
 	}
-	_ = a.redis.Expire(ctx, redisKey, a.cfg.JWTRedisExpire).Err()
+	if checkUserActive && a.db != nil {
+		var status, delFlag string
+		if derr := a.db.QueryRowContext(ctx, "SELECT status, del_flag FROM sys_user WHERE user_id = ? LIMIT 1", userID).Scan(&status, &delFlag); derr != nil {
+			if errors.Is(derr, sql.ErrNoRows) {
+				return 0, errors.New("用户不存在或已删除")
+			}
+			return 0, fmt.Errorf("%w: %w", ErrUserLoadFailed, derr)
+		}
+		if status != "0" || delFlag != "0" {
+			return 0, errors.New("用户已被停用或删除")
+		}
+	}
+	if refresh {
+		_ = a.redis.Expire(ctx, redisKey, a.cfg.JWTRedisExpire).Err()
+	}
 	return userID, nil
 }
 

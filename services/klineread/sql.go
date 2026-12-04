@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	dailySelectCols  = `trade_date, open_price, high_price, low_price, close_price, volume`
-	minuteSelectCols = `bar_time, open_price, high_price, low_price, close_price, volume`
+	dailySelectCols        = `trade_date, open_price, high_price, low_price, close_price, volume`
+	minuteSelectCols       = `bar_time, open_price, high_price, low_price, close_price, volume`
+	minuteSelectFormatted  = `DATE_FORMAT(bar_time, '%Y-%m-%d %H:%i') AS bar_time_fmt, open_price, high_price, low_price, close_price, volume`
 )
 
 // SQLStore reads daily/minute bars from MySQL. Empty results are not an error.
@@ -91,7 +92,7 @@ func (s *SQLStore) QueryMinute(ctx context.Context, market, symbol, start, stop 
 func (s *SQLStore) queryMinuteExact(ctx context.Context, market, symbol, startAt, stopAt string, limit int) ([]Bar, error) {
 	query := fmt.Sprintf(`SELECT %s FROM market_price_history_minute
 WHERE symbol=? AND market=? AND bar_time>=? AND bar_time<=?
-ORDER BY bar_time`, minuteSelectCols)
+ORDER BY bar_time`, minuteSelectFormatted)
 	args := []interface{}{symbol, market, startAt, stopAt}
 	if limit > 0 {
 		query = fmt.Sprintf(`SELECT %s FROM (
@@ -99,7 +100,7 @@ SELECT %s FROM market_price_history_minute
 WHERE symbol=? AND market=? AND bar_time>=? AND bar_time<=?
 ORDER BY bar_time DESC
 LIMIT ?
-) t ORDER BY bar_time`, minuteSelectCols, minuteSelectCols)
+) t ORDER BY bar_time`, minuteSelectFormatted, minuteSelectCols)
 		args = append(args, limit)
 	}
 	rows, err := s.DB.QueryContext(ctx, query, args...)
@@ -169,7 +170,7 @@ func (s *SQLStore) queryDailyChunk(ctx context.Context, market string, symbols [
 		return out, nil
 	}
 
-	query, args := dailyBatchSQL(mkt, cands, startDate, endDate)
+	query, args := dailyBatchLimitedSQL(mkt, cands, startDate, endDate, lim)
 	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -218,6 +219,27 @@ func dailyBatchSQL(market string, candidates []string, startDate, endDate string
 	query := fmt.Sprintf(`SELECT symbol, %s FROM market_price_history_daily
 WHERE market=? AND symbol IN (%s) AND trade_date>=? AND trade_date<=?
 ORDER BY symbol, trade_date`, dailySelectCols, strings.Join(ph, ","))
+	return query, args
+}
+
+func dailyBatchLimitedSQL(market string, candidates []string, startDate, endDate string, limit int) (string, []interface{}) {
+	if limit <= 0 {
+		return dailyBatchSQL(market, candidates, startDate, endDate)
+	}
+	ph := make([]string, len(candidates))
+	args := make([]interface{}, 0, len(candidates)+4)
+	args = append(args, market)
+	for i, c := range candidates {
+		ph[i] = "?"
+		args = append(args, c)
+	}
+	args = append(args, startDate, endDate, limit)
+	query := fmt.Sprintf(`SELECT symbol, %s FROM (
+SELECT symbol, %s, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
+FROM market_price_history_daily
+WHERE market=? AND symbol IN (%s) AND trade_date>=? AND trade_date<=?
+) t WHERE rn <= ?
+ORDER BY symbol, trade_date`, dailySelectCols, dailySelectCols, strings.Join(ph, ","))
 	return query, args
 }
 

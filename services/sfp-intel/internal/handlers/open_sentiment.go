@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"os"
@@ -14,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
 )
@@ -26,12 +30,14 @@ import (
 var openCST = time.FixedZone("CST", 8*3600)
 
 type OpenSentiment struct {
-	Store   *store.Store
-	hash    []byte
-	rate    int
-	mu      sync.Mutex
-	cache   map[string]cacheEntry
-	buckets map[string]*bucket
+	Store       *store.Store
+	hash        []byte
+	rate        int
+	mu          sync.Mutex
+	cache       map[string]cacheEntry
+	buckets     map[string]*bucket
+	failBuckets map[string]*bucket
+	sf          singleflight.Group
 }
 
 type cacheEntry struct {
@@ -46,10 +52,19 @@ type bucket struct {
 const (
 	openCacheTTL      = 60 * time.Second
 	openCacheMaxItems = 500
+	openFailIPMax     = 30
 )
 
+var errOpenNotFound = errors.New("use /open/sentiment/{market,news,analysis,symbols}")
+
 func NewOpenSentiment(st *store.Store) *OpenSentiment {
-	o := &OpenSentiment{Store: st, rate: 60, cache: map[string]cacheEntry{}, buckets: map[string]*bucket{}}
+	o := &OpenSentiment{
+		Store:       st,
+		rate:        60,
+		cache:       map[string]cacheEntry{},
+		buckets:     map[string]*bucket{},
+		failBuckets: map[string]*bucket{},
+	}
 	if h, err := hex.DecodeString(strings.TrimSpace(strings.ToLower(os.Getenv("OPEN_SENTIMENT_TOKEN_SHA256")))); err == nil && len(h) == sha256.Size {
 		o.hash = h
 	}
@@ -90,14 +105,21 @@ func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		openJSON(w, http.StatusServiceUnavailable, map[string]interface{}{"code": 503, "msg": "open sentiment api disabled"})
 		return
 	}
+	clientIP := loginClientIP(r)
+	if o.isFailIPBlocked(clientIP, time.Now()) {
+		openJSON(w, http.StatusTooManyRequests, map[string]interface{}{"code": 429, "msg": "too many failed auth attempts"})
+		return
+	}
 	tok := extractOpenToken(r)
 	sum := sha256.Sum256([]byte(tok))
 	if tok == "" || subtle.ConstantTimeCompare(sum[:], o.hash) != 1 {
+		o.recordFailIP(clientIP, time.Now())
 		openJSON(w, http.StatusUnauthorized, map[string]interface{}{"code": 401, "msg": "invalid or missing token (Authorization: Bearer / X-API-Token / X-Sentiment-Token)"})
 		return
 	}
 	now := time.Now()
-	key := r.URL.Path + "?" + canonicalQuery(r)
+	cleanPath := strings.TrimSuffix(r.URL.Path, "/")
+	key := cleanPath + "?" + canonicalQuery(cleanPath, r)
 	o.mu.Lock()
 	if ce, hit := o.cache[key]; hit && now.Before(ce.exp) {
 		o.mu.Unlock()
@@ -129,36 +151,101 @@ func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		openJSON(w, http.StatusTooManyRequests, map[string]interface{}{"code": 429, "msg": "rate limited"})
 		return
 	}
-	var data interface{}
-	var err error
-	switch strings.TrimSuffix(r.URL.Path, "/") {
-	case "/open/sentiment/market":
-		data, err = o.market(r)
-	case "/open/sentiment/news":
-		data, err = o.news(r)
-	case "/open/sentiment/analysis":
-		data, err = o.analysis(r)
-	case "/open/sentiment/symbols":
-		data, err = o.symbols(r)
-	default:
-		openJSON(w, http.StatusNotFound, map[string]interface{}{"code": 404, "msg": "use /open/sentiment/{market,news,analysis,symbols}"})
+
+	sfKey := key
+	if cleanPath != "/open/sentiment/market" &&
+		cleanPath != "/open/sentiment/news" &&
+		cleanPath != "/open/sentiment/analysis" &&
+		cleanPath != "/open/sentiment/symbols" {
+		openJSON(w, http.StatusNotFound, map[string]interface{}{"code": 404, "msg": errOpenNotFound.Error()})
 		return
 	}
+
+	res, err, _ := o.sf.Do(sfKey, func() (interface{}, error) {
+		sfNow := time.Now()
+		o.mu.Lock()
+		if ce, hit := o.cache[sfKey]; hit && sfNow.Before(ce.exp) {
+			o.mu.Unlock()
+			return ce.body, nil
+		}
+		o.mu.Unlock()
+
+		sfCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		sr := r.Clone(sfCtx)
+
+		var data interface{}
+		var qErr error
+		switch cleanPath {
+		case "/open/sentiment/market":
+			data, qErr = o.market(sr)
+		case "/open/sentiment/news":
+			data, qErr = o.news(sr)
+		case "/open/sentiment/analysis":
+			data, qErr = o.analysis(sr)
+		case "/open/sentiment/symbols":
+			data, qErr = o.symbols(sr)
+		}
+		if qErr != nil {
+			return nil, qErr
+		}
+		bBody, _ := json.Marshal(map[string]interface{}{
+			"code":        200,
+			"generatedAt": sfNow.In(openCST).Format("2006-01-02T15:04:05+08:00"),
+			"cacheTtlSec": int(openCacheTTL.Seconds()),
+			"data":        data,
+		})
+		o.mu.Lock()
+		if len(o.cache) >= openCacheMaxItems {
+			o.evictCacheLocked(sfNow)
+		}
+		o.cache[sfKey] = cacheEntry{body: bBody, exp: sfNow.Add(openCacheTTL)}
+		o.mu.Unlock()
+		return bBody, nil
+	})
 	if err != nil {
 		openJSON(w, http.StatusBadGateway, map[string]interface{}{"code": 502, "msg": "query failed"})
 		return
 	}
-	body, _ := json.Marshal(map[string]interface{}{"code": 200, "generatedAt": now.In(openCST).Format("2006-01-02T15:04:05+08:00"), "cacheTtlSec": int(openCacheTTL.Seconds()), "data": data})
-	o.mu.Lock()
-	if len(o.cache) >= openCacheMaxItems {
-		o.evictCacheLocked(now)
-	}
-	o.cache[key] = cacheEntry{body: body, exp: now.Add(openCacheTTL)}
-	o.mu.Unlock()
+	body := res.([]byte)
 	w.Header().Set("X-Cache", "MISS")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(body)
+}
+
+func (o *OpenSentiment) isFailIPBlocked(ip string, now time.Time) bool {
+	if ip == "" {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	b := o.failBuckets[ip]
+	return b != nil && now.Before(b.reset) && b.n >= openFailIPMax
+}
+
+func (o *OpenSentiment) recordFailIP(ip string, now time.Time) {
+	if ip == "" {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	b := o.failBuckets[ip]
+	if b == nil || !now.Before(b.reset) {
+		if len(o.failBuckets) >= 1000 {
+			for k, v := range o.failBuckets {
+				if !now.Before(v.reset) {
+					delete(o.failBuckets, k)
+				}
+			}
+			if len(o.failBuckets) >= 1000 {
+				o.failBuckets = map[string]*bucket{}
+			}
+		}
+		b = &bucket{reset: now.Add(time.Minute)}
+		o.failBuckets[ip] = b
+	}
+	b.n++
 }
 
 func (o *OpenSentiment) evictCacheLocked(now time.Time) {
@@ -190,11 +277,38 @@ func (o *OpenSentiment) evictCacheLocked(now time.Time) {
 	}
 }
 
-func canonicalQuery(r *http.Request) string {
+var openQueryWhitelist = map[string]map[string]bool{
+	"/open/sentiment/market": {},
+	"/open/sentiment/news": {
+		"page": true, "page_size": true, "pageSize": true,
+		"start": true, "begin": true, "begin_time": true,
+		"end": true, "end_time": true,
+		"updated_since": true, "updatedSince": true,
+		"skip_analysis": true, "type": true, "source": true,
+		"hours": true, "limit": true, "market": true,
+	},
+	"/open/sentiment/analysis": {
+		"page": true, "page_size": true, "pageSize": true,
+		"start": true, "begin": true, "begin_time": true,
+		"end": true, "end_time": true,
+		"updated_since": true, "updatedSince": true,
+	},
+	"/open/sentiment/symbols": {
+		"symbols": true, "market": true, "limit": true,
+	},
+}
+
+func canonicalQuery(cleanPath string, r *http.Request) string {
+	allowed := openQueryWhitelist[cleanPath]
+	if len(allowed) == 0 {
+		return ""
+	}
 	q := r.URL.Query()
 	keys := make([]string, 0, len(q))
 	for k := range q {
-		keys = append(keys, k)
+		if allowed[k] {
+			keys = append(keys, k)
+		}
 	}
 	sort.Strings(keys)
 	var sb strings.Builder

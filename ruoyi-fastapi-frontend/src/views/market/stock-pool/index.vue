@@ -51,7 +51,7 @@
 </template>
 
 <script setup name="MarketStockPool">
-import { listInstrument, getKline } from '@/api/market'
+import { listInstrument, getBoardQuotes } from '@/api/market'
 
 const router = useRouter()
 const loading = ref(false)
@@ -76,26 +76,45 @@ function goSymbol(row) {
 }
 
 async function enrichQuotes(items) {
-  let ready = 0
-  const top = items.slice(0, 24)
-  for (const item of top) {
-    try {
-      const res = await getKline({ symbol: item.symbol, market: item.market || 'US', start: '-10d', stop: 'now()' })
-      const klines = (res.data && res.data.klines) || []
-      if (!klines.length) continue
-      const last = klines[klines.length - 1]
-      const prev = klines.length > 1 ? klines[klines.length - 2] : null
-      const price = Number(last.close)
-      let change = null
-      if (prev && prev.close) change = ((price - Number(prev.close)) / Number(prev.close)) * 100
-      item.price = Number.isFinite(price) ? price.toFixed(2) : '--'
-      item.change = change
-      item.up = change != null ? change >= 0 : true
-      item.changeText = change == null ? '--' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`
-      ready += 1
-    } catch (_e) { /* skip */ }
+  if (!items.length) {
+    quoteReady.value = 0
+    return
   }
-  quoteReady.value = ready
+  try {
+    const res = await getBoardQuotes({ lite: 1 })
+    const payload = res.data || {}
+    const pool = [...(payload.indices || []), ...(payload.rows || payload.quotes || [])]
+    const byKey = new Map()
+    const bySym = new Map()
+    for (const q of pool) {
+      if (!q?.symbol) continue
+      const sym = String(q.symbol).toUpperCase()
+      const mkt = String(q.market || 'US').toUpperCase()
+      byKey.set(`${sym}|${mkt}`, q)
+      if (!bySym.has(sym)) bySym.set(sym, q)
+    }
+    let ready = 0
+    for (const item of items) {
+      const sym = String(item.symbol || '').toUpperCase()
+      const mkt = String(item.market || 'US').toUpperCase()
+      const q = byKey.get(`${sym}|${mkt}`) || bySym.get(sym)
+      if (!q) continue
+      const rawPrice = q.last != null ? q.last : q.price
+      const price = rawPrice == null ? NaN : Number(rawPrice)
+      if (!Number.isFinite(price)) continue
+      const rawChg = q.changePct != null ? q.changePct : (q.changeRate != null ? q.changeRate : q.change)
+      const change = rawChg == null ? null : Number(rawChg)
+      const validChg = change != null && Number.isFinite(change)
+      item.price = price.toFixed(2)
+      item.change = validChg ? change : null
+      item.up = validChg ? change >= 0 : true
+      item.changeText = validChg ? `${change >= 0 ? '+' : ''}${change.toFixed(2)}%` : '--'
+      ready += 1
+    }
+    quoteReady.value = ready
+  } catch (_e) {
+    quoteReady.value = 0
+  }
 }
 
 async function loadData() {

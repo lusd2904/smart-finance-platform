@@ -3,6 +3,7 @@ package tradeexec
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"log"
 	"os"
@@ -102,10 +103,23 @@ func collectKeyringCandidates(preferredKID, credentialKey, jwtSecret, appEnv str
 	spec := strings.TrimSpace(os.Getenv("CREDENTIAL_ENCRYPTION_KEYRING"))
 	if spec != "" {
 		ring := map[string]string{}
-		for _, part := range strings.Split(spec, ",") {
-			kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
-			if len(kv) == 2 && strings.TrimSpace(kv[0]) != "" && strings.TrimSpace(kv[1]) != "" {
-				ring[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
+		if strings.HasPrefix(spec, "{") {
+			var parsed map[string]string
+			if err := json.Unmarshal([]byte(spec), &parsed); err == nil {
+				for k, v := range parsed {
+					k = strings.TrimSpace(k)
+					v = strings.TrimSpace(v)
+					if k != "" && v != "" {
+						ring[k] = v
+					}
+				}
+			}
+		} else {
+			for _, part := range strings.Split(spec, ",") {
+				kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+				if len(kv) == 2 && strings.TrimSpace(kv[0]) != "" && strings.TrimSpace(kv[1]) != "" {
+					ring[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
+				}
 			}
 		}
 		if preferredKID != "" && ring[preferredKID] != "" {

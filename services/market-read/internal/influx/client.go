@@ -51,17 +51,45 @@ func (c *Client) QueryMinuteKlines(ctx context.Context, market, symbol, start, s
 	return toKlineBars(bars), nil
 }
 
+func scaledRawLimit(p string, limit *int) *int {
+	if limit == nil || *limit <= 0 {
+		return kline.DefaultLimit(p, limit)
+	}
+	raw := *limit
+	switch kline.NormalizePeriod(p) {
+	case "5min":
+		raw = raw*5 + 5
+	case "15min":
+		raw = raw*15 + 15
+	case "weekly":
+		raw = raw*5 + 10
+	case "monthly":
+		raw = raw*23 + 31
+	}
+	if raw > 5000 {
+		raw = 5000
+	}
+	return &raw
+}
+
+func trimToLimit(bars []kline.Bar, limit *int) []kline.Bar {
+	if limit != nil && *limit > 0 && len(bars) > *limit {
+		return bars[len(bars)-*limit:]
+	}
+	return bars
+}
+
 func (c *Client) GetKlineSeries(ctx context.Context, market, symbol, period, start, stop string, limit *int) ([]kline.Bar, error) {
 	p := kline.NormalizePeriod(period)
 	start = kline.DefaultRangeStart(p, start)
-	lim := kline.DefaultLimit(p, limit)
+	lim := scaledRawLimit(p, limit)
 	if kline.IsMinutePeriod(p) {
 		bars, err := c.QueryMinuteKlines(ctx, market, symbol, start, stop, lim)
 		if err != nil {
 			return nil, err
 		}
 		if how := kline.MinuteResampleRule(p); how != "" && len(bars) > 0 {
-			return kline.ResampleMinuteBars(bars, how), nil
+			return trimToLimit(kline.ResampleMinuteBars(bars, how), limit), nil
 		}
 		return bars, nil
 	}
@@ -70,7 +98,7 @@ func (c *Client) GetKlineSeries(ctx context.Context, market, symbol, period, sta
 		return nil, err
 	}
 	if how := kline.DailyResampleRule(p); how != "" {
-		return kline.ResampleDailyBars(bars, how), nil
+		return trimToLimit(kline.ResampleDailyBars(bars, how), limit), nil
 	}
 	return bars, nil
 }

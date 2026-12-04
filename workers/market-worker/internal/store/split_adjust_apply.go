@@ -81,13 +81,20 @@ func (s *Service) loadSplitEvents(ctx context.Context, market, status string) (m
 	return out, rows.Err()
 }
 
-func (s *Service) upsertSplitEvent(ctx context.Context, market, sym string, e splitEv, status, src, note string, n int) {
-	_, _ = s.db.ExecContext(ctx, `INSERT INTO market_split_event(market,symbol,ex_date,ratio,label,status,source,note,rows_adj,detected_at,applied_at,updated_at)
+func (s *Service) upsertSplitEvent(ctx context.Context, market, sym string, e splitEv, status, src, note string, n int) error {
+	return upsertSplitEventExec(ctx, s.db, market, sym, e, status, src, note, n)
+}
+
+func upsertSplitEventExec(ctx context.Context, exec interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, market, sym string, e splitEv, status, src, note string, n int) error {
+	_, err := exec.ExecContext(ctx, `INSERT INTO market_split_event(market,symbol,ex_date,ratio,label,status,source,note,rows_adj,detected_at,applied_at,updated_at)
 VALUES(?,?,?,?,?,?,?,?,?,NOW(),IF(?='applied',NOW(),NULL),NOW())
 ON DUPLICATE KEY UPDATE status=IF(status IN ('applied','rejected','skipped'),status,VALUES(status)), ratio=IF(status='applied',ratio,VALUES(ratio)),
  label=VALUES(label), source=VALUES(source), note=VALUES(note), rows_adj=IF(VALUES(status)='applied',VALUES(rows_adj),rows_adj),
  applied_at=IF(VALUES(status)='applied' AND applied_at IS NULL,NOW(),applied_at), updated_at=NOW()`,
 		market, sym, e.Ex, e.Ratio, e.Label, status, src, truncateNote(note), n, status)
+	return err
 }
 
 type splitSegment struct {
@@ -117,7 +124,7 @@ func buildSplitSegments(evs []splitEv) []splitSegment {
 func (s *Service) refixUntagged(ctx context.Context, runID int64, market, sym string, evs []splitEv, dry bool) (int, error) {
 	total := 0
 	for _, seg := range buildSplitSegments(evs) {
-		where := `market=? AND symbol=? AND trade_date<? AND trade_date>=? AND source NOT LIKE '%|%'`
+		where := `market=? AND symbol=? AND trade_date<? AND trade_date>=? AND (source IS NULL OR source NOT LIKE '%|%')`
 		args := []any{market, sym, seg.Hi, seg.Lo}
 		// 先 COUNT：无未标记行则跳过事务（避免 1689 标的空 BeginTx 拖死慢车道）
 		var n int
@@ -292,6 +299,17 @@ func (s *Service) adjustRows(ctx context.Context, runID int64, where string, arg
 		return 0, err
 	}
 	defer tx.Rollback()
+	n, err := adjustRowsTx(ctx, tx, runID, where, args, f)
+	if err != nil {
+		return 0, err
+	}
+	return n, tx.Commit()
+}
+
+func adjustRowsTx(ctx context.Context, tx *sql.Tx, runID int64, where string, args []any, f float64) (int, error) {
+	if f <= 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("bad factor %v", f)
+	}
 	bargs := append([]any{runID}, args...)
 	if _, err := tx.ExecContext(ctx, `INSERT IGNORE INTO market_split_adj_backup(run_id,row_id,symbol,trade_date,open_price,high_price,low_price,close_price,volume,source)
 SELECT ?,id,symbol,trade_date,open_price,high_price,low_price,close_price,volume,source FROM market_price_history_daily WHERE `+where, bargs...); err != nil {
@@ -304,12 +322,35 @@ SELECT ?,id,symbol,trade_date,open_price,high_price,low_price,close_price,volume
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
-	return int(n), tx.Commit()
+	return int(n), nil
 }
 
-// applySplit: 新确认事件 → ex_date 之前全部行（已复权行与①修正后的未复权行均只差本事件）除以比例。
-func (s *Service) applySplit(ctx context.Context, runID int64, market, sym string, e splitEv) (int, error) {
-	return s.adjustRows(ctx, runID, `market=? AND symbol=? AND trade_date<?`, []any{market, sym, e.Ex}, e.Ratio)
+// applySplitAndRecord atomically verifies event status FOR UPDATE, adjusts pre-ex-date rows, and records applied status in one tx.
+func (s *Service) applySplitAndRecord(ctx context.Context, runID int64, market, sym string, e splitEv, src, note string) (int, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+	var curStatus string
+	err = tx.QueryRowContext(ctx, `SELECT status FROM market_split_event WHERE market=? AND symbol=? AND ex_date=? FOR UPDATE`, market, sym, e.Ex).Scan(&curStatus)
+	if err == nil && (curStatus == "applied" || curStatus == "rejected" || curStatus == "skipped") {
+		return 0, true, nil
+	}
+	if err != nil && err != sql.ErrNoRows {
+		return 0, false, err
+	}
+	n, err := adjustRowsTx(ctx, tx, runID, `market=? AND symbol=? AND trade_date<?`, []any{market, sym, e.Ex}, e.Ratio)
+	if err != nil {
+		return 0, false, err
+	}
+	if err := upsertSplitEventExec(ctx, tx, market, sym, e, "applied", src, note, n); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return n, false, nil
 }
 
 func (s *Service) loadSplitBars(ctx context.Context, market, sym string) ([]splitBar, error) {

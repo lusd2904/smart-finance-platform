@@ -17,7 +17,7 @@ WORKDIR /app
 COPY --from=build /out/sfp-scheduler /app/sfp-scheduler
 ENV SCHEDULER_PORT=9098
 ENV TZ=Asia/Shanghai
-ENV SCHEDULER_TZ=Asia/Shanghai
+ENV SCHEDULER_TZ=UTC
 EXPOSE 9098
 HEALTHCHECK --interval=15s --timeout=5s --retries=12 --start-period=20s \
   CMD wget -q -O- http://127.0.0.1:9098/health >/dev/null || exit 1

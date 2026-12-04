@@ -302,16 +302,23 @@ async function refresh() {
 
 onMounted(load)
 const route = useRoute()
+watch(() => route.meta?.tab, (tab) => {
+  if (tab !== 'heat') return
+  if (sessionStorage.getItem('app-watch-dirty')) {
+    sessionStorage.removeItem('app-watch-dirty')
+    loadWatch()
+    if (board.value === 'top') loadHeat().catch(() => {})
+    return
+  }
+  if (board.value === 'watch') loadWatch()
+  else if (!top50.value.length) load()
+})
 watch(() => route.path, (p) => {
-  if (p === '/app/heat' && sessionStorage.getItem('app-watch-dirty')) {
+  if (p === '/app' && sessionStorage.getItem('app-watch-dirty')) {
     sessionStorage.removeItem('app-watch-dirty')
     loadWatch()
     if (board.value === 'top') loadHeat().catch(() => {})
   }
-})
-onActivated(() => {
-  if (board.value === 'watch') loadWatch()
-  else if (!top50.value.length) load()
 })
 </script>
 

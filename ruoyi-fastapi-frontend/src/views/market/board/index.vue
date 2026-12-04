@@ -82,22 +82,25 @@
   </div>
 </template>
 <script setup name="MarketBoard">
+import { shallowRef } from 'vue'
 import { getBoardQuotes } from '@/api/market'
 import { applyQuotePatch, getQuotesHub } from '@/composables/useMarketQuotesWs'
 import { useIsPhone } from '@/composables/useIsPhone'
 const router=useRouter()
 const isPhone=useIsPhone()
 const loading=ref(false)
-const rows=ref([])
-const indices=ref([])
+const rows=shallowRef([])
+const indices=shallowRef([])
 const market=ref('')
 const keyword=ref('')
+const debouncedKeyword=ref('')
 const sortProp=ref('change')
 const sortOrder=ref('descending')
 let quoteTimer=null
+let kwTimer=null
 let unsubQuotes=null
 const sorted=computed(()=>{
-  const kw=String(keyword.value||'').trim().toUpperCase()
+  const kw=String(debouncedKeyword.value||'').trim().toUpperCase()
   let arr=[...rows.value]
   if(kw) arr=arr.filter(r=>String(r.symbol||'').toUpperCase().includes(kw)||String(r.name||'').toUpperCase().includes(kw))
   const p=sortProp.value, o=sortOrder.value
@@ -114,7 +117,22 @@ const paged=computed(()=>{
   const start=(page.value-1)*pageSize.value
   return sorted.value.slice(start, start+pageSize.value)
 })
-watch(keyword, ()=>{ page.value=1; nextTick(syncQuoteSub) })
+watch(keyword, (v)=>{
+  if(kwTimer){ clearTimeout(kwTimer); kwTimer=null }
+  const val=String(v||'')
+  if(!val){
+    debouncedKeyword.value=''
+    page.value=1
+    nextTick(syncQuoteSub)
+    return
+  }
+  kwTimer=setTimeout(()=>{
+    kwTimer=null
+    debouncedKeyword.value=val
+    page.value=1
+    nextTick(syncQuoteSub)
+  }, 250)
+})
 function onSort({prop,order}){ sortProp.value=prop; sortOrder.value=order; page.value=1; nextTick(syncQuoteSub) }
 // 手机：下拉排序
 const mSort=ref('change')
@@ -162,7 +180,30 @@ function syncQuoteSub(){
   const pairs=(paged.value||[]).filter(r=>r&&r.symbol&&!isIndexRow(r)).map(r=>({symbol:r.symbol, market:normalizeMarket(r.market)}))
   if(!pairs.length) return
   unsubQuotes=getQuotesHub().subscribeQuotes(pairs, (payload)=>{
-    rows.value=applyQuotePatch(rows.value, (payload&&payload.items)||[]).map(formatQuote)
+    const items=(payload&&payload.items)||[]
+    if(!items.length) return
+    const patchMap=new Map()
+    for(const q of items){
+      if(!q?.symbol) continue
+      const sym=String(q.symbol).toUpperCase()
+      patchMap.set(`${sym}|${normalizeMarket(q.market)}`, q)
+      if(!patchMap.has(sym)) patchMap.set(sym, q)
+    }
+    const prev=rows.value
+    const next=prev.slice()
+    let changed=false
+    for(let i=0;i<prev.length;i++){
+      const r=prev[i]
+      const sym=String(r.symbol||'').toUpperCase()
+      const q=patchMap.get(`${sym}|${normalizeMarket(r.market)}`)||patchMap.get(sym)
+      if(!q) continue
+      const patched=applyQuotePatch([r], [q])[0]
+      if(patched && patched!==r){
+        next[i]=formatQuote(patched)
+        changed=true
+      }
+    }
+    if(changed) rows.value=next
   })
 }
 async function loadAll(silent=false){
@@ -206,9 +247,10 @@ onActivated(()=>{
   if(!rows.value.length) loadAll(true)
   else syncQuoteSub()
 })
-onDeactivated(()=>{ pageActive=false; stopQuoteTimer(); dropQuoteSub() })
+onDeactivated(()=>{ pageActive=false; if(kwTimer){ clearTimeout(kwTimer); kwTimer=null } stopQuoteTimer(); dropQuoteSub() })
 onBeforeUnmount(()=>{
   pageActive=false
+  if(kwTimer){ clearTimeout(kwTimer); kwTimer=null }
   document.removeEventListener('visibilitychange', handleVisibility)
   stopQuoteTimer()
   dropQuoteSub()

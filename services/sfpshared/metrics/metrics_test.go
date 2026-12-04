@@ -94,7 +94,7 @@ func TestMiddlewareHandlerAndReadyz(t *testing.T) {
 	readyFail := httptest.NewRecorder()
 	ReadyzHandler("test-svc",
 		Check{Name: "mysql", Fn: func(context.Context) error { return nil }},
-		Check{Name: "redis", Fn: func(context.Context) error { return errors.New("connection refused") }},
+		Check{Name: "redis", Fn: func(context.Context) error { return errors.New("dial tcp 10.0.0.5:6379: connection refused") }},
 	).ServeHTTP(readyFail, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	if readyFail.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 degraded readyz, got %d", readyFail.Code)
@@ -105,5 +105,32 @@ func TestMiddlewareHandlerAndReadyz(t *testing.T) {
 	}
 	if payload["status"] != "degraded" {
 		t.Fatalf("unexpected readyz payload: %+v", payload)
+	}
+	if strings.Contains(readyFail.Body.String(), "10.0.0.5") {
+		t.Fatalf("readyz must not leak internal dependency addresses: %s", readyFail.Body.String())
+	}
+
+	// Custom HTTP methods and invalid X-Request-ID must be sanitized/normalized
+	reqBad := httptest.NewRequest("FOOBAR_CUSTOM", "/symbols/AAPL", nil)
+	reqBad.Header.Set("X-Request-ID", "bad\nid")
+	recBad := httptest.NewRecorder()
+	next.ServeHTTP(recBad, reqBad)
+	if rid := recBad.Header().Get("X-Request-ID"); rid == "" || strings.Contains(rid, "bad") {
+		t.Fatalf("expected sanitized X-Request-ID, got %q", rid)
+	}
+	reg.ObserveHTTP("WEIRD", "/health", http.StatusUnauthorized, 0)
+	var b2 strings.Builder
+	reg.WritePrometheus(&b2)
+	if !strings.Contains(b2.String(), `http_requests_total{service="test-svc",method="OTHER",path="/:rejected",status="401"} 1`) {
+		t.Fatalf("expected normalized method/path for 401:\n%s", b2.String())
+	}
+
+	// Bearer prefix must be enforced
+	noBearer := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	noBearer.Header.Set("Authorization", "secret-prom-token")
+	noBearerRec := httptest.NewRecorder()
+	reg.Handler().ServeHTTP(noBearerRec, noBearer)
+	if noBearerRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without Bearer prefix, got %d", noBearerRec.Code)
 	}
 }

@@ -2,14 +2,11 @@ package store
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/base64"
-	"errors"
 	"fmt"
 	"strings"
 
-	"github.com/fernet/fernet-go"
+	sharedcrypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
@@ -81,47 +78,55 @@ func (d *DB) SaveLongbridgeConfig(ctx context.Context, userID int64, cfg Longbri
 	appKey := tradeexec.NormalizeAppKey(strings.TrimSpace(cfg.AppKey))
 	secret := strings.TrimSpace(cfg.AppSecret)
 	token := strings.TrimSpace(cfg.AccessToken)
-	needExisting := isMasked(appKey) || isMasked(secret) || isMasked(token)
+	needExisting := appKey == "" || isMasked(appKey) || secret == "" || isMasked(secret) || token == "" || isMasked(token)
 	var existing rawSecrets
-	if needExisting {
+	if needExisting && d != nil && d.sql != nil {
 		row, err := d.loadRawSecrets(ctx, userID)
-		if err != nil {
+		if err != nil && err != sql.ErrNoRows {
 			return err
 		}
 		existing = row
 	}
-	if isMasked(appKey) {
+	if appKey == "" || isMasked(appKey) {
 		appKey = existing.appKey
 	}
-	if isMasked(secret) {
+	if secret == "" || isMasked(secret) {
 		secret = existing.secret
-	} else if secret != "" {
-		enc, err := encryptCredential(secret, credKey, jwtSecret, appEnv)
+	} else {
+		enc, err := sharedcrypto.EncryptCredentialStrictForEnv(secret, credKey, jwtSecret, appEnv)
 		if err != nil {
 			return err
 		}
 		secret = enc
 	}
-	if isMasked(token) {
+	if token == "" || isMasked(token) {
 		token = existing.token
-	} else if token != "" {
+	} else {
 		token = tradeexec.NormalizeAccessToken(token)
 		if err := tradeexec.RejectExpiredAccessToken(token); err != nil {
 			return err
 		}
-		enc, err := encryptCredential(token, credKey, jwtSecret, appEnv)
+		enc, err := sharedcrypto.EncryptCredentialStrictForEnv(token, credKey, jwtSecret, appEnv)
 		if err != nil {
 			return err
 		}
 		token = enc
 	}
 	region := strings.ToLower(defaultStr(cfg.Region, "cn"))
+	dailyBuyRatio := tradeexec.ClampDailyBuyRatio(cfg.DailyBuyRatio)
+	maxSymbolPct := tradeexec.ClampMaxSymbolPositionPct(cfg.MaxSymbolPositionPct)
+	autoFlag := "0"
+	if cfg.AutoTradeEnabled && strings.TrimSpace(appKey) != "" && strings.TrimSpace(token) != "" {
+		autoFlag = "1"
+	}
 	_, err := d.sql.ExecContext(ctx, `
-INSERT INTO quant_longbridge_config (user_id, app_key, app_secret, access_token, region, update_time)
-VALUES (?, ?, ?, ?, ?, NOW())
+INSERT INTO quant_longbridge_config (user_id, app_key, app_secret, access_token, region, auto_trade_enabled, daily_buy_ratio, max_symbol_position_pct, update_time)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())
 ON DUPLICATE KEY UPDATE app_key=VALUES(app_key), app_secret=VALUES(app_secret),
-  access_token=VALUES(access_token), region=VALUES(region), update_time=NOW()`,
-		userID, appKey, secret, token, region)
+  access_token=VALUES(access_token), region=VALUES(region),
+  auto_trade_enabled=VALUES(auto_trade_enabled), daily_buy_ratio=VALUES(daily_buy_ratio),
+  max_symbol_position_pct=VALUES(max_symbol_position_pct), update_time=NOW()`,
+		userID, appKey, secret, token, region, autoFlag, dailyBuyRatio, maxSymbolPct)
 	return err
 }
 
@@ -200,33 +205,6 @@ func defaultStr(v, fallback string) string {
 		return fallback
 	}
 	return v
-}
-
-func encryptCredential(plain, credKey, jwtSecret, appEnv string) (string, error) {
-	if plain == "" {
-		return "", nil
-	}
-	source := strings.TrimSpace(credKey)
-	if source == "" {
-		if strings.EqualFold(strings.TrimSpace(appEnv), "prod") {
-			return "", errors.New("CREDENTIAL_ENCRYPTION_KEY required in prod")
-		}
-		source = strings.TrimSpace(jwtSecret)
-		if source == "" {
-			return "", errors.New("CREDENTIAL_ENCRYPTION_KEY or JWT_SECRET_KEY required to encrypt credentials")
-		}
-	}
-	sum := sha256.Sum256([]byte(source))
-	key := base64.URLEncoding.EncodeToString(sum[:])
-	k, err := fernet.DecodeKeys(key)
-	if err != nil {
-		return "", err
-	}
-	tok, err := fernet.EncryptAndSign([]byte(plain), k[0])
-	if err != nil {
-		return "", err
-	}
-	return string(tok), nil
 }
 
 func (d *DB) ToConfigModel(cfg LongbridgeConfig) map[string]interface{} {

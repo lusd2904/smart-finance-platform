@@ -563,3 +563,17 @@ func TestEngineLeaseFenceBlocksStaleDispatchAndDemotes(t *testing.T) {
 		t.Fatalf("expected valid lease renewal to dispatch job=1 and stay leader, got count=%d leader=%v", enq.count(), eng.IsLeader())
 	}
 }
+
+func TestAsInt64RejectsMalformedAndClearJobsWorks(t *testing.T) {
+	if _, err := asInt64("12abc"); err == nil {
+		t.Fatal("expected error for trailing garbage 12abc")
+	}
+	if v, err := asInt64(" 42 "); err != nil || v != 42 {
+		t.Fatalf("asInt64(' 42 ') = %d, %v", v, err)
+	}
+	eng := &Engine{jobs: map[int64]*scheduledJob{1: {}}}
+	eng.clearJobs()
+	if eng.JobCount() != 0 {
+		t.Fatalf("clearJobs failed: count=%d", eng.JobCount())
+	}
+}

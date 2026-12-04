@@ -5,9 +5,12 @@
 </template>
 
 <script setup>
+import { sanitizeHttpUrl } from '@/utils/validate'
+
 const url = ref('http://doc.ruoyi.vip/ruoyi-vue');
 
 function goto() {
-  window.open(url.value)
+  const safe = sanitizeHttpUrl(url.value)
+  if (safe) window.open(safe, '_blank', 'noopener,noreferrer')
 }
 </script>

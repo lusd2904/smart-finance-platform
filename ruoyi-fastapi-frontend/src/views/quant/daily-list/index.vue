@@ -7,8 +7,8 @@
       </div>
       <div class="hero-actions">
         <el-button type="primary" :loading="scanLoading" @click="handleScan" v-hasPermi="['quant:dailylist:scan']">扫描清单</el-button>
-        <el-button type="success" :disabled="!canPlace" @click="handleOpen(false)" v-hasPermi="['quant:dailylist:open']">勾选开仓</el-button>
-        <el-button :disabled="!canPlace" @click="handleOpen(true)" v-hasPermi="['quant:dailylist:auto']">开仓并加入持续清单</el-button>
+        <el-button type="success" :loading="openLoading" :disabled="!canPlace || openLoading" @click="handleOpen(false)" v-hasPermi="['quant:dailylist:open']">勾选开仓</el-button>
+        <el-button :loading="openLoading" :disabled="!canPlace || openLoading" @click="handleOpen(true)" v-hasPermi="['quant:dailylist:auto']">开仓并加入持续清单</el-button>
         <el-button icon="Refresh" @click="load">刷新</el-button>
       </div>
     </div>
@@ -40,6 +40,7 @@ import { confirmOrders } from '@/utils/orderConfirm'
 const { proxy } = getCurrentInstance()
 const loading = ref(false)
 const scanLoading = ref(false)
+const openLoading = ref(false)
 const list = ref({})
 const items = ref([])
 const selectedIds = ref([])
@@ -91,6 +92,7 @@ async function handleScan() {
 }
 
 async function handleOpen(autoJoin) {
+  if (openLoading.value) return
   if (!selectedIds.value.length) {
     proxy.$modal.msgWarning('请先勾选标的')
     return
@@ -117,10 +119,16 @@ async function handleOpen(autoJoin) {
   } catch {
     return
   }
-  openDailyList({ itemIds: selectedIds.value, autoJoin }).then(res => {
+  openLoading.value = true
+  try {
+    const res = await openDailyList({ itemIds: selectedIds.value, autoJoin })
     proxy.$modal.msgSuccess(res.msg || '已提交')
-    load()
-  })
+    await load()
+  } catch (e) {
+    proxy.$modal.msgError(e?.message || '开仓提交失败')
+  } finally {
+    openLoading.value = false
+  }
 }
 
 onMounted(load)

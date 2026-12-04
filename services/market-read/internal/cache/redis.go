@@ -86,13 +86,22 @@ func (c *Cache) ResolveHeatWeights(ctx context.Context) map[string]float64 {
 		if err != nil || strings.TrimSpace(raw) == "" {
 			continue
 		}
-		if f, err := strconv.ParseFloat(raw, 64); err == nil {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && f > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			weights[field] = f
 		}
 	}
 	total := 0.0
 	for _, v := range weights {
-		total += v
+		if v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			total += v
+		}
+	}
+	if total <= 0 {
+		total = 0
+		for k, v := range heat.DefaultWeights {
+			weights[k] = v
+			total += v
+		}
 	}
 	if total <= 0 {
 		total = 1

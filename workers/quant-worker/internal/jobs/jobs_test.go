@@ -743,8 +743,8 @@ func TestDailyListOpenRespectsUserTradeLockAndRecordsClientOrderIDOnUnknown(t *t
 		t.Fatalf("expected locked user daily list skipped, got res=%+v submits=%+v", lockRes, broker.submits)
 	}
 
-	// Unknown submit stores cid=dl_<itemId>_<unix> in Error and returns unknown=true
-	item := DailyItem{ItemID: 55, UserID: 1, Symbol: "AAPL", Market: "US", Status: "queued", Price: 100}
+	// Submitting persists cid=dl_<listId>_<itemId>_<unix> BEFORE SubmitOrder, and unknown keeps it in Error
+	item := DailyItem{ItemID: 55, ListID: 12, UserID: 1, Symbol: "AAPL", Market: "US", Status: "queued", Price: 100}
 	res := placeOrQueueWithRisk(ctx, &Repo{mock: mr}, &fakeBroker{submitUnknown: true, quotes: broker.quotes}, testCreds(), item, true, "", openET, &dailyListRiskState{
 		loaded: true, account: broker.account, netAssets: 20000, availableCash: 20000, fx: tradeexec.NewFxRates(),
 		settings: mr.settings, todayBought: map[string]struct{}{},
@@ -752,8 +752,12 @@ func TestDailyListOpenRespectsUserTradeLockAndRecordsClientOrderIDOnUnknown(t *t
 	if res["unknown"] != true {
 		t.Fatalf("expected unknown=true in return, got %+v", res)
 	}
-	if len(mr.updatedItems) == 0 || !strings.Contains(mr.updatedItems[len(mr.updatedItems)-1].Error, fmt.Sprintf("cid=dl_55_%d", openET.Unix())) {
-		t.Fatalf("expected clientOrderID stored in error on unknown, got %+v", mr.updatedItems)
+	wantCID := fmt.Sprintf("dl_12_55_%d", openET.Unix())
+	if len(mr.updatedItems) < 2 ||
+		mr.updatedItems[0].Status != "submitting" || mr.updatedItems[0].Error != "cid="+wantCID ||
+		mr.updatedItems[len(mr.updatedItems)-1].Status != "unknown" ||
+		!strings.Contains(mr.updatedItems[len(mr.updatedItems)-1].Error, "cid="+wantCID) {
+		t.Fatalf("expected submitting pre-persist and unknown cid=%s, got %+v", wantCID, mr.updatedItems)
 	}
 }
 

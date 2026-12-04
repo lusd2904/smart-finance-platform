@@ -121,6 +121,10 @@ func (s *Server) SubmitOrder(w http.ResponseWriter, r *http.Request) {
 	if clientOrderID == "" {
 		clientOrderID = strings.TrimSpace(strOr(body["clientOrderId"], strOr(body["client_order_id"], str(body["idempotencyKey"]))))
 	}
+	if len(clientOrderID) > 64 {
+		response.Error(w, "幂等键长度不能超过64个字符")
+		return
+	}
 	data, err := s.Trade.SubmitManualOrder(r.Context(), userID(r), service.SubmitInput{
 		Symbol:        str(body["symbol"]),
 		Side:          str(body["side"]),
@@ -246,13 +250,23 @@ func (s *Server) AutoSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	enabled := truthy(body["autoTradeEnabled"])
-	ratio, _ := strconv.ParseFloat(strOr(body["dailyBuyRatio"], str(body["buyRatio"])), 64)
-	if ratio == 0 {
-		ratio = 0.20
+	ratio := 0.20
+	if rawRatio := strings.TrimSpace(strOr(body["dailyBuyRatio"], str(body["buyRatio"]))); rawRatio != "" {
+		v, perr := strconv.ParseFloat(rawRatio, 64)
+		if perr != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > 1 {
+			response.Fail(w, http.StatusBadRequest, "dailyBuyRatio 无效，需在 (0, 1] 之间")
+			return
+		}
+		ratio = v
 	}
-	pct, _ := strconv.ParseFloat(str(body["maxSymbolPositionPct"]), 64)
-	if pct == 0 {
-		pct = 0.10
+	pct := 0.10
+	if rawPct := strings.TrimSpace(str(body["maxSymbolPositionPct"])); rawPct != "" {
+		v, perr := strconv.ParseFloat(rawPct, 64)
+		if perr != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > 1 {
+			response.Fail(w, http.StatusBadRequest, "maxSymbolPositionPct 无效，需在 (0, 1] 之间")
+			return
+		}
+		pct = v
 	}
 	data, err := s.Trade.SaveAutoSettings(r.Context(), userID(r), enabled, ratio, pct)
 	if err != nil {

@@ -1,6 +1,7 @@
 package heatsnap
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 )
 
 type klineBar struct {
@@ -18,9 +21,12 @@ type klineBar struct {
 
 // fetchTencentKline gets n daily qfq bars for one Tencent code (CN only; DB
 // daily history for CN only covers ~400 symbols).
-func fetchTencentKline(code string, n int) ([]klineBar, error) {
+func fetchTencentKline(ctx context.Context, code string, n int) ([]klineBar, error) {
 	url := fmt.Sprintf("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,day,,,%d,qfq", code, n)
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("User-Agent", "Mozilla/5.0")
 	req.Header.Set("Referer", "https://gu.qq.com/")
 	resp, err := httpClient.Do(req)
@@ -71,13 +77,16 @@ func fetchTencentKline(code string, n int) ([]klineBar, error) {
 	return bars, nil
 }
 
-func fetchKlines(codes map[string]string, n int) map[string][]klineBar {
+func fetchKlines(ctx context.Context, codes map[string]string, n int) map[string][]klineBar {
 	out := map[string][]klineBar{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
 	var failStreak int32
 	for sym, code := range codes {
+		if ctx.Err() != nil {
+			break
+		}
 		// Tencent's WAF answers 501 once it dislikes us; stop instead of
 		// hammering it for thousands of symbols.
 		if atomic.LoadInt32(&failStreak) >= 20 {
@@ -89,7 +98,7 @@ func fetchKlines(codes map[string]string, n int) map[string][]klineBar {
 			defer wg.Done()
 			defer func() { <-sem }()
 			for attempt := 0; attempt < 2; attempt++ {
-				bars, err := fetchTencentKline(code, n)
+				bars, err := fetchTencentKline(ctx, code, n)
 				if err == nil {
 					atomic.StoreInt32(&failStreak, 0)
 					if len(bars) > 0 {
@@ -99,7 +108,9 @@ func fetchKlines(codes map[string]string, n int) map[string][]klineBar {
 					}
 					return
 				}
-				time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+				if ctxutil.Sleep(ctx, time.Duration(attempt+1)*500*time.Millisecond) != nil {
+					return
+				}
 			}
 			atomic.AddInt32(&failStreak, 1)
 		}(sym, code)

@@ -92,5 +92,5 @@ services:
 
   sentiment-frontend:
     mem_limit: 64m
-    volumes:
+    volumes: !override
       - ./ruoyi-fastapi-frontend/bin/nginx.dockersentiment.slim.conf:/etc/nginx/conf.d/default.conf:ro

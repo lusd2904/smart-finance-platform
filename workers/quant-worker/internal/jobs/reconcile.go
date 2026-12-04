@@ -337,17 +337,29 @@ func runReconcileUnknownOrdersWithStore(ctx context.Context, st reconcileStore, 
 }
 
 func extractCIDFromText(text string) string {
-	idx := strings.Index(text, "cid=")
-	if idx < 0 {
-		return ""
+	extractToken := func(rest string) string {
+		for i, r := range rest {
+			if r == ' ' || r == '\t' || r == '\n' || r == ';' || r == '；' || r == ',' || r == ')' || r == '）' {
+				return strings.TrimSpace(rest[:i])
+			}
+		}
+		return strings.TrimSpace(rest)
 	}
-	rest := text[idx+4:]
-	for i, r := range rest {
-		if r == ' ' || r == '\t' || r == '\n' || r == ';' || r == '；' || r == ',' || r == ')' || r == '）' {
-			return strings.TrimSpace(rest[:i])
+	for _, prefix := range []string{"cid=", "clientOrderId="} {
+		if idx := strings.Index(text, prefix); idx >= 0 {
+			if tok := extractToken(text[idx+len(prefix):]); tok != "" {
+				return tok
+			}
 		}
 	}
-	return strings.TrimSpace(rest)
+	for _, barePrefix := range []string{"as_", "dl_", "sl_"} {
+		if idx := strings.Index(text, barePrefix); idx >= 0 {
+			if tok := extractToken(text[idx:]); tok != "" {
+				return tok
+			}
+		}
+	}
+	return ""
 }
 
 func mapBrokerOrderStatus(raw string) string {

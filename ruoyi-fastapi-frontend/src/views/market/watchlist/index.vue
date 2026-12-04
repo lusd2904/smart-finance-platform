@@ -632,6 +632,8 @@ function onResize() {
   viewportWidth.value = window.innerWidth
 }
 
+let pageActive = true
+
 function stopQuoteTimer() {
   if (quoteTimer) {
     clearInterval(quoteTimer)
@@ -643,6 +645,7 @@ function startQuoteTimer() {
   quoteTimer = setInterval(loadOverviewQuiet, 60000)
 }
 function handleVisibility() {
+  if (!pageActive) return
   if (document.visibilityState === 'visible') {
     if (!quoteTimer) {
       loadOverviewQuiet()
@@ -658,6 +661,7 @@ function handleVisibility() {
 }
 
 onMounted(() => {
+  pageActive = true
   loadInstruments()
   loadOverview()
   loadBacktest()
@@ -666,10 +670,12 @@ onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibility)
 })
 onActivated(() => {
+  pageActive = true
   loadOverviewQuiet()
   startQuoteTimer()
 })
 onDeactivated(() => {
+  pageActive = false
   stopQuoteTimer()
   if (unsubQuotes) {
     unsubQuotes()
@@ -677,6 +683,7 @@ onDeactivated(() => {
   }
 })
 onBeforeUnmount(() => {
+  pageActive = false
   document.removeEventListener('visibilitychange', handleVisibility)
   stopQuoteTimer()
   if (unsubQuotes) unsubQuotes()

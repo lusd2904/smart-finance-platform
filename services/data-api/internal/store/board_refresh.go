@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"strings"
 	"time"
 )
@@ -74,7 +75,7 @@ VALUES ('board', ?, NOW())`, string(raw)); err != nil {
 }
 
 func round4(v float64) float64 {
-	return float64(int(v*10000+0.5)) / 10000
+	return math.Round(v*10000) / 10000
 }
 
 func toFloat(v interface{}) (float64, bool) {

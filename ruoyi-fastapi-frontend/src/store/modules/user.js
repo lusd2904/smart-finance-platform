@@ -4,6 +4,9 @@ import { login, logout, getInfo } from '@/api/login'
 import { getToken, setToken, removeToken } from '@/utils/auth'
 import { isHttp, isEmpty } from "@/utils/validate"
 import { isMobileLocation } from '@/app/guard'
+import usePermissionStore from '@/store/modules/permission'
+import useTagsViewStore from '@/store/modules/tagsView'
+import { resetQuotesHub } from '@/composables/useMarketQuotesWs'
 import defAva from '@/assets/images/profile.jpg'
 
 const useUserStore = defineStore(
@@ -75,18 +78,29 @@ const useUserStore = defineStore(
         })
       },
       // 退出系统
-      logOut() {
-        return new Promise((resolve, reject) => {
-          logout(this.token).then(() => {
-            this.token = ''
-            this.roles = []
-            this.permissions = []
-            removeToken()
-            resolve()
-          }).catch(error => {
-            reject(error)
-          })
-        })
+      async logOut() {
+        try {
+          if (this.token) {
+            await logout(this.token)
+          }
+        } catch {
+          /* 服务端会话清理失败时仍必须清除本地登录态 */
+        } finally {
+          this.token = ''
+          this.id = ''
+          this.name = ''
+          this.nickName = ''
+          this.avatar = ''
+          this.roles = []
+          this.permissions = []
+          removeToken()
+          usePermissionStore().setRoutes([])
+          usePermissionStore().setSidebarRouters([])
+          usePermissionStore().setDefaultRoutes([])
+          usePermissionStore().setTopbarRouters([])
+          useTagsViewStore().delAllViews()
+          resetQuotesHub()
+        }
       }
     }
   })

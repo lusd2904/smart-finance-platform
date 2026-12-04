@@ -55,6 +55,31 @@ func TestParseSymbolsQuery(t *testing.T) {
 	}
 }
 
+func TestParseSubscribePreservesDotAndMapsCNExchanges(t *testing.T) {
+	pairs := ParseSubscribeSymbols([]interface{}{
+		"BRK.B",
+		"600519.SH",
+		"000001.SZ",
+		"830799.BJ",
+		"920001:BJ",
+	})
+	want := []Pair{
+		{Symbol: "BRK.B", Market: "US"},
+		{Symbol: "600519", Market: "CN"},
+		{Symbol: "000001", Market: "CN"},
+		{Symbol: "830799", Market: "CN"},
+		{Symbol: "920001", Market: "CN"},
+	}
+	if len(pairs) != len(want) {
+		t.Fatalf("len=%d want %d: %#v", len(pairs), len(want), pairs)
+	}
+	for i := range want {
+		if pairs[i] != want[i] {
+			t.Fatalf("pairs[%d]=%+v want %+v", i, pairs[i], want[i])
+		}
+	}
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

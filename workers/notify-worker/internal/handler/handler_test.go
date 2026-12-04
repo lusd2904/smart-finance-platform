@@ -1,6 +1,12 @@
 package handler
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
+	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/queue"
+)
 
 func TestAllLLMJobsAreNative(t *testing.T) {
 	for _, jobType := range []string{
@@ -17,5 +23,13 @@ func TestAllLLMJobsAreNative(t *testing.T) {
 func TestDeferredJobTypesDocumented(t *testing.T) {
 	if len(DeferredJobTypes()) != 0 {
 		t.Fatalf("all llm jobs should be native, deferred=%v", DeferredJobTypes())
+	}
+}
+
+func TestUnsupportedJobReturnsPermanentError(t *testing.T) {
+	h := New(nil, nil)
+	_, err := h.Handle(context.Background(), queue.Job{Type: "unknown_job_type"})
+	if err == nil || !jobspec.IsPermanent(err) {
+		t.Fatalf("expected Permanent error for unknown job type, got %v", err)
 	}
 }

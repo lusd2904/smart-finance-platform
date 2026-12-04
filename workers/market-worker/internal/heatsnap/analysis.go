@@ -378,7 +378,10 @@ func callLLMWith(ctx context.Context, m *llmModel, system, user string, extra ma
 	if !strings.HasSuffix(url, "/chat/completions") {
 		url += "/chat/completions"
 	}
-	req, _ := http.NewRequestWithContext(cctx, "POST", url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(cctx, "POST", url, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+m.Key)

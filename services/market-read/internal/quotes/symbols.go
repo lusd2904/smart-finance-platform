@@ -28,8 +28,12 @@ func NormalizeSymbolMarket(symbol, market string) (Pair, bool) {
 		raw, mkt = raw[:len(raw)-3], "US"
 	} else if strings.HasSuffix(raw, ".HK") {
 		raw, mkt = raw[:len(raw)-3], "HK"
-	} else if strings.HasSuffix(raw, ".SS") || strings.HasSuffix(raw, ".SZ") || strings.HasSuffix(raw, ".SH") {
+	} else if strings.HasSuffix(raw, ".SS") || strings.HasSuffix(raw, ".SZ") || strings.HasSuffix(raw, ".SH") || strings.HasSuffix(raw, ".BJ") || strings.HasSuffix(raw, ".CN") {
 		raw = strings.SplitN(raw, ".", 2)[0]
+		mkt = "CN"
+	}
+	switch mkt {
+	case "SH", "SZ", "SS", "BJ", "CN":
 		mkt = "CN"
 	}
 	if !markets[mkt] {
@@ -57,7 +61,13 @@ func ParseSubscribeSymbols(raw interface{}) []Pair {
 			if i := strings.Index(text, ":"); i >= 0 {
 				symbol, market = text[:i], text[i+1:]
 			} else if i := strings.LastIndex(text, "."); i >= 0 {
-				symbol, market = text[:i], text[i+1:]
+				suf := strings.ToUpper(strings.TrimSpace(text[i+1:]))
+				switch suf {
+				case "US", "HK", "CN", "SH", "SZ", "SS", "BJ":
+					symbol, market = text[:i], suf
+				default:
+					symbol = text
+				}
 			} else {
 				symbol = text
 			}

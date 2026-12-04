@@ -58,7 +58,7 @@ func EvaluateManualOrder(
 	}
 	if NormalizeSide(in.Side) == "sell" {
 		pos := MatchPosition(positions, code, mkt)
-		avail := PositionQuantity(pos) - OpenSellQuantity(todayOrders, code, mkt)
+		avail := SellableQuantity(pos) - OpenSellQuantity(todayOrders, code, mkt)
 		if avail < 0 {
 			avail = 0
 		}

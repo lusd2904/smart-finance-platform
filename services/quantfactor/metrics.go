@@ -76,10 +76,13 @@ var metricMinHistory = map[string]int{
 	"vwap20": 20, "vwapDistance20": 20,
 	"rsi6": 7, "rsi14": 15, "rsi28": 29,
 	"return5": 6, "roc12": 13, "return20": 21, "return60": 61,
+	"maSlope20": 25,
 	"adx14": 28, "atr14": 15, "atr14Percent": 15,
 	"mfi14": 15, "cmf20": 20, "stochK14": 14, "williamsR14": 14, "cci20": 20,
-	"volatility5": 5, "volatility20": 20, "volatility60": 60,
-	"avgVolume5": 5, "avgVolume20": 20, "avgVolume60": 60,
+	"distanceHigh20": 20, "distanceHigh60": 60, "pricePosition20": 20, "pricePosition60": 60,
+	"volatility5": 6, "volatility20": 21, "volatility60": 61, "downsideVol20": 21,
+	"avgVolume5": 5, "avgVolume20": 20, "avgVolume60": 60, "volumeRatio60": 60,
+	"maxDrawdown20": 20, "maxDrawdown60": 60,
 }
 
 // ComputeMetrics computes all core technical metrics plus Alpha101 & Alpha158.
@@ -94,8 +97,47 @@ func ComputeCoreMetrics(bars []Bar) Metrics {
 	return computeMetrics(bars, false)
 }
 
+func isFinitePositive(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0
+}
+
 func computeMetrics(bars []Bar, includeAlphas bool) Metrics {
-	n := len(bars)
+	cleanBars := make([]Bar, 0, len(bars))
+	for _, b := range bars {
+		if !isFinitePositive(b.Close) {
+			continue
+		}
+		o := b.Close
+		if isFinitePositive(b.Open) {
+			o = b.Open
+		}
+		h := math.Max(o, b.Close)
+		if isFinitePositive(b.High) {
+			h = b.High
+		}
+		l := math.Min(o, b.Close)
+		if isFinitePositive(b.Low) {
+			l = b.Low
+		}
+		vol := 0.0
+		if isFinitePositive(b.Volume) {
+			vol = b.Volume
+		}
+		to := b.Close * vol
+		if isFinitePositive(b.Turnover) {
+			to = b.Turnover
+		}
+		cleanBars = append(cleanBars, Bar{
+			Date:     b.Date,
+			Open:     o,
+			High:     h,
+			Low:      l,
+			Close:    b.Close,
+			Volume:   vol,
+			Turnover: to,
+		})
+	}
+	n := len(cleanBars)
 	if n < 20 {
 		return Metrics{OK: false, Reason: fmt.Sprintf("K线数据不足（%d<20），无法计算因子", n), HistoryCount: n}
 	}
@@ -106,20 +148,14 @@ func computeMetrics(bars []Bar, includeAlphas bool) Metrics {
 	volume := make([]float64, n)
 	typical := make([]float64, n)
 	dollar := make([]float64, n)
-	for i, b := range bars {
+	for i, b := range cleanBars {
 		close[i] = b.Close
 		high[i] = b.High
 		low[i] = b.Low
 		open[i] = b.Open
-		if b.Volume > 0 {
-			volume[i] = b.Volume
-		}
+		volume[i] = b.Volume
 		typical[i] = (b.High + b.Low + b.Close) / 3
-		if b.Turnover > 0 {
-			dollar[i] = b.Turnover
-		} else {
-			dollar[i] = close[i] * volume[i]
-		}
+		dollar[i] = b.Turnover
 	}
 
 	latestClose := finite(close[n-1], 0)
@@ -211,8 +247,8 @@ func computeMetrics(bars []Bar, includeAlphas bool) Metrics {
 
 	latestOpen := finite(open[n-1], 0)
 	kMid := ratio(latestClose-latestOpen, latestOpen) * 100
-	upperShadow := ratio(finite(high[n-1], 0)-math.Max(latestOpen, latestClose), latestClose) * 100
-	lowerShadow := ratio(math.Min(latestOpen, latestClose)-finite(low[n-1], 0), latestClose) * 100
+	upperShadow := math.Max(0, ratio(finite(high[n-1], 0)-math.Max(latestOpen, latestClose), latestClose)*100)
+	lowerShadow := math.Max(0, ratio(math.Min(latestOpen, latestClose)-finite(low[n-1], 0), latestClose)*100)
 
 	atr14 := atrWilder(high, low, close, 14)
 	atrPct := ratio(atr14, latestClose) * 100
@@ -296,12 +332,12 @@ func computeMetrics(bars []Bar, includeAlphas bool) Metrics {
 
 	var a101, a158 map[string]float64
 	if includeAlphas {
-		a101, a158 = computeAlphas(bars)
+		a101, a158 = computeAlphas(cleanBars)
 	}
 	return Metrics{
 		OK:           true,
 		HistoryCount: n,
-		TradeDate:    bars[n-1].Date,
+		TradeDate:    cleanBars[n-1].Date,
 		Values:       vals,
 		Alpha101:     a101,
 		Alpha158:     a158,

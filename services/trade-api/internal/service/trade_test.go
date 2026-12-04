@@ -16,15 +16,16 @@ import (
 )
 
 type memRedis struct {
-	mu      sync.Mutex
-	kv      map[string]string
-	failGet bool
-	failSet bool
+	mu       sync.Mutex
+	kv       map[string]string
+	rlCounts map[string]int64
+	failGet  bool
+	failSet  bool
 }
 
 func newMemRedis(t *testing.T) (*redis.Client, *memRedis) {
 	t.Helper()
-	srv := &memRedis{kv: map[string]string{}}
+	srv := &memRedis{kv: map[string]string{}, rlCounts: map[string]int64{}}
 	rdb := redis.NewClient(&redis.Options{
 		Addr:     "mempipe:6379",
 		Protocol: 2,
@@ -92,15 +93,29 @@ func (m *memRedis) serveConn(conn net.Conn) {
 				m.mu.Unlock()
 				_, _ = conn.Write([]byte("+OK\r\n"))
 			}
+		case "EVALSHA":
+			_, _ = conn.Write([]byte("-NOSCRIPT No matching script. Please use EVAL.\r\n"))
 		case "EVAL":
+			if len(args) >= 4 && strings.Contains(args[1], "INCR") {
+				m.mu.Lock()
+				m.rlCounts[args[3]]++
+				cur := m.rlCounts[args[3]]
+				m.mu.Unlock()
+				_, _ = fmt.Fprintf(conn, ":%d\r\n", cur)
+				continue
+			}
 			m.mu.Lock()
-			deleted := 0
+			res := 0
 			if len(args) >= 5 && m.kv[args[3]] == args[4] {
-				delete(m.kv, args[3])
-				deleted = 1
+				if strings.Contains(args[1], "PEXPIRE") {
+					res = 1
+				} else {
+					delete(m.kv, args[3])
+					res = 1
+				}
 			}
 			m.mu.Unlock()
-			_, _ = fmt.Fprintf(conn, ":%d\r\n", deleted)
+			_, _ = fmt.Fprintf(conn, ":%d\r\n", res)
 		default:
 			_, _ = conn.Write([]byte("+OK\r\n"))
 		}
@@ -141,20 +156,25 @@ func readRESP(r *bufio.Reader) ([]string, error) {
 }
 
 type fakeRepo struct {
-	creds    tradeexec.Creds
-	settings tradeexec.UserSettings
-	intents  []string
+	creds       tradeexec.Creds
+	settings    tradeexec.UserSettings
+	settingsErr error
+	intents     []string
 }
 
 func (f *fakeRepo) LoadCreds(context.Context, int) (tradeexec.Creds, error) { return f.creds, nil }
-func (f *fakeRepo) LoadSettings(context.Context, int) tradeexec.UserSettings {
-	return f.settings
+func (f *fakeRepo) LoadSettings(context.Context, int) (tradeexec.UserSettings, error) {
+	return f.settings, f.settingsErr
 }
 func (f *fakeRepo) SaveAutoSettings(context.Context, int, bool, float64, float64) error {
 	return nil
 }
-func (f *fakeRepo) RecordOrderIntent(_ context.Context, clientOrderID string, userID int, _, symbol, _, _ string, _, _ float64, status, brokerOrderID, _ string) error {
-	f.intents = append(f.intents, fmt.Sprintf("%s:%d:%s:%s:%s", clientOrderID, userID, symbol, status, brokerOrderID))
+func (f *fakeRepo) CreatePendingOrderIntent(_ context.Context, clientOrderID string, userID int, _, symbol, _, _ string, _, _ float64, _ string) error {
+	f.intents = append(f.intents, fmt.Sprintf("pending:%s:%d:%s", clientOrderID, userID, symbol))
+	return nil
+}
+func (f *fakeRepo) UpdateOrderIntent(_ context.Context, clientOrderID string, userID int, status, brokerOrderID, _ string) error {
+	f.intents = append(f.intents, fmt.Sprintf("update:%s:%d:%s:%s", clientOrderID, userID, status, brokerOrderID))
 	return nil
 }
 

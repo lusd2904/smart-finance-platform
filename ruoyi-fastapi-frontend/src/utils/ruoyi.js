@@ -133,20 +133,23 @@ export function parseStrEmpty(str) {
   return str;
 }
 
-// 数据合并
+// 数据合并（过滤原型污染键）
 export function mergeRecursive(source, target) {
-  for (var p in target) {
+  const dst = source && typeof source === 'object' ? source : {};
+  if (!target || typeof target !== 'object') return dst;
+  for (var p of Object.keys(target)) {
+    if (p === '__proto__' || p === 'constructor' || p === 'prototype') continue;
     try {
-      if (target[p].constructor == Object) {
-        source[p] = mergeRecursive(source[p], target[p]);
+      if (target[p] && target[p].constructor === Object) {
+        dst[p] = mergeRecursive(dst[p], target[p]);
       } else {
-        source[p] = target[p];
+        dst[p] = target[p];
       }
     } catch (_e) {
-      source[p] = target[p];
+      dst[p] = target[p];
     }
   }
-  return source;
+  return dst;
 };
 
 /**
@@ -241,5 +244,6 @@ export function getNormalPath(p) {
 
 // 验证是否为blob格式
 export function blobValidate(data) {
-  return data.type !== 'application/json'
+  const t = String(data?.type || '').toLowerCase()
+  return !t.startsWith('application/json')
 }

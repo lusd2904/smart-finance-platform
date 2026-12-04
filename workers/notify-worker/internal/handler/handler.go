@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/jobs"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/queue"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/store"
@@ -44,7 +45,7 @@ func DeferredJobTypes() []string {
 
 func (h *Handler) Handle(ctx context.Context, job queue.Job) (interface{}, error) {
 	if !nativeJobs[job.Type] {
-		return nil, fmt.Errorf("unsupported llm job type: %s", job.Type)
+		return nil, jobspec.Permanent(fmt.Errorf("unsupported llm job type: %s", job.Type))
 	}
 	if job.Type == "feishu_push" {
 		return h.store.RunFeishuPush(ctx)

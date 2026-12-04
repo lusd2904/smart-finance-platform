@@ -51,7 +51,7 @@ func (db *DB) ListRoles(ctx context.Context, q RoleListQuery) ([]map[string]inte
 	offset := (pageNum - 1) * pageSize
 	queryArgs := append(args, pageSize, offset)
 	rows, err := db.QueryContext(ctx, `
-		SELECT role_id, role_name, role_key, role_sort, data_scope, menu_check_strictly,
+		SELECT role_id, role_name, role_key, role_sort, COALESCE(NULLIF(data_scope, ''), '5'), menu_check_strictly,
 		       dept_check_strictly, status, create_time, remark
 		FROM sys_role WHERE `+w+` ORDER BY role_sort LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
@@ -82,7 +82,7 @@ func (db *DB) ListRoles(ctx context.Context, q RoleListQuery) ([]map[string]inte
 
 func (db *DB) GetRoleByID(ctx context.Context, roleID int64) (map[string]interface{}, error) {
 	row := db.QueryRowContext(ctx, `
-		SELECT role_id, role_name, role_key, role_sort, data_scope, menu_check_strictly,
+		SELECT role_id, role_name, role_key, role_sort, COALESCE(NULLIF(data_scope, ''), '5'), menu_check_strictly,
 		       dept_check_strictly, status, remark
 		FROM sys_role WHERE role_id=? AND del_flag='0'`, roleID)
 	var r SysRole
@@ -138,7 +138,7 @@ func (db *DB) UpdateRole(ctx context.Context, roleID int64, r map[string]interfa
 			r["status"], operator, roleID)
 	} else {
 		_, err = tx.ExecContext(ctx, `
-			UPDATE sys_role SET role_name=?, role_key=?, role_sort=?, data_scope=?,
+			UPDATE sys_role SET role_name=?, role_key=?, role_sort=?, data_scope=COALESCE(NULLIF(?, ''), data_scope),
 			                    menu_check_strictly=?, dept_check_strictly=?, status=?, remark=?,
 			                    update_by=?, update_time=NOW()
 			WHERE role_id=?`,
@@ -230,6 +230,26 @@ func (db *DB) RoleIDsContainAdmin(ctx context.Context, roleIDs []int64) (bool, e
 	return n > 0, nil
 }
 
+// RoleIDsHaveAllDataScope 检查目标角色列表中是否存在全部数据权限(data_scope='1')的角色。
+func (db *DB) RoleIDsHaveAllDataScope(ctx context.Context, roleIDs []int64) (bool, error) {
+	if len(roleIDs) == 0 {
+		return false, nil
+	}
+	placeholders := strings.Repeat("?,", len(roleIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]interface{}, len(roleIDs))
+	for i, id := range roleIDs {
+		args[i] = id
+	}
+	var n int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sys_role WHERE del_flag='0' AND COALESCE(NULLIF(TRIM(data_scope), ''), '5')='1' AND role_id IN (`+placeholders+`)`,
+		args...).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // OperatorMenuIDs 返回操作者当前持有且启用的角色关联的菜单权限集合（用于防越权授权）。
 func (db *DB) OperatorMenuIDs(ctx context.Context, operatorID int64) (map[int64]bool, error) {
 	rows, err := db.QueryContext(ctx, `
@@ -270,7 +290,7 @@ func (db *DB) GetRoleDeptIDs(ctx context.Context, roleID int64) ([]int64, error)
 	return ids, rows.Err()
 }
 
-func (db *DB) ListRoleUsers(ctx context.Context, roleID int64, allocated bool, pageNum, pageSize int, userName, phone string) ([]map[string]interface{}, int, error) {
+func (db *DB) ListRoleUsers(ctx context.Context, roleID int64, allocated bool, pageNum, pageSize int, userName, phone string, operatorID int64, operatorAdmin bool) ([]map[string]interface{}, int, error) {
 	where := []string{"u.del_flag='0'"}
 	args := []interface{}{roleID}
 	join := `JOIN sys_user_role ur ON u.user_id=ur.user_id AND ur.role_id=?`
@@ -285,6 +305,16 @@ func (db *DB) ListRoleUsers(ctx context.Context, roleID int64, allocated bool, p
 	if phone != "" {
 		where = append(where, "u.phonenumber LIKE ?")
 		args = append(args, "%"+phone+"%")
+	}
+	if !operatorAdmin && operatorID > 0 {
+		scopeSQL, scopeArgs, err := db.userListDataScopeClause(ctx, operatorID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if scopeSQL != "" {
+			where = append(where, scopeSQL)
+			args = append(args, scopeArgs...)
+		}
 	}
 	w := strings.Join(where, " AND ")
 	var total int

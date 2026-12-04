@@ -180,7 +180,7 @@ const subsystemGroups = [
     links: [
       { name: '工作台首页', path: '/index' },
       { name: '自动分析任务', path: '/analysis/jobs' },
-      { name: '系统监控', path: '/monitor/job' }
+      { name: '系统在线用户', path: '/monitor/online' }
     ]
   }
 ]
@@ -204,12 +204,10 @@ function collectMenuPaths(routes, parent = '') {
 
 function menuAllows(allowed, path) {
   if (!path || path === '/portal' || path === '/user/profile') return true
-  const restricted = ['/system', '/monitor', '/tool', '/analysis'].some(
-    (p) => path === p || path.startsWith(`${p}/`)
-  )
   if (allowed.size === 0) {
-    if (restricted || path === '/index' || path === '/dashboard') return false
-    return true
+    // 无已加载菜单权限时默认拒绝受限页面，仅放行明确公开的白名单路由
+    const publicAllowList = ['/market/board', '/market/heat', '/sentiment/dashboard']
+    return publicAllowList.some((p) => path === p || path.startsWith(`${p}/`))
   }
   if (allowed.has(path)) return true
   const segs = path.split('/').filter(Boolean)

@@ -40,6 +40,32 @@ type SimOptions struct {
 	RiskFreeRate float64
 	// ShortSampleMinDays avoids misleading CAGR extrapolation when nBars < threshold (Q5d).
 	ShortSampleMinDays int
+	// WarmupBars skips leading indicator warmup bars when computing return/Sharpe/drawdown/turnover.
+	WarmupBars int
+}
+
+// LimitMovePctForSymbol returns board-aware daily price-limit thresholds for CN A-shares
+// (10% main board, 20% ChiNext/STAR, 30% BSE, 5% ST), or 0 for markets without daily limits (US/HK).
+func LimitMovePctForSymbol(market, symbol, name string) float64 {
+	if strings.ToUpper(strings.TrimSpace(market)) != "CN" {
+		return 0
+	}
+	code := strings.ToUpper(strings.TrimSpace(symbol))
+	if idx := strings.IndexByte(code, '.'); idx > 0 {
+		code = code[:idx]
+	}
+	nm := strings.ToUpper(strings.TrimSpace(name))
+	if strings.Contains(nm, "ST") || strings.HasPrefix(code, "ST") || strings.HasPrefix(code, "*ST") {
+		return 0.048
+	}
+	switch {
+	case strings.HasPrefix(code, "30"), strings.HasPrefix(code, "688"), strings.HasPrefix(code, "689"):
+		return 0.195
+	case strings.HasPrefix(code, "8"), strings.HasPrefix(code, "4"), strings.HasPrefix(code, "920"):
+		return 0.295
+	default:
+		return 0.095
+	}
 }
 
 type SimResult struct {
@@ -104,6 +130,13 @@ func SimulateLongOnlyWithOptions(klines []Kline, signals []string, initialCapita
 	lastClose := 0.0
 	// FIX 2026-11-22 (Q5a): 使用"上一个有效 bar"的信号，跳过坏 bar 时不再与信号错位。
 	pendingSig := "HOLD"
+	warmup := opts.WarmupBars
+	if warmup < 0 || warmup >= n {
+		warmup = 0
+	}
+	validIdx := 0
+	baseCap := initialCapital
+	hasBaseCap := false
 
 	for i := 0; i < n; i++ {
 		closePx := klines[i].Close
@@ -115,9 +148,9 @@ func SimulateLongOnlyWithOptions(klines []Kline, signals []string, initialCapita
 
 		// Eliminate lookahead bias: signal generated after the previous valid bar close is filled at bar i open.
 		sig := pendingSig
-		pendingSig = strings.ToUpper(strings.TrimSpace(signals[i]))
-		if pendingSig == "" {
-			pendingSig = "HOLD"
+		nextSig := strings.ToUpper(strings.TrimSpace(signals[i]))
+		if nextSig == "" {
+			nextSig = "HOLD"
 		}
 
 		execBase := klines[i].Open
@@ -173,19 +206,33 @@ func SimulateLongOnlyWithOptions(klines []Kline, signals []string, initialCapita
 				trades++
 			}
 		}
+		// Keep unfilled pending SELL active across suspension / limit-down lockouts unless explicitly overridden by BUY.
+		if sig == "SELL" && pos > 0 && (suspended || limitBlocked) && nextSig != "BUY" {
+			pendingSig = "SELL"
+		} else {
+			pendingSig = nextSig
+		}
 
 		equity := cash + pos*closePx
-		if equity > peak {
-			peak = equity
-		}
-		if peak > 0 {
-			dd := (peak - equity) / peak
-			if dd > maxDD {
-				maxDD = dd
+		if validIdx >= warmup {
+			if !hasBaseCap {
+				baseCap = equity
+				peak = equity
+				hasBaseCap = true
 			}
+			if equity > peak {
+				peak = equity
+			}
+			if peak > 0 {
+				dd := (peak - equity) / peak
+				if dd > maxDD {
+					maxDD = dd
+				}
+			}
+			equityVals = append(equityVals, equity)
+			equitySum += equity
 		}
-		equityVals = append(equityVals, equity)
-		equitySum += equity
+		validIdx++
 		equityCurve = append(equityCurve, EquityPoint{
 			Date: klines[i].Date, Equity: round2(equity), Signal: sig,
 		})
@@ -195,19 +242,22 @@ func SimulateLongOnlyWithOptions(klines []Kline, signals []string, initialCapita
 	if len(equityVals) == 0 {
 		finalEquity = initialCapital
 	}
+	if !hasBaseCap || baseCap <= 0 {
+		baseCap = initialCapital
+	}
 	winRate := 0.0
 	if roundTrips > 0 {
 		winRate = round2(float64(winning) / float64(roundTrips) * 100)
 	}
 	returnPct := 0.0
-	if initialCapital > 0 {
-		returnPct = round2((finalEquity/initialCapital - 1) * 100)
+	if baseCap > 0 {
+		returnPct = round2((finalEquity/baseCap - 1) * 100)
 	}
 
 	cagr := 0.0
 	nBars := len(equityVals)
 	sampleWarning := ""
-	if nBars > 0 && initialCapital > 0 {
+	if nBars > 0 && baseCap > 0 {
 		if finalEquity <= 0 {
 			cagr = -100
 		} else if opts.ShortSampleMinDays > 0 && nBars < opts.ShortSampleMinDays {
@@ -216,7 +266,7 @@ func SimulateLongOnlyWithOptions(klines []Kline, signals []string, initialCapita
 			sampleWarning = "样本天数较短，年化收益未作外推"
 		} else {
 			years := float64(nBars) / 252.0
-			cagr = (math.Pow(finalEquity/initialCapital, 1.0/years) - 1.0) * 100.0
+			cagr = (math.Pow(finalEquity/baseCap, 1.0/years) - 1.0) * 100.0
 		}
 	}
 

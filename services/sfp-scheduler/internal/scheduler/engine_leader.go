@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 )
 
 func (e *Engine) waitForLeadership(ctx context.Context) error {
@@ -76,20 +78,27 @@ func (e *Engine) tryAcquire(ctx context.Context) (bool, error) {
 	return cur == e.workerID, nil
 }
 
+func (e *Engine) clearJobs() {
+	e.mu.Lock()
+	e.jobs = map[int64]*scheduledJob{}
+	e.mu.Unlock()
+}
+
 func (e *Engine) runLeaderSession(ctx context.Context) {
 	leadCtx, leadCancel := context.WithCancel(ctx)
-	defer leadCancel()
+	e.setLeadCancel(leadCancel)
+	defer func() {
+		leadCancel()
+		e.setLeadCancel(nil)
+	}()
 
+	e.clearJobs()
 	e.setLeader(true)
 	e.markRenewed(time.Now())
 	e.logger.Info("acquired scheduler lock", "worker", e.workerID, "tz", e.loc.String())
-	if err := e.Sync(leadCtx); err != nil && leadCtx.Err() == nil {
-		e.logger.Error("initial job sync failed", "err", err)
-	}
-	e.setRunning(true)
 
 	// High-priority dedicated lock renewal goroutine: immediately cancels leadCtx on
-	// lease loss so fireDue / enqueue / Sync abort immediately without waiting on slow I/O.
+	// lease loss so initial Sync / fireDue / enqueue abort immediately without waiting on slow I/O.
 	renewDone := make(chan struct{})
 	go func() {
 		defer close(renewDone)
@@ -112,6 +121,7 @@ func (e *Engine) runLeaderSession(ctx context.Context) {
 			case <-leadCtx.Done():
 				return
 			case <-renewTick.C:
+				attemptAt := time.Now()
 				rCtx, rCancel := context.WithTimeout(leadCtx, e.renewTimeout())
 				err := e.renewLock(rCtx)
 				rCancel()
@@ -122,10 +132,41 @@ func (e *Engine) runLeaderSession(ctx context.Context) {
 					e.logger.Warn("lost scheduler lock", "err", err)
 					return
 				}
-				e.markRenewed(time.Now())
+				e.markRenewed(attemptAt)
 			}
 		}
 	}()
+
+	// Initial Sync must succeed before starting fireTick or marking running=true.
+	syncBackoff := time.Second
+	for {
+		if leadCtx.Err() != nil {
+			leadCancel()
+			<-renewDone
+			e.release(context.Background())
+			return
+		}
+		sCtx, sCancel := context.WithTimeout(leadCtx, 15*time.Second)
+		err := e.Sync(sCtx)
+		sCancel()
+		if err == nil {
+			break
+		}
+		if leadCtx.Err() == nil {
+			e.logger.Error("initial job sync failed; retrying before dispatch", "err", err, "backoff", syncBackoff.String())
+		}
+		if sleepErr := ctxutil.Sleep(leadCtx, syncBackoff); sleepErr != nil {
+			leadCancel()
+			<-renewDone
+			e.release(context.Background())
+			return
+		}
+		syncBackoff *= 2
+		if syncBackoff > 10*time.Second {
+			syncBackoff = 10 * time.Second
+		}
+	}
+	e.setRunning(true)
 
 	cmdDone := make(chan struct{})
 	go func() {
@@ -230,6 +271,8 @@ func (e *Engine) lockTTL() time.Duration {
 }
 
 func (e *Engine) renewLock(ctx context.Context) error {
+	e.renewMu.Lock()
+	defer e.renewMu.Unlock()
 	if e.locker != nil {
 		ok, err := e.locker.Renew(ctx)
 		if err != nil {
@@ -252,12 +295,15 @@ func (e *Engine) renewLock(ctx context.Context) error {
 }
 
 func (e *Engine) release(ctx context.Context) {
+	rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	if e.ops != nil {
-		_ = e.ops.ReleaseLock(ctx, LockKey, e.workerID)
+		_ = e.ops.ReleaseLock(rCtx, LockKey, e.workerID)
 	}
 	if e.locker != nil {
-		_ = e.locker.Release(ctx)
+		_ = e.locker.Release(rCtx)
 	}
+	e.clearJobs()
 	e.setLeader(false)
 	e.setRunning(false)
 }

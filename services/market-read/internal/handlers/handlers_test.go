@@ -153,3 +153,34 @@ func TestBoardQuotesSingleflightPreventsStampede(t *testing.T) {
 		t.Fatalf("expected singleflight to coalesce 16 concurrent misses into 1 Redis read, got %d", calls)
 	}
 }
+
+func TestBoardAllMarketsRequiresCompleteShardsBeforeMerge(t *testing.T) {
+	store := &fakeBoardStore{
+		data: map[string]map[string]interface{}{
+			cache.BoardQuotesKeyPrefix + "US": {
+				"quotes": []interface{}{map[string]interface{}{"symbol": "AAPL", "market": "US", "price": 200.0}},
+				"source": "partial-us",
+			},
+			// HK & CN missing -> must fall back to legacy unified key instead of returning US-only
+			cache.BoardQuotesKey: {
+				"quotes": []interface{}{
+					map[string]interface{}{"symbol": "AAPL", "market": "US", "price": 200.0},
+					map[string]interface{}{"symbol": "00700", "market": "HK", "price": 400.0},
+				},
+				"source": "legacy-complete",
+			},
+		},
+	}
+	srv := &Server{BoardStore: store}
+	rec := httptest.NewRecorder()
+	srv.BoardQuotes(rec, httptest.NewRequest(http.MethodGet, "/market/board/quotes", nil))
+	var body struct {
+		Data map[string]interface{} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if body.Data["source"] != "legacy-complete" {
+		t.Fatalf("expected fallback to legacy-complete when shards are incomplete, got %v", body.Data["source"])
+	}
+}

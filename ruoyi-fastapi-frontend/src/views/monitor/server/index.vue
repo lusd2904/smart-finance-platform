@@ -173,10 +173,14 @@ const { proxy } = getCurrentInstance();
 
 function getList() {
   proxy.$modal.loading("正在加载服务监控数据，请稍候！");
-  getServer().then(response => {
-    server.value = response.data;
-    proxy.$modal.closeLoading();
-  });
+  getServer()
+    .then(response => {
+      server.value = response.data;
+    })
+    .catch(() => {})
+    .finally(() => {
+      proxy.$modal.closeLoading();
+    });
 }
 
 getList();

@@ -51,6 +51,7 @@ const markets = [
 ]
 
 const router = useRouter()
+const route = useRoute()
 const market = ref('')
 const items = ref([])
 const tradeDate = ref('')
@@ -141,8 +142,8 @@ async function refresh() {
 }
 
 onMounted(() => { load(); loadBacktest() })
-onActivated(() => {
-  if (!items.value.length) load()
+watch(() => route.meta?.tab, (tab) => {
+  if (tab === 'picks' && !items.value.length) load()
 })
 </script>
 

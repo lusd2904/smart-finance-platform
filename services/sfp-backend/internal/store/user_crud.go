@@ -264,6 +264,7 @@ func userToMap(u SysUser, dept *SysDept, roles []SysRole, posts []SysPost) map[s
 		"userId": u.UserID, "userName": u.UserName, "nickName": u.NickName,
 		"email": u.Email, "phonenumber": u.Phonenumber, "sex": u.Sex, "avatar": u.Avatar,
 		"status": u.Status, "remark": u.Remark,
+		"createTime": timeutil.FormatBeijing(u.CreateTime.Time),
 	}
 	if u.DeptID.Valid {
 		m["deptId"] = u.DeptID.Int64
@@ -318,7 +319,7 @@ func (db *DB) userListDataScopeClause(ctx context.Context, operatorID int64) (st
 			return "", nil, nil
 		}
 		switch strings.TrimSpace(role.DataScope) {
-		case "", "1":
+		case "1":
 			return "", nil, nil
 		case "2":
 			clauses = append(clauses, "u.dept_id IN (SELECT dept_id FROM sys_role_dept WHERE role_id=?)")
@@ -339,7 +340,7 @@ func (db *DB) userListDataScopeClause(ctx context.Context, operatorID int64) (st
 }
 
 // UserInDataScope 按 RuoYi sys_role.data_scope 语义判断目标用户是否在操作者的数据范围内（S1）。
-// 1=全部 2=自定义(sys_role_dept) 3=本部门 4=本部门及以下 5=仅本人；任一角色满足即放行。
+// 1=全部 2=自定义(sys_role_dept) 3=本部门 4=本部门及以下 5=仅本人；空值或未知值均故障封闭为仅本人。
 func (db *DB) UserInDataScope(ctx context.Context, operatorID, targetID int64) (bool, error) {
 	if operatorID == targetID {
 		return true, nil
@@ -366,7 +367,7 @@ func (db *DB) UserInDataScope(ctx context.Context, operatorID, targetID int64) (
 			return true, nil
 		}
 		switch strings.TrimSpace(role.DataScope) {
-		case "", "1":
+		case "1":
 			return true, nil
 		case "2":
 			if !targetDept.Valid {
@@ -397,6 +398,55 @@ func (db *DB) UserInDataScope(ctx context.Context, operatorID, targetID int64) (
 			}
 			if n > 0 {
 				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// DeptInDataScope 判断操作者是否有权在 targetDeptID 部门内创建/调整用户。
+func (db *DB) DeptInDataScope(ctx context.Context, operatorID, targetDeptID int64) (bool, error) {
+	roles, err := db.getUserRoles(ctx, operatorID)
+	if err != nil {
+		return false, err
+	}
+	var opDept sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT dept_id FROM sys_user WHERE user_id=?`, operatorID).Scan(&opDept); err != nil && err != sql.ErrNoRows {
+		return false, err
+	}
+	for _, role := range roles {
+		if role.RoleID == 1 || strings.EqualFold(strings.TrimSpace(role.RoleKey), "admin") || strings.TrimSpace(role.DataScope) == "1" {
+			return true, nil
+		}
+		if targetDeptID <= 0 {
+			continue
+		}
+		switch strings.TrimSpace(role.DataScope) {
+		case "2":
+			var n int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys_role_dept WHERE role_id=? AND dept_id=?`, role.RoleID, targetDeptID).Scan(&n); err != nil {
+				return false, err
+			}
+			if n > 0 {
+				return true, nil
+			}
+		case "3":
+			if opDept.Valid && opDept.Int64 == targetDeptID {
+				return true, nil
+			}
+		case "4":
+			if opDept.Valid && opDept.Int64 == targetDeptID {
+				return true, nil
+			}
+			if opDept.Valid {
+				var n int
+				if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys_dept WHERE dept_id=? AND FIND_IN_SET(?, ancestors)`,
+					targetDeptID, fmt.Sprintf("%d", opDept.Int64)).Scan(&n); err != nil {
+					return false, err
+				}
+				if n > 0 {
+					return true, nil
+				}
 			}
 		}
 	}

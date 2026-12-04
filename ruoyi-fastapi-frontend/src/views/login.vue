@@ -180,7 +180,10 @@ function handleLogin() {
           }
           return acc;
         }, {});
-        router.push({ path: redirect.value || "/portal", query: otherQueryParams });
+        const safeRedirect = typeof redirect.value === 'string' && redirect.value.startsWith('/') && !redirect.value.startsWith('//') && !redirect.value.includes('\\')
+          ? redirect.value
+          : '/portal';
+        router.push({ path: safeRedirect, query: otherQueryParams });
       }).catch(() => {
         loading.value = false;
         // 重新获取验证码

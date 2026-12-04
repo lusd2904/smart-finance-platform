@@ -88,7 +88,11 @@ func (q *Quotes) QuoteKline(ctx context.Context, userID int, symbol, market, per
 			}
 		} else {
 			data := sdkBroker(q.Sdk).GetCandlesticks(ctx, creds, code, mkt, lbPeriod, limit)
-			if items, ok := data["klines"].([]interface{}); ok {
+			if items, ok := data["klines"].([]map[string]interface{}); ok && len(items) > 0 {
+				klines = items
+				source = "longbridge"
+				fallback = "influx_empty"
+			} else if items, ok := data["klines"].([]interface{}); ok {
 				for _, it := range items {
 					if row, ok := it.(map[string]interface{}); ok {
 						klines = append(klines, row)

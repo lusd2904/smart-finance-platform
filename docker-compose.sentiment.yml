@@ -109,6 +109,7 @@ services:
     stop_grace_period: 30s
     env_file: *go-env-file
     environment:
+      TZ: Asia/Shanghai
       LISTEN_ADDR: ":8080"
       DB_HOST: sentiment-mysql
       REDIS_HOST: ruoyi-redis
@@ -142,6 +143,7 @@ services:
     stop_grace_period: 20s
     env_file: *go-env-file
     environment:
+      TZ: Asia/Shanghai
       LISTEN_ADDR: ":8080"
       DB_HOST: sentiment-mysql
       REDIS_HOST: ruoyi-redis
@@ -172,6 +174,7 @@ services:
     stop_grace_period: 30s
     env_file: *go-env-file
     environment:
+      TZ: Asia/Shanghai
       LISTEN_ADDR: ":8080"
       DB_HOST: sentiment-mysql
       REDIS_HOST: ruoyi-redis
@@ -399,10 +402,11 @@ services:
     image: sfp-algo:${SFP_IMAGE_TAG:-latest} # E4a: 发布时设置 SFP_IMAGE_TAG=<git sha / 版本号> 以便回滚
     container_name: sfp-algo
     logging: *default-logging
+    stop_grace_period: 20s
     environment:
       DB_HOST: sentiment-mysql
       DB_PORT: "3306"
-      DB_USER: root
+      DB_USER: ${DB_USERNAME:-root}
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       DB_NAME: sentiment-ai
     depends_on:
@@ -459,7 +463,7 @@ services:
     networks:
       - sentiment-network
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p$$MYSQL_ROOT_PASSWORD"]
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h localhost -u root --silent"]
       interval: 5s
       timeout: 10s
       retries: 30
@@ -512,9 +516,9 @@ services:
       BACKUP_DIR: /backups
     command:
       [
-        "sh",
+        "bash",
         "-c",
-        "mkdir -p /backups && while true; do TS=$$(date +%Y%m%d_%H%M%S); mysqldump -h \"$${MYSQL_HOST}\" -u \"$${MYSQL_USER}\" --single-transaction --routines --triggers \"$${MYSQL_DATABASE}\" | gzip > \"/backups/mysql_$${TS}.sql.gz\" && find /backups -name 'mysql_*.sql.gz' -mtime +14 -delete; sleep 86400; done",
+        "set -o pipefail; mkdir -p /backups && while true; do TS=$$(date +%Y%m%d_%H%M%S); TMP=\"/backups/.mysql_$${TS}.sql.gz.tmp\"; OUT=\"/backups/mysql_$${TS}.sql.gz\"; if mysqldump -h \"$${MYSQL_HOST}\" -u \"$${MYSQL_USER}\" --single-transaction --routines --triggers \"$${MYSQL_DATABASE}\" | gzip > \"$${TMP}\" && test -s \"$${TMP}\"; then mv \"$${TMP}\" \"$${OUT}\" && find /backups -name 'mysql_*.sql.gz' -mtime +14 -delete; else rm -f \"$${TMP}\"; echo \"backup failed at $${TS}\" >&2; fi; sleep 86400; done",
       ]
     volumes:
       - ./backups:/backups

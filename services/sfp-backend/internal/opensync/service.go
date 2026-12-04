@@ -214,7 +214,7 @@ func (s *Service) IssueTokenFromIP(ctx context.Context, username, password, clie
 		return nil, s.recordAuthFailure(ctx, userName, clientIP)
 	}
 	if s.kv != nil {
-		_ = s.kv.Del(ctx, fmt.Sprintf("%s:%s", syncUserFailKey, userName))
+		_ = s.kv.Del(ctx, fmt.Sprintf("%s:%s", syncUserFailKey, syncLockSubject(userName, clientIP)))
 	}
 
 	bundle, err := s.users.GetUserBundle(ctx, user.UserID)
@@ -242,6 +242,13 @@ func (s *Service) IssueTokenFromIP(ctx context.Context, username, password, clie
 	}, nil
 }
 
+func syncLockSubject(userName, clientIP string) string {
+	if strings.TrimSpace(clientIP) == "" {
+		return userName
+	}
+	return userName + "@" + strings.TrimSpace(clientIP)
+}
+
 func (s *Service) checkRateLimit(ctx context.Context, userName, clientIP string) error {
 	if s.kv == nil {
 		return nil
@@ -251,10 +258,11 @@ func (s *Service) checkRateLimit(ctx context.Context, userName, clientIP string)
 			return errService(syncLockedMsg)
 		}
 	}
-	if lock, err := s.kv.Get(ctx, fmt.Sprintf("%s:%s", syncUserLockKey, userName)); err == nil && lock != "" {
+	subj := syncLockSubject(userName, clientIP)
+	if lock, err := s.kv.Get(ctx, fmt.Sprintf("%s:%s", syncUserLockKey, subj)); err == nil && lock != "" {
 		return errService(syncLockedMsg)
 	}
-	if n, err := s.kv.GetInt64(ctx, fmt.Sprintf("%s:%s", syncUserFailKey, userName)); err == nil && n >= syncMaxFail {
+	if n, err := s.kv.GetInt64(ctx, fmt.Sprintf("%s:%s", syncUserFailKey, subj)); err == nil && n >= syncMaxFail {
 		return errService(syncLockedMsg)
 	}
 	return nil
@@ -265,9 +273,10 @@ func (s *Service) recordAuthFailure(ctx context.Context, userName, clientIP stri
 		if clientIP != "" {
 			_, _ = s.kv.IncrWithTTL(ctx, fmt.Sprintf("%s:%s", syncIPFailKey, clientIP), syncLockTTL)
 		}
-		failKey := fmt.Sprintf("%s:%s", syncUserFailKey, userName)
+		subj := syncLockSubject(userName, clientIP)
+		failKey := fmt.Sprintf("%s:%s", syncUserFailKey, subj)
 		if n, err := s.kv.IncrWithTTL(ctx, failKey, syncLockTTL); err == nil && n >= syncMaxFail {
-			_ = s.kv.Set(ctx, fmt.Sprintf("%s:%s", syncUserLockKey, userName), userName, syncLockTTL)
+			_ = s.kv.Set(ctx, fmt.Sprintf("%s:%s", syncUserLockKey, subj), userName, syncLockTTL)
 			_ = s.kv.Del(ctx, failKey)
 			return errService(syncLockedMsg)
 		}

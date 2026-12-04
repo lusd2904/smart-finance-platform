@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/response"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/rbac"
 )
 
 const (
@@ -153,7 +155,6 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "会话创建失败")
 		return
 	}
-	_, _ = s.Store.AddChatMessage(ctx, sessionID, "user", req.Message, "", req.Images, nil, false)
 
 	temperature := model.Temperature
 	if userCfg.Temperature != nil {
@@ -179,10 +180,15 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if _, err := s.Store.AddChatMessage(ctx, sessionID, "user", req.Message, "", req.Images, nil, false); err != nil {
+		response.Error(w, "保存对话消息失败")
+		return
+	}
 	messages = append(messages, llm.ChatMessage{Role: "user", Content: req.Message})
 
 	runID := strings.ReplaceAll(uuid.NewString(), "-", "")
 	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	s.Runs.RegisterOwner(runID, user.UserID, cancel)
 	defer s.Runs.Done(runID)
 
@@ -207,8 +213,7 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = writeEvent(llm.StreamEvent{Type: "meta", SessionID: sessionID})
 
-	client := llm.NewStreamClient(300 * time.Second)
-	result, err := client.StreamChat(streamCtx, llm.StreamRequest{
+	result, err := s.LLM().StreamChat(streamCtx, llm.StreamRequest{
 		BaseURL: model.BaseURL, APIKey: model.APIKey, Model: model.ModelCode,
 		Temperature: temperature, MaxTokens: model.MaxTokens, Messages: messages, Reasoning: reasoning,
 	}, runID, writeEvent)
@@ -392,8 +397,9 @@ func (s *Server) ChatConsultant(w http.ResponseWriter, r *http.Request) {
 		msgs = append(msgs, llm.ChatMessage{Role: sanitizeHistoryRole(rawRole), Content: content})
 	}
 	msgs = append(msgs, llm.ChatMessage{Role: "user", Content: message})
-	client := llm.NewStreamClient(120 * time.Second)
-	reply, err := client.CompleteChat(r.Context(), llm.StreamRequest{
+	llmCtx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	defer cancel()
+	reply, err := s.LLM().CompleteChat(llmCtx, llm.StreamRequest{
 		BaseURL: model.BaseURL, APIKey: model.APIKey, Model: model.ModelCode,
 		Temperature: model.Temperature, Messages: msgs,
 	})
@@ -437,8 +443,9 @@ func (s *Server) ChatOneshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prompt := fmt.Sprintf("请对标的 %s (%s) 给出简洁的 One-Shot 技术研判，包含 score(0-100)、decision、confidence、risk_level、operation_advice 字段，输出 JSON。", symbol, market)
-	client := llm.NewStreamClient(120 * time.Second)
-	raw, err := client.CompleteChat(r.Context(), llm.StreamRequest{
+	llmCtx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	defer cancel()
+	raw, err := s.LLM().CompleteChat(llmCtx, llm.StreamRequest{
 		BaseURL: model.BaseURL, APIKey: model.APIKey, Model: model.ModelCode,
 		Temperature: 0.2,
 		Messages: []llm.ChatMessage{
@@ -508,7 +515,7 @@ func (s *Server) OpenToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if kv != nil {
-		_ = kv.Del(r.Context(), fmt.Sprintf("%s:%s", openUserFailKey, userName))
+		_ = kv.Del(r.Context(), fmt.Sprintf("%s:%s", openUserFailKey, openLockSubject(userName, clientIP)))
 	}
 	// FIX 2026-11-22 (S6): 只对持有 ai:req:list 的账号签发开放令牌。
 	if pc, ok := authn.(openPermChecker); ok {
@@ -544,6 +551,13 @@ func (s *Server) OpenToken(w http.ResponseWriter, r *http.Request) {
 	response.Success(w, store.FormatOpenToken(signed, 60))
 }
 
+func openLockSubject(userName, clientIP string) string {
+	if strings.TrimSpace(clientIP) == "" {
+		return userName
+	}
+	return userName + "@" + strings.TrimSpace(clientIP)
+}
+
 func checkOpenRateLimit(ctx context.Context, kv openKV, userName, clientIP string) error {
 	if kv == nil {
 		return nil
@@ -553,10 +567,11 @@ func checkOpenRateLimit(ctx context.Context, kv openKV, userName, clientIP strin
 			return errors.New(openLockedMsg)
 		}
 	}
-	if lock, err := kv.Get(ctx, fmt.Sprintf("%s:%s", openUserLockKey, userName)); err == nil && lock != "" {
+	subj := openLockSubject(userName, clientIP)
+	if lock, err := kv.Get(ctx, fmt.Sprintf("%s:%s", openUserLockKey, subj)); err == nil && lock != "" {
 		return errors.New(openLockedMsg)
 	}
-	if n, err := kv.GetInt64(ctx, fmt.Sprintf("%s:%s", openUserFailKey, userName)); err == nil && n >= openMaxFail {
+	if n, err := kv.GetInt64(ctx, fmt.Sprintf("%s:%s", openUserFailKey, subj)); err == nil && n >= openMaxFail {
 		return errors.New(openLockedMsg)
 	}
 	return nil
@@ -567,9 +582,10 @@ func recordOpenAuthFailure(ctx context.Context, kv openKV, userName, clientIP st
 		if clientIP != "" {
 			_, _ = kv.IncrWithTTL(ctx, fmt.Sprintf("%s:%s", openIPFailKey, clientIP), openLockTTL)
 		}
-		failKey := fmt.Sprintf("%s:%s", openUserFailKey, userName)
+		subj := openLockSubject(userName, clientIP)
+		failKey := fmt.Sprintf("%s:%s", openUserFailKey, subj)
 		if n, err := kv.IncrWithTTL(ctx, failKey, openLockTTL); err == nil && n >= openMaxFail {
-			_ = kv.Set(ctx, fmt.Sprintf("%s:%s", openUserLockKey, userName), userName, openLockTTL)
+			_ = kv.Set(ctx, fmt.Sprintf("%s:%s", openUserLockKey, subj), userName, openLockTTL)
 			_ = kv.Del(ctx, failKey)
 			return errors.New(openLockedMsg)
 		}
@@ -592,10 +608,13 @@ func loginClientIP(r *http.Request) string {
 	}
 	peer := net.ParseIP(host)
 	if peer != nil && (peer.IsLoopback() || peer.IsPrivate()) {
-		for _, h := range []string{"CF-Connecting-IP", "X-Real-IP"} {
-			if v := strings.TrimSpace(r.Header.Get(h)); net.ParseIP(v) != nil {
+		if strings.TrimSpace(os.Getenv("TRUST_CF_HEADERS")) == "1" {
+			if v := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); net.ParseIP(v) != nil {
 				return v
 			}
+		}
+		if v := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(v) != nil {
+			return v
 		}
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			if v := strings.TrimSpace(strings.Split(xff, ",")[0]); net.ParseIP(v) != nil {
@@ -685,7 +704,7 @@ func (s *Server) verifyOpenBearer(r *http.Request) error {
 		return fmt.Errorf("令牌校验服务未就绪")
 	}
 	stored, err := kv.Get(r.Context(), store.OpenTokenRedisKey(sessionID))
-	if err != nil || stored != tokenStr {
+	if err != nil || !rbac.ConstantTimeTokenEqual(stored, tokenStr) {
 		return fmt.Errorf("令牌已失效，请重新登录")
 	}
 	return nil

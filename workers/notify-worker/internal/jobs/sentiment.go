@@ -433,7 +433,12 @@ func (s *Service) persistAnalysis(ctx context.Context, newsIDs []int64, modelNam
 	}
 	r := aiResult.Result
 	ns := func(v string) sql.NullString { return sql.NullString{String: v, Valid: v != ""} }
-	res, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `
 INSERT INTO sentiment_analysis (
   news_count, news_ids, title, summary, us_direction, us_score, us_reason,
   hk_direction, hk_score, hk_reason, a_direction, a_score, a_reason,
@@ -447,14 +452,19 @@ INSERT INTO sentiment_analysis (
 	}
 	analysisID, _ := res.LastInsertId()
 	if len(newsIDs) > 0 {
-		if err := s.markNewsAnalyzed(ctx, newsIDs); err != nil {
-			return analysisID, err
+		if err := markNewsAnalyzedExec(ctx, tx, newsIDs); err != nil {
+			return 0, err
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	return analysisID, nil
 }
 
-func (s *Service) markNewsAnalyzed(ctx context.Context, newsIDs []int64) error {
+func markNewsAnalyzedExec(ctx context.Context, exec interface {
+	ExecContext(context.Context, string, ...interface{}) (sql.Result, error)
+}, newsIDs []int64) error {
 	if len(newsIDs) == 0 {
 		return nil
 	}
@@ -464,6 +474,6 @@ func (s *Service) markNewsAnalyzed(ctx context.Context, newsIDs []int64) error {
 	for i, id := range newsIDs {
 		args[i] = id
 	}
-	_, err := s.db.ExecContext(ctx, "UPDATE sentiment_news SET analyzed='1' WHERE news_id IN ("+placeholders+")", args...)
+	_, err := exec.ExecContext(ctx, "UPDATE sentiment_news SET analyzed='1' WHERE news_id IN ("+placeholders+")", args...)
 	return err
 }

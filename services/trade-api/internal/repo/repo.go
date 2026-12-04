@@ -30,19 +30,25 @@ FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(&appKey, &secret, 
 	return tradeexec.DecodeLongbridgeCreds(userID, appKey.String, secret.String, token.String, region.String, r.CredentialKey, r.JWTSecret, r.AppEnv), nil
 }
 
-func (r *Repo) LoadSettings(ctx context.Context, userID int) tradeexec.UserSettings {
+func (r *Repo) LoadSettings(ctx context.Context, userID int) (tradeexec.UserSettings, error) {
 	var appKey, token, enabled sql.NullString
 	var ratio, pct sql.NullFloat64
-	err := r.DB.QueryRowContext(ctx, `
-SELECT app_key, access_token, auto_trade_enabled, daily_buy_ratio, max_symbol_position_pct
-FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(&appKey, &token, &enabled, &ratio, &pct)
 	s := tradeexec.UserSettings{
 		UserID:               userID,
 		DailyBuyRatio:        tradeexec.ClampDailyBuyRatio(tradeexec.DailyBuyPositionRatio),
 		MaxSymbolPositionPct: tradeexec.DefaultMaxSymbolPositionPct,
 	}
+	if r == nil || r.DB == nil {
+		return s, fmt.Errorf("settings db is nil")
+	}
+	err := r.DB.QueryRowContext(ctx, `
+SELECT app_key, access_token, auto_trade_enabled, daily_buy_ratio, max_symbol_position_pct
+FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(&appKey, &token, &enabled, &ratio, &pct)
+	if err == sql.ErrNoRows {
+		return s, nil
+	}
 	if err != nil {
-		return s
+		return s, err
 	}
 	s.HasKeys = strings.TrimSpace(appKey.String) != "" && strings.TrimSpace(token.String) != ""
 	s.AutoTradeEnabled = s.HasKeys && strings.TrimSpace(enabled.String) == "1"
@@ -52,7 +58,7 @@ FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(&appKey, &token, &
 	if pct.Valid {
 		s.MaxSymbolPositionPct = tradeexec.ClampMaxSymbolPositionPct(pct.Float64)
 	}
-	return s
+	return s, nil
 }
 
 func (r *Repo) SaveAutoSettings(ctx context.Context, userID int, enabled bool, dailyBuyRatio, maxSymbolPct float64) error {
@@ -67,15 +73,63 @@ WHERE user_id = ?`, flag, tradeexec.ClampDailyBuyRatio(dailyBuyRatio), tradeexec
 	return err
 }
 
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if rs := []rune(s); len(rs) > max {
+		return string(rs[:max])
+	}
+	return s
+}
+
+// CreatePendingOrderIntent executes a strict INSERT without ON DUPLICATE KEY UPDATE so any conflicting
+// client_order_id fails closed rather than overwriting an existing order intent.
+func (r *Repo) CreatePendingOrderIntent(ctx context.Context, clientOrderID string, userID int, market, symbol, side, orderType string, qty, price float64, message string) error {
+	if r == nil || r.DB == nil {
+		return fmt.Errorf("intent db is nil")
+	}
+	cid := strings.TrimSpace(clientOrderID)
+	if cid == "" {
+		return fmt.Errorf("client_order_id 不能为空")
+	}
+	if len(cid) > 64 {
+		return fmt.Errorf("client_order_id 长度不能超过 64")
+	}
+	_, err := r.DB.ExecContext(ctx, `
+INSERT INTO trade_order_intent (client_order_id, user_id, market, symbol, side, order_type, quantity, price, status, broker_order_id, message)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)`,
+		cid, userID, strings.ToUpper(market), strings.ToUpper(symbol), strings.ToUpper(side), strings.ToUpper(orderType),
+		qty, price, truncateRunes(message, 500))
+	return err
+}
+
+// UpdateOrderIntent updates only the caller's existing intent row with broker outcome details.
+func (r *Repo) UpdateOrderIntent(ctx context.Context, clientOrderID string, userID int, status, brokerOrderID, message string) error {
+	if r == nil || r.DB == nil {
+		return fmt.Errorf("intent db is nil")
+	}
+	cid := strings.TrimSpace(clientOrderID)
+	if cid == "" {
+		return nil
+	}
+	_, err := r.DB.ExecContext(ctx, `
+UPDATE trade_order_intent
+SET status = ?,
+    broker_order_id = COALESCE(NULLIF(?, ''), broker_order_id),
+    message = ?
+WHERE client_order_id = ? AND user_id = ?`,
+		status, brokerOrderID, truncateRunes(message, 500), cid, userID)
+	return err
+}
+
 func (r *Repo) RecordOrderIntent(ctx context.Context, clientOrderID string, userID int, market, symbol, side, orderType string, qty, price float64, status, brokerOrderID, message string) error {
 	if r == nil || r.DB == nil || strings.TrimSpace(clientOrderID) == "" {
 		return nil
 	}
 	// FIX 2026-11-22 (T2e): 唯一键迁移为 (user_id, client_order_id) 之前（见 sql/fix-20261122-trade-order-intent.sql），
 	// ON DUPLICATE 时只允许同一用户更新自己的记录，防止跨用户覆盖；跨用户冲突返回错误。
-	if mr := []rune(message); len(mr) > 500 {
-		message = string(mr[:500])
-	}
+	message = truncateRunes(message, 500)
 	res, err := r.DB.ExecContext(ctx, `
 INSERT INTO trade_order_intent (client_order_id, user_id, market, symbol, side, order_type, quantity, price, status, broker_order_id, message)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

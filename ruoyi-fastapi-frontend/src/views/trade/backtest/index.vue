@@ -56,11 +56,16 @@ async function run(){
   } catch { /* 错误提示已由请求拦截器弹出 */ } finally { running.value=false }
 }
 async function show(row){
-  const res=await getBacktest(row.id); current.value=res.data||row; render()
+  try {
+    const res=await getBacktest(row.id); current.value=res.data||row; render()
+  } catch { /* 错误提示已由请求拦截器弹出 */ }
 }
 function render(){
   if(!chartRef.value) return
-  if(!chart) chart=echarts.init(chartRef.value)
+  if(!chart || chart.isDisposed?.() || chart.getDom?.() !== chartRef.value){
+    if(chart && !chart.isDisposed?.()) chart.dispose()
+    chart=echarts.init(chartRef.value)
+  }
   const eq=current.value.equity||[]
   const opt=applyChartTheme({
     tooltip:{trigger:'axis'},

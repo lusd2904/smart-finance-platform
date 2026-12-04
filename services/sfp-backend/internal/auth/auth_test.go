@@ -2,6 +2,7 @@ package auth_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,10 +12,11 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/config"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/rbac"
 )
 
 func TestJWTPayloadShape(t *testing.T) {
-	secret := "ci_test_secret_key_0123456789abcdef"
+	secret := strings.Repeat("test-jwt-", 4)
 	claims := jwt.MapClaims{
 		"user_id":    "1",
 		"user_name":  "admin",
@@ -139,5 +141,30 @@ func TestLogoutIgnoresStaleOrForgedToken(t *testing.T) {
 	}
 	if n, _ := rdb.Exists(ctx, "access_token:7", "current_user:7").Result(); n != 0 {
 		t.Fatalf("expected active logout to clear session and cache, remaining=%d", n)
+	}
+}
+
+func TestInvalidateUserClearsRBACPermsCache(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mr.Close)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	svc := auth.New(&config.Config{
+		JWTSecret:      "unit-test-secret-key-at-least-32-bytes",
+		JWTAlgorithm:   "HS256",
+		JWTRedisExpire: time.Hour,
+	}, rdb, nil)
+	ctx := context.Background()
+	_ = rdb.Set(ctx, "current_user:12", `{"user":{"userId":12,"userName":"u12"}}`, time.Hour).Err()
+	_ = rdb.Set(ctx, "sfp_routers:12", "0\n[]", time.Hour).Err()
+	_ = rdb.Set(ctx, rbac.PermsCacheKey(12), `["system:user:list"]`, time.Hour).Err()
+
+	svc.InvalidateUser(ctx, 12)
+	if n, _ := rdb.Exists(ctx, "current_user:12", "sfp_routers:12", rbac.PermsCacheKey(12)).Result(); n != 0 {
+		t.Fatalf("InvalidateUser must clear current_user, sfp_routers, and rbac perms cache, remaining=%d", n)
 	}
 }

@@ -425,15 +425,51 @@ func tsRankLast(xs []float64, window int) float64 {
 	}
 	win := xs[len(xs)-n:]
 	lastV := win[len(win)-1]
+	if math.IsNaN(lastV) || math.IsInf(lastV, 0) {
+		return 0
+	}
 	less, equal := 0, 0
 	for _, v := range win {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
 		if v < lastV {
 			less++
 		} else if v == lastV {
 			equal++
 		}
 	}
-	return (float64(less) + 0.5*float64(equal)) / float64(len(win))
+	if less+equal == 0 {
+		return 0
+	}
+	return (float64(less) + 0.5*float64(equal)) / float64(less+equal)
+}
+
+// rollingTsRankSeries computes a causal (zero look-ahead) rolling mid-rank series
+// using only [max(0, i-window+1)..i] at each step i, decoupling factor values from
+// total fetch history length.
+func rollingTsRankSeries(xs []float64, window int) []float64 {
+	n := len(xs)
+	out := make([]float64, n)
+	if n == 0 || window <= 0 {
+		return out
+	}
+	for i := 0; i < n; i++ {
+		out[i] = tsRankLast(xs[:i+1], window)
+	}
+	return out
+}
+
+// tsRankValidTail trims leading warmup indices before evaluating tsRankLast so
+// uninitialized 0 placeholders do not skew short-history percentiles.
+func tsRankValidTail(xs []float64, warmup, window int) float64 {
+	if warmup < 0 {
+		warmup = 0
+	}
+	if len(xs) <= warmup {
+		return 0
+	}
+	return tsRankLast(xs[warmup:], window)
 }
 
 func argMaxLast(xs []float64, window int) float64 {

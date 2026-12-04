@@ -1,6 +1,6 @@
 module github.com/lusd2904/smart-finance-platform/services/sfp-intel
 
-go 1.24
+go 1.26.0
 
 require (
 	github.com/go-sql-driver/mysql v1.8.1
@@ -9,6 +9,7 @@ require (
 	github.com/lusd2904/smart-finance-platform/services/sfpshared v0.0.0
 	github.com/redis/go-redis/v9 v9.7.3
 	golang.org/x/crypto v0.35.0
+	golang.org/x/sync v0.25.0
 )
 
 require (

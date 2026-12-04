@@ -109,3 +109,38 @@ func TestFetchSymbolContentAPIError(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+func TestFetchSymbolContent429RetryNilFileURLAndPartialTolerance(t *testing.T) {
+	newsCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/filings"):
+			io.WriteString(w, `{"code":0,"data":{"items":[{"id":"f1","title":"10-K","file_urls":[null],"publish_at":"1770000000"}]}}`)
+		case strings.HasSuffix(r.URL.Path, "/news"):
+			newsCalls++
+			if newsCalls == 1 {
+				w.Header().Set("Retry-After", "0")
+				http.Error(w, "rate limited", http.StatusTooManyRequests)
+				return
+			}
+			io.WriteString(w, `{"code":0,"data":{"items":[{"id":"n1","title":"Retry OK","url":"https://lb.example/n1"}]}}`)
+		case strings.HasSuffix(r.URL.Path, "/topics"):
+			http.Error(w, "topics temporary down", http.StatusNotFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Creds{AppKey: "k", AppSecret: "s", AccessToken: "tok", HTTPURL: srv.URL})
+	bundle, err := cli.FetchSymbolContent(context.Background(), "AAPL.US", []string{"announcement", "news", "topic"})
+	if err != nil {
+		t.Fatalf("partial success should tolerate topics failure, got %v", err)
+	}
+	if newsCalls != 2 || len(bundle["news"]) != 1 || bundle["news"][0].Title != "Retry OK" {
+		t.Fatalf("expected 429 retry to succeed, calls=%d news=%+v", newsCalls, bundle["news"])
+	}
+	if len(bundle["announcement"]) != 1 || bundle["announcement"][0].URL != "" {
+		t.Fatalf("expected nil file_urls[0] safe empty string, got %+v", bundle["announcement"])
+	}
+}

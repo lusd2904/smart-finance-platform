@@ -173,7 +173,10 @@ func (c *Client) CompleteChat(ctx context.Context, req StreamRequest) (string, e
 		return "", err
 	}
 	defer resp.Body.Close()
-	rawBytes, _ := io.ReadAll(resp.Body)
+	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMResponseBytes))
+	if err != nil {
+		return "", fmt.Errorf("读取模型响应失败: %w", err)
+	}
 	if resp.StatusCode >= 400 {
 		return "", fmt.Errorf("http %d: %s", resp.StatusCode, truncate(string(rawBytes), 500))
 	}

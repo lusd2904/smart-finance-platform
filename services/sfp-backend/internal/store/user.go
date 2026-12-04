@@ -84,7 +84,7 @@ func (db *DB) getUserDept(ctx context.Context, userID int64) (*SysDept, error) {
 
 func (db *DB) getUserRoles(ctx context.Context, userID int64) ([]SysRole, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT DISTINCT r.role_id, r.role_name, r.role_key, r.role_sort, r.data_scope,
+		SELECT DISTINCT r.role_id, r.role_name, r.role_key, r.role_sort, COALESCE(NULLIF(r.data_scope, ''), '5'),
 		       r.menu_check_strictly, r.dept_check_strictly, r.status, IFNULL(r.remark,'')
 		FROM sys_user u
 		LEFT JOIN sys_user_role ur ON u.user_id=ur.user_id

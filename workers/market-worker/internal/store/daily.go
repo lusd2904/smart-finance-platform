@@ -44,7 +44,11 @@ func upsertDailyBars(ctx context.Context, db dbExecer, rows []kline.Row) (int, e
 		}
 		turnover := r.Turnover
 		if turnover <= 0 && r.Close > 0 && r.Volume > 0 {
-			turnover = r.Close * r.Volume
+			if strings.EqualFold(r.Market, "CN") {
+				turnover = r.Close * r.Volume * 100
+			} else {
+				turnover = r.Close * r.Volume
+			}
 		}
 		batch = append(batch, []interface{}{r.Symbol, r.Market, r.TradeDate, r.Open, r.High, r.Low, r.Close, r.Volume, turnover, source})
 	}

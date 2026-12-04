@@ -326,7 +326,7 @@ func (s *Service) StartDigestLane(ctx context.Context, logger *slog.Logger) {
 	if err := s.ensureDigestTables(ctx); err != nil {
 		logger.Warn("ai digest ddl failed", "err", err)
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE symbol_ai_digest_task SET status='pending' WHERE status='running'`)
+	_, _ = s.db.ExecContext(ctx, `UPDATE symbol_ai_digest_task SET status='pending' WHERE status='running' AND started_at < NOW() - INTERVAL 15 MINUTE`)
 	// tasks older than 36h are superseded by the next round
 	_, _ = s.db.ExecContext(ctx, `UPDATE symbol_ai_digest_task SET status='expired' WHERE status='pending' AND created_at < DATE_SUB(NOW(), INTERVAL 36 HOUR)`)
 	logger.Info("ai digest lane started", "concurrency", n)
@@ -335,13 +335,22 @@ func (s *Service) StartDigestLane(ctx context.Context, logger *slog.Logger) {
 	var moodAt time.Time
 	getMood := func() moodPayload {
 		mu.Lock()
-		defer mu.Unlock()
-		if time.Since(moodAt) > 10*time.Minute {
-			if m, err := s.loadMood(ctx); err == nil {
-				mood, moodAt = m, time.Now()
-			}
+		fresh := time.Since(moodAt) <= 10*time.Minute
+		cached := mood
+		mu.Unlock()
+		if fresh {
+			return cached
 		}
-		return mood
+		if m, err := s.loadMood(ctx); err == nil {
+			mu.Lock()
+			mood, moodAt = m, time.Now()
+			mu.Unlock()
+			return m
+		}
+		mu.Lock()
+		cached = mood
+		mu.Unlock()
+		return cached
 	}
 	// 自动排程：指标跑完且到了该市场的 AI 开始时间（北京时间 A股16:00 / 港股17:10 / 美股次日06:00）就排当天任务。
 	// sys_job 的 symbol_ai_digest 只是兜底（llm 队列积压时也不依赖它）。
@@ -429,19 +438,21 @@ func (s *Service) runDigestTask(ctx context.Context, logger *slog.Logger, id int
 	flat, analysisID, model, err := s.digestOne(tctx, market, symbol, sess, reason, mood)
 	cancel()
 	dur := int(time.Since(start).Milliseconds())
+	finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer finCancel()
 	if err != nil {
 		next := "pending"
 		if attempts >= 3 {
 			next = "failed"
 		}
-		_, _ = s.db.ExecContext(ctx, `UPDATE symbol_ai_digest_task SET status=?, last_error=?, duration_ms=?, model=?, finished_at=NOW() WHERE id=?`,
+		_, _ = s.db.ExecContext(finCtx, `UPDATE symbol_ai_digest_task SET status=?, last_error=?, duration_ms=?, model=?, finished_at=NOW() WHERE id=?`,
 			next, truncateStr(err.Error(), 480), dur, model, id)
 		logger.Warn("ai digest task failed", "id", id, "symbol", symbol, "market", market, "attempt", attempts, "err", truncateStr(err.Error(), 200))
 		return
 	}
 	_ = flat
-	_, _ = s.db.ExecContext(ctx, `UPDATE symbol_ai_digest_task SET status='done', last_error=NULL, analysis_id=?, model=?, duration_ms=?, finished_at=NOW() WHERE id=?`, analysisID, model, dur, id)
-	_, _ = s.db.ExecContext(ctx, `INSERT INTO symbol_ai_digest_state(market,symbol,last_session,last_analysis_id,last_time) VALUES(?,?,?,?,NOW())
+	_, _ = s.db.ExecContext(finCtx, `UPDATE symbol_ai_digest_task SET status='done', last_error=NULL, analysis_id=?, model=?, duration_ms=?, finished_at=NOW() WHERE id=?`, analysisID, model, dur, id)
+	_, _ = s.db.ExecContext(finCtx, `INSERT INTO symbol_ai_digest_state(market,symbol,last_session,last_analysis_id,last_time) VALUES(?,?,?,?,NOW())
 ON DUPLICATE KEY UPDATE last_session=VALUES(last_session), last_analysis_id=VALUES(last_analysis_id), last_time=VALUES(last_time)`, market, symbol, sess, analysisID)
 }
 

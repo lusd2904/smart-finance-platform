@@ -96,3 +96,15 @@ func TestListNewsFulltextKeysetAndFallback(t *testing.T) {
 		t.Fatalf("expected summary projection and keyset ordering, got %s", qs[1])
 	}
 }
+
+func TestSelectModelRowPrefersGrokInSentimentScopeFirst(t *testing.T) {
+	models := []AiModelRow{
+		{ModelID: 1, Scope: sql.NullString{String: "sentiment", Valid: true}, ModelCode: sql.NullString{String: "gpt-4o", Valid: true}, ModelSort: 1},
+		{ModelID: 2, Scope: sql.NullString{String: "sentiment", Valid: true}, ModelCode: sql.NullString{String: "x-ai/grok-4.6", Valid: true}, ModelSort: 2},
+		{ModelID: 3, Scope: sql.NullString{String: "chat", Valid: true}, ModelCode: sql.NullString{String: "grok-4.6", Valid: true}, ModelSort: 0},
+	}
+	chosen := selectModelRow(models)
+	if chosen == nil || chosen.ModelID != 2 {
+		t.Fatalf("expected ModelID 2 (sentiment+preferred), got %+v", chosen)
+	}
+}

@@ -43,6 +43,13 @@ export function getQuotesHub(opts) {
   return hubSingleton
 }
 
+export function resetQuotesHub() {
+  if (hubSingleton && typeof hubSingleton.forceDisconnect === 'function') {
+    hubSingleton.forceDisconnect()
+  }
+  hubSingleton = null
+}
+
 /** 兼容旧调用：每页 bind 实际复用单例，只多一个指数监听。 */
 export function bindMarketQuotesSocket({ onData, intervalSec = 15 } = {}) {
   const hub = getQuotesHub({ intervalSec })

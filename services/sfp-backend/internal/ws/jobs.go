@@ -144,22 +144,54 @@ func (g *JobsGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer close(done)
 	go jobsPingLoop(conn, done)
 
+	readDone := make(chan struct{})
+	go g.readLoop(conn, writer, readDone)
+
 	interval := normalizeInterval(r.URL.Query().Get("interval"))
 	lastVerify := time.Now()
 	log.Printf("[jobs-ws] connected interval=%ds", interval)
+
+	if err := writer.writeJSON(scheduler.JobsLiteSnapshot(r.Context(), g.Scheduler)); err != nil {
+		return
+	}
+
+	ticker := time.NewTicker(time.Duration(interval) * time.Second)
+	defer ticker.Stop()
+
 	for {
-		if time.Since(lastVerify) >= wsReauthInterval {
-			if err := g.Auth.VerifySession(r.Context(), token); err != nil {
-				writer.closeAuth()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-readDone:
+			return
+		case <-ticker.C:
+			if time.Since(lastVerify) >= wsReauthInterval {
+				user, err := g.Auth.AuthenticateToken(r.Context(), token)
+				if err != nil || !user.HasPerm("analysis:job:list") {
+					writer.closeAuth()
+					return
+				}
+				lastVerify = time.Now()
+			}
+			if err := writer.writeJSON(scheduler.JobsLiteSnapshot(r.Context(), g.Scheduler)); err != nil {
 				return
 			}
-			lastVerify = time.Now()
 		}
-		if err := writer.writeJSON(scheduler.JobsLiteSnapshot(r.Context(), g.Scheduler)); err != nil {
+	}
+}
+
+func (g *JobsGateway) readLoop(conn *websocket.Conn, writer *connWriter, readDone chan<- struct{}) {
+	defer close(readDone)
+	for {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
 			return
 		}
-		if !waitInterval(conn, writer, interval) {
-			return
+		_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+		if string(msg) == "ping" {
+			if err := writer.writeText("pong"); err != nil {
+				return
+			}
 		}
 	}
 }
@@ -180,8 +212,11 @@ func jobsPingLoop(conn *websocket.Conn, done <-chan struct{}) {
 }
 
 func (g *JobsGateway) authorize(ctx context.Context, writer *connWriter, r *http.Request) (string, bool) {
-	if cookie, err := r.Cookie("Admin-Token"); err == nil && cookie.Value != "" {
-		return cookie.Value, g.Auth.VerifySession(ctx, cookie.Value) == nil
+	if cookie, err := r.Cookie("Admin-Token"); err == nil && strings.TrimSpace(cookie.Value) != "" {
+		user, err := g.Auth.AuthenticateToken(ctx, cookie.Value)
+		if err == nil && user.HasPerm("analysis:job:list") {
+			return cookie.Value, true
+		}
 	}
 	_ = writer.conn.SetReadDeadline(time.Now().Add(authFrameTimeout))
 	_, raw, err := writer.conn.ReadMessage()
@@ -193,7 +228,8 @@ func (g *JobsGateway) authorize(ctx context.Context, writer *connWriter, r *http
 	if token == "" {
 		return "", false
 	}
-	return token, g.Auth.VerifySession(ctx, token) == nil
+	user, err := g.Auth.AuthenticateToken(ctx, token)
+	return token, err == nil && user.HasPerm("analysis:job:list")
 }
 
 func tokenFromAuthFrame(raw string) string {
@@ -223,27 +259,4 @@ func normalizeInterval(raw string) int {
 		return maxIntervalSeconds
 	}
 	return value
-}
-
-func waitInterval(conn *websocket.Conn, writer *connWriter, seconds int) bool {
-	deadline := time.Now().Add(time.Duration(seconds) * time.Second)
-	for time.Now().Before(deadline) {
-		_, msg, err := conn.ReadMessage()
-		if err != nil {
-			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
-				return false
-			}
-			if ne, ok := err.(interface{ Timeout() bool }); ok && ne.Timeout() {
-				return time.Until(deadline) <= 0
-			}
-			return false
-		}
-		_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
-		if string(msg) == "ping" {
-			if err := writer.writeText("pong"); err != nil {
-				return false
-			}
-		}
-	}
-	return true
 }

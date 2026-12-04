@@ -2,16 +2,31 @@ package handlers
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/auth"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/response"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
+
+func isAdminUser(u *auth.User) bool {
+	if u == nil {
+		return false
+	}
+	if u.UserID == 1 {
+		return true
+	}
+	for _, p := range u.Permissions {
+		if p == "*:*:*" {
+			return true
+		}
+	}
+	return false
+}
 
 func (s *Server) GetJobTicket(w http.ResponseWriter, r *http.Request) {
 	jobID := strings.TrimPrefix(r.URL.Path, "/market/jobs/")
@@ -25,6 +40,13 @@ func (s *Server) GetJobTicket(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "任务不存在或已过期")
 		return
 	}
+	if ownerF, ok := toFloat64(ticket["userId"]); ok && int64(ownerF) > 0 {
+		u := auth.UserFrom(r.Context())
+		if !isAdminUser(u) && (u == nil || u.UserID != int64(ownerF)) {
+			response.Error(w, "无权访问该任务")
+			return
+		}
+	}
 	Success(w, ticket)
 }
 
@@ -32,6 +54,14 @@ func (s *Server) submitJob(w http.ResponseWriter, r *http.Request, jobType strin
 	if !s.allowJobRateLimit(r.Context(), r, jobType, 20, time.Minute) {
 		response.Error(w, "任务提交过于频繁，请稍后再试")
 		return
+	}
+	if payload == nil {
+		payload = map[string]interface{}{}
+	}
+	if _, exists := payload["userId"]; !exists {
+		if u := auth.UserFrom(r.Context()); u != nil && u.UserID > 0 {
+			payload["userId"] = u.UserID
+		}
 	}
 	ticket, err := s.Queue.Submit(r.Context(), jobType, payload)
 	if err != nil || ticket == nil {
@@ -76,7 +106,11 @@ func (s *Server) StockPickMoodRefresh(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "任务提交过于频繁，请稍后再试")
 		return
 	}
-	ticket, err := s.Queue.Submit(r.Context(), "sentiment_collect", map[string]interface{}{"analyze": true})
+	payload := map[string]interface{}{"analyze": true}
+	if u := auth.UserFrom(r.Context()); u != nil && u.UserID > 0 {
+		payload["userId"] = u.UserID
+	}
+	ticket, err := s.Queue.Submit(r.Context(), "sentiment_collect", payload)
 	if err != nil || ticket == nil {
 		response.Error(w, "队列不可用，请稍后在任务中心执行舆情采集")
 		return
@@ -91,8 +125,8 @@ func (s *Server) MarketAIAnalyze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload := map[string]interface{}{
-		"symbol": body["symbol"],
-		"market": defaultStr(fmt.Sprint(body["market"]), "US"),
+		"symbol": jsonString(body["symbol"]),
+		"market": defaultStr(jsonString(body["market"]), "US"),
 		"days":   intOr(body["days"], 120),
 	}
 	s.submitJob(w, r, "ai_analyze", payload, "已加入后台队列")
@@ -118,9 +152,11 @@ func (s *Server) WatchlistAnalyze(w http.ResponseWriter, r *http.Request) {
 	body, _ := readJSONBody(r)
 	payload := map[string]interface{}{"userId": userID}
 	if body != nil {
-		if sym, ok := body["symbol"]; ok && sym != nil && fmt.Sprint(sym) != "" {
+		if sym := jsonString(body["symbol"]); sym != "" {
 			payload["symbol"] = sym
-			payload["market"] = body["market"]
+			if mkt := jsonString(body["market"]); mkt != "" {
+				payload["market"] = mkt
+			}
 		}
 		if rc, ok := body["refreshContent"]; ok {
 			payload["refreshContent"] = rc
@@ -160,7 +196,7 @@ func (s *Server) QuantStrategyRun(w http.ResponseWriter, r *http.Request) {
 		if syms, ok := body["symbols"]; ok {
 			payload["symbols"] = syms
 		}
-		if p, ok := body["profile"]; ok && fmt.Sprint(p) != "" {
+		if p := jsonString(body["profile"]); p != "" {
 			payload["profile"] = p
 		}
 	}
@@ -176,8 +212,8 @@ func (s *Server) QuantDailyListScan(w http.ResponseWriter, r *http.Request) {
 	body, _ := readJSONBody(r)
 	payload := map[string]interface{}{"userId": userID}
 	if body != nil {
-		if p, ok := body["profile"]; ok && fmt.Sprint(p) != "" {
-			payload["profile"] = fmt.Sprint(p)
+		if p := jsonString(body["profile"]); p != "" {
+			payload["profile"] = p
 		}
 	}
 	s.submitJob(w, r, "daily_list_scan", payload, "已加入后台队列")

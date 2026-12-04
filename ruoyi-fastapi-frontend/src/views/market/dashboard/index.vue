@@ -152,7 +152,7 @@ async function loadAll() {
 
 function loadInstruments() {
   instLoading.value = true;
-  listInstrument().then(response => {
+  return listInstrument().then(response => {
     instruments.value = response.data || response.rows || [];
     instLoading.value = false;
     loadIndexTrends();

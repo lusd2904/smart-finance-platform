@@ -80,6 +80,10 @@ func main() {
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if !reg.Authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		probeCtx, probeCancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer probeCancel()
 		reg.SetGauge("sfp_scheduler_queue_depth", float64(engine.QueueDepth(probeCtx)))

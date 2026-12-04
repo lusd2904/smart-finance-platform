@@ -264,6 +264,9 @@ export function createQuotesHub({
 
   function handleVisibilityChange() {
     if (closed || isHidden()) return
+    if (!ws && !retryTimer && (indexListeners.size > 0 || quoteSubs.size > 0)) {
+      connect()
+    }
     if (indexListeners.size === 0) return
     if (polling || pendingVisibleRest) {
       pendingVisibleRest = false
@@ -313,13 +316,20 @@ export function createQuotesHub({
       else if (parsed.kind === 'quotes') emitQuotes(parsed.data)
     }
     ws.onerror = () => {}
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       ws = null
       if (closed) return
+      if (ev && ev.code === 4401) {
+        closed = true
+        stopPoll()
+        return
+      }
       startPoll()
-      const delay = Math.min(30000, 2000 * 2 ** Math.min(attempt, 4))
-      attempt += 1
-      retryTimer = setTimeout(connect, delay)
+      if (!isHidden()) {
+        const delay = Math.min(30000, 2000 * 2 ** Math.min(attempt, 4))
+        attempt += 1
+        retryTimer = setTimeout(connect, delay)
+      }
     }
   }
 
@@ -381,5 +391,10 @@ export function createQuotesHub({
       }
     },
     reloadIndex: loadRest,
+    forceDisconnect() {
+      indexListeners.clear()
+      quoteSubs.clear()
+      maybeStop()
+    },
   }
 }

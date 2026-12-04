@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/backtest"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/kline"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
@@ -21,13 +22,19 @@ func (s *Service) RunBacktest(ctx context.Context, userID int, symbol, market st
 	if s.Influx == nil {
 		return &BacktestRunResult{OK: false, Message: "K 线数据源未初始化", Symbol: symbol}, nil
 	}
+	if days <= 0 {
+		days = 120
+	}
+	if days > 1500 {
+		days = 1500
+	}
 	window := days
 	if window < backtestMinDays {
 		window = backtestMinDays
 	}
 	bars, err := s.Influx.QueryKlines(ctx, market, symbol, fmt.Sprintf("-%dd", window), "now()", nil)
 	if err != nil {
-		return &BacktestRunResult{OK: false, Message: err.Error(), Symbol: symbol}, nil //nolint:nilerr // 回测数据源异常按 ok=false 返回前端展示
+		return &BacktestRunResult{OK: false, Message: httpx.PublicErrorMsg("trade-api:backtest", err), Symbol: symbol}, nil //nolint:nilerr // 回测数据源异常按 ok=false 返回前端展示
 	}
 	if len(bars) < backtestMinBars {
 		return &BacktestRunResult{OK: false, Message: fmt.Sprintf("%s K线不足，请先同步行情", symbol), Symbol: symbol}, nil
@@ -66,13 +73,14 @@ func (s *Service) RunBacktest(ctx context.Context, userID int, symbol, market st
 	opts := backtest.SimOptions{
 		RiskFreeRate:       0.02,
 		ShortSampleMinDays: 60,
+		WarmupBars:         backtest.Lookback,
 	}
-	switch strings.ToUpper(strings.TrimSpace(market)) {
-	case "CN":
+	mktNorm := strings.ToUpper(strings.TrimSpace(market))
+	if mktNorm == "CN" || mktNorm == "HK" {
 		opts.LotSize = 100
-		opts.LimitMovePct = 0.095
-	case "HK":
-		opts.LotSize = 100
+	}
+	if mktNorm == "CN" {
+		opts.LimitMovePct = backtest.LimitMovePctForSymbol(mktNorm, symbol, "")
 	}
 	sim := backtest.SimulateLongOnlyWithOptions(klines, signals, 100000, backtest.DefaultFee, backtest.DefaultSlip, opts)
 	strategyName := "factor-8family:" + profile
@@ -165,6 +173,7 @@ func (s *Service) RiskTearsheet(ctx context.Context, userID int, days int) (*Ris
 	quotes, fx := s.fetchPositionQuotesAndFx(ctx, creds, positions)
 	weights := map[string]float64{}
 	markets := map[string]string{}
+	symByKey := map[string]string{}
 	names := map[string]string{}
 	for i, pos := range positions {
 		if i >= maxPositionsTearsheet {
@@ -179,9 +188,11 @@ func (s *Service) RiskTearsheet(ctx context.Context, userID int, days int) (*Ris
 		if mvUSD <= 0 {
 			continue
 		}
-		weights[code] += mvUSD
-		markets[code] = mkt
-		names[code] = pos.SymbolName
+		key := mkt + "|" + code
+		weights[key] += mvUSD
+		markets[key] = mkt
+		symByKey[key] = code
+		names[key] = pos.SymbolName
 	}
 	if len(weights) == 0 {
 		return &RiskTearsheetResult{
@@ -189,17 +200,17 @@ func (s *Service) RiskTearsheet(ctx context.Context, userID int, days int) (*Ris
 		}, nil
 	}
 	series := map[string]map[string]float64{}
-	for symbol, market := range markets {
+	for key, market := range markets {
 		if s.Influx == nil {
 			continue
 		}
-		bars, err := s.Influx.QueryKlines(ctx, market, symbol, fmt.Sprintf("-%dd", window+45), "now()", nil)
+		bars, err := s.Influx.QueryKlines(ctx, market, symByKey[key], fmt.Sprintf("-%dd", window+45), "now()", nil)
 		if err != nil || len(bars) == 0 {
 			continue
 		}
 		rets := dailyReturnsByDate(bars)
 		if len(rets) >= minReturns {
-			series[symbol] = rets
+			series[key] = rets
 		}
 	}
 	port := weightedReturns(series, weights)
@@ -208,23 +219,23 @@ func (s *Service) RiskTearsheet(ctx context.Context, userID int, days int) (*Ris
 	}
 	m := computeMetricsResult(port)
 	covered := make([]string, 0)
-	for sym := range weights {
-		if len(series[sym]) > 0 {
-			covered = append(covered, sym)
+	for key := range weights {
+		if len(series[key]) > 0 {
+			covered = append(covered, key)
 		}
 	}
 	sort.Strings(covered)
 	totalW := 0.0
-	for _, sym := range covered {
-		totalW += weights[sym]
+	for _, key := range covered {
+		totalW += weights[key]
 	}
 	wmap := map[string]float64{}
 	nlist := make([]string, 0, len(covered))
-	for _, sym := range covered {
+	for _, key := range covered {
 		if totalW > 0 {
-			wmap[sym] = math.Round(weights[sym]/totalW*10000) / 10000
+			wmap[key] = math.Round(weights[key]/totalW*10000) / 10000
 		}
-		nlist = append(nlist, names[sym])
+		nlist = append(nlist, names[key])
 	}
 	msg := ""
 	if len(covered) == 0 || len(port) < minReturns {

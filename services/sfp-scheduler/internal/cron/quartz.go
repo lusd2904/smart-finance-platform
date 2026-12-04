@@ -69,33 +69,33 @@ func Parse(expr string, loc *time.Location) (*Schedule, error) {
 			return nil, fmt.Errorf("unsupported Quartz token in %q (L/W/# not implemented)", expr)
 		}
 	}
-	sec, err := parseField(parts[0], 0, 59)
+	sec, err := parseField(parts[0], 0, 59, nil)
 	if err != nil {
 		return nil, fmt.Errorf("second: %w", err)
 	}
-	min, err := parseField(parts[1], 0, 59)
+	min, err := parseField(parts[1], 0, 59, nil)
 	if err != nil {
 		return nil, fmt.Errorf("minute: %w", err)
 	}
-	hour, err := parseField(parts[2], 0, 23)
+	hour, err := parseField(parts[2], 0, 23, nil)
 	if err != nil {
 		return nil, fmt.Errorf("hour: %w", err)
 	}
-	dom, domSet, err := parseDayField(parts[3], 1, 31)
+	dom, domSet, err := parseDayField(parts[3], 1, 31, nil)
 	if err != nil {
 		return nil, fmt.Errorf("day-of-month: %w", err)
 	}
-	month, err := parseField(parts[4], 1, 12)
+	month, err := parseField(parts[4], 1, 12, monthNames)
 	if err != nil {
 		return nil, fmt.Errorf("month: %w", err)
 	}
-	dow, dowSet, err := parseDayField(parts[5], 0, 7)
+	dow, dowSet, err := parseDayField(parts[5], 0, 7, dowNames)
 	if err != nil {
 		return nil, fmt.Errorf("day-of-week: %w", err)
 	}
 	year := field{any: true}
 	if len(parts) == maxFields {
-		year, err = parseField(parts[6], 1970, 2099)
+		year, err = parseField(parts[6], 1970, 2099, nil)
 		if err != nil {
 			return nil, fmt.Errorf("year: %w", err)
 		}
@@ -115,18 +115,37 @@ func Parse(expr string, loc *time.Location) (*Schedule, error) {
 	}, nil
 }
 
-func parseDayField(raw string, minV, maxV int) (field, bool, error) {
+var monthNames = map[string]int{
+	"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+	"JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
+
+var dowNames = map[string]int{
+	"SUN": 1, "MON": 2, "TUE": 3, "WED": 4, "THU": 5, "FRI": 6, "SAT": 7,
+}
+
+func parseFieldValue(raw string, names map[string]int) (int, error) {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if names != nil {
+		if v, ok := names[s]; ok {
+			return v, nil
+		}
+	}
+	return strconv.Atoi(s)
+}
+
+func parseDayField(raw string, minV, maxV int, names map[string]int) (field, bool, error) {
 	if raw == "?" {
 		return field{any: true}, false, nil
 	}
-	f, err := parseField(raw, minV, maxV)
+	f, err := parseField(raw, minV, maxV, names)
 	if err != nil {
 		return field{}, false, err
 	}
 	return f, !f.any, nil
 }
 
-func parseField(raw string, minV, maxV int) (field, error) {
+func parseField(raw string, minV, maxV int, names map[string]int) (field, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return field{}, fmt.Errorf("empty field")
@@ -140,7 +159,7 @@ func parseField(raw string, minV, maxV int) (field, error) {
 		if part == "" {
 			return field{}, fmt.Errorf("empty list item")
 		}
-		if err := addPart(out.values, part, minV, maxV); err != nil {
+		if err := addPart(out.values, part, minV, maxV, names); err != nil {
 			return field{}, err
 		}
 	}
@@ -150,7 +169,7 @@ func parseField(raw string, minV, maxV int) (field, error) {
 	return out, nil
 }
 
-func addPart(dst map[int]struct{}, part string, minV, maxV int) error {
+func addPart(dst map[int]struct{}, part string, minV, maxV int, names map[string]int) error {
 	step := 1
 	rangePart := part
 	if i := strings.IndexByte(part, '/'); i >= 0 {
@@ -169,14 +188,14 @@ func addPart(dst map[int]struct{}, part string, minV, maxV int) error {
 		return fmt.Errorf("invalid field %q", part)
 	default:
 		if j := strings.IndexByte(rangePart, '-'); j >= 0 {
-			a, err1 := strconv.Atoi(rangePart[:j])
-			b, err2 := strconv.Atoi(rangePart[j+1:])
+			a, err1 := parseFieldValue(rangePart[:j], names)
+			b, err2 := parseFieldValue(rangePart[j+1:], names)
 			if err1 != nil || err2 != nil {
 				return fmt.Errorf("invalid range %q", rangePart)
 			}
 			start, end = a, b
 		} else {
-			n, err := strconv.Atoi(rangePart)
+			n, err := parseFieldValue(rangePart, names)
 			if err != nil {
 				return fmt.Errorf("invalid value %q", rangePart)
 			}
@@ -202,26 +221,50 @@ func (s *Schedule) Next(from time.Time) time.Time {
 	limit := t.AddDate(5, 0, 0)
 	for t.Before(limit) {
 		if !s.year.match(t.Year()) {
-			t = time.Date(t.Year()+1, 1, 1, 0, 0, 0, 0, s.Location)
+			next := time.Date(t.Year()+1, 1, 1, 0, 0, 0, 0, s.Location)
+			if !next.After(t) {
+				next = t.Add(time.Hour)
+			}
+			t = next
 			continue
 		}
 		if !s.month.match(int(t.Month())) {
-			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, s.Location)
+			next := time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, s.Location)
+			if !next.After(t) {
+				next = t.Add(time.Hour)
+			}
+			t = next
 			continue
 		}
 		if !s.matchDay(t) {
-			t = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, s.Location)
+			next := time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, s.Location)
+			if !next.After(t) {
+				next = t.Add(time.Hour)
+			}
+			t = next
 			continue
 		}
 		if !s.hour.match(t.Hour()) {
-			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+1, 0, 0, 0, s.Location)
+			next := time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+1, 0, 0, 0, s.Location)
+			if !next.After(t) {
+				next = t.Add(time.Hour - time.Duration(t.Minute())*time.Minute - time.Duration(t.Second())*time.Second)
+			}
+			t = next
 			continue
 		}
 		if !s.min.match(t.Minute()) {
-			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute()+1, 0, 0, s.Location)
+			next := time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute()+1, 0, 0, s.Location)
+			if !next.After(t) {
+				next = t.Add(time.Minute - time.Duration(t.Second())*time.Second)
+			}
+			t = next
 			continue
 		}
 		if !s.sec.match(t.Second()) {
+			t = t.Add(time.Second)
+			continue
+		}
+		if !t.After(from) {
 			t = t.Add(time.Second)
 			continue
 		}
@@ -272,6 +315,10 @@ func (s *Schedule) PrevOrEqual(from time.Time, lookback time.Duration) time.Time
 		n := s.Next(cursor)
 		if n.IsZero() || n.After(from) {
 			return prev
+		}
+		if !n.After(cursor) {
+			cursor = cursor.Add(time.Second)
+			continue
 		}
 		prev = n
 		cursor = n

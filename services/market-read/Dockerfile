@@ -14,6 +14,7 @@ FROM alpine:3.24
 RUN apk add --no-cache ca-certificates tzdata wget
 WORKDIR /app
 COPY --from=builder /market-read /app/market-read
+ENV TZ=Asia/Shanghai
 ENV LISTEN_ADDR=:8080
 EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=5s --retries=8 --start-period=10s \

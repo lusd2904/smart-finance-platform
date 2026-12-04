@@ -122,7 +122,10 @@ func (c *Client) Analyze(ctx context.Context, baseURL, apiKey, model string, new
 		return AnalyzeResponse{OK: false, Error: err.Error()}
 	}
 	defer resp.Body.Close()
-	rawBytes, _ := io.ReadAll(resp.Body)
+	rawBytes, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if rerr != nil {
+		return AnalyzeResponse{OK: false, Error: fmt.Sprintf("读取模型响应失败: %v", rerr)}
+	}
 	raw := string(rawBytes)
 	if resp.StatusCode == 429 {
 		retry := 60
@@ -142,6 +145,7 @@ func (c *Client) Analyze(ctx context.Context, baseURL, apiKey, model string, new
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(rawBytes, &data); err != nil {
@@ -149,6 +153,9 @@ func (c *Client) Analyze(ctx context.Context, baseURL, apiKey, model string, new
 	}
 	if len(data.Choices) == 0 {
 		return AnalyzeResponse{OK: false, Error: "模型返回为空", Raw: truncate(raw, 2000)}
+	}
+	if data.Choices[0].FinishReason == "length" {
+		return AnalyzeResponse{OK: false, Error: "模型输出被截断(finish_reason=length)", Raw: truncate(data.Choices[0].Message.Content, 2000)}
 	}
 	content := data.Choices[0].Message.Content
 	parsed, err := parseJSON(content)
@@ -185,7 +192,10 @@ func (c *Client) ChatCompletion(ctx context.Context, baseURL, apiKey, model stri
 		return "", err
 	}
 	defer resp.Body.Close()
-	rawBytes, _ := io.ReadAll(resp.Body)
+	rawBytes, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if rerr != nil {
+		return "", fmt.Errorf("read model response: %w", rerr)
+	}
 	if resp.StatusCode >= 400 {
 		return "", &HTTPStatusError{StatusCode: resp.StatusCode, Body: TruncateRunes(string(rawBytes), 500)}
 	}
@@ -194,6 +204,7 @@ func (c *Client) ChatCompletion(ctx context.Context, baseURL, apiKey, model stri
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(rawBytes, &data); err != nil {
@@ -201,6 +212,9 @@ func (c *Client) ChatCompletion(ctx context.Context, baseURL, apiKey, model stri
 	}
 	if len(data.Choices) == 0 {
 		return "", fmt.Errorf("empty model response")
+	}
+	if data.Choices[0].FinishReason == "length" {
+		return "", fmt.Errorf("model output truncated (finish_reason=length)")
 	}
 	return data.Choices[0].Message.Content, nil
 }
@@ -333,8 +347,11 @@ func parseJSON(text string) (*AnalysisResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("JSON解析失败: %w", err)
 	}
-	if out.Summary == "" && out.US.Direction == "" && out.HK.Direction == "" && out.A.Direction == "" {
-		return nil, fmt.Errorf("JSON解析失败: 结果字段为空")
+	if strings.TrimSpace(out.Summary) == "" ||
+		(strings.TrimSpace(out.US.Direction) == "" && out.US.Score == 0 && strings.TrimSpace(out.US.Reason) == "") ||
+		(strings.TrimSpace(out.HK.Direction) == "" && out.HK.Score == 0 && strings.TrimSpace(out.HK.Reason) == "") ||
+		(strings.TrimSpace(out.A.Direction) == "" && out.A.Score == 0 && strings.TrimSpace(out.A.Reason) == "") {
+		return nil, fmt.Errorf("JSON解析失败: 核心市场结果字段缺失")
 	}
 	normalizeMarketScore(&out.US)
 	normalizeMarketScore(&out.HK)

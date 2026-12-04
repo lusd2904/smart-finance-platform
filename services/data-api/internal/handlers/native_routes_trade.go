@@ -5,6 +5,7 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -44,17 +45,32 @@ func (s *Server) LongbridgeConfigPut(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "请求体无效")
 		return
 	}
-	cfg := store.LongbridgeConfig{
-		UserID:               userID,
-		AppKey:               jsonString(body["appKey"]),
-		AppSecret:            jsonString(body["appSecret"]),
-		AccessToken:          jsonString(body["accessToken"]),
-		Region:               jsonString(body["region"]),
-		AutoTradeEnabled:     body["autoTradeEnabled"] == true,
-		DailyBuyRatio:        floatOr(body["dailyBuyRatio"], 0.20),
-		MaxSymbolPositionPct: floatOr(body["maxSymbolPositionPct"], 0.10),
-	}
 	credKey, jwtSecret, appEnv := tradeexec.EncryptionKeysFromEnv()
+	cfg, prevErr := s.DB.GetLongbridgeConfig(r.Context(), userID, credKey, jwtSecret, appEnv)
+	if prevErr != nil {
+		cfg = store.LongbridgeConfig{
+			UserID:               userID,
+			Region:               "cn",
+			DailyBuyRatio:        0.20,
+			MaxSymbolPositionPct: 0.10,
+		}
+	}
+	cfg.UserID = userID
+	cfg.AppKey = jsonString(body["appKey"])
+	cfg.AppSecret = jsonString(body["appSecret"])
+	cfg.AccessToken = jsonString(body["accessToken"])
+	if v, ok := body["region"]; ok && jsonString(v) != "" {
+		cfg.Region = jsonString(v)
+	}
+	if v, ok := body["autoTradeEnabled"]; ok {
+		cfg.AutoTradeEnabled = v == true
+	}
+	if _, ok := body["dailyBuyRatio"]; ok {
+		cfg.DailyBuyRatio = floatOr(body["dailyBuyRatio"], cfg.DailyBuyRatio)
+	}
+	if _, ok := body["maxSymbolPositionPct"]; ok {
+		cfg.MaxSymbolPositionPct = floatOr(body["maxSymbolPositionPct"], cfg.MaxSymbolPositionPct)
+	}
 	if err := s.DB.SaveLongbridgeConfig(r.Context(), userID, cfg, credKey, jwtSecret, appEnv); err != nil {
 		err = tradeexec.ClassifyBrokerError(err)
 		if tradeexec.IsBrokerTokenExpired(err) {
@@ -64,7 +80,7 @@ func (s *Server) LongbridgeConfigPut(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		response.Error(w, "保存失败")
+		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
 	writeEnvelope(w, http.StatusOK, envelope{Code: 200, Msg: "保存成功", Success: true, Time: time.Now().Format(time.RFC3339)})
@@ -106,7 +122,7 @@ func (s *Server) LongbridgeTest(w http.ResponseWriter, r *http.Request) {
 		}
 		Success(w, map[string]interface{}{
 			"configured": true, "connected": false, "region": creds.Region,
-			"message": firstNonEmpty(err.Error(), acct.Message, "连通性测试失败"),
+			"message": firstNonEmpty(httpx.PublicErrorMsg("data-api", err), acct.Message, "连通性测试失败"),
 		})
 		return
 	}
@@ -143,44 +159,46 @@ func (s *Server) DailyListOpen(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, haltMsg)
 		return
 	}
-	unlock, lockErr := s.acquireUserLock(r.Context(), userID)
+	execBaseCtx, cancelExec := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+	defer cancelExec()
+	lockCtx, unlock, lockErr := s.acquireUserLock(execBaseCtx, userID)
 	if lockErr != nil {
 		response.Error(w, httpx.PublicErrorMsg("data-api", lockErr))
 		return
 	}
 	defer unlock()
 
-	listID, _, err := s.DB.LatestOpenDailyListID(r.Context(), userID)
+	listID, _, err := s.DB.LatestOpenDailyListID(lockCtx, userID)
 	if err != nil {
 		response.Error(w, httpx.PublicErrorMsg("data-api", err))
 		return
 	}
-	ready, reason := s.DB.AccountTradeReady(r.Context(), userID)
+	ready, reason := s.DB.AccountTradeReady(lockCtx, userID)
 	if !ready {
 		response.Error(w, reason)
 		return
 	}
 	credKey, jwtSecret, appEnv := tradeexec.EncryptionKeysFromEnv()
-	creds, _ := s.DB.LoadLongbridgeCreds(r.Context(), userID, credKey, jwtSecret, appEnv)
+	creds, _ := s.DB.LoadLongbridgeCreds(lockCtx, userID, credKey, jwtSecret, appEnv)
 	broker := s.broker()
 	autoJoin := body["autoJoin"] == true
 	outcomes := []map[string]interface{}{}
 	for _, itemID := range itemIDs {
-		item, err := s.DB.GetDailyListItem(r.Context(), itemID, userID)
+		item, err := s.DB.GetDailyListItem(lockCtx, itemID, userID)
 		if err != nil || fmt.Sprint(item["listId"]) != fmt.Sprint(listID) {
 			outcomes = append(outcomes, map[string]interface{}{"itemId": itemID, "ok": false, "message": "条目不属于当前清单"})
 			continue
 		}
 		if autoJoin {
-			_ = s.DB.AddQuantWatchlistSymbol(r.Context(), userID, fmt.Sprint(item["symbol"]), fmt.Sprint(item["market"]), "次日清单自动交易")
+			_ = s.DB.AddQuantWatchlistSymbol(lockCtx, userID, jsonString(item["symbol"]), jsonString(item["market"]), "次日清单自动交易")
 		}
-		out := s.placeDailyListOrderWithStore(r.Context(), s.DB, broker, creds, userID, item)
+		out := s.placeDailyListOrderWithStore(lockCtx, s.DB, broker, creds, userID, item)
 		outcomes = append(outcomes, out)
 	}
 	if autoJoin {
-		_ = s.DB.UpdateDailyListAuto(r.Context(), listID, true)
+		_ = s.DB.UpdateDailyListAuto(lockCtx, listID, true)
 	}
-	list, _ := s.DB.DailyListLatest(r.Context(), userID)
+	list, _ := s.DB.DailyListLatest(lockCtx, userID)
 	SuccessMsg(w, "已提交勾选标的", map[string]interface{}{"list": list["list"], "outcomes": outcomes})
 }
 
@@ -237,9 +255,11 @@ func (s *Server) broker() tradeexec.Broker {
 
 // BrokerHaltCheck enforces Fail-Closed global & user-level halt checks inside SDKBroker.SubmitOrder.
 func (s *Server) BrokerHaltCheck(ctx context.Context) (tradeexec.HaltState, error) {
-	var uid int64
-	if u := auth.UserFrom(ctx); u != nil && u.UserID > 0 {
-		uid = u.UserID
+	uid := tradeexec.HaltUserIDFromContext(ctx)
+	if uid <= 0 {
+		if u := auth.UserFrom(ctx); u != nil && u.UserID > 0 {
+			uid = u.UserID
+		}
 	}
 	h := s.readHalt(ctx, uid)
 	if h.Halted {
@@ -261,25 +281,58 @@ func (s *Server) readHalt(ctx context.Context, userID int64) tradeexec.HaltState
 	return tradeexec.HaltState{Halted: st.Halted, Reason: st.Reason, By: st.By, At: st.At}
 }
 
-func (s *Server) acquireUserLock(ctx context.Context, userID int64) (func(), error) {
+func (s *Server) acquireUserLock(ctx context.Context, userID int64) (context.Context, func(), error) {
 	if s == nil || s.Cache == nil || s.Cache.Client() == nil {
-		return func() {}, fmt.Errorf("交易锁校验异常(Redis未初始化，Fail-Closed)")
+		return ctx, func() {}, fmt.Errorf("交易锁校验异常(Redis未初始化，Fail-Closed)")
 	}
 	rdb := s.Cache.Client()
 	lockKey := fmt.Sprintf("sfp:trade:lock:user:%d", userID)
 	lockToken := fmt.Sprintf("%d-%d", userID, time.Now().UnixNano())
 	ok, err := rdb.SetNX(ctx, lockKey, lockToken, tradeLockTTL).Result()
 	if err != nil {
-		return func() {}, fmt.Errorf("获取账户交易锁失败: %w", err)
+		return ctx, func() {}, fmt.Errorf("获取账户交易锁失败: %w", err)
 	}
 	if !ok {
-		return func() {}, fmt.Errorf("该账户正在处理另一笔委托，请稍后重试")
+		return ctx, func() {}, fmt.Errorf("该账户正在处理另一笔委托，请稍后重试")
 	}
-	return func() {
+	lockCtx, cancelLock := context.WithCancel(ctx)
+	doneCh := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-doneCh:
+				return
+			case <-lockCtx.Done():
+				return
+			case <-ticker.C:
+				rCtx, rCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				res, rerr := rdb.Eval(rCtx, renewLuaScript, []string{lockKey}, lockToken, int64(tradeLockTTL/time.Millisecond)).Int64()
+				rCancel()
+				if rerr != nil || res == 0 {
+					slog.Error("trade lock renewal failed; canceling execution context", "userId", userID, "res", res, "err", rerr)
+					cancelLock()
+					return
+				}
+			}
+		}
+	}()
+	return lockCtx, func() {
+		close(doneCh)
+		cancelLock()
 		uCtx, uCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_, _ = rdb.Eval(uCtx, unlockLuaScript, []string{lockKey}, lockToken).Result()
 		uCancel()
 	}, nil
+}
+
+func persistDailyListStatus(ctx context.Context, db dailyTradeStore, itemID int64, status, orderID, errText string, qty int) {
+	uCtx, uCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer uCancel()
+	if err := db.UpdateDailyListItem(uCtx, itemID, status, orderID, errText, qty); err != nil {
+		slog.Error("persist daily list status failed", "itemId", itemID, "status", status, "orderId", orderID, "err", err)
+	}
 }
 
 func (s *Server) placeDailyListOrderWithStore(ctx context.Context, db dailyTradeStore, broker tradeexec.Broker, creds tradeexec.Creds, userID int64, item map[string]interface{}) map[string]interface{} {
@@ -318,13 +371,13 @@ func (s *Server) placeDailyListOrderWithStore(ctx context.Context, db dailyTrade
 
 	if !creds.Configured() {
 		msg := "长桥凭据未配置"
-		_ = db.UpdateDailyListItem(ctx, itemIDInt, "skipped", "", msg, 0)
+		persistDailyListStatus(ctx, db, itemIDInt, "skipped", "", msg, 0)
 		return map[string]interface{}{"itemId": itemIDInt, "ok": false, "message": msg}
 	}
 	settings := db.LoadTradeSettings(ctx, userID)
 	if !settings.AutoTradeEnabled {
 		msg := "当前账户未开启自动交易，已跳过委托"
-		_ = db.UpdateDailyListItem(ctx, itemIDInt, "skipped", "", msg, 0)
+		persistDailyListStatus(ctx, db, itemIDInt, "skipped", "", msg, 0)
 		return map[string]interface{}{"itemId": itemIDInt, "ok": false, "message": msg}
 	}
 
@@ -337,25 +390,25 @@ func (s *Server) placeDailyListOrderWithStore(ctx context.Context, db dailyTrade
 	acct, aerr := broker.AccountBalance(ctx, creds)
 	if aerr != nil || !acct.Configured {
 		msg := httpx.PublicErrorMsg("data-api", fmt.Errorf("获取账户资金失败: %w", aerr))
-		_ = db.UpdateDailyListItem(ctx, itemIDInt, "queued", "", msg, 0)
+		persistDailyListStatus(ctx, db, itemIDInt, "queued", "", msg, 0)
 		return map[string]interface{}{"itemId": itemIDInt, "ok": false, "message": msg}
 	}
 	positions, perr := broker.Positions(ctx, creds)
 	if perr != nil {
 		msg := httpx.PublicErrorMsg("data-api", fmt.Errorf("获取持仓失败: %w", perr))
-		_ = db.UpdateDailyListItem(ctx, itemIDInt, "queued", "", msg, 0)
+		persistDailyListStatus(ctx, db, itemIDInt, "queued", "", msg, 0)
 		return map[string]interface{}{"itemId": itemIDInt, "ok": false, "message": msg}
 	}
 	todayOrders, oerr := broker.TodayOrders(ctx, creds)
 	if oerr != nil {
 		msg := httpx.PublicErrorMsg("data-api", fmt.Errorf("获取当日订单失败: %w", oerr))
-		_ = db.UpdateDailyListItem(ctx, itemIDInt, "queued", "", msg, 0)
+		persistDailyListStatus(ctx, db, itemIDInt, "queued", "", msg, 0)
 		return map[string]interface{}{"itemId": itemIDInt, "ok": false, "message": msg}
 	}
 
 	if pos := tradeexec.MatchPosition(positions, symbol, market); tradeexec.ShouldSkipHeldBuy(pos) {
 		msg := "已持有该标的，跳过重复买入"
-		_ = db.UpdateDailyListItem(ctx, itemIDInt, "skipped", "", msg, 0)
+		persistDailyListStatus(ctx, db, itemIDInt, "skipped", "", msg, 0)
 		return map[string]interface{}{"itemId": itemIDInt, "ok": false, "message": msg}
 	}
 
@@ -368,13 +421,13 @@ func (s *Server) placeDailyListOrderWithStore(ctx context.Context, db dailyTrade
 	}
 	if refPrice <= 0 {
 		msg := "未能获取有效参考价格，跳过下单"
-		_ = db.UpdateDailyListItem(ctx, itemIDInt, "skipped", "", msg, 0)
+		persistDailyListStatus(ctx, db, itemIDInt, "skipped", "", msg, 0)
 		return map[string]interface{}{"itemId": itemIDInt, "ok": false, "message": msg}
 	}
 	orderPrice := tradeexec.CollarLimitPrice(refPrice, "BUY", market, 0.015)
 	if orderPrice <= 0 {
 		msg := "委托价格无效，跳过下单"
-		_ = db.UpdateDailyListItem(ctx, itemIDInt, "skipped", "", msg, 0)
+		persistDailyListStatus(ctx, db, itemIDInt, "skipped", "", msg, 0)
 		return map[string]interface{}{"itemId": itemIDInt, "ok": false, "message": msg}
 	}
 
@@ -384,7 +437,7 @@ func (s *Server) placeDailyListOrderWithStore(ctx context.Context, db dailyTrade
 	todayCount, todayNotionalUSD := tradeexec.TodayBuyNotionalFromOrdersUSD(todayOrders, fx)
 	maxDaily := tradeexec.DailyBuyCap(netAssets, settings.DailyBuyRatio)
 	if reason := tradeexec.CheckDailyLimits(todayCount, tradeexec.DefaultMaxDailyOrders, todayNotionalUSD, maxDaily); reason != "" {
-		_ = db.UpdateDailyListItem(ctx, itemIDInt, "skipped", "", reason, 0)
+		persistDailyListStatus(ctx, db, itemIDInt, "skipped", "", reason, 0)
 		return map[string]interface{}{"itemId": itemIDInt, "ok": false, "message": reason}
 	}
 
@@ -407,12 +460,12 @@ func (s *Server) placeDailyListOrderWithStore(ctx context.Context, db dailyTrade
 	qty := tradeexec.BuyQuantityWithLot(budgetUSD, orderPrice, market, lot, fx)
 	if qty <= 0 {
 		msg := "仓位不足或可买数量不足1手"
-		_ = db.UpdateDailyListItem(ctx, itemIDInt, "skipped", "", msg, 0)
+		persistDailyListStatus(ctx, db, itemIDInt, "skipped", "", msg, 0)
 		return map[string]interface{}{"itemId": itemIDInt, "ok": false, "message": msg}
 	}
 	notionalUSD := fx.OrderNotionalUSD(float64(qty), orderPrice, market)
 	if reason := tradeexec.BuyBlockedReason(notionalUSD, netAssets, availableCash, totalMV, 0, todayNotionalUSD, settings.DailyBuyRatio, settings.MaxSymbolPositionPct); reason != "" {
-		_ = db.UpdateDailyListItem(ctx, itemIDInt, "skipped", "", reason, 0)
+		persistDailyListStatus(ctx, db, itemIDInt, "skipped", "", reason, 0)
 		return map[string]interface{}{"itemId": itemIDInt, "ok": false, "message": reason}
 	}
 
@@ -429,12 +482,12 @@ func (s *Server) placeDailyListOrderWithStore(ctx context.Context, db dailyTrade
 		st = "unknown"
 		errMsg = fmt.Sprintf("cid=%s 下单结果未知，待对账: %s", clientOrderID, res.Message)
 	}
-	_ = db.UpdateDailyListItem(ctx, itemIDInt, st, res.OrderID, errMsg, qty)
+	persistDailyListStatus(ctx, db, itemIDInt, st, res.OrderID, errMsg, qty)
 	return map[string]interface{}{"itemId": itemIDInt, "ok": res.OK, "unknown": res.Unknown, "message": res.Message, "orderId": res.OrderID}
 }
 
-func (s *Server) runPositionMonitor(ctx context.Context) (map[string]interface{}, error) {
-	return s.runPositionMonitorWithStore(ctx, s.DB)
+func (s *Server) runPositionMonitorUser(ctx context.Context, userID int64) (map[string]interface{}, error) {
+	return s.runPositionMonitorWithUsers(ctx, s.DB, []int64{userID})
 }
 
 func (s *Server) runPositionMonitorWithStore(ctx context.Context, db dailyTradeStore) (map[string]interface{}, error) {
@@ -442,6 +495,10 @@ func (s *Server) runPositionMonitorWithStore(ctx context.Context, db dailyTradeS
 	if err != nil {
 		return nil, err
 	}
+	return s.runPositionMonitorWithUsers(ctx, db, userIDs)
+}
+
+func (s *Server) runPositionMonitorWithUsers(ctx context.Context, db dailyTradeStore, userIDs []int64) (map[string]interface{}, error) {
 	if len(userIDs) == 0 {
 		return map[string]interface{}{
 			"configured": false, "count": 0, "alertCount": 0, "soldCount": 0,
@@ -489,6 +546,7 @@ func (s *Server) runPositionMonitorWithStore(ctx context.Context, db dailyTradeS
 		for _, pos := range positions {
 			symbol, market := tradeexec.ParseSymbolMarket(pos.Symbol, "US")
 			qty := tradeexec.PositionQuantity(&pos)
+			sellable := tradeexec.SellableQuantity(&pos)
 			cost, last := pos.CostPrice, pos.LastPrice
 			if last <= 0 {
 				last = tradeexec.QuoteLastForSymbol(allQuotes, symbol, market, len(positions))
@@ -512,13 +570,13 @@ func (s *Server) runPositionMonitorWithStore(ctx context.Context, db dailyTradeS
 				"title":   fmt.Sprintf("持仓止损 · %s", symbol),
 				"content": fmt.Sprintf("用户%d %s 现价 %.4f 相对成本 %.4f 浮亏 %.4f%%", uid, symbol, last, cost, pnlPct),
 			}
-			if settings.AutoTradeEnabled && qty > 0 {
+			if settings.AutoTradeEnabled && sellable > 0 {
 				if haltMsg != "" {
 					alert["content"] = fmt.Sprint(alert["content"]) + "；" + haltMsg
 				} else if ordErr != nil {
 					alert["content"] = fmt.Sprint(alert["content"]) + "；当日委托查询失败，暂不自动卖出以防超卖"
 				} else {
-					availQty := qty - tradeexec.OpenSellQuantity(todayOrders, symbol, market)
+					availQty := sellable - tradeexec.OpenSellQuantity(todayOrders, symbol, market)
 					sellQty := int(availQty)
 					if sellQty <= 0 {
 						alert["content"] = fmt.Sprint(alert["content"]) + "；已有在途卖单，跳过重复止损"
@@ -535,14 +593,14 @@ func (s *Server) runPositionMonitorWithStore(ctx context.Context, db dailyTradeS
 						if coolErr != nil || !coolOK {
 							alert["content"] = fmt.Sprint(alert["content"]) + "；止损冷却期内，跳过重复卖出"
 						} else {
-							unlock, lockErr := s.acquireUserLock(ctx, uid)
+							lockCtx, unlock, lockErr := s.acquireUserLock(ctx, uid)
 							if lockErr != nil {
 								_ = rdb.Set(ctx, coolKey, "lock_err", time.Minute).Err()
 								alert["content"] = fmt.Sprint(alert["content"]) + "；" + lockErr.Error()
 							} else {
 								orderPrice := tradeexec.CollarLimitPrice(last, "SELL", market, 0.015)
 								clientOrderID := fmt.Sprintf("sl_%d_%s_%s", uid, symbol, time.Now().Format("200601021504"))
-								res := broker.SubmitOrder(tradeexec.WithHaltUserID(ctx, uid), creds, tradeexec.SubmitReq{
+								res := broker.SubmitOrder(tradeexec.WithHaltUserID(lockCtx, uid), creds, tradeexec.SubmitReq{
 									Symbol: symbol, Side: "SELL", Quantity: float64(sellQty), OrderType: "LO", Price: orderPrice, Market: market,
 									ClientOrderID: clientOrderID,
 								})

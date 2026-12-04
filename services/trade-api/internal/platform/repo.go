@@ -43,6 +43,7 @@ type BacktestRun struct {
 
 type RiskRule struct {
 	ID         int
+	UserID     int
 	Name       string
 	Type       string
 	Symbol     string
@@ -76,6 +77,7 @@ type StrategyProfile struct {
 
 type AiBatchRun struct {
 	ID           int
+	UserID       int
 	CycleID      string
 	SymbolsCount int
 	SuccessCount int
@@ -213,7 +215,7 @@ WHERE user_id = ? AND is_read = '0'`, userID)
 func (r *Repo) AddNotification(ctx context.Context, userID int, title, content, level, category string) error {
 	_, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_notification (user_id, title, content, level, category, is_read, create_time)
-VALUES (?, ?, ?, ?, ?, '0', NOW())`, userID, title, content, level, category)
+VALUES (?, ?, ?, ?, ?, '0', UTC_TIMESTAMP())`, userID, title, content, level, category)
 	return err
 }
 
@@ -221,7 +223,7 @@ func (r *Repo) AddBacktestRun(ctx context.Context, userID int, item map[string]i
 	res, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_backtest_run
 (user_id, symbol, market, days, strategy, trades, return_pct, final_equity, max_drawdown, win_rate, equity_curve_json, message, create_time)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NOW())`,
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`,
 		userID, item["symbol"], item["market"], item["days"], item["strategy"],
 		item["trades"], item["return_pct"], item["final_equity"], item["max_drawdown"],
 		item["win_rate"], item["equity_curve_json"], item["message"])
@@ -269,6 +271,43 @@ FROM plat_backtest_run WHERE run_id = ? AND user_id = ?`, runID, userID).Scan(
 	}
 	b.CreateTime = formatTime(ct)
 	return &b, nil
+}
+
+func (r *Repo) LatestDailyDatesMap(ctx context.Context) (map[string]string, error) {
+	if r == nil || r.DB == nil {
+		return nil, nil
+	}
+	rows, err := r.DB.QueryContext(ctx, `
+SELECT UPPER(IFNULL(market,'US')), symbol, MAX(trade_date)
+FROM market_price_history_daily
+GROUP BY UPPER(IFNULL(market,'US')), symbol`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var mkt, sym string
+		var raw sql.NullString
+		if err := rows.Scan(&mkt, &sym, &raw); err != nil {
+			return nil, err
+		}
+		d := strings.TrimSpace(raw.String)
+		if len(d) >= 10 {
+			d = d[:10]
+		}
+		if d == "" {
+			continue
+		}
+		mkt = strings.ToUpper(strings.TrimSpace(mkt))
+		symU := strings.ToUpper(strings.TrimSpace(sym))
+		out[mkt+"|"+symU] = d
+		code, parsedMkt := tradeexec.ParseSymbolMarket(symU, mkt)
+		if code != "" {
+			out[parsedMkt+"|"+strings.ToUpper(code)] = d
+		}
+	}
+	return out, rows.Err()
 }
 
 func (r *Repo) ListCoverageInstruments(ctx context.Context) ([]CoverageInstrument, error) {
@@ -425,7 +464,7 @@ func (r *Repo) InsertPendingDecision(ctx context.Context, userID int, cycleID, s
 	res, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_auto_trade_decision
 (cycle_id, user_id, symbol, market, side, quantity, price, confidence, status, reason, source, order_id, error, create_time)
-VALUES (?,?,?,?,?,?,?,?,'pending',?,?,NULL,?,NOW())`,
+VALUES (?,?,?,?,?,?,?,?,'pending',?,?,NULL,?,UTC_TIMESTAMP())`,
 		cycleID, userID, symbol, market, side, qty, nullFloat(price), nullInt(confidence),
 		nullStr(reason), source, nullStr(errText))
 	if err != nil {
@@ -455,7 +494,7 @@ func (r *Repo) InsertDecision(ctx context.Context, userID int, cycleID, symbol, 
 	_, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_auto_trade_decision
 (cycle_id, user_id, symbol, market, side, quantity, price, confidence, status, reason, source, order_id, error, create_time)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())`,
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`,
 		cycleID, userID, symbol, market, side, qty, nullFloat(price), nullInt(confidence),
 		status, nullStr(reason), source, nullStr(orderID), nullStr(errText))
 	return err
@@ -467,7 +506,7 @@ INSERT INTO plat_ai_trade_run_log
 (cycle_id, user_id, source, strategy_profile, target_count, evaluated_count, opportunity_count,
  submitted_orders_count, status, guardrail_snapshot, candidates_snapshot, opportunities_snapshot,
  skipped_reasons, message, started_at, finished_at, create_time)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())`,
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`,
 		row["cycle_id"], userID, row["source"], row["strategy_profile"], row["target_count"],
 		row["evaluated_count"], row["opportunity_count"], row["submitted_orders_count"], row["status"],
 		row["guardrail_snapshot"], row["candidates_snapshot"], row["opportunities_snapshot"],
@@ -475,19 +514,25 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())`,
 	return err
 }
 
-func (r *Repo) LoadSettings(ctx context.Context, userID int) tradeexec.UserSettings {
+func (r *Repo) LoadSettings(ctx context.Context, userID int) (tradeexec.UserSettings, error) {
 	var appKey, token, enabled sql.NullString
 	var ratio, pct sql.NullFloat64
-	err := r.DB.QueryRowContext(ctx, `
-SELECT app_key, access_token, auto_trade_enabled, daily_buy_ratio, max_symbol_position_pct
-FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(&appKey, &token, &enabled, &ratio, &pct)
 	s := tradeexec.UserSettings{
 		UserID:               userID,
 		DailyBuyRatio:        tradeexec.ClampDailyBuyRatio(tradeexec.DailyBuyPositionRatio),
 		MaxSymbolPositionPct: tradeexec.DefaultMaxSymbolPositionPct,
 	}
+	if r == nil || r.DB == nil {
+		return s, fmt.Errorf("settings db is nil")
+	}
+	err := r.DB.QueryRowContext(ctx, `
+SELECT app_key, access_token, auto_trade_enabled, daily_buy_ratio, max_symbol_position_pct
+FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(&appKey, &token, &enabled, &ratio, &pct)
+	if err == sql.ErrNoRows {
+		return s, nil
+	}
 	if err != nil {
-		return s
+		return s, err
 	}
 	s.HasKeys = strings.TrimSpace(appKey.String) != "" && strings.TrimSpace(token.String) != ""
 	s.AutoTradeEnabled = s.HasKeys && strings.TrimSpace(enabled.String) == "1"
@@ -497,7 +542,7 @@ FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(&appKey, &token, &
 	if pct.Valid {
 		s.MaxSymbolPositionPct = tradeexec.ClampMaxSymbolPositionPct(pct.Float64)
 	}
-	return s
+	return s, nil
 }
 
 func (r *Repo) LoadCreds(ctx context.Context, userID int, credentialKey, jwtSecret, appEnv string) (tradeexec.Creds, error) {
@@ -524,7 +569,7 @@ func (r *Repo) BoundProfile(ctx context.Context, userID int, override string) st
 
 func (r *Repo) ListRecentStrategySignals(ctx context.Context, userID, limit int) ([]StrategySignal, error) {
 	rows, err := r.DB.QueryContext(ctx, `
-SELECT user_id, symbol, score, signal FROM quant_strategy_signal
+SELECT user_id, symbol, score, `+"`signal`"+` FROM quant_strategy_signal
 WHERE user_id = ? ORDER BY create_time DESC LIMIT ?`, userID, limit)
 	if err != nil {
 		return nil, err
@@ -570,7 +615,7 @@ func (r *Repo) EnsureSeedProfiles(ctx context.Context) error {
 			{"集中度限制", "concentration", "行业/主题集中度警戒线", 40},
 		}
 		for _, s := range seeds {
-			if _, err := r.AddRiskRule(ctx, s.name, s.typ, "", s.thr, "1", s.remark); err != nil {
+			if _, err := r.AddRiskRule(ctx, 0, s.name, s.typ, "", s.thr, "1", s.remark); err != nil {
 				return err
 			}
 		}
