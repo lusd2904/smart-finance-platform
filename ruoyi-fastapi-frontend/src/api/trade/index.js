@@ -74,6 +74,14 @@ export function runBacktest(data) {
   return request({ url: '/trade/backtest/run', method: 'post', data, timeout: 120000 })
 }
 
+export function runPortfolioBacktest(data) {
+  return request({ url: '/trade/backtest/portfolio', method: 'post', data, timeout: 120000 })
+}
+
+export function getExecutionSlippage(params) {
+  return request({ url: '/trade/execution/slippage', method: 'get', params })
+}
+
 export function listBacktests() {
   return request({ url: '/trade/backtest/list', method: 'get' })
 }

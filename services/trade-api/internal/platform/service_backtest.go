@@ -126,11 +126,15 @@ func (s *Service) ListBacktests(ctx context.Context, userID int) ([]BacktestSumm
 	}
 	out := make([]BacktestSummaryView, 0, len(rows))
 	for _, r := range rows {
+		rt := r.RunType
+		if rt == "" {
+			rt = "single"
+		}
 		out = append(out, BacktestSummaryView{
 			ID: r.ID, Symbol: r.Symbol, Market: r.Market, Days: r.Days,
 			Strategy: r.Strategy, Trades: r.Trades, ReturnPct: r.ReturnPct,
 			FinalEquity: r.FinalEquity, MaxDrawdown: r.MaxDrawdown, WinRate: r.WinRate,
-			Message: r.Message, CreateTime: r.CreateTime,
+			Message: r.Message, RunType: rt, CreateTime: r.CreateTime,
 		})
 	}
 	return out, nil
@@ -146,11 +150,23 @@ func (s *Service) GetBacktest(ctx context.Context, userID, runID int) (*Backtest
 	}
 	var equity []interface{}
 	_ = json.Unmarshal([]byte(r.EquityCurve), &equity)
+	var symbols []string
+	if r.SymbolsJSON != "" {
+		_ = json.Unmarshal([]byte(r.SymbolsJSON), &symbols)
+	}
+	var metrics map[string]interface{}
+	if r.MetricsJSON != "" {
+		_ = json.Unmarshal([]byte(r.MetricsJSON), &metrics)
+	}
+	rt := r.RunType
+	if rt == "" {
+		rt = "single"
+	}
 	return &BacktestDetailView{
 		ID: r.ID, Symbol: r.Symbol, Market: r.Market, Days: r.Days,
 		Strategy: r.Strategy, Trades: r.Trades, ReturnPct: r.ReturnPct,
 		FinalEquity: r.FinalEquity, MaxDrawdown: r.MaxDrawdown, WinRate: r.WinRate,
-		Equity: equity, Message: r.Message, CreateTime: r.CreateTime,
+		Equity: equity, Message: r.Message, RunType: rt, Symbols: symbols, Metrics: metrics, CreateTime: r.CreateTime,
 	}, nil
 }
 

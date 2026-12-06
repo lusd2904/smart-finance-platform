@@ -164,6 +164,7 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 
 	submitted := 0
 	var decisions []map[string]interface{}
+	var portfolioOverlay PortfolioRiskResult
 	maxSymbols := asCfgInt(cfg["max_symbols"], 3)
 	if canSubmit && len(opportunities) > 0 {
 		validCands := make([]map[string]interface{}, 0, len(opportunities))
@@ -235,6 +236,15 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 			validCands = append(validCands, opp)
 		}
 
+		portfolioOverlay = ApplyPortfolioRiskOverlay(
+			ctx, repo, validCands, positions, netAssets, availableCash, totalMV, fx, maxSymbols,
+		)
+		if portfolioOverlay.Applied {
+			validCands = portfolioOverlay.FilteredCands
+			if len(portfolioOverlay.Skipped) > 0 {
+				skipped = append(skipped, portfolioOverlay.Skipped...)
+			}
+		}
 		if len(validCands) > maxSymbols {
 			validCands = validCands[:maxSymbols]
 		}
@@ -294,6 +304,15 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 				}
 				if grossRoom < target {
 					target = grossRoom
+				}
+				if portfolioOverlay.Applied && portfolioOverlay.ExposureMultiplier > 0 && portfolioOverlay.ExposureMultiplier < 1.0 {
+					regimeGross := math.Max(0, netAssets*tradeexec.MaxGrossExposurePct*portfolioOverlay.ExposureMultiplier-totalMV)
+					if regimeGross < target {
+						target = regimeGross
+					}
+				}
+				if pt, ok := opp["portfolioTargetUSD"].(float64); ok && pt > 0 && pt < target {
+					target = pt
 				}
 				if availableCash < target {
 					target = availableCash
@@ -390,6 +409,12 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 		"netAssets": netAssets, "availableCash": availableCash,
 		"autoTradeEnabled": settings.AutoTradeEnabled, "configured": configured,
 		"submitAllowed": canSubmit, "submitBlockReason": submitBlock,
+	}
+	if portfolioOverlay.Applied && portfolioOverlay.Summary != nil {
+		guard["portfolioOverlay"] = portfolioOverlay.Summary
+		if reg, ok := portfolioOverlay.Summary["regime"]; ok {
+			guard["regime"] = reg
+		}
 	}
 	msg := fmt.Sprintf("扫描 %d 标的，机会 %d，提交 %d", len(targets), len(opportunities), submitted)
 	_ = repo.InsertRunLog(ctx, RunLog{

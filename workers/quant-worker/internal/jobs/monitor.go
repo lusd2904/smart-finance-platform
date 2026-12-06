@@ -105,6 +105,20 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 			pnlPct := (last - cost) / cost * 100
 			stopLossPct := repo.EffectiveStopLossPct(ctx, uid, symbol, market)
 			if pnlPct > stopLossPct {
+				canSell := settings.AutoTradeEnabled && userHaltMsg == "" && !lockBusy &&
+					tradeexec.IsMarketSessionOpen(market, now) && ordErr == nil && sellable > 0 && kv != nil
+				openSell := tradeexec.OpenSellQuantity(todayOrders, symbol, market)
+				availSell := int(math.Floor(sellable - openSell))
+				sub, _, dynAlert := processPositionDynamicExit(
+					ctx, repo, broker, creds, kv, uid, pos, symbol, market,
+					cost, last, stopLossPct, now, canSell, availSell,
+				)
+				if sub {
+					sold++
+				}
+				if dynAlert != nil {
+					alerts = append(alerts, dynAlert)
+				}
 				continue
 			}
 			alert := map[string]interface{}{
@@ -226,6 +240,7 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 				if orderOK {
 					review = "confirmed"
 					handled = "1"
+					_ = repo.DeletePositionExitState(ctx, uid, symbol, market)
 				}
 				_ = repo.InsertRiskEvent(ctx, uid, "danger", alert["title"].(string), alert["content"].(string), symbol, review, handled)
 			}

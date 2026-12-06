@@ -38,6 +38,9 @@ type BacktestRun struct {
 	WinRate     float64
 	EquityCurve string
 	Message     string
+	RunType     string
+	SymbolsJSON string
+	MetricsJSON string
 	CreateTime  string
 }
 
@@ -220,22 +223,39 @@ VALUES (?, ?, ?, ?, ?, '0', UTC_TIMESTAMP())`, userID, title, content, level, ca
 }
 
 func (r *Repo) AddBacktestRun(ctx context.Context, userID int, item map[string]interface{}) (int64, error) {
+	runType := strings.TrimSpace(fmt.Sprint(item["run_type"]))
+	if item["run_type"] == nil || runType == "" {
+		runType = "single"
+	}
 	res, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_backtest_run
-(user_id, symbol, market, days, strategy, trades, return_pct, final_equity, max_drawdown, win_rate, equity_curve_json, message, create_time)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`,
+(user_id, symbol, market, days, strategy, trades, return_pct, final_equity, max_drawdown, win_rate, equity_curve_json, message, run_type, symbols_json, metrics_json, create_time)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`,
 		userID, item["symbol"], item["market"], item["days"], item["strategy"],
 		item["trades"], item["return_pct"], item["final_equity"], item["max_drawdown"],
-		item["win_rate"], item["equity_curve_json"], item["message"])
+		item["win_rate"], item["equity_curve_json"], item["message"],
+		runType, nullStrMapVal(item["symbols_json"]), nullStrMapVal(item["metrics_json"]))
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
 }
 
+func nullStrMapVal(v interface{}) interface{} {
+	if v == nil {
+		return nil
+	}
+	s := strings.TrimSpace(fmt.Sprint(v))
+	if s == "" || s == "<nil>" {
+		return nil
+	}
+	return s
+}
+
 func (r *Repo) ListBacktests(ctx context.Context, userID, limit int) ([]BacktestRun, error) {
 	rows, err := r.DB.QueryContext(ctx, `
-SELECT run_id, symbol, market, days, strategy, trades, return_pct, final_equity, max_drawdown, win_rate, message, create_time
+SELECT run_id, symbol, market, days, strategy, trades, return_pct, final_equity, max_drawdown, win_rate, message,
+       IFNULL(run_type,'single'), IFNULL(symbols_json,''), create_time
 FROM plat_backtest_run WHERE user_id = ? ORDER BY create_time DESC LIMIT ?`, userID, limit)
 	if err != nil {
 		return nil, err
@@ -246,7 +266,8 @@ FROM plat_backtest_run WHERE user_id = ? ORDER BY create_time DESC LIMIT ?`, use
 		var b BacktestRun
 		var ct sql.NullTime
 		if err := rows.Scan(&b.ID, &b.Symbol, &b.Market, &b.Days, &b.Strategy, &b.Trades,
-			&b.ReturnPct, &b.FinalEquity, &b.MaxDrawdown, &b.WinRate, &b.Message, &ct); err != nil {
+			&b.ReturnPct, &b.FinalEquity, &b.MaxDrawdown, &b.WinRate, &b.Message,
+			&b.RunType, &b.SymbolsJSON, &ct); err != nil {
 			return nil, err
 		}
 		b.CreateTime = formatTime(ct)
@@ -259,10 +280,12 @@ func (r *Repo) GetBacktest(ctx context.Context, userID, runID int) (*BacktestRun
 	var b BacktestRun
 	var ct sql.NullTime
 	err := r.DB.QueryRowContext(ctx, `
-SELECT run_id, symbol, market, days, strategy, trades, return_pct, final_equity, max_drawdown, win_rate, equity_curve_json, message, create_time
+SELECT run_id, symbol, market, days, strategy, trades, return_pct, final_equity, max_drawdown, win_rate,
+       equity_curve_json, message, IFNULL(run_type,'single'), IFNULL(symbols_json,''), IFNULL(metrics_json,''), create_time
 FROM plat_backtest_run WHERE run_id = ? AND user_id = ?`, runID, userID).Scan(
 		&b.ID, &b.Symbol, &b.Market, &b.Days, &b.Strategy, &b.Trades,
-		&b.ReturnPct, &b.FinalEquity, &b.MaxDrawdown, &b.WinRate, &b.EquityCurve, &b.Message, &ct)
+		&b.ReturnPct, &b.FinalEquity, &b.MaxDrawdown, &b.WinRate,
+		&b.EquityCurve, &b.Message, &b.RunType, &b.SymbolsJSON, &b.MetricsJSON, &ct)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

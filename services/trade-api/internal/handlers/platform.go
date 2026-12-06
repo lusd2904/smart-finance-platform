@@ -2,7 +2,9 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -496,4 +498,52 @@ func parseSymbolMarket(symbol, market string) (string, string) {
 		return parts[0], strings.ToUpper(parts[1])
 	}
 	return symbol, strings.ToUpper(market)
+}
+
+func (s *Server) PortfolioBacktestRun(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	if !s.allowUserRateLimit(r.Context(), "backtest_portfolio", uid, 10, time.Minute) {
+		response.Error(w, "组合回测请求过于频繁，请稍后再试")
+		return
+	}
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		response.Error(w, "请求体读取失败")
+		return
+	}
+	var req platform.PortfolioRunInput
+	if len(raw) > 0 {
+		if jerr := json.Unmarshal(raw, &req); jerr != nil {
+			response.Error(w, "组合回测参数格式无效")
+			return
+		}
+	}
+	data, err := s.Platform.RunPortfolioBacktest(r.Context(), uid, req)
+	if err != nil {
+		writeTradeErr(w, err)
+		return
+	}
+	msg := data.Message
+	if msg == "" {
+		msg = "操作成功"
+	}
+	response.SuccessMsg(w, data, msg)
+}
+
+func (s *Server) ExecutionSlippage(w http.ResponseWriter, r *http.Request) {
+	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
+	if days <= 0 {
+		days = 30
+	}
+	data, err := s.Platform.ExecutionSlippageReport(r.Context(), userID(r), days)
+	if err != nil {
+		writeSafeErr(w, err)
+		return
+	}
+	msg := data.Message
+	if msg == "" {
+		msg = "操作成功"
+	}
+	response.SuccessMsg(w, data, msg)
 }

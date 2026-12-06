@@ -1,0 +1,227 @@
+package quantfactor
+
+import (
+	"fmt"
+	"math"
+	"strings"
+)
+
+// RegimeType represents a discrete market volatility & trend state.
+type RegimeType string
+
+const (
+	RegimeLowVolTrend  RegimeType = "low_vol_trend"
+	RegimeHighVolChop  RegimeType = "high_vol_chop"
+	RegimeBear         RegimeType = "bear"
+)
+
+// RegimeInput supplies market index closes, breadth, and heat score for regime inference.
+type RegimeInput struct {
+	IndexCloses  []float64
+	BreadthRatio float64  // Fraction of advancing stocks in [0, 1]
+	HasBreadth   bool     // True when BreadthRatio comes from real snapshot data
+	HeatScore    *float64 // Optional market heat score (0..100)
+}
+
+// RegimeState describes the detected market regime and recommended factor/exposure adjustments.
+type RegimeState struct {
+	Regime             RegimeType         `json:"regime"`
+	Label              string             `json:"label"`
+	Vol20              float64            `json:"vol20"`
+	VolPercentile      float64            `json:"volPercentile"`
+	AboveMA20          bool               `json:"aboveMa20"`
+	AboveMA60          bool               `json:"aboveMa60"`
+	MA20Slope          float64            `json:"ma20Slope"`
+	Breadth            float64            `json:"breadth"`
+	ExposureMultiplier float64            `json:"exposureMultiplier"`
+	FactorMultipliers  map[string]float64 `json:"factorMultipliers"`
+	Reason             string             `json:"reason"`
+}
+
+func annualizedVol(rets []float64) float64 {
+	n := len(rets)
+	if n < 2 {
+		return 0
+	}
+	mu := meanSlice(rets)
+	var sum float64
+	for _, r := range rets {
+		d := r - mu
+		sum += d * d
+	}
+	return math.Sqrt(sum/float64(n-1)) * math.Sqrt(252.0)
+}
+
+func movingAvgTail(closes []float64, endExcl, window int) (float64, bool) {
+	if endExcl > len(closes) {
+		endExcl = len(closes)
+	}
+	if endExcl <= 0 || window <= 0 {
+		return 0, false
+	}
+	start := endExcl - window
+	if start < 0 {
+		start = 0
+	}
+	sum := 0.0
+	cnt := 0
+	for i := start; i < endExcl; i++ {
+		if closes[i] > 0 && !math.IsNaN(closes[i]) && !math.IsInf(closes[i], 0) {
+			sum += closes[i]
+			cnt++
+		}
+	}
+	if cnt == 0 {
+		return 0, false
+	}
+	return sum / float64(cnt), true
+}
+
+// DetectRegime infers whether the market is in a low-vol trend, high-vol chop, or bear regime.
+func DetectRegime(in RegimeInput) RegimeState {
+	clean := make([]float64, 0, len(in.IndexCloses))
+	for _, p := range in.IndexCloses {
+		if p > 0 && !math.IsNaN(p) && !math.IsInf(p, 0) {
+			clean = append(clean, p)
+		}
+	}
+
+	var rets []float64
+	for i := 1; i < len(clean); i++ {
+		rets = append(rets, clean[i]/clean[i-1]-1.0)
+	}
+
+	vol20 := 0.16
+	volPct := 0.45
+	if len(rets) >= 20 {
+		vol20 = annualizedVol(rets[len(rets)-20:])
+		if len(rets) >= 35 {
+			start := len(rets) - 120
+			if start < 0 {
+				start = 0
+			}
+			histVols := make([]float64, 0, len(rets)-start)
+			lessEq := 0
+			for end := start + 20; end <= len(rets); end++ {
+				v := annualizedVol(rets[end-20 : end])
+				histVols = append(histVols, v)
+				if v <= vol20+1e-9 {
+					lessEq++
+				}
+			}
+			if len(histVols) > 0 {
+				volPct = float64(lessEq) / float64(len(histVols))
+			}
+		} else {
+			volPct = math.Min(1.0, math.Max(0.0, (vol20-0.10)/0.25))
+		}
+	}
+
+	aboveMA20, aboveMA60 := true, true
+	ma20Slope := 0.0
+	if len(clean) >= 20 {
+		last := clean[len(clean)-1]
+		ma20, ok20 := movingAvgTail(clean, len(clean), 20)
+		ma20Prev, okPrev := movingAvgTail(clean, len(clean)-5, 20)
+		ma60Win := 60
+		if len(clean) < ma60Win {
+			ma60Win = len(clean)
+		}
+		ma60, ok60 := movingAvgTail(clean, len(clean), ma60Win)
+		if ok20 && ma20 > 0 {
+			aboveMA20 = last >= ma20
+			if okPrev && ma20Prev > 0 {
+				ma20Slope = (ma20 - ma20Prev) / ma20Prev
+			}
+		}
+		if ok60 && ma60 > 0 {
+			aboveMA60 = last >= ma60
+		}
+	} else if in.HasBreadth {
+		aboveMA20 = in.BreadthRatio >= 0.48
+		aboveMA60 = in.BreadthRatio >= 0.40
+	} else if in.HeatScore != nil {
+		aboveMA20 = *in.HeatScore >= 45
+		aboveMA60 = *in.HeatScore >= 38
+	}
+
+	breadth := 0.50
+	if in.HasBreadth {
+		breadth = math.Min(1.0, math.Max(0.0, in.BreadthRatio))
+	}
+
+	regime := RegimeLowVolTrend
+	label := "低波趋势"
+	expMult := 1.00
+	mults := map[string]float64{
+		"trend": 1.15, "momentum": 1.15, "breakout": 1.15, "reversion": 0.85,
+	}
+	reason := fmt.Sprintf("指数站在均线之上且年化波动 %.1f%%(分位%.0f%%)，处于低波顺势区间", vol20*100, volPct*100)
+
+	isBear := (!aboveMA20 && !aboveMA60) ||
+		(!aboveMA60 && ma20Slope < -0.003) ||
+		(in.HasBreadth && breadth < 0.36 && !aboveMA20) ||
+		(in.HeatScore != nil && *in.HeatScore < 35 && !aboveMA20)
+
+	isHighVol := !isBear && ((volPct >= 0.72 && vol20 >= 0.16) || vol20 >= 0.25 || (in.HasBreadth && breadth < 0.45 && !aboveMA20))
+
+	switch {
+	case isBear:
+		regime = RegimeBear
+		label = "弱势熊市"
+		expMult = 0.45
+		mults = map[string]float64{
+			"momentum": 0.65, "breakout": 0.65, "volatility": 1.35, "fundamental": 1.35, "reversion": 1.15,
+		}
+		reason = fmt.Sprintf("跌破均线压制(MA20=%v,MA60=%v,斜率%.2f%%)，收缩总仓位至45%%并强化低波与基本面防守",
+			aboveMA20, aboveMA60, ma20Slope*100)
+	case isHighVol:
+		regime = RegimeHighVolChop
+		label = "高波震荡"
+		expMult = 0.70
+		mults = map[string]float64{
+			"reversion": 1.30, "volatility": 1.30, "momentum": 0.80, "breakout": 0.80, "liquidity": 1.15,
+		}
+		reason = fmt.Sprintf("20日波动 %.1f%%(分位%.0f%%)偏高，降仓至70%%并提高反转与低波防御暴露",
+			vol20*100, volPct*100)
+	}
+
+	return RegimeState{
+		Regime:             regime,
+		Label:              label,
+		Vol20:              roundN(vol20, 4),
+		VolPercentile:      roundN(volPct, 4),
+		AboveMA20:          aboveMA20,
+		AboveMA60:          aboveMA60,
+		MA20Slope:          roundN(ma20Slope, 4),
+		Breadth:            roundN(breadth, 4),
+		ExposureMultiplier: expMult,
+		FactorMultipliers:  mults,
+		Reason:             reason,
+	}
+}
+
+// ApplyRegimeToWeights scales factor weights by regime multipliers and re-normalizes across all keys.
+func ApplyRegimeToWeights(base map[string]float64, st RegimeState) map[string]float64 {
+	if len(base) == 0 {
+		return nil
+	}
+	scaled := make(map[string]float64, len(base))
+	for k, v := range base {
+		if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		mult := 1.0
+		for mk, mv := range st.FactorMultipliers {
+			if strings.EqualFold(k, mk) && mv > 0 {
+				mult = mv
+				break
+			}
+		}
+		scaled[k] = v * mult
+	}
+	if len(scaled) == 0 {
+		return NormalizeAllWeights(base)
+	}
+	return NormalizeAllWeights(scaled)
+}

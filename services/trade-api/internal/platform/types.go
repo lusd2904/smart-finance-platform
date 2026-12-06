@@ -39,23 +39,27 @@ type BacktestSummaryView struct {
 	MaxDrawdown float64 `json:"maxDrawdown"`
 	WinRate     float64 `json:"winRate"`
 	Message     string  `json:"message"`
+	RunType     string  `json:"runType,omitempty"`
 	CreateTime  string  `json:"createTime"`
 }
 
 type BacktestDetailView struct {
-	ID          int           `json:"id"`
-	Symbol      string        `json:"symbol"`
-	Market      string        `json:"market"`
-	Days        int           `json:"days"`
-	Strategy    string        `json:"strategy"`
-	Trades      int           `json:"trades"`
-	ReturnPct   float64       `json:"returnPct"`
-	FinalEquity float64       `json:"finalEquity"`
-	MaxDrawdown float64       `json:"maxDrawdown"`
-	WinRate     float64       `json:"winRate"`
-	Equity      []interface{} `json:"equity"`
-	Message     string        `json:"message"`
-	CreateTime  string        `json:"createTime"`
+	ID          int                    `json:"id"`
+	Symbol      string                 `json:"symbol"`
+	Market      string                 `json:"market"`
+	Days        int                    `json:"days"`
+	Strategy    string                 `json:"strategy"`
+	Trades      int                    `json:"trades"`
+	ReturnPct   float64                `json:"returnPct"`
+	FinalEquity float64                `json:"finalEquity"`
+	MaxDrawdown float64                `json:"maxDrawdown"`
+	WinRate     float64                `json:"winRate"`
+	Equity      []interface{}          `json:"equity"`
+	Message     string                 `json:"message"`
+	RunType     string                 `json:"runType,omitempty"`
+	Symbols     []string               `json:"symbols,omitempty"`
+	Metrics     map[string]interface{} `json:"metrics,omitempty"`
+	CreateTime  string                 `json:"createTime"`
 }
 
 type PortfolioMetrics struct {
