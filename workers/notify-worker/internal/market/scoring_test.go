@@ -88,3 +88,41 @@ func TestApplyAIResultWhitelist(t *testing.T) {
 		t.Fatalf("valid AI fields not applied: %+v", row)
 	}
 }
+
+func TestSelectTopPicksDiversified(t *testing.T) {
+	rows := []map[string]interface{}{
+		{"symbol": "SEM1", "market": "US", "signal": "BUY", "pickScore": 90.0, "industry": "半导体"},
+		{"symbol": "SEM2", "market": "US", "signal": "BUY", "pickScore": 88.0, "industry": "半导体"},
+		{"symbol": "SEM3", "market": "US", "signal": "BUY", "pickScore": 86.0, "industry": "半导体"},
+		{"symbol": "SEM4", "market": "US", "signal": "BUY", "pickScore": 84.0, "industry": "半导体"},
+		{"symbol": "FIN1", "market": "US", "signal": "BUY", "pickScore": 78.0, "industry": "金融"},
+		{"symbol": "HLT1", "market": "US", "signal": "HOLD", "pickScore": 75.0, "industry": "医药"},
+	}
+	picked := SelectTopPicksDiversified(rows, 5, 3)
+	if len(picked) != 5 {
+		t.Fatalf("picked len=%d want 5", len(picked))
+	}
+	semi := 0
+	hasFIN, hasHLT := false, false
+	for _, p := range picked {
+		if p["industry"] == "半导体" {
+			semi++
+		}
+		if p["symbol"] == "FIN1" {
+			hasFIN = true
+		}
+		if p["symbol"] == "HLT1" {
+			hasHLT = true
+		}
+	}
+	if semi != 3 || !hasFIN || !hasHLT {
+		t.Fatalf("expected 3 semi + FIN1 + HLT1, got %+v", picked)
+	}
+
+	// Only 1 industry -> backfill up to perMarket so count does not shrink
+	onlySemi := rows[:4]
+	backfilled := SelectTopPicksDiversified(onlySemi, 4, 2)
+	if len(backfilled) != 4 {
+		t.Fatalf("backfilled len=%d want 4", len(backfilled))
+	}
+}

@@ -568,6 +568,134 @@ func formatSymbolNewsReview(bundle map[string]interface{}) string {
 	return llm.TruncateRunes(strings.Join(parts, "；"), 300)
 }
 
+func (s *Service) loadSymbolNewsEventRatios(ctx context.Context, mkt string, symbols []string) map[string]float64 {
+	out := map[string]float64{}
+	if s == nil || s.db == nil || len(symbols) == 0 {
+		return out
+	}
+	const chunk = 200
+	for i := 0; i < len(symbols); i += chunk {
+		j := i + chunk
+		if j > len(symbols) {
+			j = len(symbols)
+		}
+		part := symbols[i:j]
+		ph := make([]string, len(part))
+		args := make([]any, 0, len(part)+1)
+		args = append(args, mkt)
+		for k, sym := range part {
+			ph[k] = "?"
+			args = append(args, sym)
+		}
+		q := `SELECT symbol, MAX(ratio) FROM algo_news_event
+WHERE market=? AND day >= DATE_SUB(CURDATE(), INTERVAL 1 DAY) AND symbol IN (` + strings.Join(ph, ",") + `)
+GROUP BY symbol`
+		rows, err := s.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var sym string
+			var ratio sql.NullFloat64
+			if rows.Scan(&sym, &ratio) == nil && ratio.Valid && ratio.Float64 > out[sym] {
+				out[sym] = ratio.Float64
+			}
+		}
+		_ = rows.Close()
+	}
+	return out
+}
+
+func isNegativeSentimentBlocked(score *float64, eventRatio float64) (bool, string) {
+	if score == nil {
+		return false, ""
+	}
+	if *score <= -50 {
+		return true, fmt.Sprintf("近72h负面舆情分 %.1f <= -50", *score)
+	}
+	if eventRatio >= 3.0 && *score <= -20 {
+		return true, fmt.Sprintf("资讯突增 %.1f倍且情绪偏空(%.1f)", eventRatio, *score)
+	}
+	return false, ""
+}
+
+func extractSymbolNewsRiskParams(symbolNews map[string]interface{}) (*float64, float64) {
+	if symbolNews == nil {
+		return nil, 0
+	}
+	var scorePtr *float64
+	if rawScore, exists := symbolNews["score"]; exists && rawScore != nil {
+		switch v := rawScore.(type) {
+		case float64:
+			s := v
+			scorePtr = &s
+		case float32:
+			s := float64(v)
+			scorePtr = &s
+		case int:
+			s := float64(v)
+			scorePtr = &s
+		case int64:
+			s := float64(v)
+			scorePtr = &s
+		case *float64:
+			if v != nil {
+				s := *v
+				scorePtr = &s
+			}
+		}
+	}
+	maxRatio := 0.0
+	switch evs := symbolNews["events"].(type) {
+	case []map[string]interface{}:
+		for _, ev := range evs {
+			if r := floatFrom(ev["ratio"]); r > maxRatio {
+				maxRatio = r
+			}
+		}
+	case []interface{}:
+		for _, raw := range evs {
+			if ev, ok := raw.(map[string]interface{}); ok {
+				if r := floatFrom(ev["ratio"]); r > maxRatio {
+					maxRatio = r
+				}
+			}
+		}
+	}
+	return scorePtr, maxRatio
+}
+
+func applyAISentimentConsistencyGuard(row map[string]interface{}, symbolNews map[string]interface{}) {
+	if row == nil || symbolNews == nil {
+		return
+	}
+	scorePtr, maxRatio := extractSymbolNewsRiskParams(symbolNews)
+	blocked, reason := isNegativeSentimentBlocked(scorePtr, maxRatio)
+	if !blocked {
+		return
+	}
+	row["sentimentBlocked"] = true
+	if stringFrom(row["recommendation"]) == "买入" {
+		row["recommendation"] = "观望"
+		row["stance"] = "中性"
+		if op := strings.TrimSpace(stringFrom(row["operationAdvice"])); op == "" || op == "买入" {
+			row["operationAdvice"] = "观望（触发负面舆情一致性风控）"
+		}
+	}
+	guardNote := "负面舆情风控降级：" + reason
+	rw := strings.TrimSpace(stringFrom(row["riskWarning"]))
+	if rw == "" || rw == "无" {
+		row["riskWarning"] = guardNote
+	} else if !strings.Contains(rw, reason) {
+		row["riskWarning"] = rw + "；" + guardNote
+	}
+	if tags, ok := row["tags"].([]string); ok {
+		if !containsString(tags, "负面舆情警示") {
+			row["tags"] = append(tags, "负面舆情警示")
+		}
+	}
+}
+
 // resolveSymbolSentiment100 maps per-symbol algo_symbol_sentiment to [0, 100];
 // uncovered symbols fall back to neutral 50.0, matching learner.go backtest semantics.
 func resolveSymbolSentiment100(symSent map[string]float64, symbol string) float64 {

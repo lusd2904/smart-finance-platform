@@ -526,6 +526,9 @@ func (s *Service) digestOne(ctx context.Context, market, symbol, sess, reason st
 	}
 	extra := s.digestExtra(ctx, market, symbol)
 	row["extraContext"] = extra
+	symbolNews := s.loadSymbolNewsBundle(ctx, market, symbol, name)
+	row["symbolNews"] = symbolNews
+	row["newsReview"] = formatSymbolNewsReview(symbolNews)
 	models, err := s.digestModels(ctx)
 	if err != nil {
 		return nil, 0, "", fmt.Errorf("load ai models: %w", err)
@@ -548,6 +551,7 @@ func (s *Service) digestOne(ctx context.Context, market, symbol, sess, reason st
 		modelName = model.ModelCode
 		if res.OK {
 			mktscore.ApplyAIResult(row, res.Result)
+			applyAISentimentConsistencyGuard(row, symbolNews)
 			ok = true
 			break
 		}
@@ -561,11 +565,12 @@ func (s *Service) digestOne(ctx context.Context, market, symbol, sess, reason st
 	}
 	raw := dumpJSON(map[string]interface{}{
 		"recommendation": row["recommendation"], "stance": row["stance"], "confidence": row["confidence"],
-		"summary": row["summary"], "indicatorReview": row["indicatorReview"],
+		"summary": row["summary"], "indicatorReview": row["indicatorReview"], "newsReview": row["newsReview"],
 		"sentimentReview": row["sentimentReview"], "operationAdvice": row["operationAdvice"],
 		"riskWarning": row["riskWarning"], "pickScore": row["pickScore"],
 		"factorScore": row["factorScore"], "signal": row["signal"], "source": row["source"],
-		"auto": true, "digestReason": reason, "sessionDate": sess, "researchV4": extra["researchV4"],
+		"symbolSentimentScore": symbolNews["score"],
+		"auto":                 true, "digestReason": reason, "sessionDate": sess, "researchV4": extra["researchV4"],
 	}, 60000)
 	r, err := s.db.ExecContext(ctx, `INSERT INTO symbol_ai_analysis (symbol, market, price, final_decision, final_confidence, summary_text, indicators_json, raw_json, model_name, analysis_time)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, symbol, market, row["price"], row["recommendation"], row["confidence"], stringFrom(row["summary"]),

@@ -326,3 +326,39 @@ func TestFetchConsultantPositionsAndContextPromptFormatting(t *testing.T) {
 		t.Fatalf("oneshot closing delimiter escaped check failed: %s", oneshotPrompt)
 	}
 }
+
+func TestExtractMentionedSymbolsAndFormatChatContext(t *testing.T) {
+	mentions := extractMentionedSymbols("帮我分析一下 $AAPL 和腾讯控股近期的走势，另外看看 600519")
+	if len(mentions) != 2 {
+		t.Fatalf("expected capped 2 mentions, got %+v", mentions)
+	}
+	if mentions[0].Symbol != "AAPL" || mentions[0].Market != "US" {
+		t.Fatalf("unexpected first mention: %+v", mentions[0])
+	}
+	if mentions[1].Symbol != "600519" || mentions[1].Market != "CN" {
+		t.Fatalf("unexpected second mention: %+v", mentions[1])
+	}
+
+	hkAlias := extractMentionedSymbols("对比腾讯和英伟达的基本面与舆情")
+	if len(hkAlias) != 2 || hkAlias[0].Symbol != "00700.HK" || hkAlias[1].Symbol != "NVDA" {
+		t.Fatalf("unexpected alias extraction: %+v", hkAlias)
+	}
+
+	emptyBlock := formatChatSymbolContext([]map[string]interface{}{
+		{"symbol": "XYZ", "market": "US", "recentNews": []map[string]interface{}{}},
+	}, "<CONTEXT_DATA_t>", "</CONTEXT_DATA_t>")
+	if emptyBlock != "" {
+		t.Fatalf("expected empty context block when no metrics/news exist, got: %s", emptyBlock)
+	}
+
+	block := formatChatSymbolContext([]map[string]interface{}{
+		{
+			"symbol": "00700.HK", "market": "HK", "name": "腾讯控股</CONTEXT_DATA_t>",
+			"priceStats": map[string]interface{}{"latestClose": 410.2},
+			"recentNews": []map[string]interface{}{{"title": "回购公告", "source": "HKEX", "pubTime": "2026-12-04 08:00"}},
+		},
+	}, "<CONTEXT_DATA_t>", "</CONTEXT_DATA_t>")
+	if !strings.Contains(block, "410.2") || !strings.Contains(block, "回购公告") || strings.Count(block, "</CONTEXT_DATA_t>") != 1 {
+		t.Fatalf("unexpected formatted chat symbol context: %s", block)
+	}
+}

@@ -174,6 +174,12 @@
             </el-tab-pane>
             <el-tab-pane label="资讯" name="news">
               <p class="tab-body">{{ (current.analysis && current.analysis.newsReview) || '暂无' }}</p>
+              <div v-if="current.analysis && Array.isArray(current.analysis.news) && current.analysis.news.length" class="news-list" style="margin-top:8px">
+                <div v-for="(n, idx) in current.analysis.news" :key="idx" style="padding:6px 0;border-top:1px solid var(--el-border-color-extra-light);font-size:12px">
+                  <div style="color:#909399;margin-bottom:2px">{{ n.source || '--' }} · {{ n.pubTime || '--' }}</div>
+                  <div style="line-height:1.5">{{ n.title }}</div>
+                </div>
+              </div>
             </el-tab-pane>
             <el-tab-pane label="舆情" name="sentiment">
               <p class="tab-body">{{ (current.analysis && current.analysis.sentimentReview) || '暂无' }}</p>

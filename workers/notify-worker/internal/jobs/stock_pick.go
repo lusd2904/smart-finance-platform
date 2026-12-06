@@ -220,7 +220,7 @@ FROM market_heat_snapshot_meta WHERE market = ?`
 }
 
 type snapRow struct {
-	Symbol, Name            string
+	Symbol, Name, Industry  string
 	Last, Prev, Volume, Chg float64
 }
 
@@ -234,12 +234,12 @@ func (s *Service) loadPickSnapshot(ctx context.Context, mkt, tradeDate string, s
 	scan := func(rows *sql.Rows, collectTop bool) error {
 		defer rows.Close()
 		for rows.Next() {
-			var sym, name sql.NullString
+			var sym, name, ind sql.NullString
 			var last, prev, vol, chg sql.NullFloat64
-			if err := rows.Scan(&sym, &name, &last, &prev, &vol, &chg); err != nil {
+			if err := rows.Scan(&sym, &name, &ind, &last, &prev, &vol, &chg); err != nil {
 				return err
 			}
-			r := snapRow{Symbol: sym.String, Name: name.String, Last: last.Float64, Prev: prev.Float64, Volume: vol.Float64, Chg: chg.Float64}
+			r := snapRow{Symbol: sym.String, Name: name.String, Industry: strings.TrimSpace(ind.String), Last: last.Float64, Prev: prev.Float64, Volume: vol.Float64, Chg: chg.Float64}
 			out[r.Symbol] = r
 			if collectTop {
 				if mkt == "CN" && strings.Contains(strings.ToUpper(r.Name), "ST") {
@@ -254,7 +254,7 @@ func (s *Service) loadPickSnapshot(ctx context.Context, mkt, tradeDate string, s
 	}
 	// market_heat_snapshot 仅含 last/prev_close/volume/change_pct 等列（无 open/high/low 列）。
 	rows, err := s.db.QueryContext(ctx, `
-SELECT symbol, name, last, prev_close, volume, change_pct FROM market_heat_snapshot
+SELECT symbol, name, IFNULL(industry,''), last, prev_close, volume, change_pct FROM market_heat_snapshot
 WHERE market = ? AND trade_date = ? AND last >= ? AND turnover > 0
 ORDER BY turnover DESC LIMIT 80`, mkt, tradeDate, minPrice)
 	if err != nil {
@@ -272,7 +272,7 @@ ORDER BY turnover DESC LIMIT 80`, mkt, tradeDate, minPrice)
 	if len(missing) > 0 {
 		args := append([]interface{}{mkt, tradeDate}, missing...)
 		rows, err := s.db.QueryContext(ctx, `
-SELECT symbol, name, last, prev_close, volume, change_pct FROM market_heat_snapshot
+SELECT symbol, name, IFNULL(industry,''), last, prev_close, volume, change_pct FROM market_heat_snapshot
 WHERE market = ? AND trade_date = ? AND symbol IN (?`+strings.Repeat(",?", len(missing)-1)+`)`, args...)
 		if err != nil {
 			return nil, nil, err
@@ -389,6 +389,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 		slog.Warn("loadSymbolSentiment", "market", mkt, "err", err)
 		symSent = map[string]float64{}
 	}
+	symEventRatio := s.loadSymbolNewsEventRatios(ctx, mkt, symbols)
 	pm := s.activePickModel(ctx, mkt)
 	extra["scoringRule"] = pm.ScoringRule
 	extra["modelVersion"] = pm.Version
@@ -430,6 +431,18 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 			tags = tags[:6]
 		}
 		tags = append(append([]string{}, tags...), verLabel)
+		var rawSentPtr *float64
+		if rawV, ok := symSent[cand.Symbol]; ok {
+			rv := rawV
+			rawSentPtr = &rv
+		}
+		sentBlocked, sentBlockReason := isNegativeSentimentBlocked(rawSentPtr, symEventRatio[cand.Symbol])
+		riskWarning := "无"
+		if sentBlocked {
+			reco, stance = "回避", "偏空"
+			riskWarning = "负面舆情风控降级：" + sentBlockReason
+			tags = append(tags, "负面舆情警示")
+		}
 		name := cand.Name
 		if name == "" || name == cand.Symbol {
 			if hasSnap && snap.Name != "" {
@@ -443,15 +456,15 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 			chg = snap.Chg
 		}
 		scored = append(scored, map[string]interface{}{
-			"symbol": cand.Symbol, "name": name, "market": mkt,
+			"symbol": cand.Symbol, "name": name, "market": mkt, "industry": snap.Industry,
 			"price": price, "changePct": chg,
 			"factorScore": factorTotal, "pickScore": pickScore, "signal": decision.Signal,
 			"recommendation": reco, "stance": stance, "confidence": decision.Confidence,
 			"reason": decision.Reason, "summary": decision.Reason,
 			"indicatorReview": strings.Join(tags, "、"),
 			"sentimentReview": stringFrom(sentiment["summary"]),
-			"operationAdvice": reco, "riskWarning": "无", "tags": tags, "source": "rule",
-			"sentimentScore": sent100, "exposureScale": exposure,
+			"operationAdvice": reco, "riskWarning": riskWarning, "tags": tags, "source": "rule",
+			"sentimentScore": sent100, "exposureScale": exposure, "sentimentBlocked": sentBlocked,
 			"metrics": map[string]interface{}{
 				"rsi14": res.Metrics.Get("rsi14", 0), "macdHist": res.Metrics.Get("macdHist", 0),
 				"ma20": res.Metrics.Get("ma20", 0), "volumeRatio20": res.Metrics.Get("volumeRatio20", 0),
@@ -459,7 +472,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 			},
 		})
 	}
-	picked := market.SelectTopPicks(scored, market.PicksPerMarket)
+	picked := market.SelectTopPicksDiversified(scored, market.PicksPerMarket, 3)
 	for _, row := range picked {
 		row["symbolNews"] = s.loadSymbolNewsBundle(ctx, mkt, stringFrom(row["symbol"]), stringFrom(row["name"]))
 	}
@@ -469,9 +482,11 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 	if spec.UseAI && len(picked) > 0 {
 		aiCount, aiCalls, aiError = s.enrichWithAIConcurrent(ctx, picked, contextData, spec.AIConc)
 		for _, row := range picked {
-			if stringFrom(row["source"]) == "ai" {
+			if sn, ok := row["symbolNews"].(map[string]interface{}); ok {
+				applyAISentimentConsistencyGuard(row, sn)
+			}
+			if stringFrom(row["source"]) == "ai" && modelName == "" {
 				modelName = stringFrom(row["modelName"])
-				break
 			}
 		}
 	}

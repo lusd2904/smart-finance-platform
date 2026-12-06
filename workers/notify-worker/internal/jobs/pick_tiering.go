@@ -23,6 +23,9 @@ func applyPickTiering(picked []map[string]interface{}, buyTh float64) {
 	watchTh := math.Min(market.WatchScoreThreshold, buyTh)
 	var idx []int
 	for i, row := range picked {
+		if boolFrom(row["sentimentBlocked"], false) {
+			continue
+		}
 		rec := stringFrom(row["recommendation"])
 		if rec == "回避" {
 			continue

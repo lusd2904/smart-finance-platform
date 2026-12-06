@@ -350,3 +350,38 @@ func TestLrnEvalBuyPriorityBeforeHigherHoldPickScore(t *testing.T) {
 		t.Fatalf("expected positive excess from BUY priority ordering, got %+v", cand.All)
 	}
 }
+
+func TestLrnCostAlignedAndHoldingUntradableFilter(t *testing.T) {
+	if math.Abs(2*lrnCost["US"]*100-0.14) > 1e-6 || math.Abs(2*lrnCost["HK"]*100-0.24) > 1e-6 || math.Abs(2*lrnCost["CN"]*100-0.15) > 1e-6 {
+		t.Fatalf("2*lrnCost should match algo.py BT_COST_PCT: %+v", lrnCost)
+	}
+
+	// Suspended T+1 bar (Volume=0, High=Low>0) -> skipped
+	suspBars := []factor.Bar{
+		{Date: "2026-01-01", Open: 10, High: 10.2, Low: 9.8, Close: 10, Volume: 1000},
+		{Date: "2026-01-02", Open: 10, High: 10.0, Low: 10.0, Close: 10, Volume: 0},
+		{Date: "2026-01-03", Open: 10, High: 10.5, Low: 9.9, Close: 10.4, Volume: 1000},
+		{Date: "2026-01-04", Open: 10.4, High: 10.6, Low: 10.1, Close: 10.5, Volume: 1000},
+		{Date: "2026-01-05", Open: 10.5, High: 10.8, Low: 10.2, Close: 10.7, Volume: 1000},
+		{Date: "2026-01-06", Open: 10.7, High: 11.2, Low: 10.6, Close: 11.0, Volume: 1000},
+	}
+	if _, ok := holdingReturn5dForMarket(suspBars, 0, "US"); ok {
+		t.Fatal("suspended T+1 bar should be skipped")
+	}
+
+	// CN one-line limit-up T+1 bar -> skipped for CN, allowed for US
+	cnLimitBars := []factor.Bar{
+		{Date: "2026-01-01", Open: 10, High: 10.1, Low: 9.9, Close: 10.0, Volume: 1000},
+		{Date: "2026-01-02", Open: 11.0, High: 11.0, Low: 11.0, Close: 11.0, Volume: 500},
+		{Date: "2026-01-03", Open: 11.2, High: 11.5, Low: 11.1, Close: 11.4, Volume: 1000},
+		{Date: "2026-01-04", Open: 11.4, High: 11.6, Low: 11.2, Close: 11.5, Volume: 1000},
+		{Date: "2026-01-05", Open: 11.5, High: 11.8, Low: 11.3, Close: 11.7, Volume: 1000},
+		{Date: "2026-01-06", Open: 11.7, High: 12.1, Low: 11.6, Close: 12.0, Volume: 1000},
+	}
+	if _, ok := holdingReturn5dForMarket(cnLimitBars, 0, "CN"); ok {
+		t.Fatal("CN one-line limit-up T+1 bar should be skipped")
+	}
+	if _, ok := holdingReturn5dForMarket(cnLimitBars, 0, "US"); !ok {
+		t.Fatal("US should allow gap-up T+1 bar with volume > 0")
+	}
+}

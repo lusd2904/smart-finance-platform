@@ -114,6 +114,47 @@
         </el-card>
       </el-col>
     </el-row>
+
+    <!-- 舆情-大盘涨跌相关性验证 -->
+    <el-card shadow="never" class="panel-card" style="margin-top: 16px">
+      <template #header>
+        <div class="panel-header">
+          <span class="panel-title">舆情-大盘涨跌相关性验证（30D / 90D）</span>
+          <span class="panel-sub">Pearson &amp; Spearman · t-stat 显著性检验（&alpha;=0.05）</span>
+        </div>
+      </template>
+      <el-table :data="sentimentCorrRows" size="small" v-loading="corrLoading">
+        <el-table-column label="市场" width="80">
+          <template #default="{ row }">{{ corrMarketLabel(row.market) }}</template>
+        </el-table-column>
+        <el-table-column label="窗口" width="75" align="center">
+          <template #default="{ row }">{{ row.windowDays }}D</template>
+        </el-table-column>
+        <el-table-column prop="n" label="样本日" width="80" align="center" />
+        <el-table-column label="当日 Pearson" width="115" align="right">
+          <template #default="{ row }">{{ fmtCorrVal(row.corrSame, row.n) }}</template>
+        </el-table-column>
+        <el-table-column label="当日 Spearman" width="120" align="right">
+          <template #default="{ row }">{{ fmtCorrVal(row.spearmanSame, row.n) }}</template>
+        </el-table-column>
+        <el-table-column label="当日 t-stat" width="100" align="right">
+          <template #default="{ row }">{{ fmtStatVal(row.tStatSame) }}</template>
+        </el-table-column>
+        <el-table-column label="次日 Pearson" width="115" align="right">
+          <template #default="{ row }">{{ fmtCorrVal(row.corrNext, row.n) }}</template>
+        </el-table-column>
+        <el-table-column label="次日 Spearman" width="120" align="right">
+          <template #default="{ row }">{{ fmtCorrVal(row.spearmanNext, row.n) }}</template>
+        </el-table-column>
+        <el-table-column label="次日 t-stat" width="100" align="right">
+          <template #default="{ row }">{{ fmtStatVal(row.tStatNext) }}</template>
+        </el-table-column>
+        <el-table-column label="次日方向命中率" min-width="120" align="right">
+          <template #default="{ row }">{{ row.hitNext != null ? Number(row.hitNext).toFixed(1) + '%' : '--' }}</template>
+        </el-table-column>
+      </el-table>
+      <el-empty v-if="!sentimentCorrRows.length && !corrLoading" description="暂无相关性验证数据（需积累 >= 10 个对应交易日分析样本）" :image-size="60" />
+    </el-card>
   </div>
 </template>
 
@@ -121,6 +162,7 @@
 import { applyChartTheme } from '@/utils/echartsTheme';
 import { useEChart } from '@/composables/useEChart';
 import { getStats, getTrend, listAnalysis, collectNews, runAnalysis } from '@/api/sentiment';
+import { getAlgoSentimentCorr } from '@/api/market';
 import { formatBeijingTime, formatBeijingTimeShort } from '@/utils/beijingTime';
 import { useIsPhone } from '@/composables/useIsPhone';
 
@@ -138,6 +180,8 @@ const analyzeLoading = ref(false);
 const rateLimitedUntil = ref(0);
 const retryLeft = ref(0);
 const rateLimitMessage = ref('');
+const sentimentCorrRows = ref([]);
+const corrLoading = ref(false);
 let retryTimer = null;
 
 /** 只展示可读时间，避免把整条 analysis 对象渲染成 JSON */
@@ -315,11 +359,35 @@ function handleAnalyze() {
   });
 }
 
+function corrMarketLabel(mkt) {
+  return { US: '美股', HK: '港股', CN: 'A股' }[mkt] || mkt || '--';
+}
+function fmtCorrVal(v, n) {
+  if (v == null || v === '') return Number(n) >= 10 ? '不显著' : '--';
+  return Number(v).toFixed(3);
+}
+function fmtStatVal(v) {
+  if (v == null || v === '') return '--';
+  return Number(v).toFixed(2);
+}
+async function getSentimentCorrData() {
+  corrLoading.value = true;
+  try {
+    const res = await getAlgoSentimentCorr();
+    sentimentCorrRows.value = res.data || [];
+  } catch {
+    sentimentCorrRows.value = [];
+  } finally {
+    corrLoading.value = false;
+  }
+}
+
 /** 刷新全部数据 */
 function refreshAll() {
   getStatsData();
   getLatestAnalysis();
   getTrendData();
+  getSentimentCorrData();
   indexStripRef.value && indexStripRef.value.loadQuotes();
 }
 

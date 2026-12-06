@@ -741,6 +741,24 @@ US_CN_ALIASES = {
     "MSTR": ["微策略", "MicroStrategy"],
 }
 
+HK_CN_ALIASES = {
+    "00700.HK": ["腾讯", "腾讯控股"],
+    "03690.HK": ["美团"],
+    "01810.HK": ["小米", "小米集团"],
+    "09988.HK": ["阿里巴巴", "阿里"],
+    "09618.HK": ["京东", "京东集团"],
+    "09888.HK": ["百度", "百度集团"],
+    "01211.HK": ["比亚迪", "比亚迪股份"],
+    "00981.HK": ["中芯国际"],
+    "09999.HK": ["网易"],
+    "01024.HK": ["快手"],
+    "02015.HK": ["理想汽车"],
+    "09868.HK": ["小鹏汽车", "小鹏"],
+    "600519.SH": ["贵州茅台", "茅台"],
+    "300750.SZ": ["宁德时代"],
+    "002594.SZ": ["比亚迪"],
+}
+
 FIN_CONTEXT_RE = re.compile(
     r"(?:"
     r"\b(?:stock|stocks|share|shares|earnings|revenue|eps|guidance|quarter|q[1-4]|rally|rallies|surge|surges|surged|"
@@ -758,6 +776,15 @@ EXPLICIT_TICKER_RE = re.compile(
     r"(?:\$([A-Z][A-Z0-9]{0,4}(?:\.[A-Z])?)(?![A-Za-z0-9])"
     r"|[\(（\[【](?:(?:NASDAQ|NYSE|AMEX|US)\s*[:：]\s*)?([A-Z]{1,5}(?:\.[A-Z])?)(?:\.(?:US|O|N))?[\)）\]】]"
     r"|(?:NASDAQ|NYSE|AMEX|US)\s*[:：]\s*([A-Z]{1,5}(?:\.[A-Z])?)(?![A-Za-z0-9]))"
+)
+EXPLICIT_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    r"\d{4,5}\.HK"
+    r"|\d{6}\.(?:SH|SZ)"
+    r"|(?:HK|SH|SZ)\s*[:：]\s*\d{4,6}"
+    r"|[\(（\[【]\s*\d{5,6}(?:\.(?:HK|SH|SZ))?\s*[\)）\]】]"
+    r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
 )
 BARE_TICKER_RE = re.compile(r"(?<![A-Za-z0-9_.$])([A-Z]{2,5})(?![A-Za-z0-9_])")
 
@@ -839,13 +866,46 @@ def _normalize_ticker(sym, mkt):
     return None
 
 
-class EntityMatcher:
-    """三市场多模态实体词典与位置匹配器（支持 >=2 字中文、显式/独立英文 Ticker、长英文公司名）。"""
+def _code_lookup_keys(raw_token):
+    """把文本中的显式港/A股代码归一化为可匹配的 code_map 查找键列表。"""
+    tok = re.sub(r"^[\(（\[【\s]+|[\)）\]】\s]+$", "", str(raw_token or "")).strip().upper()
+    tok = re.sub(r"^(HK|SH|SZ)\s*[:：]\s*", lambda m: f"{m.group(1)}:", tok)
+    keys = []
+    if ":" in tok:
+        exch, code = tok.split(":", 1)
+        keys.append(f"{code}.{exch}")
+        keys.append(code)
+    else:
+        keys.append(tok)
+    if tok.endswith(".HK"):
+        bare = tok[:-3]
+        if len(bare) == 4:
+            keys.append("0" + bare + ".HK")
+        elif len(bare) == 5 and bare.startswith("0"):
+            keys.append(bare[1:] + ".HK")
+        keys.append(bare)
+    elif "." in tok:
+        keys.append(tok.split(".", 1)[0])
+    elif len(tok) == 5:
+        keys.append(tok + ".HK")
+        if tok.startswith("0"):
+            keys.append(tok[1:] + ".HK")
+    elif len(tok) == 6:
+        if tok.startswith(("5", "6", "9")):
+            keys.append(tok + ".SH")
+        else:
+            keys.append(tok + ".SZ")
+    return keys
 
-    def __init__(self, zh_map=None, ticker_map=None, en_name_map=None):
+
+class EntityMatcher:
+    """三市场多模态实体词典与位置匹配器（支持 >=2 字中文、显式/独立英文 Ticker、港/A 显式代码、长英文公司名）。"""
+
+    def __init__(self, zh_map=None, ticker_map=None, en_name_map=None, code_map=None):
         self.zh_map = zh_map or {}        # zh_alias -> (sym, mkt, display_name)
         self.ticker_map = ticker_map or {}  # UPPER_TICKER -> (sym, mkt, display_name)
         self.en_name_map = en_name_map or {}  # lower_en_name -> (sym, mkt, display_name)
+        self.code_map = code_map or {}    # explicit HK/CN code -> (sym, mkt, display_name)
         self._zh_re = (
             re.compile("|".join(re.escape(k) for k in sorted(self.zh_map, key=len, reverse=True)))
             if self.zh_map
@@ -861,7 +921,7 @@ class EntityMatcher:
         )
 
     def __bool__(self):
-        return bool(self.zh_map or self.ticker_map or self.en_name_map)
+        return bool(self.zh_map or self.ticker_map or self.en_name_map or self.code_map)
 
     def match_with_spans(self, text):
         """在文本中匹配所有实体，返回 {sym: {"info": (sym, mkt, name), "spans": [(start, end), ...]}}。"""
@@ -903,6 +963,15 @@ class EntityMatcher:
                     if info:
                         add_hit(info, m.span())
 
+        # 2b. 显式港股/A股数字代码（00700.HK / HK:00700 / (600519.SH) / （300750））
+        if self.code_map:
+            for m in EXPLICIT_CODE_RE.finditer(text):
+                for key in _code_lookup_keys(m.group(0)):
+                    info = self.code_map.get(key)
+                    if info:
+                        add_hit(info, m.span())
+                        break
+
         # 4. 长英文公司名（len >= 5 且非通用词，配合财经上下文词防日常英文误报）
         if self._en_re is not None and has_fin_ctx:
             for m in self._en_re.finditer(text):
@@ -916,11 +985,12 @@ class EntityMatcher:
 
 def build_entity_dict(c):
     """构建覆盖 US/HK/CN 三市场的实体词典。
-    来源：market_heat_snapshot（最新快照）+ 可选 market_instrument + 可选 market_symbol_alias + 美股内置中文映射。
+    来源：market_heat_snapshot（最新快照）+ 可选 market_instrument + 可选 market_watchlist + 可选 market_symbol_alias + 美股/港A股内置中文映射。
     """
     zh_map = {}
     ticker_map = {}
     en_name_map = {}
+    code_map = {}
     known_symbols = {}  # sym -> (sym, mkt, display_name)
 
     def register(sym, name, mkt):
@@ -936,6 +1006,9 @@ def build_entity_dict(c):
         tk = _normalize_ticker(sym_s, mkt_s)
         if tk:
             ticker_map.setdefault(tk, info)
+        if mkt_s in ("HK", "CN") or sym_s.upper().endswith((".HK", ".SH", ".SZ")):
+            for key in _code_lookup_keys(sym_s):
+                code_map.setdefault(key, info)
         en = clean_en_company_name(name_s)
         if en:
             en_name_map.setdefault(en.lower(), info)
@@ -1004,7 +1077,32 @@ def build_entity_dict(c):
             elif len(al) >= 5 and al.lower() not in STOP_EN_NAMES:
                 en_name_map.setdefault(al.lower(), info)
 
-    return EntityMatcher(zh_map=zh_map, ticker_map=ticker_map, en_name_map=en_name_map)
+    # 5. 可选来源：market_watchlist（保障用户自选股始终进入实体词典）
+    wl_cols = table_columns(c, "market_watchlist")
+    if {"symbol", "market"}.issubset(wl_cols):
+        name_expr = "COALESCE(name, '')" if "name" in wl_cols else "''"
+        wl_where = ["enabled IN ('1', 1)"] if "enabled" in wl_cols else ["1=1"]
+        try:
+            for sym, name, mkt in q(c, f"SELECT symbol, {name_expr}, market FROM market_watchlist WHERE {' AND '.join(wl_where)}"):
+                register(sym, name, mkt)
+        except (pymysql.MySQLError, RuntimeError, ValueError):
+            pass
+
+    # 6. 为已加载的港股/A股核心标的补充常用中文简称（如 00700.HK -> 腾讯、600519.SH -> 茅台）
+    for code, aliases in HK_CN_ALIASES.items():
+        info = known_symbols.get(code)
+        if not info:
+            for key in _code_lookup_keys(code):
+                info = code_map.get(key)
+                if info:
+                    break
+        if not info:
+            continue
+        for al in aliases:
+            if _has_cjk(al) and len(al) >= 2 and al not in STOP_NAMES:
+                zh_map.setdefault(al, info)
+
+    return EntityMatcher(zh_map=zh_map, ticker_map=ticker_map, en_name_map=en_name_map, code_map=code_map)
 
 
 def name_dict(c):

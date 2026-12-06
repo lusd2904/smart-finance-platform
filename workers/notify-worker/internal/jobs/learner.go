@@ -38,7 +38,7 @@ const (
 	lrnMonitorWin         = 20
 )
 
-var lrnCost = map[string]float64{"US": .0010, "HK": .0010, "CN": .0015}
+var lrnCost = map[string]float64{"US": 0.0007, "HK": 0.0012, "CN": 0.00075}
 var lrnFactors = []string{"trend", "priceAction", "momentum", "breakout", "volumeFlow", "reversion", "volatility", "liquidity"}
 var lrnPresets = map[string]map[string]float64{
 	"balanced":  {"trend": 0.26, "priceAction": 0.12, "momentum": 0.16, "breakout": 0.14, "volumeFlow": 0.11, "reversion": 0.07, "volatility": 0.09, "liquidity": 0.05},
@@ -352,20 +352,18 @@ func (s *Service) learnerTune(ctx context.Context, mkt string, dry bool) (map[st
 	for _, n := range names {
 		add("preset:"+n, n, stepToward(aw, lrnPresets[n]), act.ScoringRule)
 	}
-	for _, f := range []string{"momentum", "reversion", "volatility", "breakout", "trend"} {
+	for _, f := range lrnFactors {
 		for _, dlt := range []float64{0.04, -0.04} {
 			t := copyWeights(aw)
 			t[f] += dlt
 			add(fmt.Sprintf("perturb:%s%+.2f", f, dlt), "", stepToward(aw, t), act.ScoringRule)
 		}
 	}
-	if mkt == "US" { // scoring-rule candidate (item2 vs legacy)
-		alt := "item2"
-		if act.ScoringRule == "item2" {
-			alt = "legacy"
-		}
-		add("rule:"+alt, "", copyWeights(aw), alt)
+	alt := "item2"
+	if act.ScoringRule == "item2" {
+		alt = "legacy"
 	}
+	add("rule:"+alt, "", copyWeights(aw), alt)
 	for _, c := range cands {
 		lrnEvalCached(d, cache, mkt, c, nil)
 	}

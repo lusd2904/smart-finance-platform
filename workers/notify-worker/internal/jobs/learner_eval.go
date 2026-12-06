@@ -63,12 +63,27 @@ func trailingDollarVol(b []factor.Bar, idx, window int) float64 {
 }
 
 func holdingReturn5d(b []factor.Bar, i int) (float64, bool) {
+	return holdingReturn5dForMarket(b, i, "")
+}
+
+func holdingReturn5dForMarket(b []factor.Bar, i int, mkt string) (float64, bool) {
 	if i+lrnHoldDays >= len(b) {
 		return 0, false
 	}
-	entry := b[i+1].Open
+	t1 := b[i+1]
+	// Skip suspended T+1 bar (zero volume + frozen H/L) and CN one-line limit-up T+1 bar.
+	if t1.Volume <= 0 && t1.High > 0 && math.Abs(t1.High-t1.Low) < 1e-6 {
+		return 0, false
+	}
+	prevClose := b[i].Close
+	if mkt == "CN" && prevClose > 0 && t1.Open > 0 &&
+		math.Abs(t1.Open-t1.High) < 1e-6 && math.Abs(t1.High-t1.Low) < 1e-6 &&
+		t1.Open >= prevClose*1.095 {
+		return 0, false
+	}
+	entry := t1.Open
 	if entry <= 0 {
-		entry = b[i+1].Close
+		entry = t1.Close
 	}
 	exit := b[i+lrnHoldDays].Close
 	if entry <= 0 || exit <= 0 {
@@ -128,7 +143,7 @@ func buildLrnCache(d *lrnData, mkt string, win int, from string) *lrnCache {
 		}
 		var rows []lrnRowPrecomp
 		for _, pe := range pool {
-			r5, ok := holdingReturn5d(pe.bars, pe.idx)
+			r5, ok := holdingReturn5dForMarket(pe.bars, pe.idx, mkt)
 			if !ok {
 				continue
 			}

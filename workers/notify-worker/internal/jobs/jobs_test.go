@@ -164,3 +164,43 @@ func TestCleanSymbolMatchTermsAndFormatNewsReview(t *testing.T) {
 		t.Fatalf("unexpected review summary: %s", review)
 	}
 }
+
+func TestNegativeSentimentGuardAIConsistencyAndTieringSkip(t *testing.T) {
+	neg60 := -60.0
+	if blocked, _ := isNegativeSentimentBlocked(&neg60, 0); !blocked {
+		t.Fatal("score <= -50 should trigger negative sentiment block")
+	}
+	neg25 := -25.0
+	if blocked, _ := isNegativeSentimentBlocked(&neg25, 3.5); !blocked {
+		t.Fatal("eventRatio >= 3 and score <= -20 should trigger negative sentiment block")
+	}
+	if blocked, _ := isNegativeSentimentBlocked(&neg25, 1.5); blocked {
+		t.Fatal("score -25 without 3x news surge should not block")
+	}
+
+	row := map[string]interface{}{
+		"symbol":          "TSLA",
+		"recommendation":  "买入",
+		"stance":          "偏多",
+		"operationAdvice": "买入",
+		"riskWarning":     "无",
+		"pickScore":       85.0,
+		"tags":            []string{"动量强"},
+	}
+	applyAISentimentConsistencyGuard(row, map[string]interface{}{
+		"score": -58.0,
+	})
+	if row["recommendation"] != "观望" || row["stance"] != "中性" || !boolFrom(row["sentimentBlocked"], false) {
+		t.Fatalf("AI 买入 should downgrade to 观望/中性 with sentimentBlocked=true, got %+v", row)
+	}
+	if !strings.Contains(stringFrom(row["riskWarning"]), "-58.0") {
+		t.Fatalf("riskWarning should note negative sentiment reason: %v", row["riskWarning"])
+	}
+
+	// applyPickTiering must not promote sentimentBlocked item
+	picked := []map[string]interface{}{row}
+	applyPickTiering(picked, 60)
+	if picked[0]["recommendation"] != "观望" {
+		t.Fatalf("applyPickTiering should skip sentimentBlocked row, got %v", picked[0]["recommendation"])
+	}
+}

@@ -71,6 +71,7 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 				modelName = model.ModelCode
 				if result.OK {
 					marketApplyAIResult(row, result.Result)
+					applyAISentimentConsistencyGuard(row, symbolNews)
 					aiOK = true
 					break
 				}

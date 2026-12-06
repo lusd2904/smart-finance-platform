@@ -37,8 +37,43 @@ func contextSymbolCandidates(symbol, market string) []string {
 		return nil
 	}
 	out := []string{sym}
-	if market == "US" && strings.HasSuffix(sym, ".US") {
-		out = append(out, strings.TrimSuffix(sym, ".US"))
+	add := func(cand string) {
+		for _, prev := range out {
+			if prev == cand {
+				return
+			}
+		}
+		out = append(out, cand)
+	}
+	switch market {
+	case "US":
+		if strings.HasSuffix(sym, ".US") {
+			add(strings.TrimSuffix(sym, ".US"))
+		}
+	case "CN":
+		for _, suf := range []string{".SH", ".SZ"} {
+			if strings.HasSuffix(sym, suf) {
+				add(strings.TrimSuffix(sym, suf))
+			}
+		}
+		if len(sym) == 6 && !strings.Contains(sym, ".") {
+			if strings.HasPrefix(sym, "6") {
+				add(sym + ".SH")
+			} else if strings.HasPrefix(sym, "0") || strings.HasPrefix(sym, "3") {
+				add(sym + ".SZ")
+			}
+		}
+	case "HK":
+		if strings.HasSuffix(sym, ".HK") {
+			bare := strings.TrimSuffix(sym, ".HK")
+			if len(bare) == 4 {
+				add("0" + bare + ".HK")
+				add("0" + bare)
+			} else if len(bare) == 5 && strings.HasPrefix(bare, "0") {
+				add(bare[1:] + ".HK")
+			}
+			add(bare)
+		}
 	}
 	return out
 }

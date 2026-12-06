@@ -427,6 +427,26 @@ func (d *DB) DeleteWatchlist(ctx context.Context, userID int64, ids []int64) (in
 	return res.RowsAffected()
 }
 
+func decodeJSONArrayOrEmpty(raw sql.NullString) interface{} {
+	if raw.Valid && strings.TrimSpace(raw.String) != "" {
+		var arr []interface{}
+		if json.Unmarshal([]byte(raw.String), &arr) == nil && arr != nil {
+			return arr
+		}
+	}
+	return []interface{}{}
+}
+
+func decodeJSONMapOrNil(raw sql.NullString) interface{} {
+	if raw.Valid && strings.TrimSpace(raw.String) != "" {
+		var m map[string]interface{}
+		if json.Unmarshal([]byte(raw.String), &m) == nil && m != nil {
+			return m
+		}
+	}
+	return nil
+}
+
 func (d *DB) WatchlistAnalysisHistory(ctx context.Context, userID int64, symbol, market string, limit int) ([]map[string]interface{}, error) {
 	if limit < 1 {
 		limit = 24
@@ -436,7 +456,8 @@ func (d *DB) WatchlistAnalysisHistory(ctx context.Context, userID int64, symbol,
 	}
 	rows, err := d.sql.QueryContext(ctx, `
 SELECT analysis_id, symbol, market, price, change_percent, stance, recommendation, confidence,
-       summary, analysis_time, source, model_name
+       summary, indicator_review, news_review, sentiment_review, operation_advice, risk_warning,
+       news_json, sentiment_json, analysis_time, source, model_name
 FROM market_watchlist_analysis
 WHERE user_id = ? AND symbol = ? AND market = ?
 ORDER BY analysis_time DESC LIMIT ?`, userID, strings.ToUpper(symbol), strings.ToUpper(market), limit)
@@ -449,26 +470,34 @@ ORDER BY analysis_time DESC LIMIT ?`, userID, strings.ToUpper(symbol), strings.T
 		var analysisID int64
 		var symbolVal, marketVal string
 		var price, changePct sql.NullFloat64
-		var stance, recommendation, summary, source, modelName sql.NullString
+		var stance, recommendation, summary, indReview, newsReview, sentReview, opAdvice, riskWarn, newsJSON, sentJSON, source, modelName sql.NullString
 		var confidence sql.NullInt64
 		var analysisTime sql.NullTime
 		if err := rows.Scan(&analysisID, &symbolVal, &marketVal, &price, &changePct, &stance, &recommendation,
-			&confidence, &summary, &analysisTime, &source, &modelName); err != nil {
+			&confidence, &summary, &indReview, &newsReview, &sentReview, &opAdvice, &riskWarn,
+			&newsJSON, &sentJSON, &analysisTime, &source, &modelName); err != nil {
 			return nil, err
 		}
 		out = append(out, map[string]interface{}{
-			"analysisId":     analysisID,
-			"symbol":         symbolVal,
-			"market":         marketVal,
-			"price":          nullFloat(price),
-			"changePercent":  nullFloat(changePct),
-			"stance":         nullStr(stance),
-			"recommendation": nullStr(recommendation),
-			"confidence":     nullInt(confidence),
-			"summary":        nullStr(summary),
-			"analysisTime":   fmtTime(analysisTime),
-			"source":         nullStr(source),
-			"modelName":      nullStr(modelName),
+			"analysisId":      analysisID,
+			"symbol":          symbolVal,
+			"market":          marketVal,
+			"price":           nullFloat(price),
+			"changePercent":   nullFloat(changePct),
+			"stance":          nullStr(stance),
+			"recommendation":  nullStr(recommendation),
+			"confidence":      nullInt(confidence),
+			"summary":         nullStr(summary),
+			"indicatorReview": nullStr(indReview),
+			"newsReview":      nullStr(newsReview),
+			"sentimentReview": nullStr(sentReview),
+			"operationAdvice": nullStr(opAdvice),
+			"riskWarning":     nullStr(riskWarn),
+			"news":            decodeJSONArrayOrEmpty(newsJSON),
+			"sentiment":       decodeJSONMapOrNil(sentJSON),
+			"analysisTime":    fmtTime(analysisTime),
+			"source":          nullStr(source),
+			"modelName":       nullStr(modelName),
 		})
 	}
 	return out, rows.Err()
@@ -487,10 +516,12 @@ func (d *DB) LatestWatchlistAnalysisBatch(ctx context.Context, userID int64) (ma
 	out := map[string]map[string]interface{}{}
 	rows, err := d.sql.QueryContext(ctx, `
 SELECT analysis_id, symbol, market, price, change_percent, stance, recommendation, confidence,
-       summary, analysis_time, source, model_name
+       summary, indicator_review, news_review, sentiment_review, operation_advice, risk_warning,
+       news_json, sentiment_json, analysis_time, source, model_name
 FROM (
 	SELECT analysis_id, symbol, market, price, change_percent, stance, recommendation, confidence,
-	       summary, analysis_time, source, model_name,
+	       summary, indicator_review, news_review, sentiment_review, operation_advice, risk_warning,
+	       news_json, sentiment_json, analysis_time, source, model_name,
 	       ROW_NUMBER() OVER (PARTITION BY symbol, market ORDER BY analysis_time DESC, analysis_id DESC) AS rn
 	FROM market_watchlist_analysis
 	WHERE user_id = ?
@@ -504,27 +535,35 @@ WHERE rn = 1`, userID)
 		var analysisID int64
 		var symbolVal, marketVal string
 		var price, changePct sql.NullFloat64
-		var stance, recommendation, summary, source, modelName sql.NullString
+		var stance, recommendation, summary, indReview, newsReview, sentReview, opAdvice, riskWarn, newsJSON, sentJSON, source, modelName sql.NullString
 		var confidence sql.NullInt64
 		var analysisTime sql.NullTime
 		if err := rows.Scan(&analysisID, &symbolVal, &marketVal, &price, &changePct, &stance, &recommendation,
-			&confidence, &summary, &analysisTime, &source, &modelName); err != nil {
+			&confidence, &summary, &indReview, &newsReview, &sentReview, &opAdvice, &riskWarn,
+			&newsJSON, &sentJSON, &analysisTime, &source, &modelName); err != nil {
 			return nil, err
 		}
 		key := strings.ToUpper(strings.TrimSpace(symbolVal)) + "|" + strings.ToUpper(strings.TrimSpace(marketVal))
 		out[key] = map[string]interface{}{
-			"analysisId":     analysisID,
-			"symbol":         symbolVal,
-			"market":         marketVal,
-			"price":          nullFloat(price),
-			"changePercent":  nullFloat(changePct),
-			"stance":         nullStr(stance),
-			"recommendation": nullStr(recommendation),
-			"confidence":     nullInt(confidence),
-			"summary":        nullStr(summary),
-			"analysisTime":   fmtTime(analysisTime),
-			"source":         nullStr(source),
-			"modelName":      nullStr(modelName),
+			"analysisId":      analysisID,
+			"symbol":          symbolVal,
+			"market":          marketVal,
+			"price":           nullFloat(price),
+			"changePercent":   nullFloat(changePct),
+			"stance":          nullStr(stance),
+			"recommendation":  nullStr(recommendation),
+			"confidence":      nullInt(confidence),
+			"summary":         nullStr(summary),
+			"indicatorReview": nullStr(indReview),
+			"newsReview":      nullStr(newsReview),
+			"sentimentReview": nullStr(sentReview),
+			"operationAdvice": nullStr(opAdvice),
+			"riskWarning":     nullStr(riskWarn),
+			"news":            decodeJSONArrayOrEmpty(newsJSON),
+			"sentiment":       decodeJSONMapOrNil(sentJSON),
+			"analysisTime":    fmtTime(analysisTime),
+			"source":          nullStr(source),
+			"modelName":       nullStr(modelName),
 		}
 	}
 	return out, rows.Err()

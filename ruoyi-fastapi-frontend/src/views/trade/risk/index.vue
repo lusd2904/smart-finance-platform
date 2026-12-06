@@ -16,7 +16,7 @@
       <template #header>
         <div class="hdr">
           <span>组合收益指标</span>
-          <span class="muted">持仓加权 · Influx 日K · Sharpe / 回撤 / VaR</span>
+          <span class="muted">持仓加权 · MySQL 日K · Sharpe / 回撤 / VaR</span>
         </div>
       </template>
       <el-row :gutter="12" v-if="sheet && sheet.days">
@@ -45,7 +45,9 @@
           <template #header>风控规则</template>
           <el-table :data="rules" v-loading="loading" size="small">
             <el-table-column prop="ruleName" label="名称" min-width="120"/>
-            <el-table-column prop="ruleType" label="类型" width="110"/>
+            <el-table-column prop="ruleType" label="类型" width="120">
+              <template #default="{row}">{{ ruleTypeLabel(row.ruleType) }}</template>
+            </el-table-column>
             <el-table-column prop="threshold" label="阈值" width="80"/>
             <el-table-column prop="enabled" label="启用" width="70">
               <template #default="{row}">
@@ -133,12 +135,20 @@
         <el-form-item label="名称"><el-input v-model="form.ruleName"/></el-form-item>
         <el-form-item label="类型">
           <el-select v-model="form.ruleType" style="width:100%">
-            <el-option label="仓位 position" value="position"/>
-            <el-option label="亏损 loss" value="loss"/>
-            <el-option label="集中度 concentration" value="concentration"/>
+            <el-option label="仓位上限 position" value="position"/>
+            <el-option label="亏损熔断 loss" value="loss"/>
+            <el-option label="行业集中度 concentration" value="concentration"/>
+            <el-option label="最大回撤 drawdown" value="drawdown"/>
+            <el-option label="因子下限 factor" value="factor"/>
+            <el-option label="负面舆情拦截 sentiment_guard" value="sentiment_guard"/>
           </el-select>
         </el-form-item>
-        <el-form-item label="阈值"><el-input-number v-model="form.threshold" :min="0" :max="100" style="width:100%"/></el-form-item>
+        <el-form-item label="阈值">
+          <el-input-number v-model="form.threshold" :min="0" :max="100" style="width:100%"/>
+          <div v-if="form.ruleType === 'sentiment_guard'" class="muted">
+            输入正数（如 50）表示近72h个股舆情分 &le; -50，或资讯突增 &ge; 3&times; 且舆情分 &le; -20 时拦截买入并发出告警
+          </div>
+        </el-form-item>
         <el-form-item label="启用"><el-switch v-model="form.enabled" active-value="1" inactive-value="0"/></el-form-item>
         <el-form-item label="备注"><el-input v-model="form.remark" type="textarea"/></el-form-item>
       </el-form>
@@ -211,6 +221,22 @@ const ALLOWED = {
   overdue: ['confirmed', 'ignored', 'need_review'],
   confirmed: ['need_review'],
   ignored: ['need_review']
+}
+
+const RULE_TYPE_LABELS = {
+  position: '仓位上限',
+  loss: '亏损熔断',
+  daily_loss: '亏损熔断',
+  concentration: '行业集中度',
+  drawdown: '最大回撤',
+  factor: '因子下限',
+  sentiment_guard: '负面舆情拦截',
+  sentiment: '负面舆情拦截',
+  negative_sentiment: '负面舆情拦截'
+}
+
+function ruleTypeLabel(type) {
+  return RULE_TYPE_LABELS[type] || type || '--'
 }
 
 const ACTION_LABEL = {

@@ -189,6 +189,13 @@ func RecoFromSignalThreshold(signal string, pickScore, buyThreshold float64) (st
 }
 
 func SelectTopPicks(rows []map[string]interface{}, perMarket int) []map[string]interface{} {
+	return SelectTopPicksDiversified(rows, perMarket, 0)
+}
+
+// SelectTopPicksDiversified ranks picks per market (BUY first, then pickScore desc)
+// while capping same-industry concentration at maxPerIndustry (0 = unlimited).
+// If fewer than perMarket distinct-industry candidates exist, overflow picks backfill to perMarket.
+func SelectTopPicksDiversified(rows []map[string]interface{}, perMarket, maxPerIndustry int) []map[string]interface{} {
 	if perMarket <= 0 {
 		perMarket = PicksPerMarket
 	}
@@ -217,10 +224,30 @@ func SelectTopPicks(rows []map[string]interface{}, perMarket int) []map[string]i
 			}
 			return floatFrom(items[i]["pickScore"]) > floatFrom(items[j]["pickScore"])
 		})
-		for rank, item := range items {
-			if rank >= perMarket {
+		chosen := make([]map[string]interface{}, 0, perMarket)
+		deferred := make([]map[string]interface{}, 0)
+		indCount := map[string]int{}
+		for _, item := range items {
+			ind := strings.TrimSpace(stringFrom(item["industry"]))
+			if maxPerIndustry > 0 && ind != "" && indCount[ind] >= maxPerIndustry {
+				deferred = append(deferred, item)
+				continue
+			}
+			if ind != "" {
+				indCount[ind]++
+			}
+			chosen = append(chosen, item)
+			if len(chosen) >= perMarket {
 				break
 			}
+		}
+		for _, item := range deferred {
+			if len(chosen) >= perMarket {
+				break
+			}
+			chosen = append(chosen, item)
+		}
+		for rank, item := range chosen {
 			row := map[string]interface{}{}
 			for k, v := range item {
 				row[k] = v

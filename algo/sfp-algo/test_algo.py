@@ -400,6 +400,29 @@ class TestSentimentAndEvent(unittest.TestCase):
         h6 = m.match_with_spans("Buy $APPLES and $AAPLX today")
         self.assertNotIn("AAPL", h6)
 
+    def test_hk_cn_explicit_codes_aliases_and_watchlist(self):
+        def handler(sql, args, many):
+            if "FROM market_heat_snapshot" in sql:
+                return [("00700.HK", "腾讯控股", "HK"), ("600519.SH", "贵州茅台", "CN")]
+            if "SHOW COLUMNS FROM `market_watchlist`" in sql:
+                return [("symbol",), ("name",), ("market",), ("enabled",)]
+            if "FROM market_watchlist" in sql:
+                return [("300750.SZ", "宁德时代新能源科技股份有限公司", "CN")]
+            return []
+
+        m = algo.build_entity_dict(MockConn(handler))
+        # 显式港股 / A 股数字代码均能命中（含 4/5 位港股兼容）
+        h_codes = m.match_with_spans("机构看多 0700.HK 与 (600519.SH)，同时调研（300750）与 HK:00700")
+        self.assertTrue({"00700.HK", "600519.SH", "300750.SZ"}.issubset(h_codes.keys()))
+
+        # 裸数字不误触发（无括号/后缀/交易所前缀）
+        h_bare = m.match_with_spans("公司全年研发投入600519万元，新增300750台设备")
+        self.assertEqual(h_bare, {})
+
+        # HK_CN_ALIASES 与 market_watchlist 中文别名挂载生效
+        h_zh = m.match_with_spans("腾讯发布新游戏，茅台销量稳健，宁德时代出海加速")
+        self.assertTrue({"00700.HK", "600519.SH", "300750.SZ"}.issubset(h_zh.keys()))
+
     def test_source_weight_hierarchy_and_word_boundary(self):
         self.assertGreater(algo.source_weight("sec"), algo.source_weight("reuters"))
         self.assertGreater(algo.source_weight("reuters"), algo.source_weight("eastmoney"))
