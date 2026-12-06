@@ -140,7 +140,7 @@ func (s *Service) insertSentimentNews(ctx context.Context, items []newscollect.I
 		return 0, err
 	}
 	stmt, err := tx.PrepareContext(ctx, `
-INSERT INTO sentiment_news (source, title, content, url, pub_time, uniq_hash, analyzed, create_time)
+INSERT IGNORE INTO sentiment_news (source, title, content, url, pub_time, uniq_hash, analyzed, create_time)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		_ = tx.Rollback()
@@ -154,11 +154,14 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 		if strings.TrimSpace(item.URL) != "" {
 			url = item.URL
 		}
-		if _, err := stmt.ExecContext(ctx, item.Source, item.Title, item.Content, url, item.PubTime, item.UniqHash, "0", now); err != nil {
+		res, err := stmt.ExecContext(ctx, item.Source, item.Title, item.Content, url, item.PubTime, item.UniqHash, "0", now)
+		if err != nil {
 			_ = tx.Rollback()
 			return inserted, err
 		}
-		inserted++
+		if ra, rerr := res.RowsAffected(); rerr == nil && ra > 0 {
+			inserted += int(ra)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return inserted, err
@@ -236,14 +239,34 @@ func (s *Service) RunSentimentAnalyze(ctx context.Context) (map[string]interface
 	llmNews := make([]llm.NewsItem, 0, len(newsRows))
 	newsIDs := make([]int64, 0, len(newsRows))
 	dedup := newTitleDeduper()
+	if recentTitles, rerr := s.listRecentAnalyzedTitles(ctx, 6, 300); rerr != nil {
+		slog.Warn("list recent analyzed titles failed", "err", rerr)
+	} else {
+		for _, t := range recentTitles {
+			dedup.SeenOrAdd(t)
+		}
+	}
+	dedupSkipped := 0
 	for _, row := range newsRows {
 		newsIDs = append(newsIDs, row.NewsID)
 		if dedup.SeenOrAdd(row.Title) {
-			continue // 相似标题（多源转载）只发一次给模型，ID 仍一起标记已分析
+			dedupSkipped++
+			continue // 相似标题（多源转载/跨轮次延后转载）只发一次给模型，ID 仍一起标记已分析
 		}
 		llmNews = append(llmNews, llm.NewsItem{
 			Source: row.Source, Title: row.Title, Content: row.Content, PubTime: row.PubTime,
 		})
+	}
+	if len(llmNews) == 0 {
+		if err := markNewsAnalyzedExec(ctx, s.db, newsIDs); err != nil {
+			return nil, err
+		}
+		return map[string]interface{}{
+			"analyzed":     len(newsIDs),
+			"dedupSkipped": dedupSkipped,
+			"analysisId":   nil,
+			"message":      fmt.Sprintf("本轮 %d 条资讯均与近期已分析快讯重复，已自动去重归档", len(newsIDs)),
+		}, nil
 	}
 	aiResult, usedModel := s.analyzeSentimentNews(ctx, candidates, llmNews)
 	if usedModel == "" {
@@ -339,6 +362,32 @@ ORDER BY pub_time DESC LIMIT ?`, windowMinutes, liveMaxPubAgeHours, limit)
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+func (s *Service) listRecentAnalyzedTitles(ctx context.Context, lookbackHours, limit int) ([]string, error) {
+	if s == nil || s.db == nil || lookbackHours <= 0 || limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT title FROM sentiment_news
+WHERE skip_analysis = 0 AND analyzed = '1'
+  AND create_time >= DATE_SUB(NOW(), INTERVAL ? HOUR)
+ORDER BY news_id DESC LIMIT ?`, lookbackHours, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	titles := make([]string, 0, limit)
+	for rows.Next() {
+		var t sql.NullString
+		if err := rows.Scan(&t); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(t.String) != "" {
+			titles = append(titles, t.String)
+		}
+	}
+	return titles, rows.Err()
 }
 
 func (s *Service) listSentimentModels(ctx context.Context) ([]aiModelRow, error) {

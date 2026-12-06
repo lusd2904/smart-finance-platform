@@ -204,3 +204,27 @@ func TestNegativeSentimentGuardAIConsistencyAndTieringSkip(t *testing.T) {
 		t.Fatalf("applyPickTiering should skip sentimentBlocked row, got %v", picked[0]["recommendation"])
 	}
 }
+
+func TestShouldFailoverLLMAndCrossRoundDeduper(t *testing.T) {
+	for _, code := range []int{0, 401, 402, 403, 408, 500, 502, 503, 504, 524, 529} {
+		if !shouldFailoverLLM(code) {
+			t.Fatalf("shouldFailoverLLM(%d) expected true", code)
+		}
+	}
+	for _, code := range []int{400, 404, 429, 200} {
+		if shouldFailoverLLM(code) {
+			t.Fatalf("shouldFailoverLLM(%d) expected false", code)
+		}
+	}
+
+	dedup := newTitleDeduper()
+	if dedup.SeenOrAdd("【财联社】美联储宣布维持联邦基金利率区间不变符合市场普遍预期") {
+		t.Fatal("initial preheat title should be recorded")
+	}
+	if !dedup.SeenOrAdd("新浪财经讯：美联储宣布维持联邦基金利率区间不变符合市场预期") {
+		t.Fatal("cross-round near-duplicate title should be skipped after preheat")
+	}
+	if dedup.SeenOrAdd("宁德时代发布新一代高能量密度动力电池方案引发关注") {
+		t.Fatal("fresh unrelated title must not be skipped")
+	}
+}

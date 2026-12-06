@@ -187,3 +187,17 @@ func TestAttachCrossSectionSeparatesMarkets(t *testing.T) {
 		t.Fatalf("unexpected per-market cross-section ranks: NVDA=%v 3690=%v", rows[2].AlphaCs, rows[5].AlphaCs)
 	}
 }
+
+func TestLoadActiveModelWeightsFallbackForQC(t *testing.T) {
+	hkWeights := quantfactor.LoadActiveModelWeights(context.Background(), nil, "HK")
+	if len(hkWeights) != 8 {
+		t.Fatalf("expected 8 HK fallback weights, got %d", len(hkWeights))
+	}
+	sum := 0.0
+	for _, w := range hkWeights {
+		sum += w
+	}
+	if sum < 0.9999 || sum > 1.0001 {
+		t.Fatalf("expected normalized weights sum=1.0, got %v", sum)
+	}
+}

@@ -615,7 +615,7 @@ func (s *Service) enrichWithAIConcurrent(ctx context.Context, rows []map[string]
 					mu.Lock()
 					lastErr = result.Error
 					mu.Unlock()
-					if result.Code == 429 || !llmGatewayFailover(result.Code) {
+					if !shouldFailoverLLM(result.Code) {
 						break
 					}
 				}

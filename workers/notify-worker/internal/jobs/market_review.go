@@ -79,7 +79,7 @@ func (s *Service) analyzeMarketReview(ctx context.Context, marketName string) (m
 			break
 		}
 		message = fmt.Sprintf("模型失败，已回退指标复盘: %s", result.Error)
-		if result.Code == 429 || !llmGatewayFailover(result.Code) {
+		if !shouldFailoverLLM(result.Code) {
 			break
 		}
 	}

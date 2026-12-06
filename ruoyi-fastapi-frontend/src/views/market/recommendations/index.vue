@@ -91,17 +91,23 @@
     <el-card v-if="lrnRows.length" shadow="never" class="panel-card mb16">
       <template #header>
         <div class="panel-header">
-          <span class="panel-title">自学习权重</span>
-          <span class="panel-sub">每周六 09:00 回测 120 交易日（扣成本），跑赢且前后半段都胜才切换</span>
+          <div>
+            <span class="panel-title">自学习权重</span>
+            <span class="panel-sub" style="margin-left: 8px">每周六 09:00 回测 120 交易日（扣成本），跑赢且前后半段都胜才切换</span>
+          </div>
+          <el-button v-if="lrnHistory.length" size="small" plain @click="lrnLogOpen = true">运行日志 ({{ lrnHistory.length }})</el-button>
         </div>
       </template>
       <el-table :data="lrnRows" size="small" border>
         <el-table-column prop="market" label="市场" width="70" />
         <el-table-column label="当前版本" width="90"><template #default="{ row }"><span class="mono">v{{ row.version }}</span></template></el-table-column>
-        <el-table-column prop="preset" label="权重" width="150" />
-        <el-table-column prop="rule" label="打分规则" width="90" />
+        <el-table-column prop="preset" label="权重" width="130" />
+        <el-table-column prop="rule" label="打分规则" width="88" />
         <el-table-column prop="activatedAt" label="生效" width="140" />
-        <el-table-column label="最近一次" min-width="260">
+        <el-table-column label="回测表现" min-width="190">
+          <template #default="{ row }"><span class="mono">{{ row.perfText || '--' }}</span></template>
+        </el-table-column>
+        <el-table-column label="最近一次" min-width="240">
           <template #default="{ row }"><span class="mono">{{ row.runAt || '--' }} {{ row.decision || '' }}</span> {{ row.reason || '' }}</template>
         </el-table-column>
       </el-table>
@@ -137,6 +143,7 @@
           </div>
           <div class="pk-tags" @click="openDetail(row)">
             <el-tag size="small" :type="recoType(row.recommendation)">{{ row.recommendation || '--' }}</el-tag>
+            <el-tag v-if="hasNegativeSentimentAlert(row)" size="small" type="danger" effect="plain">负面舆情</el-tag>
             <el-tag size="small" :type="row.source === 'ai' ? 'warning' : 'info'" effect="plain">{{ row.source === 'ai' ? 'AI' : '规则' }}</el-tag>
             <span class="pk-score">选股分 <b class="mono">{{ row.pickScore ?? '--' }}</b></span>
           </div>
@@ -169,9 +176,12 @@
           <template #default="{ row }"><span class="ver">{{ row.versionLabel }}</span></template>
         </el-table-column>
         <el-table-column prop="pickScore" label="选股分" width="88" align="right" />
-        <el-table-column prop="recommendation" label="建议" width="88" align="center">
+        <el-table-column prop="recommendation" label="建议" width="148" align="center">
           <template #default="{ row }">
             <el-tag size="small" :type="recoType(row.recommendation)">{{ row.recommendation || '--' }}</el-tag>
+            <el-tooltip v-if="hasNegativeSentimentAlert(row)" :content="row.riskWarning || '负面舆情风控降级'" placement="top">
+              <el-tag size="small" type="danger" effect="plain" style="margin-left: 4px">负面舆情</el-tag>
+            </el-tooltip>
           </template>
         </el-table-column>
         <el-table-column label="研判" width="88" align="center">
@@ -199,6 +209,14 @@
 
     <el-drawer v-model="detailOpen" :title="detailTitle" :size="isPhone ? '88%' : '420px'" :direction="isPhone ? 'btt' : 'rtl'">
       <div class="drawer-block" v-if="detail">
+        <el-alert
+          v-if="hasNegativeSentimentAlert(detail)"
+          type="warning"
+          show-icon
+          :closable="false"
+          class="mb16"
+          :title="detail.riskWarning || '触发负面舆情风控降级'"
+        />
         <p><b>建议</b> {{ detail.recommendation }} · {{ detail.stance }} · 置信度 {{ detail.confidence ?? '--' }}</p>
         <p><b>综合</b> {{ detail.summary || '--' }}</p>
         <p><b>指标</b> {{ detail.indicatorReview || '--' }}</p>
@@ -207,6 +225,21 @@
         <p><b>风险</b> {{ detail.riskWarning || '--' }}</p>
         <p class="drawer-src">来源 {{ detail.source === 'ai' ? 'AI 研判' : '规则打分' }}{{ latest.modelName ? ' · ' + latest.modelName : '' }}</p>
       </div>
+    </el-drawer>
+
+    <el-drawer v-model="lrnLogOpen" title="自学习运行日志（近 20 条）" :size="isPhone ? '92%' : '680px'" :direction="isPhone ? 'btt' : 'rtl'">
+      <el-table :data="lrnHistory" size="small" stripe>
+        <el-table-column prop="runAt" label="时间" width="138" />
+        <el-table-column prop="market" label="市场" width="64" align="center" />
+        <el-table-column label="模式" width="76" align="center">
+          <template #default="{ row }">{{ row.mode === 'monitor' ? '监控' : '调优' }}{{ row.dryRun ? '(试)' : '' }}</template>
+        </el-table-column>
+        <el-table-column label="决定" width="90" align="center">
+          <template #default="{ row }">{{ decisionText[row.decision] || row.decision || '--' }}</template>
+        </el-table-column>
+        <el-table-column prop="windowDays" label="样本日" width="68" align="right" />
+        <el-table-column prop="reason" label="说明" min-width="220" show-overflow-tooltip />
+      </el-table>
     </el-drawer>
   </div>
 </template>
@@ -314,6 +347,11 @@ function recoType(v) {
   if (v === '买入' || v === '关注') return 'danger'
   if (v === '回避') return 'success'
   return 'info'
+}
+function hasNegativeSentimentAlert(row) {
+  if (!row) return false
+  if (Array.isArray(row.tags) && row.tags.includes('负面舆情警示')) return true
+  return String(row.riskWarning || '').includes('负面舆情风控')
 }
 function goKline(row) {
   router.push({ path: '/market/kline', query: { symbol: row.symbol, market: row.market || 'US' } })
@@ -463,19 +501,48 @@ async function loadBacktest() {
 }
 // 2026-11-02 自学习权重（读 algo_model_versions / algo_learner_runs）
 const lrnRows = ref([])
+const lrnHistory = ref([])
+const lrnLogOpen = ref(false)
 const decisionText = { keep: '保持', switch: '已切换', would_switch: '将切换(试跑)', ok: '正常', demote: '已回退', would_demote: '将回退(试跑)' }
 const presetText = (p) => ({ balanced: '均衡', base: '均衡', pullbackA: '回调趋势', pullbackB: '回调趋势B', lowvolC: '低波C', lowvolD: '低波', code: '代码默认' }[p] || p || '--')
+function formatBtMetrics(raw) {
+  if (!raw) return '--'
+  let bm = raw
+  if (typeof raw === 'string') {
+    try { bm = JSON.parse(raw) } catch { return '--' }
+  }
+  const all = (bm && typeof bm === 'object' && bm.all) ? bm.all : {}
+  const ex = all.exNetPct ?? bm?.excess5d ?? bm?.excess
+  const hit = all.hitPct ?? bm?.hitRate
+  const ir = all.ir ?? bm?.ir
+  const parts = []
+  if (Number.isFinite(Number(ex))) parts.push(`日均超额 ${Number(ex) > 0 ? '+' : ''}${Number(ex).toFixed(3)}%`)
+  if (Number.isFinite(Number(hit))) parts.push(`胜率 ${Number(hit).toFixed(1)}%`)
+  if (Number.isFinite(Number(ir))) parts.push(`IR ${Number(ir).toFixed(2)}`)
+  return parts.length ? parts.join(' · ') : '--'
+}
 async function loadLearner() {
   try {
     const [m, r] = await Promise.all([getAlgoLearnerModels(), getAlgoLearnerRuns({ limit: 30 })])
     const runs = Array.isArray(r?.data) ? r.data : []
+    lrnHistory.value = runs.slice(0, 20)
     const rows = []
     for (const v of (Array.isArray(m?.data) ? m.data : [])) {
       if (!Number(v.active)) continue
       let p = {}
       try { p = JSON.parse(v.params || '{}') } catch { /* ignore */ }
       const last = runs.find((x) => x.market === v.market && x.mode === 'tune')
-      rows.push({ market: v.market, version: v.version, preset: presetText(p.preset), rule: p.scoringRule === 'legacy' ? '旧规则' : '新规则', activatedAt: v.activatedAt, runAt: last?.runAt, decision: last ? (decisionText[last.decision] || last.decision) : '', reason: last?.reason })
+      rows.push({
+        market: v.market,
+        version: v.version,
+        preset: presetText(p.preset),
+        rule: p.scoringRule === 'legacy' ? '旧规则' : '新规则',
+        activatedAt: v.activatedAt,
+        perfText: formatBtMetrics(v.btMetrics),
+        runAt: last?.runAt,
+        decision: last ? (decisionText[last.decision] || last.decision) : '',
+        reason: last?.reason
+      })
     }
     const order = { CN: 0, HK: 1, US: 2 }
     lrnRows.value = rows.sort((a, b) => order[a.market] - order[b.market])

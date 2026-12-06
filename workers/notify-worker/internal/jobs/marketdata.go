@@ -787,6 +787,14 @@ func llmGatewayFailover(code int) bool {
 	return llm.ShouldFailover(code)
 }
 
+// shouldFailoverLLM 在 429 以外的网关/服务端异常(500/504)或网络/解析/截断错误(code==0)时切换到下一个备选模型。
+func shouldFailoverLLM(code int) bool {
+	if code == 429 {
+		return false
+	}
+	return code == 0 || code == 500 || code == 504 || shouldTryNextSentimentModel(code)
+}
+
 func (s *Service) listTop50(ctx context.Context, marketName, tradeDate string) ([]market.Candidate, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT symbol, name FROM market_top50_snapshot

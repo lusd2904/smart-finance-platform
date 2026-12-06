@@ -56,6 +56,30 @@
       </el-row>
     </el-card>
 
+    <!-- 个股舆情与异动 -->
+    <el-card v-if="symbolSentiment" shadow="never" class="panel mb16">
+      <template #header>
+        <div class="panel-header">
+          <span class="panel-title">个股舆情与异动</span>
+          <span class="panel-sub" v-if="symbolSentiment.asOf">截至 {{ symbolSentiment.asOf }} · 72h 匹配 {{ symbolSentiment.newsCount ?? 0 }} 条</span>
+        </div>
+      </template>
+      <div class="sym-sent-bar">
+        <el-tag v-if="symbolSentiment.score != null" :type="symSentTagType(symbolSentiment.score)" effect="dark">
+          72h 舆情分 {{ Number(symbolSentiment.score).toFixed(1) }}（{{ symSentDirText(symbolSentiment.score) }}）
+        </el-tag>
+        <span v-if="symbolSentiment.lastTitle" class="sym-sent-title">最新：{{ symbolSentiment.lastTitle }}</span>
+      </div>
+      <div v-if="symbolSentiment.events && symbolSentiment.events.length" class="sym-events">
+        <div class="sym-event-row" v-for="(ev, idx) in symbolSentiment.events" :key="(ev.day || '') + idx">
+          <el-tag size="small" type="warning" effect="plain">
+            资讯突增 {{ ev.day }} · {{ ev.newsCount }} 条（{{ Number(ev.ratio || 0).toFixed(1) }}x 均值）
+          </el-tag>
+          <span class="sym-event-sample" v-if="ev.sampleTitle">{{ ev.sampleTitle }}</span>
+        </div>
+      </div>
+    </el-card>
+
     <!-- K线 -->
     <el-card shadow="never" class="panel mb16" v-loading="allLoading">
       <template #header>
@@ -208,6 +232,7 @@ const symbolKey = ref(symbol.value + '|' + market.value)
 const overview = ref({})
 const quote = ref({})
 const tech = ref({})
+const symbolSentiment = ref(null)
 const latestAi = ref(null)
 const marketInsight = ref(null)
 const marketScan = ref(null)
@@ -276,6 +301,20 @@ function decisionTag(d) {
   if (String(d).includes('卖') || d === 'SELL') return 'success'
   return 'warning'
 }
+function symSentTagType(score) {
+  const n = Number(score)
+  if (!Number.isFinite(n)) return 'info'
+  if (n >= 15) return 'danger'
+  if (n <= -15) return 'success'
+  return 'info'
+}
+function symSentDirText(score) {
+  const n = Number(score)
+  if (!Number.isFinite(n)) return '中性'
+  if (n >= 15) return '偏多'
+  if (n <= -15) return '偏空'
+  return '中性'
+}
 function goBack() {
   router.back()
 }
@@ -336,6 +375,7 @@ function applyCore(data) {
   overview.value = data || {}
   quote.value = data.quote || {}
   tech.value = data.techSnapshot || {}
+  symbolSentiment.value = data.symbolSentiment || null
   latestAi.value = data.latestAiAnalysis || null
   syncQuoteSub()
 }
@@ -567,6 +607,33 @@ onBeforeUnmount(() => {
     .tech-value {
       font-size: 16px;
       font-weight: 600;
+    }
+  }
+  .sym-sent-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    .sym-sent-title {
+      font-size: 13px;
+      color: #606266;
+      line-height: 1.5;
+    }
+  }
+  .sym-events {
+    margin-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .sym-event-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    .sym-event-sample {
+      font-size: 12px;
+      color: #606266;
     }
   }
   .kline-chart {

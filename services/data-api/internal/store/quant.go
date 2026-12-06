@@ -58,16 +58,23 @@ FROM quant_factor_snapshot ORDER BY create_time DESC, snapshot_id DESC LIMIT ?`,
 }
 
 func (d *DB) FactorQCReport(ctx context.Context, market string) (map[string]interface{}, error) {
+	mkt := strings.ToUpper(strings.TrimSpace(market))
+	if mkt == "" {
+		mkt = "US"
+	}
 	rows, err := d.sql.QueryContext(ctx, `
 SELECT factor_key, factor_label, horizon, ic_mean, ic_std, ir, spread, sample_dates,
        symbol_count, quantile_json, payload_json, as_of, create_time
-FROM quant_factor_qc WHERE market = ? ORDER BY create_time DESC LIMIT 200`, strings.ToUpper(market))
+FROM quant_factor_qc WHERE market = ? ORDER BY as_of DESC, create_time DESC LIMIT 200`, mkt)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	items := []map[string]interface{}{}
+	latestAsOf := ""
 	var asOf interface{}
+	var engine string
+	var symCount interface{}
 	for rows.Next() {
 		var factorKey, factorLabel, horizon string
 		var icMean, icStd, ir, spread sql.NullFloat64
@@ -79,6 +86,15 @@ FROM quant_factor_qc WHERE market = ? ORDER BY create_time DESC LIMIT 200`, stri
 			&sampleDates, &symbolCount, &quantileJSON, &payloadJSON, &asOfVal, &createTime); err != nil {
 			return nil, err
 		}
+		curAsOf := strings.TrimSpace(asOfVal.String)
+		if latestAsOf == "" && curAsOf != "" {
+			latestAsOf = curAsOf
+		}
+		// Keep only the latest cross-sectional snapshot date when as_of is populated
+		// so deprecated historical factor keys never mix into current reports.
+		if latestAsOf != "" && curAsOf != latestAsOf {
+			continue
+		}
 		quantiles := map[string]interface{}{}
 		if quantileJSON.Valid && quantileJSON.String != "" {
 			_ = json.Unmarshal([]byte(quantileJSON.String), &quantiles)
@@ -87,12 +103,21 @@ FROM quant_factor_qc WHERE market = ? ORDER BY create_time DESC LIMIT 200`, stri
 		if payloadJSON.Valid && payloadJSON.String != "" {
 			_ = json.Unmarshal([]byte(payloadJSON.String), &payload)
 		}
+		if engine == "" {
+			if e, ok := payload["engine"].(string); ok && strings.TrimSpace(e) != "" {
+				engine = strings.TrimSpace(e)
+			}
+		}
+		sc := nullInt(symbolCount)
+		if symCount == nil && sc != nil {
+			symCount = sc
+		}
 		item := map[string]interface{}{
 			"factorKey": factorKey, "factorLabel": factorLabel,
 			"family": payload["family"], "horizon": horizon,
 			"icMean": nullFloat(icMean), "icStd": nullFloat(icStd), "ir": nullFloat(ir),
 			"spread": nullFloat(spread), "sampleDates": nullInt(sampleDates),
-			"symbolCount": nullInt(symbolCount), "quantiles": quantiles,
+			"symbolCount": sc, "quantiles": quantiles,
 			"icPositiveRatio": payload["icPositiveRatio"], "ok": payload["ok"],
 			"tStat": payload["tStat"], "pValue": payload["pValue"], "turnover": payload["turnover"],
 			"asOf": nullStr(asOfVal), "createTime": fmtTime(createTime),
@@ -102,14 +127,24 @@ FROM quant_factor_qc WHERE market = ? ORDER BY create_time DESC LIMIT 200`, stri
 			asOf = nullStr(asOfVal)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if engine == "" {
+		engine = "alphalens-style-v2"
+	}
 	msg := "暂无质检结果，请先运行因子质检"
 	if len(items) > 0 {
 		msg = "已加载最近一次质检"
 	}
-	return map[string]interface{}{
-		"ok": len(items) > 0, "engine": "alphalens-style-v1", "market": strings.ToUpper(market),
+	out := map[string]interface{}{
+		"ok": len(items) > 0, "engine": engine, "market": mkt,
 		"asOf": asOf, "itemCount": len(items), "items": items, "message": msg,
-	}, rows.Err()
+	}
+	if symCount != nil {
+		out["symbolCount"] = symCount
+	}
+	return out, nil
 }
 
 func (d *DB) QuantWatchlistPage(ctx context.Context, userID int64, symbol, market, enabled string, pageNum, pageSize int) (Page, error) {

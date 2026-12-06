@@ -83,6 +83,9 @@ func (s *Server) enrichSymbolDetail(ctx context.Context, symbol, market string, 
 	if mi, err := s.DB.MarketHeatInsight(ctx, symbol, market); err == nil && mi != nil {
 		core["marketInsight"] = detailInsight(mi, market)
 	}
+	if ss, err := s.DB.SymbolAlgoSentiment(ctx, symbol, market); err == nil && ss != nil {
+		core["symbolSentiment"] = ss
+	}
 }
 
 func minInt(a, b int) int {

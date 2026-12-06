@@ -272,6 +272,11 @@ func buildUserPrompt(news []NewsItem) string {
 	return b.String()
 }
 
+// StripThinkTags removes <think>...</think> reasoning blocks (including unclosed trailing tags).
+func StripThinkTags(text string) string {
+	return stripThinkTags(text)
+}
+
 func stripThinkTags(text string) string {
 	s := thinkBlockRe.ReplaceAllString(text, "")
 	// Also handle truncated/unpaired leading </think>

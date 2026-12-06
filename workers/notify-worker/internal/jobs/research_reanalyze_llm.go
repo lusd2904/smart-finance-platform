@@ -19,6 +19,7 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
+	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 )
 
 var rrLLMHTTP = httpx.NewLLMHTTPClient(430 * time.Second)
@@ -183,7 +184,7 @@ func rrChatStream(ctx context.Context, url, apiKey string, body []byte) (string,
 	return sb.String(), u, false, 0, nil
 }
 
-var rrJSONBlockRe = regexp.MustCompile("(?s)```json\\s*(\\{.*?\\})\\s*```")
+var rrJSONBlockRe = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
 
 var rrScoreKeys = []string{"valuation", "growth", "moat", "financial_quality", "shareholder_return", "catalyst_sentiment"}
 
@@ -202,6 +203,7 @@ func rrBand(total float64) string {
 
 // rrValidate 返回 (markdown, json, error)
 func rrValidate(content, sym string, prior rrRating, params map[string]interface{}) (string, map[string]interface{}, error) {
+	content = llm.StripThinkTags(content)
 	ms := rrJSONBlockRe.FindAllStringSubmatchIndex(content, -1)
 	if len(ms) == 0 {
 		return "", nil, fmt.Errorf("缺少最后的 ```json 代码块")
@@ -211,7 +213,10 @@ func rrValidate(content, sym string, prior rrRating, params map[string]interface
 	md := strings.TrimSpace(content[:last[0]])
 	var j map[string]interface{}
 	if err := json.Unmarshal([]byte(js), &j); err != nil {
-		return "", nil, fmt.Errorf("json 解析失败: %w", err)
+		repaired := llm.RepairJSON(js)
+		if err2 := json.Unmarshal([]byte(repaired), &j); err2 != nil {
+			return "", nil, fmt.Errorf("json 解析失败: %w", err)
+		}
 	}
 	errs := []string{}
 	if s := strings.ToUpper(strOr(j["symbol"])); s != "" && s != strings.ToUpper(sym) {

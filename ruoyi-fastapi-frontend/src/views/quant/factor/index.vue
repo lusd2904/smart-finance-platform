@@ -114,17 +114,26 @@
       </template>
       <el-table :data="qcRows" size="small" v-loading="qcLoading">
         <el-table-column prop="factorLabel" label="因子" min-width="140" />
+        <el-table-column label="分组" width="118" align="center">
+          <template #default="scope">
+            <el-tag size="small" :type="qcFamilyTagType(scope.row.family)" effect="plain">{{ qcFamilyLabel(scope.row.family) }}</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column prop="horizon" label="周期" width="70" align="center">
           <template #default="scope">{{ scope.row.horizon }}D</template>
         </el-table-column>
         <el-table-column label="IC" width="90" align="right">
-          <template #default="scope">{{ formatValue(scope.row.icMean) }}</template>
+          <template #default="scope">
+            <span :class="{ 'qc-sig': isSignificantFactor(scope.row) }">{{ formatValue(scope.row.icMean) }}</span>
+          </template>
         </el-table-column>
         <el-table-column label="IR" width="90" align="right">
           <template #default="scope">{{ formatValue(scope.row.ir) }}</template>
         </el-table-column>
         <el-table-column label="t-stat" width="85" align="right">
-          <template #default="scope">{{ formatValue(scope.row.tStat) }}</template>
+          <template #default="scope">
+            <span :class="{ 'qc-sig': isSignificantFactor(scope.row) }">{{ formatValue(scope.row.tStat) }}</span>
+          </template>
         </el-table-column>
         <el-table-column label="p值" width="85" align="right">
           <template #default="scope">{{ formatValue(scope.row.pValue) }}</template>
@@ -193,6 +202,32 @@ const FAMILY_LABELS = {
   trend: '趋势因子', priceAction: '价型因子', momentum: '动量因子', breakout: '突破因子',
   volumeFlow: '量能资金', reversion: '回归因子', volatility: '波动因子', liquidity: '流动性',
 };
+const QC_FAMILY_LABELS = {
+  composite: '综合评分',
+  family: '核心因子族',
+  momentum: '动量',
+  reversion: '反转',
+  trend: '趋势',
+  volumeFlow: '量能',
+  volatility: '波动',
+  liquidity: '流动性',
+  breakout: '突破',
+  priceAction: '价型',
+  alpha101Cs: 'Alpha101截面',
+};
+function qcFamilyLabel(f) {
+  return QC_FAMILY_LABELS[f] || f || '--';
+}
+function qcFamilyTagType(f) {
+  if (f === 'composite') return 'danger';
+  if (f === 'family') return 'primary';
+  if (f === 'alpha101Cs') return 'warning';
+  return 'info';
+}
+function isSignificantFactor(row) {
+  if (!row) return false;
+  return Math.abs(Number(row.tStat)) >= 2 && Number(row.icMean) > 0;
+}
 const factorRows = computed(() => {
   const res = computeResult.value;
   if (!res) return [];
@@ -472,5 +507,6 @@ onBeforeUnmount(() => {
   .alpha-title { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 8px; color: var(--text-emphasis, #303133); }
   .qc-card { margin-top: 16px; }
   .qc-actions { display: flex; align-items: center; gap: 12px; }
+  .qc-sig { color: var(--stat-up, #dc2626); font-weight: 600; }
 }
 </style>

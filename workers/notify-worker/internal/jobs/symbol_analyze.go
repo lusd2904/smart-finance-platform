@@ -76,7 +76,7 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 					break
 				}
 				aiError = result.Error
-				if result.Code == 429 || !llmGatewayFailover(result.Code) {
+				if !shouldFailoverLLM(result.Code) {
 					break
 				}
 			}

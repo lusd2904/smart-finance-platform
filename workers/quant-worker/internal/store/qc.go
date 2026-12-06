@@ -47,7 +47,8 @@ func (s *Service) RunFactorQC(ctx context.Context, market string) (map[string]an
 		raw[sym] = rows
 	}
 	panel := factorqc.KlinesOHLCVToPanel(raw)
-	report := factorqc.ComputeReport(panel, market)
+	weights := quantfactor.LoadActiveModelWeights(ctx, s.db, market)
+	report := factorqc.ComputeReportWithWeights(panel, market, weights)
 	saved := 0
 	if len(report.Items) > 0 {
 		n, err := s.persistQC(ctx, report)

@@ -72,7 +72,7 @@ func (s *Service) analyzeSentimentNews(ctx context.Context, candidates []aiModel
 			slog.Warn("sentiment analyze rate limited", "model", usedModel, "retryAfter", aiResult.RetryAfter)
 			break
 		}
-		if !shouldTryNextSentimentModel(aiResult.Code) {
+		if !shouldFailoverLLM(aiResult.Code) {
 			slog.Warn("sentiment analyze stopped", "model", usedModel, "code", aiResult.Code, "error", truncateStr(aiResult.Error, 200))
 			break
 		}
@@ -352,7 +352,7 @@ FROM sentiment_news WHERE skip_analysis = 0 AND analyzed='0' AND create_time < D
 	archived, _ := res.RowsAffected()
 	del, err := b.s.db.ExecContext(ctx, `
 DELETE n FROM sentiment_news n JOIN sentiment_news_dropped d ON d.news_id = n.news_id
-WHERE n.analyzed='0' AND n.create_time < DATE_SUB(NOW(), INTERVAL ? DAY)`, b.maxAgeDays)
+WHERE n.skip_analysis = 0 AND n.analyzed='0' AND n.create_time < DATE_SUB(NOW(), INTERVAL ? DAY)`, b.maxAgeDays)
 	var deleted int64
 	if err == nil {
 		deleted, _ = del.RowsAffected()

@@ -262,22 +262,53 @@ func rsiPanel(close [][]float64, length int) [][]float64 {
 	return out
 }
 
-// scoreTotalPanel evaluates quantfactor Score.Total over rolling point-in-time bars
-// (strictly causal: bar[0..i] only, no look-ahead) for each symbol in the panel.
-func scoreTotalPanel(p Panel, market string) [][]float64 {
+type coreSpecMeta struct {
+	Key    string
+	Label  string
+	Family string
+}
+
+var coreFamilySpecs = []coreSpecMeta{
+	{"score_total", "综合因子评分 Score.Total", "composite"},
+	{"fam_trend", "趋势因子族", "family"},
+	{"fam_priceAction", "价型因子族", "family"},
+	{"fam_momentum", "动量因子族", "family"},
+	{"fam_breakout", "突破因子族", "family"},
+	{"fam_volumeFlow", "量能资金因子族", "family"},
+	{"fam_reversion", "回归因子族", "family"},
+	{"fam_volatility", "波动因子族", "family"},
+	{"fam_liquidity", "流动性因子族", "family"},
+}
+
+func resolveQCWeights(market string, custom map[string]float64) map[string]float64 {
+	if len(custom) > 0 {
+		if norm := quantfactor.NormalizeWeights(custom); len(norm) > 0 {
+			return norm
+		}
+	}
+	if w := quantfactor.MarketWeights(market); len(w) > 0 {
+		return w
+	}
+	return quantfactor.MergeWeights("balanced", nil)
+}
+
+// computeCorePanels evaluates Score.Total and all 8 factor-family sub-scores in one causal pass
+// over rolling bars (bar[0..i] only, zero look-ahead) for each symbol in the panel.
+func computeCorePanels(p Panel, market string, customWeights map[string]float64) map[string][][]float64 {
 	rows := len(p.Close)
 	cols := len(p.Symbols)
-	out := make([][]float64, rows)
-	for i := range out {
-		out[i] = nans(cols)
+	panels := make(map[string][][]float64, len(coreFamilySpecs))
+	for _, spec := range coreFamilySpecs {
+		m := make([][]float64, rows)
+		for i := range m {
+			m[i] = nans(cols)
+		}
+		panels[spec.Key] = m
 	}
 	if rows < 20 || cols == 0 {
-		return out
+		return panels
 	}
-	weights := quantfactor.MarketWeights(market)
-	if weights == nil {
-		weights = quantfactor.MergeWeights("balanced", nil)
-	}
+	weights := resolveQCWeights(market, customWeights)
 	const maxWin = 130
 	for j := 0; j < cols; j++ {
 		bars := make([]quantfactor.Bar, 0, rows)
@@ -321,11 +352,20 @@ func scoreTotalPanel(p Panel, market string) [][]float64 {
 			}
 			res := quantfactor.ComputeCoreFromKlines(bars[start:k+1], "balanced", weights, market)
 			if res.OK {
-				out[rowIdx[k]][j] = res.Score.Total
+				r := rowIdx[k]
+				panels["score_total"][r][j] = res.Score.Total
+				panels["fam_trend"][r][j] = res.Score.Trend
+				panels["fam_priceAction"][r][j] = res.Score.PriceAction
+				panels["fam_momentum"][r][j] = res.Score.Momentum
+				panels["fam_breakout"][r][j] = res.Score.Breakout
+				panels["fam_volumeFlow"][r][j] = res.Score.VolumeFlow
+				panels["fam_reversion"][r][j] = res.Score.Reversion
+				panels["fam_volatility"][r][j] = res.Score.Volatility
+				panels["fam_liquidity"][r][j] = res.Score.Liquidity
 			}
 		}
 	}
-	return out
+	return panels
 }
 
 func rankAxis1(panel [][]float64) [][]float64 {
@@ -353,15 +393,23 @@ func rankAxis1(panel [][]float64) [][]float64 {
 	return out
 }
 
-func DefaultSpecs() []Spec {
-	return SpecsForMarket("US")
+func volumeRatioPanel(volume [][]float64, window int) [][]float64 {
+	ma := rollingMeanCol(volume, window)
+	out := make([][]float64, len(volume))
+	for i := range volume {
+		cols := len(volume[i])
+		out[i] = nans(cols)
+		for j := 0; j < cols; j++ {
+			if !math.IsNaN(volume[i][j]) && !math.IsNaN(ma[i][j]) && ma[i][j] != 0 {
+				out[i][j] = volume[i][j] / ma[i][j]
+			}
+		}
+	}
+	return out
 }
 
-func SpecsForMarket(market string) []Spec {
+func singleFactorSpecs() []Spec {
 	return []Spec{
-		{"score_total", "综合因子评分 Score.Total", "composite", func(p Panel) [][]float64 {
-			return scoreTotalPanel(p, market)
-		}},
 		{"mom20", "20日动量", "momentum", func(p Panel) [][]float64 { return pctChange(p.Close, 20) }},
 		{"reversal5", "5日反转", "reversion", func(p Panel) [][]float64 {
 			m := pctChange(p.Close, 5)
@@ -390,38 +438,37 @@ func SpecsForMarket(market string) []Spec {
 			return out
 		}},
 		{"vol_ratio20", "量比20", "volumeFlow", func(p Panel) [][]float64 {
-			ma := rollingMeanCol(p.Volume, 20)
-			out := make([][]float64, len(p.Volume))
-			for i := range p.Volume {
-				out[i] = nans(len(p.Symbols))
-				for j := range p.Symbols {
-					if !math.IsNaN(p.Volume[i][j]) && !math.IsNaN(ma[i][j]) && ma[i][j] != 0 {
-						out[i][j] = p.Volume[i][j] / ma[i][j]
-					}
-				}
-			}
-			return out
+			return volumeRatioPanel(p.Volume, 20)
 		}},
 		{"cs_mom20", "Alpha101 截面动量 rank", "alpha101Cs", func(p Panel) [][]float64 {
 			return rankAxis1(pctChange(p.Close, 20))
 		}},
 		{"cs_vol_ratio", "Alpha101 截面量比 rank", "alpha101Cs", func(p Panel) [][]float64 {
-			ma := rollingMeanCol(p.Volume, 20)
-			ratio := make([][]float64, len(p.Volume))
-			for i := range p.Volume {
-				ratio[i] = nans(len(p.Symbols))
-				for j := range p.Symbols {
-					if !math.IsNaN(p.Volume[i][j]) && !math.IsNaN(ma[i][j]) && ma[i][j] != 0 {
-						ratio[i][j] = p.Volume[i][j] / ma[i][j]
-					}
-				}
-			}
-			return rankAxis1(ratio)
+			return rankAxis1(volumeRatioPanel(p.Volume, 20))
 		}},
 	}
 }
 
+func DefaultSpecs() []Spec {
+	return SpecsForMarket("US")
+}
+
+func SpecsForMarket(market string) []Spec {
+	specs := []Spec{
+		{"score_total", "综合因子评分 Score.Total", "composite", func(p Panel) [][]float64 {
+			return computeCorePanels(p, market, nil)["score_total"]
+		}},
+	}
+	return append(specs, singleFactorSpecs()...)
+}
+
 func ComputeReport(p Panel, market string) Report {
+	return ComputeReportWithWeights(p, market, nil)
+}
+
+// ComputeReportWithWeights evaluates Score.Total, all 8 core factor families,
+// and standard technical/cross-sectional single factors using the given active weights.
+func ComputeReportWithWeights(p Panel, market string, weights map[string]float64) Report {
 	if len(p.Symbols) < MinCrossSection {
 		return Report{
 			OK: false, Engine: EngineVersion, Market: market,
@@ -434,8 +481,18 @@ func ComputeReport(p Panel, market string) Report {
 	if len(p.Dates) > 0 {
 		asOf = p.Dates[len(p.Dates)-1]
 	}
-	items := []Item{}
-	for _, spec := range SpecsForMarket(market) {
+	items := make([]Item, 0, (len(coreFamilySpecs)+len(singleFactorSpecs()))*len(Periods))
+	corePanels := computeCorePanels(p, market, weights)
+	for _, meta := range coreFamilySpecs {
+		fac := corePanels[meta.Key]
+		for _, row := range EvaluateFactor(fac, p.Close, Periods) {
+			items = append(items, Item{
+				FactorKey: meta.Key, FactorLabel: meta.Label, Family: meta.Family,
+				HorizonRow: row,
+			})
+		}
+	}
+	for _, spec := range singleFactorSpecs() {
 		fac := spec.Func(p)
 		for _, row := range EvaluateFactor(fac, p.Close, Periods) {
 			items = append(items, Item{

@@ -137,6 +137,47 @@ func TestEvaluateFactorIncludesNeweyWestTurnoverAndScoreTotal(t *testing.T) {
 	}
 }
 
+func TestComputeReportWithWeightsCoversAll8FamiliesAndRespectsCustomWeights(t *testing.T) {
+	p := trendingPanel(80, 12)
+	rep := ComputeReport(p, "US")
+	if len(rep.Items) != 16*len(Periods) {
+		t.Fatalf("expected 16 factors x %d periods = %d items, got %d", len(Periods), 16*len(Periods), len(rep.Items))
+	}
+	seen := map[string]bool{}
+	for _, it := range rep.Items {
+		seen[it.FactorKey] = true
+	}
+	wantKeys := []string{
+		"score_total", "fam_trend", "fam_priceAction", "fam_momentum", "fam_breakout",
+		"fam_volumeFlow", "fam_reversion", "fam_volatility", "fam_liquidity",
+		"mom20", "reversal5", "rsi14", "ma_spread", "vol_ratio20", "cs_mom20", "cs_vol_ratio",
+	}
+	for _, k := range wantKeys {
+		if !seen[k] {
+			t.Fatalf("missing factor key %q in ComputeReport items", k)
+		}
+	}
+
+	defaultPanels := computeCorePanels(p, "US", nil)
+	customPanels := computeCorePanels(p, "US", map[string]float64{
+		"trend": 0.05, "priceAction": 0.05, "momentum": 0.05, "breakout": 0.05,
+		"volumeFlow": 0.05, "reversion": 0.55, "volatility": 0.15, "liquidity": 0.05,
+	})
+	lastRow := len(p.Dates) - 1
+	diff := false
+	for j := range p.Symbols {
+		a := defaultPanels["score_total"][lastRow][j]
+		b := customPanels["score_total"][lastRow][j]
+		if !isNaN(a) && !isNaN(b) && a != b {
+			diff = true
+			break
+		}
+	}
+	if !diff {
+		t.Fatal("expected custom factor weights to change score_total panel values")
+	}
+}
+
 func TestRanksAverageTieHandling(t *testing.T) {
 	r := ranks([]float64{10, 20, 20, 30})
 	if r[0] != 1 || r[1] != 2.5 || r[2] != 2.5 || r[3] != 4 {

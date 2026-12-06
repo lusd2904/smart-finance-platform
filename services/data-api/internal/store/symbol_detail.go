@@ -136,3 +136,127 @@ WHERE market = ? AND trade_date = ? AND symbol = ? LIMIT 1`,
 	}
 	return out, nil
 }
+
+func symbolSentimentCandidates(symbol, market string) []string {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		return nil
+	}
+	mkt := strings.ToUpper(strings.TrimSpace(market))
+	seen := map[string]struct{}{}
+	out := make([]string, 0, 6)
+	add := func(v string) {
+		v = strings.ToUpper(strings.TrimSpace(v))
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	add(sym)
+	norm := NormalizeDetailSymbol(sym, mkt)
+	add(norm)
+	bare := sym
+	for _, suf := range []string{".HK", ".US", ".SH", ".SZ"} {
+		if strings.HasSuffix(bare, suf) {
+			bare = strings.TrimSuffix(bare, suf)
+			break
+		}
+	}
+	add(bare)
+	if mkt == "HK" && isDigits(bare) {
+		trimmed := strings.TrimLeft(bare, "0")
+		if trimmed == "" {
+			trimmed = "0"
+		}
+		hk4 := trimmed
+		for len(hk4) < 4 {
+			hk4 = "0" + hk4
+		}
+		hk5 := trimmed
+		for len(hk5) < 5 {
+			hk5 = "0" + hk5
+		}
+		add(hk4)
+		add(hk4 + ".HK")
+		add(hk5)
+		add(hk5 + ".HK")
+	}
+	return out
+}
+
+// SymbolAlgoSentiment reads latest per-symbol 72h sentiment and 7-day news surge events
+// from algo_symbol_sentiment / algo_news_event, degrading silently to nil on missing data or errors.
+func (d *DB) SymbolAlgoSentiment(ctx context.Context, symbol, market string) (map[string]interface{}, error) {
+	if d == nil || d.sql == nil {
+		return nil, nil
+	}
+	mkt := strings.ToUpper(strings.TrimSpace(market))
+	cands := symbolSentimentCandidates(symbol, mkt)
+	if len(cands) == 0 {
+		return nil, nil
+	}
+	placeholders := strings.Repeat("?,", len(cands))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]interface{}, 0, len(cands)+1)
+	args = append(args, mkt)
+	for _, c := range cands {
+		args = append(args, c)
+	}
+
+	out := map[string]interface{}{
+		"symbol": NormalizeDetailSymbol(symbol, mkt),
+		"market": mkt,
+	}
+	hasData := false
+
+	var score sql.NullFloat64
+	var newsCount sql.NullInt64
+	var lastTitle, asOf sql.NullString
+	sentQuery := `
+SELECT score, news_count, IFNULL(last_title,''), DATE_FORMAT(as_of,'%Y-%m-%d')
+FROM algo_symbol_sentiment
+WHERE market = ? AND symbol IN (` + placeholders + `)
+ORDER BY as_of DESC LIMIT 1`
+	if err := d.sql.QueryRowContext(ctx, sentQuery, args...).Scan(&score, &newsCount, &lastTitle, &asOf); err == nil {
+		hasData = true
+		out["score"] = nullFloat(score)
+		out["newsCount"] = nullInt(newsCount)
+		out["lastTitle"] = nullStr(lastTitle)
+		out["asOf"] = nullStr(asOf)
+	}
+
+	events := []map[string]interface{}{}
+	eventQuery := `
+SELECT DATE_FORMAT(day,'%Y-%m-%d'), news_count, ratio, IFNULL(sample_title,'')
+FROM algo_news_event
+WHERE market = ? AND symbol IN (` + placeholders + `)
+  AND day >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)
+ORDER BY day DESC, ratio DESC LIMIT 5`
+	if rows, err := d.sql.QueryContext(ctx, eventQuery, args...); err == nil {
+		for rows.Next() {
+			var day, sampleTitle sql.NullString
+			var cnt sql.NullInt64
+			var ratio sql.NullFloat64
+			if rows.Scan(&day, &cnt, &ratio, &sampleTitle) == nil {
+				events = append(events, map[string]interface{}{
+					"day":         nullStr(day),
+					"newsCount":   nullInt(cnt),
+					"ratio":       nullFloat(ratio),
+					"sampleTitle": nullStr(sampleTitle),
+				})
+			}
+		}
+		if rows.Err() == nil && len(events) > 0 {
+			hasData = true
+		}
+		_ = rows.Close()
+	}
+	out["events"] = events
+	if !hasData {
+		return nil, nil
+	}
+	return out, nil
+}
