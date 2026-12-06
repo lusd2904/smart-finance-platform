@@ -131,9 +131,16 @@ type Score struct {
 	Reversion       float64  `json:"reversion"`
 	Volatility      float64  `json:"volatility"`
 	Liquidity       float64  `json:"liquidity"`
+	Fundamental     *float64 `json:"fundamental,omitempty"`
+	Sentiment       *float64 `json:"sentiment,omitempty"`
+	SectorFlow      *float64 `json:"sectorFlow,omitempty"`
 	RiskPenalty     float64  `json:"riskPenalty"`
 	RiskLevel       string   `json:"riskLevel"`
 	TrendDirection  string   `json:"trendDirection"`
+	ScoringMode     string   `json:"scoringMode,omitempty"`
+	CSZScore        *float64 `json:"csZScore,omitempty"`
+	CSPercentile    *float64 `json:"csPercentile,omitempty"`
+	Neutralized     bool     `json:"neutralized,omitempty"`
 	Tags            []string `json:"tags"`
 }
 
@@ -563,30 +570,24 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 	}
 	liquidity := clamp(liq*1.25, -50, 50)
 
-	// Tail Risk Penalty (dedicated to extreme crash/overbought tail risk; smooth ramp avoids cliff jumps)
+	// Tail Risk Penalty (deduplicated from Volatility family: moderate volatility only adjusts riskLevel;
+	// RiskPenalty focuses on extreme black-swan volatility spikes, overbought exhaustion, crashes, and deep drawdowns)
 	riskPenalty := 0.0
 	riskLevel := "low"
-	if (okVol20 && vol20 >= 5.2) || (okATR && atrPct >= 6.0) {
+	if (okVol20 && vol20 >= 6.5) || (okATR && atrPct >= 7.5) {
 		vOver := 0.0
 		if okVol20 {
-			vOver = vol20 - 5.2
+			vOver = vol20 - 6.5
 		}
 		aOver := 0.0
 		if okATR {
-			aOver = atrPct - 6.0
+			aOver = atrPct - 7.5
 		}
-		riskPenalty += smoothRamp(math.Max(vOver, aOver), 0, 3.0, 6, 14)
+		riskPenalty += smoothRamp(math.Max(vOver, aOver), 0, 3.0, 4, 10)
 		riskLevel = "high"
-	} else if (okVol20 && vol20 >= 3.6) || (okATR && atrPct >= 4.2) {
-		vOver := 0.0
-		if okVol20 {
-			vOver = vol20 - 3.6
-		}
-		aOver := 0.0
-		if okATR {
-			aOver = atrPct - 4.2
-		}
-		riskPenalty += smoothRamp(math.Max(vOver, aOver), 0, 1.6, 1, 5)
+	} else if (okVol20 && vol20 >= 5.5) || (okATR && atrPct >= 6.2) {
+		riskLevel = "high"
+	} else if (okVol20 && vol20 >= 4.0) || (okATR && atrPct >= 4.8) {
 		riskLevel = "medium"
 	}
 	if okRSI14 && rsi14 >= 80 {
@@ -620,8 +621,7 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 		riskPenalty += smoothRamp(sev, 0, 1.5, 3, 9)
 		riskLevel = "high"
 	}
-	if dvol, ok := gs("downsideVol20"); ok && dvol >= 4.0 {
-		riskPenalty += smoothRamp(dvol, 4.0, 7.0, 2, 7)
+	if dvol, ok := gs("downsideVol20"); ok && dvol >= 5.0 {
 		if riskLevel == "low" {
 			riskLevel = "medium"
 		}

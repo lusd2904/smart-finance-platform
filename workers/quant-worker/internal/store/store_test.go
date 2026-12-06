@@ -145,11 +145,14 @@ func TestPersistQCHistoryByAsOfAndPropagatesDBErrors(t *testing.T) {
 	if len(conn.queries) != 0 {
 		t.Fatalf("batch upsert must avoid N+1 SELECTs, got %d queries", len(conn.queries))
 	}
-	if len(conn.execs) != 2 {
-		t.Fatalf("expected 2 batched INSERT statements (50+15), got %d", len(conn.execs))
+	if len(conn.execs) != 4 {
+		t.Fatalf("expected 4 batched INSERT statements (2 quant_factor_qc + 2 quant_factor_qc_history), got %d", len(conn.execs))
 	}
-	if !strings.Contains(conn.execs[0], "ON DUPLICATE KEY UPDATE") || !strings.Contains(conn.execs[0], "as_of=VALUES(as_of)") {
-		t.Fatalf("unexpected upsert SQL: %s", conn.execs[0])
+	if !strings.Contains(conn.execs[0], "ON DUPLICATE KEY UPDATE") || !strings.Contains(conn.execs[0], "qc_status=VALUES(qc_status)") {
+		t.Fatalf("unexpected quant_factor_qc upsert SQL: %s", conn.execs[0])
+	}
+	if !strings.Contains(conn.execs[1], "INSERT INTO quant_factor_qc_history") || !strings.Contains(conn.execs[1], "weight_mult=VALUES(weight_mult)") {
+		t.Fatalf("unexpected quant_factor_qc_history upsert SQL: %s", conn.execs[1])
 	}
 
 	// Must propagate DB error instead of swallowing it

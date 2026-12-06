@@ -103,6 +103,15 @@
           <span class="panel-title">因子质检（Alphalens 风格）</span>
           <div class="qc-actions">
             <span class="panel-sub">{{ qcHint || '截面 Spearman IC / IR / 五分位收益' }}</span>
+            <el-select v-model="qcFamilyFilter" size="small" clearable placeholder="全部分组" style="width: 112px">
+              <el-option v-for="opt in qcFamilyFilterOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
+            </el-select>
+            <el-select v-model="qcStatusFilter" size="small" clearable placeholder="全部状态" style="width: 105px">
+              <el-option label="活跃保留" value="active" />
+              <el-option label="信号衰减" value="decayed" />
+              <el-option label="已淘汰" value="pruned" />
+              <el-option label="样本不足" value="insufficient" />
+            </el-select>
             <el-select v-model="qcMarket" size="small" style="width: 90px" @change="loadQc">
               <el-option label="美股" value="US" />
               <el-option label="港股" value="HK" />
@@ -112,7 +121,17 @@
           </div>
         </div>
       </template>
-      <el-table :data="qcRows" size="small" v-loading="qcLoading">
+      <div v-if="qcRows.length" class="qc-summary-bar">
+        <el-tag size="small" type="success" effect="plain">活跃 {{ qcSummary.activeCount || 0 }}</el-tag>
+        <el-tag size="small" type="warning" effect="plain">衰减 {{ qcSummary.decayedCount || 0 }}</el-tag>
+        <el-tag size="small" type="danger" effect="plain">已淘汰 {{ qcSummary.prunedCount || 0 }}</el-tag>
+        <el-tag size="small" type="info" effect="plain">样本不足 {{ qcSummary.insufficientCount || 0 }}</el-tag>
+        <span v-if="qcSummary.prunedKeys && qcSummary.prunedKeys.length" class="panel-sub">
+          已自动剔除：{{ qcSummary.prunedKeys.join('、') }}
+        </span>
+      </div>
+      <div v-show="qcTrends.dates && qcTrends.dates.length" ref="qcTrendRef" class="qc-trend-chart"></div>
+      <el-table :data="filteredQcRows" size="small" v-loading="qcLoading">
         <el-table-column prop="factorLabel" label="因子" min-width="140" />
         <el-table-column label="分组" width="118" align="center">
           <template #default="scope">
@@ -126,6 +145,9 @@
           <template #default="scope">
             <span :class="{ 'qc-sig': isSignificantFactor(scope.row) }">{{ formatValue(scope.row.icMean) }}</span>
           </template>
+        </el-table-column>
+        <el-table-column label="滚动IC" width="90" align="right">
+          <template #default="scope">{{ formatValue(scope.row.rollingIcMean) }}</template>
         </el-table-column>
         <el-table-column label="IR" width="90" align="right">
           <template #default="scope">{{ formatValue(scope.row.ir) }}</template>
@@ -144,6 +166,16 @@
         <el-table-column label="换手率" width="90" align="right">
           <template #default="scope">{{ formatPct(scope.row.turnover) }}</template>
         </el-table-column>
+        <el-table-column label="权重乘子" width="90" align="right">
+          <template #default="scope">{{ formatWeightMult(scope.row.weightMult) }}</template>
+        </el-table-column>
+        <el-table-column label="状态" width="96" align="center">
+          <template #default="scope">
+            <el-tooltip :content="qcStatusTooltip(scope.row)" placement="top">
+              <el-tag size="small" :type="qcStatusTagType(scope.row.qcStatus)" effect="dark">{{ qcStatusLabel(scope.row.qcStatus) }}</el-tag>
+            </el-tooltip>
+          </template>
+        </el-table-column>
         <el-table-column label="Q1" width="80" align="right">
           <template #default="scope">{{ formatValue(scope.row.quantiles && scope.row.quantiles.q1) }}</template>
         </el-table-column>
@@ -155,14 +187,14 @@
         </el-table-column>
         <el-table-column prop="sampleDates" label="样本日" width="80" align="center" />
       </el-table>
-      <el-empty v-if="!qcRows.length && !qcLoading" description="尚未运行质检，点击右上角生成 IC/IR 报告" :image-size="70" />
+      <el-empty v-if="!filteredQcRows.length && !qcLoading" description="暂无符合条件的因子质检记录，请点击右上角生成 IC/IR 报告" :image-size="70" />
     </el-card>
   </div>
 </template>
 
 <script setup name="QuantFactor">
 import { useEChart } from '@/composables/useEChart';
-import { getFactorSchema, computeFactor, listFactorSnapshots, runDailyFactorScan, getReadmodelOverview, getFactorQc, runFactorQc } from '@/api/quant';
+import { getFactorSchema, computeFactor, listFactorSnapshots, runDailyFactorScan, getReadmodelOverview, getFactorQc, getFactorQcHistory, runFactorQc } from '@/api/quant';
 import { listInstrument } from '@/api/market';
 
 const { proxy } = getCurrentInstance();
@@ -182,9 +214,15 @@ const qcRows = ref([]);
 const qcMarket = ref('US');
 const qcHint = ref('');
 const qcLoading = ref(false);
+const qcFamilyFilter = ref('');
+const qcStatusFilter = ref('');
+const qcSummary = ref({ activeCount: 0, decayedCount: 0, prunedCount: 0, insufficientCount: 0, prunedKeys: [] });
+const qcTrends = ref({ dates: [], series: [] });
 
 const radarRef = ref(null);
 const { setOption: setRadarOption, dispose: disposeRadar } = useEChart(radarRef);
+const qcTrendRef = ref(null);
+const { setOption: setQcTrendOption, dispose: disposeQcTrend } = useEChart(qcTrendRef);
 
 function famColor(idx) { return FAM_COLORS[idx % FAM_COLORS.length]; }
 
@@ -201,10 +239,12 @@ function normalizeFactors(fam) {
 const FAMILY_LABELS = {
   trend: '趋势因子', priceAction: '价型因子', momentum: '动量因子', breakout: '突破因子',
   volumeFlow: '量能资金', reversion: '回归因子', volatility: '波动因子', liquidity: '流动性',
+  fundamental: '基本面/评级', sentiment: '舆情/预期差', sectorFlow: '板块资金异动',
 };
 const QC_FAMILY_LABELS = {
   composite: '综合评分',
   family: '核心因子族',
+  multiSource: '多源因子族',
   momentum: '动量',
   reversion: '反转',
   trend: '趋势',
@@ -214,15 +254,53 @@ const QC_FAMILY_LABELS = {
   breakout: '突破',
   priceAction: '价型',
   alpha101Cs: 'Alpha101截面',
+  alpha101: 'Alpha101',
+  alpha158: 'Alpha158',
 };
+const qcFamilyFilterOptions = [
+  { value: 'composite', label: '综合评分' },
+  { value: 'family', label: '核心因子族' },
+  { value: 'multiSource', label: '多源因子族' },
+  { value: 'alpha101Cs', label: 'Alpha101截面' },
+  { value: 'alpha101', label: 'Alpha101' },
+  { value: 'alpha158', label: 'Alpha158' },
+];
+const filteredQcRows = computed(() => {
+  return (qcRows.value || []).filter(row => {
+    if (qcFamilyFilter.value && row.family !== qcFamilyFilter.value) return false;
+    if (qcStatusFilter.value && (row.qcStatus || 'active') !== qcStatusFilter.value) return false;
+    return true;
+  });
+});
 function qcFamilyLabel(f) {
   return QC_FAMILY_LABELS[f] || f || '--';
 }
 function qcFamilyTagType(f) {
   if (f === 'composite') return 'danger';
   if (f === 'family') return 'primary';
-  if (f === 'alpha101Cs') return 'warning';
+  if (f === 'multiSource') return 'success';
+  if (f === 'alpha101Cs' || f === 'alpha101' || f === 'alpha158') return 'warning';
   return 'info';
+}
+function qcStatusLabel(s) {
+  const m = { active: '活跃', decayed: '衰减', pruned: '已淘汰', insufficient: '样本不足' };
+  return m[s] || '活跃';
+}
+function qcStatusTagType(s) {
+  if (s === 'pruned') return 'danger';
+  if (s === 'decayed') return 'warning';
+  if (s === 'insufficient') return 'info';
+  return 'success';
+}
+function qcStatusTooltip(row) {
+  const parts = [];
+  if (row?.statusReason) parts.push(row.statusReason);
+  if (row?.failStreak > 0) parts.push(`连续偏弱 ${row.failStreak} 期`);
+  return parts.join(' · ') || '当前周期表现正常';
+}
+function formatWeightMult(v) {
+  if (v == null || Number.isNaN(Number(v))) return '1.00x';
+  return Number(v).toFixed(2) + 'x';
 }
 function isSignificantFactor(row) {
   if (!row) return false;
@@ -292,13 +370,48 @@ function formatPct(v) {
 function applyQcPayload(payload) {
   const data = payload || {};
   qcRows.value = data.items || [];
+  qcSummary.value = data.summary || { activeCount: 0, decayedCount: 0, prunedCount: 0, insufficientCount: 0, prunedKeys: [] };
+  if (data.trends && Array.isArray(data.trends.dates)) {
+    qcTrends.value = data.trends;
+    nextTick(renderQcTrend);
+  }
   const asOf = data.asOf ? `截至 ${data.asOf}` : '';
   const count = data.symbolCount ? `${data.symbolCount} 只标的` : '';
   qcHint.value = [data.message, asOf, count].filter(Boolean).join(' · ');
 }
 
+function renderQcTrend() {
+  if (!qcTrendRef.value) return;
+  const dates = qcTrends.value?.dates || [];
+  const rawSeries = qcTrends.value?.series || [];
+  if (!dates.length || !rawSeries.length) return;
+  const shown = rawSeries.slice(0, 8);
+  setQcTrendOption({
+    tooltip: { trigger: 'axis' },
+    legend: { type: 'scroll', bottom: 0, textStyle: { fontSize: 11 } },
+    grid: { left: 48, right: 20, top: 24, bottom: 38 },
+    xAxis: { type: 'category', data: dates },
+    yAxis: { type: 'value', name: 'RankIC(5D)', axisLabel: { fontSize: 11 } },
+    series: shown.map(s => ({
+      name: s.factorLabel || s.factorKey,
+      type: 'line',
+      smooth: true,
+      showSymbol: dates.length <= 6,
+      data: s.values || [],
+    })),
+  }, true);
+}
+
 function loadQc() {
-  getFactorQc(qcMarket.value).then(res => applyQcPayload(res.data)).catch(() => {});
+  Promise.allSettled([getFactorQc(qcMarket.value), getFactorQcHistory(qcMarket.value, 5)]).then(([qcRes, histRes]) => {
+    if (qcRes.status === 'fulfilled') {
+      applyQcPayload(qcRes.value.data);
+    }
+    if (histRes.status === 'fulfilled' && histRes.value?.data?.dates?.length) {
+      qcTrends.value = histRes.value.data;
+      nextTick(renderQcTrend);
+    }
+  });
 }
 
 async function handleQc() {
@@ -471,6 +584,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposeRadar();
+  disposeQcTrend();
 });
 </script>
 
@@ -506,7 +620,9 @@ onBeforeUnmount(() => {
   .alpha-block { margin-top: 12px; }
   .alpha-title { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 8px; color: var(--text-emphasis, #303133); }
   .qc-card { margin-top: 16px; }
-  .qc-actions { display: flex; align-items: center; gap: 12px; }
+  .qc-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .qc-summary-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .qc-trend-chart { width: 100%; height: 220px; margin-bottom: 14px; }
   .qc-sig { color: var(--stat-up, #dc2626); font-weight: 600; }
 }
 </style>

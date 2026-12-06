@@ -140,6 +140,7 @@ func main() {
 	mux.Handle("/quant/factor/snapshots/export", mw.RequirePerms("quant:factor:list")(http.HandlerFunc(srv.FactorSnapshotsExport)))
 	mux.Handle("/quant/factor/snapshots", mw.RequirePerms("quant:factor:list")(http.HandlerFunc(srv.FactorSnapshots)))
 	mux.Handle("/quant/factor/qc", mw.RequirePerms("quant:factor:list")(http.HandlerFunc(srv.FactorQC)))
+	mux.Handle("/quant/factor/qc/history", mw.RequirePerms("quant:factor:list")(http.HandlerFunc(srv.FactorQCHistory)))
 	mux.Handle("/quant/watchlist/list", mw.RequirePerms("quant:watchlist:list")(http.HandlerFunc(srv.QuantWatchlistList)))
 	mux.Handle("/quant/watchlist", mw.RequirePerms("quant:watchlist:add")(http.HandlerFunc(routeQuantWatchlistRoot(srv))))
 	mux.Handle("/quant/watchlist/", mw.RequirePerms("quant:watchlist:remove")(http.HandlerFunc(routeQuantWatchlistDelete(srv))))

@@ -47,8 +47,11 @@ func (s *Service) RunFactorQC(ctx context.Context, market string) (map[string]an
 		raw[sym] = rows
 	}
 	panel := factorqc.KlinesOHLCVToPanel(raw)
+	enrichQCPanel(ctx, s.db, market, &panel)
 	weights := quantfactor.LoadActiveModelWeights(ctx, s.db, market)
 	report := factorqc.ComputeReportWithWeights(panel, market, weights)
+	hist := loadQCHistoryMap(ctx, s.db, market)
+	report.Items = factorqc.EvaluatePruning(report.Items, report.AsOf, hist)
 	saved := 0
 	if len(report.Items) > 0 {
 		n, err := s.persistQC(ctx, report)
@@ -65,6 +68,47 @@ func (s *Service) RunFactorQC(ctx context.Context, market string) (map[string]an
 		"periods": report.Periods, "message": report.Message,
 		"items": report.Items, "saved": saved,
 	}, nil
+}
+
+func loadQCHistoryMap(ctx context.Context, db *sql.DB, market string) map[string][]factorqc.HistoryPoint {
+	out := map[string][]factorqc.HistoryPoint{}
+	if db == nil {
+		return out
+	}
+	rows, err := db.QueryContext(ctx, `
+SELECT factor_key, horizon, as_of, ic_mean, t_stat, spread
+FROM quant_factor_qc_history
+WHERE market = ?
+ORDER BY as_of ASC, id ASC`, strings.ToUpper(strings.TrimSpace(market)))
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var fk, asOf string
+		var horizon int
+		var ic, tStat, spread sql.NullFloat64
+		if rows.Scan(&fk, &horizon, &asOf, &ic, &tStat, &spread) != nil {
+			continue
+		}
+		var pt factorqc.HistoryPoint
+		pt.AsOf = asOf
+		if ic.Valid {
+			v := ic.Float64
+			pt.ICMean = &v
+		}
+		if tStat.Valid {
+			v := tStat.Float64
+			pt.TStat = &v
+		}
+		if spread.Valid {
+			v := spread.Float64
+			pt.Spread = &v
+		}
+		k := fmt.Sprintf("%s|%d", fk, horizon)
+		out[k] = append(out[k], pt)
+	}
+	return out
 }
 
 // persistQC 在单个事务中写入整份 QC 报告（P7：避免部分写入导致报告不一致）。
@@ -100,15 +144,36 @@ func persistQCWithDB(ctx context.Context, db dbExecQuerier, report factorqc.Repo
 		if err := upsertQCBatch(ctx, db, report, report.Items[start:end]); err != nil {
 			return saved, err
 		}
+		if report.AsOf != "" {
+			if err := upsertQCHistoryBatch(ctx, db, report, report.Items[start:end]); err != nil {
+				return saved, err
+			}
+		}
 		saved += end - start
 	}
 	return saved, nil
 }
 
+func effectiveWeightMult(item factorqc.Item) float64 {
+	if item.WeightMult != nil {
+		return *item.WeightMult
+	}
+	return 1.0
+}
+
+func effectiveQCStatus(item factorqc.Item) string {
+	if item.QCStatus != "" {
+		return item.QCStatus
+	}
+	return factorqc.QCStatusActive
+}
+
 func upsertQCBatch(ctx context.Context, db dbExecQuerier, report factorqc.Report, items []factorqc.Item) error {
 	placeholders := make([]string, len(items))
-	args := make([]any, 0, len(items)*13)
+	args := make([]any, 0, len(items)*18)
 	for i, item := range items {
+		qcStatus := effectiveQCStatus(item)
+		wMult := effectiveWeightMult(item)
 		payload := map[string]any{
 			"engine":          report.Engine,
 			"family":          item.Family,
@@ -118,26 +183,61 @@ func upsertQCBatch(ctx context.Context, db dbExecQuerier, report factorqc.Report
 			"pValue":          item.PValue,
 			"turnover":        item.Turnover,
 			"ok":              item.OK,
+			"qcStatus":        qcStatus,
+			"weightMult":      wMult,
+			"rollingIcMean":   item.RollingICMean,
+			"failStreak":      item.FailStreak,
+			"statusReason":    item.StatusReason,
 		}
-		placeholders[i] = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())"
+		placeholders[i] = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())"
 		args = append(args,
 			item.FactorKey, item.FactorLabel, report.Market, item.Horizon,
 			item.ICMean, item.ICStd, item.IR, item.Spread,
 			item.SampleDates, item.SymbolCount, report.AsOf,
 			mustJSON(item.Quantiles), mustJSON(payload),
+			qcStatus, wMult, item.RollingICMean, item.FailStreak, item.StatusReason,
 		)
 	}
 	query := `
 INSERT INTO quant_factor_qc
 (factor_key, factor_label, market, horizon, ic_mean, ic_std, ir, spread,
- sample_dates, symbol_count, as_of, quantile_json, payload_json, create_time)
+ sample_dates, symbol_count, as_of, quantile_json, payload_json,
+ qc_status, weight_mult, rolling_ic_mean, fail_streak, status_reason, create_time)
 VALUES ` + strings.Join(placeholders, ",") + `
 ON DUPLICATE KEY UPDATE
  factor_label=VALUES(factor_label), ic_mean=VALUES(ic_mean), ic_std=VALUES(ic_std),
  ir=VALUES(ir), spread=VALUES(spread), sample_dates=VALUES(sample_dates),
  symbol_count=VALUES(symbol_count), as_of=VALUES(as_of),
  quantile_json=VALUES(quantile_json), payload_json=VALUES(payload_json),
- create_time=NOW()`
+ qc_status=VALUES(qc_status), weight_mult=VALUES(weight_mult),
+ rolling_ic_mean=VALUES(rolling_ic_mean), fail_streak=VALUES(fail_streak),
+ status_reason=VALUES(status_reason), create_time=NOW()`
+	_, err := db.ExecContext(ctx, query, args...)
+	return err
+}
+
+func upsertQCHistoryBatch(ctx context.Context, db dbExecQuerier, report factorqc.Report, items []factorqc.Item) error {
+	placeholders := make([]string, len(items))
+	args := make([]any, 0, len(items)*14)
+	for i, item := range items {
+		placeholders[i] = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())"
+		args = append(args,
+			item.FactorKey, item.FactorLabel, item.Family, report.Market, item.Horizon, report.AsOf,
+			item.ICMean, item.IR, item.TStat, item.Spread, item.Turnover,
+			item.SampleDates, effectiveQCStatus(item), effectiveWeightMult(item),
+		)
+	}
+	query := `
+INSERT INTO quant_factor_qc_history
+(factor_key, factor_label, family, market, horizon, as_of,
+ ic_mean, ir, t_stat, spread, turnover, sample_dates, qc_status, weight_mult, create_time)
+VALUES ` + strings.Join(placeholders, ",") + `
+ON DUPLICATE KEY UPDATE
+ factor_label=VALUES(factor_label), family=VALUES(family),
+ ic_mean=VALUES(ic_mean), ir=VALUES(ir), t_stat=VALUES(t_stat),
+ spread=VALUES(spread), turnover=VALUES(turnover),
+ sample_dates=VALUES(sample_dates), qc_status=VALUES(qc_status),
+ weight_mult=VALUES(weight_mult)`
 	_, err := db.ExecContext(ctx, query, args...)
 	return err
 }

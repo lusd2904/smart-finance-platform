@@ -8,40 +8,62 @@ import (
 func trendingPanel(nDates, nSymbols int) Panel {
 	dates := make([]string, nDates)
 	symbols := make([]string, nSymbols)
+	industries := make([]string, nSymbols)
+	caps := make([]float64, nSymbols)
+	openM := make([][]float64, nDates)
+	highM := make([][]float64, nDates)
+	lowM := make([][]float64, nDates)
 	closeM := make([][]float64, nDates)
 	volM := make([][]float64, nDates)
+	fundM := make([][]float64, nDates)
 	for i := 0; i < nDates; i++ {
-		dates[i] = fmt.Sprintf("2023-01-%02d", i+1)
-		if i >= 31 {
-			dates[i] = fmt.Sprintf("2023-02-%02d", i-30)
-		}
-		if i >= 59 {
-			dates[i] = fmt.Sprintf("2023-03-%02d", i-58)
-		}
+		openM[i] = make([]float64, nSymbols)
+		highM[i] = make([]float64, nSymbols)
+		lowM[i] = make([]float64, nSymbols)
 		closeM[i] = make([]float64, nSymbols)
 		volM[i] = make([]float64, nSymbols)
+		fundM[i] = make([]float64, nSymbols)
 		for j := 0; j < nSymbols; j++ {
 			if i == 0 {
 				closeM[i][j] = 100
+				openM[i][j] = 99.8
 			} else {
 				drift := 0.001 + float64(j)*0.0008
 				noise := float64((i*(j+3))%7-3) * 0.0005
+				openM[i][j] = closeM[i-1][j] * (1 + noise*0.3)
 				closeM[i][j] = closeM[i-1][j] * (1 + drift + noise)
 			}
-			volM[i][j] = 1_000_000
-			if j == 0 && i == 0 {
-				symbols[j] = fmt.Sprintf("S%02d", j)
+			hi := openM[i][j]
+			if closeM[i][j] > hi {
+				hi = closeM[i][j]
 			}
+			lo := openM[i][j]
+			if closeM[i][j] < lo {
+				lo = closeM[i][j]
+			}
+			highM[i][j] = hi * 1.01
+			lowM[i][j] = lo * 0.99
+			volM[i][j] = 1_000_000 + float64((i+j)*5000)
+			fundM[i][j] = float64(-15 + j*2)
 		}
 	}
 	for j := 0; j < nSymbols; j++ {
 		symbols[j] = fmt.Sprintf("S%02d", j)
+		if j%2 == 0 {
+			industries[j] = "Tech"
+		} else {
+			industries[j] = "Finance"
+		}
+		caps[j] = 1e10 * float64(j+1)
 	}
 	// fix dates to be sortable unique
 	for i := 0; i < nDates; i++ {
 		dates[i] = fmt.Sprintf("2023-%03d", i+1)
 	}
-	return Panel{Dates: dates, Symbols: symbols, Close: closeM, Volume: volM}
+	return Panel{
+		Dates: dates, Symbols: symbols, Industry: industries, MarketCap: caps,
+		Open: openM, High: highM, Low: lowM, Close: closeM, Volume: volM, Fundamental: fundM,
+	}
 }
 
 func TestKlinesToPanelAlignsDates(t *testing.T) {
@@ -140,17 +162,23 @@ func TestEvaluateFactorIncludesNeweyWestTurnoverAndScoreTotal(t *testing.T) {
 func TestComputeReportWithWeightsCoversAll8FamiliesAndRespectsCustomWeights(t *testing.T) {
 	p := trendingPanel(80, 12)
 	rep := ComputeReport(p, "US")
-	if len(rep.Items) != 16*len(Periods) {
-		t.Fatalf("expected 16 factors x %d periods = %d items, got %d", len(Periods), 16*len(Periods), len(rep.Items))
+	if len(rep.Items) != 26*len(Periods) {
+		t.Fatalf("expected 26 factors x %d periods = %d items, got %d", len(Periods), 26*len(Periods), len(rep.Items))
 	}
 	seen := map[string]bool{}
 	for _, it := range rep.Items {
 		seen[it.FactorKey] = true
+		if it.QCStatus == "" {
+			t.Fatalf("expected QCStatus populated on %s/%d", it.FactorKey, it.Horizon)
+		}
 	}
 	wantKeys := []string{
-		"score_total", "fam_trend", "fam_priceAction", "fam_momentum", "fam_breakout",
+		"score_total", "score_cs_neutral",
+		"fam_trend", "fam_priceAction", "fam_momentum", "fam_breakout",
 		"fam_volumeFlow", "fam_reversion", "fam_volatility", "fam_liquidity",
+		"fam_fundamental", "fam_sentiment", "fam_sectorFlow",
 		"mom20", "reversal5", "rsi14", "ma_spread", "vol_ratio20", "cs_mom20", "cs_vol_ratio",
+		"alpha006", "alpha012", "alpha101", "a158_kmid", "a158_rsv20", "a158_corr20",
 	}
 	for _, k := range wantKeys {
 		if !seen[k] {
@@ -175,6 +203,35 @@ func TestComputeReportWithWeightsCoversAll8FamiliesAndRespectsCustomWeights(t *t
 	}
 	if !diff {
 		t.Fatal("expected custom factor weights to change score_total panel values")
+	}
+}
+
+func TestEvaluatePruningStateMachine(t *testing.T) {
+	posIC, negIC, weakIC := 0.045, -0.015, 0.002
+	highT, lowT := 2.4, 0.3
+	items := []Item{
+		{FactorKey: "fam_trend", Family: "family", HorizonRow: HorizonRow{Horizon: 5, ICMean: &posIC, TStat: &highT, SampleDates: 30}},
+		{FactorKey: "fam_momentum", Family: "family", HorizonRow: HorizonRow{Horizon: 5, ICMean: &negIC, TStat: &lowT, SampleDates: 30}},
+		{FactorKey: "fam_reversion", Family: "family", HorizonRow: HorizonRow{Horizon: 5, ICMean: &weakIC, TStat: &lowT, SampleDates: 30}},
+		{FactorKey: "fam_sentiment", Family: "multiSource", HorizonRow: HorizonRow{Horizon: 5, ICMean: nil, SampleDates: 5}},
+	}
+	hist := map[string][]HistoryPoint{
+		"fam_trend|5":     {{AsOf: "2026-12-01", ICMean: &posIC, TStat: &highT}},
+		"fam_momentum|5":  {{AsOf: "2026-11-24", ICMean: &negIC, TStat: &lowT}, {AsOf: "2026-12-01", ICMean: &weakIC, TStat: &lowT}},
+		"fam_reversion|5": {{AsOf: "2026-12-01", ICMean: &posIC, TStat: &highT}},
+	}
+	out := EvaluatePruning(items, "2026-12-06", hist)
+	if out[0].QCStatus != QCStatusActive || out[0].WeightMult == nil || *out[0].WeightMult <= 1.0 {
+		t.Fatalf("expected boosted active fam_trend, got %+v", out[0].HorizonRow)
+	}
+	if out[1].QCStatus != QCStatusPruned || out[1].FailStreak != 3 || out[1].WeightMult == nil || *out[1].WeightMult != 0 {
+		t.Fatalf("expected pruned fam_momentum on 3-streak failure, got %+v", out[1].HorizonRow)
+	}
+	if out[2].QCStatus != QCStatusDecayed || out[2].FailStreak != 1 || out[2].WeightMult == nil || *out[2].WeightMult >= 1.0 {
+		t.Fatalf("expected decayed fam_reversion on single failure, got %+v", out[2].HorizonRow)
+	}
+	if out[3].QCStatus != QCStatusInsufficient || out[3].WeightMult == nil || *out[3].WeightMult != 1.0 {
+		t.Fatalf("expected insufficient on <20 sampleDates, got %+v", out[3].HorizonRow)
 	}
 }
 

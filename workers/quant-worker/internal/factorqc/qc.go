@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	EngineVersion   = "alphalens-style-v2"
+	EngineVersion   = "alphalens-style-v3"
 	MinCrossSection = 8
 	MinICDates      = 20
 	Quantiles       = 5
@@ -30,14 +30,19 @@ type OHLCVBar struct {
 }
 
 type Panel struct {
-	Dates    []string
-	Symbols  []string
-	Open     [][]float64 // optional [date][symbol], NaN if missing
-	High     [][]float64
-	Low      [][]float64
-	Close    [][]float64 // [date][symbol], NaN if missing
-	Volume   [][]float64
-	Turnover [][]float64
+	Dates       []string
+	Symbols     []string
+	Industry    []string    // optional per-symbol industry for P5 OLS neutralization
+	MarketCap   []float64   // optional per-symbol market cap
+	Open        [][]float64 // optional [date][symbol], NaN if missing
+	High        [][]float64
+	Low         [][]float64
+	Close       [][]float64 // [date][symbol], NaN if missing
+	Volume      [][]float64
+	Turnover    [][]float64
+	Fundamental [][]float64 // optional [date][symbol] multi-source fundamental factor
+	Sentiment   [][]float64 // optional [date][symbol] multi-source sentiment factor
+	SectorFlow  [][]float64 // optional [date][symbol] multi-source sector flow factor
 }
 
 type HorizonRow struct {
@@ -54,6 +59,11 @@ type HorizonRow struct {
 	Quantiles       map[string]float64 `json:"quantiles"`
 	Spread          *float64           `json:"spread"`
 	OK              bool               `json:"ok"`
+	QCStatus        string             `json:"qcStatus,omitempty"`
+	WeightMult      *float64           `json:"weightMult,omitempty"`
+	RollingICMean   *float64           `json:"rollingIcMean,omitempty"`
+	FailStreak      int                `json:"failStreak,omitempty"`
+	StatusReason    string             `json:"statusReason,omitempty"`
 }
 
 type Item struct {
@@ -270,6 +280,7 @@ type coreSpecMeta struct {
 
 var coreFamilySpecs = []coreSpecMeta{
 	{"score_total", "综合因子评分 Score.Total", "composite"},
+	{"score_cs_neutral", "截面中性化综合评分", "composite"},
 	{"fam_trend", "趋势因子族", "family"},
 	{"fam_priceAction", "价型因子族", "family"},
 	{"fam_momentum", "动量因子族", "family"},
@@ -282,18 +293,19 @@ var coreFamilySpecs = []coreSpecMeta{
 
 func resolveQCWeights(market string, custom map[string]float64) map[string]float64 {
 	if len(custom) > 0 {
-		if norm := quantfactor.NormalizeWeights(custom); len(norm) > 0 {
+		if norm := quantfactor.NormalizeAllWeights(custom); len(norm) > 0 {
 			return norm
 		}
 	}
-	if w := quantfactor.MarketWeights(market); len(w) > 0 {
-		return w
-	}
-	return quantfactor.MergeWeights("balanced", nil)
+	return quantfactor.DefaultMultiSourceWeights(market)
 }
 
-// computeCorePanels evaluates Score.Total and all 8 factor-family sub-scores in one causal pass
-// over rolling bars (bar[0..i] only, zero look-ahead) for each symbol in the panel.
+func coreTechWeightsOnly(w map[string]float64) map[string]float64 {
+	return quantfactor.NormalizeWeights(w)
+}
+
+// computeCorePanels evaluates Score.Total, score_cs_neutral, and all 8 core technical factor families
+// in one causal pass over rolling bars (bar[0..i] only, zero look-ahead).
 func computeCorePanels(p Panel, market string, customWeights map[string]float64) map[string][][]float64 {
 	rows := len(p.Close)
 	cols := len(p.Symbols)
@@ -308,7 +320,13 @@ func computeCorePanels(p Panel, market string, customWeights map[string]float64)
 	if rows < 20 || cols == 0 {
 		return panels
 	}
-	weights := resolveQCWeights(market, customWeights)
+	allWeights := resolveQCWeights(market, customWeights)
+	coreWeights := coreTechWeightsOnly(allWeights)
+	comps := make([][]*quantfactor.FamilyScore, rows)
+	for i := range comps {
+		comps[i] = make([]*quantfactor.FamilyScore, cols)
+	}
+
 	const maxWin = 130
 	for j := 0; j < cols; j++ {
 		bars := make([]quantfactor.Bar, 0, rows)
@@ -350,22 +368,87 @@ func computeCorePanels(p Panel, market string, customWeights map[string]float64)
 			if start < 0 {
 				start = 0
 			}
-			res := quantfactor.ComputeCoreFromKlines(bars[start:k+1], "balanced", weights, market)
-			if res.OK {
+			m := quantfactor.ComputeCoreMetrics(bars[start : k+1])
+			if m.OK {
+				comp := quantfactor.ExtractFamilyComponents(m, "balanced", market)
+				sc := quantfactor.CombineFamilies(comp, coreWeights)
 				r := rowIdx[k]
-				panels["score_total"][r][j] = res.Score.Total
-				panels["fam_trend"][r][j] = res.Score.Trend
-				panels["fam_priceAction"][r][j] = res.Score.PriceAction
-				panels["fam_momentum"][r][j] = res.Score.Momentum
-				panels["fam_breakout"][r][j] = res.Score.Breakout
-				panels["fam_volumeFlow"][r][j] = res.Score.VolumeFlow
-				panels["fam_reversion"][r][j] = res.Score.Reversion
-				panels["fam_volatility"][r][j] = res.Score.Volatility
-				panels["fam_liquidity"][r][j] = res.Score.Liquidity
+				cCopy := comp
+				comps[r][j] = &cCopy
+				panels["score_total"][r][j] = sc.Total
+				panels["fam_trend"][r][j] = sc.Trend
+				panels["fam_priceAction"][r][j] = sc.PriceAction
+				panels["fam_momentum"][r][j] = sc.Momentum
+				panels["fam_breakout"][r][j] = sc.Breakout
+				panels["fam_volumeFlow"][r][j] = sc.VolumeFlow
+				panels["fam_reversion"][r][j] = sc.Reversion
+				panels["fam_volatility"][r][j] = sc.Volatility
+				panels["fam_liquidity"][r][j] = sc.Liquidity
 			}
 		}
 	}
+
+	// Build causal per-day cross-sectionally neutralized composite panel.
+	for r := 0; r < rows; r++ {
+		csIn := make([]quantfactor.CrossSectionInput, 0, cols)
+		symCols := make([]int, 0, cols)
+		for j := 0; j < cols; j++ {
+			if comps[r][j] == nil {
+				continue
+			}
+			var ind string
+			if j < len(p.Industry) {
+				ind = p.Industry[j]
+			}
+			var mcap float64
+			if j < len(p.MarketCap) && !math.IsNaN(p.MarketCap[j]) && p.MarketCap[j] > 0 {
+				mcap = p.MarketCap[j]
+			}
+			var multi quantfactor.MultiSourceInputs
+			if fv, ok := panelCell(p.Fundamental, r, j); ok {
+				multi.HasFundamental = true
+				multi.RatingScore = 57.5 + fv*0.65
+			}
+			if sv, ok := panelCell(p.Sentiment, r, j); ok {
+				multi.HasSentiment = true
+				multi.SentimentScore = sv * 2.0
+			}
+			if sfv, ok := panelCell(p.SectorFlow, r, j); ok {
+				multi.HasSectorFlow = true
+				multi.AnomalyScore = sfv * 1.6
+			}
+			csIn = append(csIn, quantfactor.CrossSectionInput{
+				Symbol:     p.Symbols[j],
+				Market:     market,
+				Industry:   ind,
+				MarketCap:  mcap,
+				Components: *comps[r][j],
+				Multi:      multi,
+			})
+			symCols = append(symCols, j)
+		}
+		if len(csIn) < MinCrossSection {
+			continue
+		}
+		csOut := quantfactor.ScoreCrossSection(csIn, allWeights, quantfactor.CrossSectionOptions{
+			Mode:            quantfactor.ModeCSNeutralV1,
+			MinCrossSection: MinCrossSection,
+		})
+		for idx, res := range csOut {
+			panels["score_cs_neutral"][r][symCols[idx]] = res.Score.Total
+		}
+	}
 	return panels
+}
+
+func panelCell(mat [][]float64, r, c int) (float64, bool) {
+	if r >= 0 && r < len(mat) && c >= 0 && c < len(mat[r]) {
+		v := mat[r][c]
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			return v, true
+		}
+	}
+	return 0, false
 }
 
 func rankAxis1(panel [][]float64) [][]float64 {
@@ -402,6 +485,72 @@ func volumeRatioPanel(volume [][]float64, window int) [][]float64 {
 		for j := 0; j < cols; j++ {
 			if !math.IsNaN(volume[i][j]) && !math.IsNaN(ma[i][j]) && ma[i][j] != 0 {
 				out[i][j] = volume[i][j] / ma[i][j]
+			}
+		}
+	}
+	return out
+}
+
+func multiSourceOrEmptyPanel(rows, cols int, src [][]float64) [][]float64 {
+	if len(src) == rows {
+		return src
+	}
+	out := make([][]float64, rows)
+	for i := range out {
+		out[i] = nans(cols)
+	}
+	return out
+}
+
+func rollingColCorr(a, b [][]float64, window int, negate bool) [][]float64 {
+	rows := len(a)
+	cols := 0
+	if rows > 0 {
+		cols = len(a[0])
+	}
+	out := make([][]float64, rows)
+	for i := range out {
+		out[i] = nans(cols)
+	}
+	if rows < window || window < 2 || len(b) != rows {
+		return out
+	}
+	for i := window - 1; i < rows; i++ {
+		for j := 0; j < cols; j++ {
+			xs := make([]float64, 0, window)
+			ys := make([]float64, 0, window)
+			ok := true
+			for k := i - window + 1; k <= i; k++ {
+				va, vb := a[k][j], b[k][j]
+				if math.IsNaN(va) || math.IsNaN(vb) || math.IsInf(va, 0) || math.IsInf(vb, 0) {
+					ok = false
+					break
+				}
+				xs = append(xs, va)
+				ys = append(ys, vb)
+			}
+			if !ok {
+				continue
+			}
+			c := pearson(xs, ys)
+			if !math.IsNaN(c) && !math.IsInf(c, 0) {
+				if negate {
+					c = -c
+				}
+				out[i][j] = c
+			}
+		}
+	}
+	return out
+}
+
+func logVolPlusOnePanel(vol [][]float64) [][]float64 {
+	out := make([][]float64, len(vol))
+	for i := range vol {
+		out[i] = nans(len(vol[i]))
+		for j, v := range vol[i] {
+			if !math.IsNaN(v) && v >= 0 {
+				out[i][j] = math.Log(v + 1.0)
 			}
 		}
 	}
@@ -445,6 +594,119 @@ func singleFactorSpecs() []Spec {
 		}},
 		{"cs_vol_ratio", "Alpha101 截面量比 rank", "alpha101Cs", func(p Panel) [][]float64 {
 			return rankAxis1(volumeRatioPanel(p.Volume, 20))
+		}},
+		{"fam_fundamental", "基本面与评级因子族", "multiSource", func(p Panel) [][]float64 {
+			return multiSourceOrEmptyPanel(len(p.Close), len(p.Symbols), p.Fundamental)
+		}},
+		{"fam_sentiment", "舆情与预期差因子族", "multiSource", func(p Panel) [][]float64 {
+			return multiSourceOrEmptyPanel(len(p.Close), len(p.Symbols), p.Sentiment)
+		}},
+		{"fam_sectorFlow", "板块动量与资金异动族", "multiSource", func(p Panel) [][]float64 {
+			return multiSourceOrEmptyPanel(len(p.Close), len(p.Symbols), p.SectorFlow)
+		}},
+		{"alpha006", "Alpha101 #006 量价开盘负相关", "alpha101", func(p Panel) [][]float64 {
+			return rollingColCorr(p.Open, p.Volume, 10, true)
+		}},
+		{"alpha012", "Alpha101 #012 量变动量反转", "alpha101", func(p Panel) [][]float64 {
+			rows := len(p.Close)
+			out := make([][]float64, rows)
+			for i := range out {
+				out[i] = nans(len(p.Symbols))
+				if i == 0 || i >= len(p.Volume) {
+					continue
+				}
+				for j := range p.Symbols {
+					if j >= len(p.Volume[i]) || j >= len(p.Volume[i-1]) {
+						continue
+					}
+					c0, c1 := p.Close[i-1][j], p.Close[i][j]
+					v0, v1 := p.Volume[i-1][j], p.Volume[i][j]
+					if math.IsNaN(c0) || math.IsNaN(c1) || c0 <= 0 || math.IsNaN(v0) || math.IsNaN(v1) {
+						continue
+					}
+					signV := 0.0
+					if v1 > v0 {
+						signV = 1.0
+					} else if v1 < v0 {
+						signV = -1.0
+					}
+					out[i][j] = signV * (-(c1 - c0) / c0)
+				}
+			}
+			return out
+		}},
+		{"alpha101", "Alpha101 #101 日内振幅实体比", "alpha101", func(p Panel) [][]float64 {
+			rows := len(p.Close)
+			out := make([][]float64, rows)
+			for i := range out {
+				out[i] = nans(len(p.Symbols))
+				if i >= len(p.Open) || i >= len(p.High) || i >= len(p.Low) {
+					continue
+				}
+				for j := range p.Symbols {
+					o, h, l, c := p.Open[i][j], p.High[i][j], p.Low[i][j], p.Close[i][j]
+					if math.IsNaN(o) || math.IsNaN(h) || math.IsNaN(l) || math.IsNaN(c) {
+						continue
+					}
+					out[i][j] = (c - o) / ((h - l) + 0.001)
+				}
+			}
+			return out
+		}},
+		{"a158_kmid", "Alpha158 KMID 日内收益率", "alpha158", func(p Panel) [][]float64 {
+			rows := len(p.Close)
+			out := make([][]float64, rows)
+			for i := range out {
+				out[i] = nans(len(p.Symbols))
+				if i >= len(p.Open) {
+					continue
+				}
+				for j := range p.Symbols {
+					o, c := p.Open[i][j], p.Close[i][j]
+					if !math.IsNaN(o) && !math.IsNaN(c) && o > 0 {
+						out[i][j] = (c - o) / o
+					}
+				}
+			}
+			return out
+		}},
+		{"a158_rsv20", "Alpha158 RSV20 价格位置", "alpha158", func(p Panel) [][]float64 {
+			rows := len(p.Close)
+			out := make([][]float64, rows)
+			for i := range out {
+				out[i] = nans(len(p.Symbols))
+				if i < 19 || i >= len(p.High) || i >= len(p.Low) {
+					continue
+				}
+				for j := range p.Symbols {
+					c := p.Close[i][j]
+					if math.IsNaN(c) {
+						continue
+					}
+					hi, lo := math.Inf(-1), math.Inf(1)
+					ok := true
+					for k := i - 19; k <= i; k++ {
+						hv, lv := p.High[k][j], p.Low[k][j]
+						if math.IsNaN(hv) || math.IsNaN(lv) {
+							ok = false
+							break
+						}
+						if hv > hi {
+							hi = hv
+						}
+						if lv < lo {
+							lo = lv
+						}
+					}
+					if ok && hi > lo {
+						out[i][j] = (c - lo) / (hi - lo)
+					}
+				}
+			}
+			return out
+		}},
+		{"a158_corr20", "Alpha158 CORR20 价量20日相关", "alpha158", func(p Panel) [][]float64 {
+			return rollingColCorr(p.Close, logVolPlusOnePanel(p.Volume), 20, false)
 		}},
 	}
 }
@@ -501,6 +763,7 @@ func ComputeReportWithWeights(p Panel, market string, weights map[string]float64
 			})
 		}
 	}
+	items = EvaluatePruning(items, asOf, nil)
 	okCount := 0
 	for _, it := range items {
 		if it.OK {

@@ -17,6 +17,7 @@ type PickModel struct {
 	Preset      string             `json:"preset"`
 	Weights     map[string]float64 `json:"weights"`
 	ScoringRule string             `json:"scoringRule"`
+	ScoringMode string             `json:"scoringMode,omitempty"`
 	Source      string             `json:"source"` // table | fallback
 }
 
@@ -35,10 +36,11 @@ const pickModelTTL = 60 * time.Second
 // fallbackPickModel mirrors the 2026-11-02 live config when the table is empty/unreadable.
 func fallbackPickModel(mkt string) PickModel {
 	rule := "item2"
+	mode := factor.ModeCSNeutralV1
 	if mkt == "US" {
 		rule = "legacy"
 	}
-	return PickModel{Weights: factor.MarketWeights(mkt), ScoringRule: rule, Source: "fallback", Preset: "code"}
+	return PickModel{Weights: factor.MarketWeights(mkt), ScoringRule: rule, ScoringMode: mode, Source: "fallback", Preset: "code"}
 }
 
 func (s *Service) activePickModel(ctx context.Context, mkt string) PickModel {
@@ -73,6 +75,9 @@ WHERE learner=? AND market=? AND active=1 ORDER BY id DESC LIMIT 1`, learner, mk
 	}
 	if m.ScoringRule != "legacy" {
 		m.ScoringRule = "item2"
+	}
+	if m.ScoringMode == "" {
+		m.ScoringMode = factor.ModeCSNeutralV1
 	}
 	if len(m.Weights) == 0 {
 		m.Weights = nil

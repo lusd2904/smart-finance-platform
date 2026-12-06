@@ -48,6 +48,21 @@ func GetSchema() map[string]interface{} {
 			"desc":   "跨市场汇率归一化美元成交额、量能趋势、VWAP 偏离",
 		},
 		{
+			"key": "fundamental", "label": "基本面与评级因子",
+			"inputs": []string{"ratingScore", "valuationScore", "growthScore", "qualityScore", "targetUpside"},
+			"desc":   "研究综合评级、估值/成长/财务质量分位数及目标价空间",
+		},
+		{
+			"key": "sentiment", "label": "舆情与预期差因子",
+			"inputs": []string{"sentimentScore", "absaScore", "tsZscore", "csRank", "divergence", "propagatedScore"},
+			"desc":   "簇级ABSA定向情感、时序Z-Score、舆情-涨跌背离及二跳产业链传导",
+		},
+		{
+			"key": "sectorFlow", "label": "板块动量与资金异动因子",
+			"inputs": []string{"sectorChangePct", "sectorHeatScore", "anomalyScore", "turnoverZ"},
+			"desc":   "行业板块均值动量、市场热度快照及量价异常资金流向",
+		},
+		{
 			"key": "alpha101", "label": "WorldQuant Alpha101",
 			"desc": "固定 60 日窗口 Alpha101 时序实现，覆盖动量、量价相关、日内形态等",
 			"inputs": []string{"alpha001", "alpha006", "alpha012", "alpha013", "alpha018", "alpha023",
@@ -66,10 +81,11 @@ func GetSchema() map[string]interface{} {
 		},
 	}
 	return map[string]interface{}{
-		"version":     SchemaVersion,
-		"familyCount": len(families),
-		"profiles":    []string{"conservative", "balanced", "aggressive"},
-		"families":    families,
-		"alphaEngine": "alpha-101-158-v2",
+		"version":            SchemaVersion,
+		"familyCount":        len(families),
+		"profiles":           []string{"conservative", "balanced", "aggressive"},
+		"families":           families,
+		"alphaEngine":        "alpha-101-158-v2",
+		"crossSectionEngine": "mad-ols-neutral-v1",
 	}
 }

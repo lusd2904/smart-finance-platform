@@ -196,15 +196,31 @@ func (s *Server) FactorCompute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var customWeights map[string]float64
+	var effWeights map[string]float64
+	var prunedFactors []string
+	if rawProfile != "" {
+		var learned map[string]float64
+		if s.DB != nil {
+			learned = s.DB.ActiveModelWeights(r.Context(), market)
+		}
+		base := quantfactor.MergeWeights(profile, learned)
+		if s.DB != nil && s.DB.SQL() != nil {
+			effWeights, prunedFactors = quantfactor.LoadEffectiveWeightsWithQC(r.Context(), s.DB.SQL(), market, base)
+		} else {
+			effWeights = quantfactor.NormalizeAllWeights(base)
+		}
+	} else if s.DB != nil && s.DB.SQL() != nil {
+		effWeights, prunedFactors = quantfactor.LoadEffectiveWeightsWithQC(r.Context(), s.DB.SQL(), market, nil)
+	} else {
+		effWeights = quantfactor.DefaultMultiSourceWeights(market)
+	}
+
+	comp := quantfactor.ExtractFamilyComponents(metrics, profile, market)
+	var multi quantfactor.MultiSourceInputs
 	if s.DB != nil {
-		customWeights = s.DB.ActiveModelWeights(r.Context(), market)
+		multi = s.DB.LoadSymbolMultiSource(r.Context(), symbol, market)
 	}
-	if len(customWeights) == 0 && rawProfile == "" {
-		customWeights = quantfactor.MarketWeights(market)
-	}
-	weights := quantfactor.MergeWeights(profile, customWeights)
-	score := quantfactor.ScoreMetrics(metrics, profile, weights, market)
+	score := quantfactor.CombineWithMultiSource(comp, multi, effWeights)
 
 	alphaCs := map[string]interface{}{}
 	if s.DB != nil {
@@ -221,14 +237,15 @@ func (s *Server) FactorCompute(w http.ResponseWriter, r *http.Request) {
 	metricsPayload["alphaCs"] = alphaCs
 
 	Success(w, map[string]interface{}{
-		"ok":       true,
-		"symbol":   symbol,
-		"market":   market,
-		"metrics":  metricsPayload,
-		"score":    score,
-		"alpha101": metrics.Alpha101,
-		"alpha158": metrics.Alpha158,
-		"alphaCs":  alphaCs,
+		"ok":            true,
+		"symbol":        symbol,
+		"market":        market,
+		"metrics":       metricsPayload,
+		"score":         score,
+		"prunedFactors": prunedFactors,
+		"alpha101":      metrics.Alpha101,
+		"alpha158":      metrics.Alpha158,
+		"alphaCs":       alphaCs,
 	})
 }
 

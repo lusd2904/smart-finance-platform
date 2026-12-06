@@ -59,6 +59,24 @@ func (s *Server) FactorQC(w http.ResponseWriter, r *http.Request) {
 	SuccessMsg(w, fmt.Sprint(data["message"]), data)
 }
 
+func (s *Server) FactorQCHistory(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	market := defaultStr(q.Get("market"), "US")
+	horizon := intQuery(q.Get("horizon"), 5)
+	limit := intQuery(q.Get("limit"), 12)
+	data, err := s.DB.FactorQCHistory(r.Context(), market, horizon, limit)
+	if err != nil {
+		Success(w, map[string]interface{}{
+			"market":  strings.ToUpper(strings.TrimSpace(market)),
+			"horizon": horizon,
+			"dates":   []string{},
+			"series":  []map[string]interface{}{},
+		})
+		return
+	}
+	Success(w, data)
+}
+
 func (s *Server) QuantWatchlistList(w http.ResponseWriter, r *http.Request) {
 	userID, err := requireUser(r.Context())
 	if err != nil {

@@ -34,13 +34,14 @@ const (
 )
 
 type pickSpec struct {
-	Market    string
-	Session   string // intraday | close
-	Slot      string // intraday: HH:MM (market local); close: ""
-	TradeDate string
-	Trigger   string
-	UseAI     bool
-	AIConc    int
+	Market      string
+	Session     string // intraday | close
+	Slot        string // intraday: HH:MM (market local); close: ""
+	TradeDate   string
+	Trigger     string
+	ScoringMode string
+	UseAI       bool
+	AIConc      int
 }
 
 type heatMeta struct {
@@ -82,6 +83,7 @@ func (s *Service) RunStockPick(ctx context.Context, payload map[string]interface
 		trigger = "schedule"
 	}
 	useAI := boolFrom(payload["useAi"], true)
+	scoringModeOverride := strings.TrimSpace(stringFrom(payload["scoringMode"]))
 	conc := int(intFrom(payload["aiConcurrency"]))
 	if conc <= 0 || conc > 4 {
 		conc = pickAIConcurrency
@@ -97,6 +99,7 @@ func (s *Service) RunStockPick(ctx context.Context, payload map[string]interface
 				runs = append(runs, map[string]interface{}{"market": m, "skipped": true, "reason": err.Error()})
 				continue
 			}
+			spec.ScoringMode = scoringModeOverride
 			res, err := s.runStockPickMarket(ctx, spec)
 			if err != nil {
 				if firstErr == nil {
@@ -116,7 +119,7 @@ func (s *Service) RunStockPick(ctx context.Context, payload map[string]interface
 	if session != "intraday" {
 		session = "close"
 	}
-	spec := pickSpec{Market: mkt, Session: session, Trigger: trigger, UseAI: useAI, AIConc: conc,
+	spec := pickSpec{Market: mkt, Session: session, Trigger: trigger, ScoringMode: scoringModeOverride, UseAI: useAI, AIConc: conc,
 		TradeDate: strings.TrimSpace(stringFrom(payload["tradeDate"]))}
 	if session == "intraday" {
 		spec.Slot = strings.TrimSpace(stringFrom(payload["slot"]))
@@ -220,8 +223,8 @@ FROM market_heat_snapshot_meta WHERE market = ?`
 }
 
 type snapRow struct {
-	Symbol, Name, Industry  string
-	Last, Prev, Volume, Chg float64
+	Symbol, Name, Industry                string
+	Last, Prev, Volume, Chg, Cap, HeatScore float64
 }
 
 func (s *Service) loadPickSnapshot(ctx context.Context, mkt, tradeDate string, symbols []string) (map[string]snapRow, []market.Candidate, error) {
@@ -235,11 +238,11 @@ func (s *Service) loadPickSnapshot(ctx context.Context, mkt, tradeDate string, s
 		defer rows.Close()
 		for rows.Next() {
 			var sym, name, ind sql.NullString
-			var last, prev, vol, chg sql.NullFloat64
-			if err := rows.Scan(&sym, &name, &ind, &last, &prev, &vol, &chg); err != nil {
+			var last, prev, vol, chg, mcap, heat sql.NullFloat64
+			if err := rows.Scan(&sym, &name, &ind, &last, &prev, &vol, &chg, &mcap, &heat); err != nil {
 				return err
 			}
-			r := snapRow{Symbol: sym.String, Name: name.String, Industry: strings.TrimSpace(ind.String), Last: last.Float64, Prev: prev.Float64, Volume: vol.Float64, Chg: chg.Float64}
+			r := snapRow{Symbol: sym.String, Name: name.String, Industry: strings.TrimSpace(ind.String), Last: last.Float64, Prev: prev.Float64, Volume: vol.Float64, Chg: chg.Float64, Cap: mcap.Float64, HeatScore: heat.Float64}
 			out[r.Symbol] = r
 			if collectTop {
 				if mkt == "CN" && strings.Contains(strings.ToUpper(r.Name), "ST") {
@@ -252,9 +255,9 @@ func (s *Service) loadPickSnapshot(ctx context.Context, mkt, tradeDate string, s
 		}
 		return rows.Err()
 	}
-	// market_heat_snapshot 仅含 last/prev_close/volume/change_pct 等列（无 open/high/low 列）。
+	// market_heat_snapshot 仅含 last/prev_close/volume/change_pct/market_cap/heat_score 等列（无 open/high/low 列）。
 	rows, err := s.db.QueryContext(ctx, `
-SELECT symbol, name, IFNULL(industry,''), last, prev_close, volume, change_pct FROM market_heat_snapshot
+SELECT symbol, name, IFNULL(industry,''), last, prev_close, volume, change_pct, IFNULL(market_cap,0), IFNULL(heat_score,0) FROM market_heat_snapshot
 WHERE market = ? AND trade_date = ? AND last >= ? AND turnover > 0
 ORDER BY turnover DESC LIMIT 80`, mkt, tradeDate, minPrice)
 	if err != nil {
@@ -272,7 +275,7 @@ ORDER BY turnover DESC LIMIT 80`, mkt, tradeDate, minPrice)
 	if len(missing) > 0 {
 		args := append([]interface{}{mkt, tradeDate}, missing...)
 		rows, err := s.db.QueryContext(ctx, `
-SELECT symbol, name, IFNULL(industry,''), last, prev_close, volume, change_pct FROM market_heat_snapshot
+SELECT symbol, name, IFNULL(industry,''), last, prev_close, volume, change_pct, IFNULL(market_cap,0), IFNULL(heat_score,0) FROM market_heat_snapshot
 WHERE market = ? AND trade_date = ? AND symbol IN (?`+strings.Repeat(",?", len(missing)-1)+`)`, args...)
 		if err != nil {
 			return nil, nil, err
@@ -391,14 +394,47 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 	}
 	symEventRatio := s.loadSymbolNewsEventRatios(ctx, mkt, symbols)
 	pm := s.activePickModel(ctx, mkt)
+
+	scoringMode := strings.TrimSpace(spec.ScoringMode)
+	if scoringMode == "" {
+		scoringMode = pm.ScoringMode
+	}
+	if scoringMode == "" {
+		scoringMode = factor.ModeCSNeutralV1
+	}
+	if strings.EqualFold(scoringMode, "legacy") {
+		scoringMode = factor.ModeLegacy
+	} else {
+		scoringMode = factor.ModeCSNeutralV1
+	}
+	effWeights, prunedFactors := resolvePickMultiWeights(ctx, s.db, mkt, pm, scoringMode)
+
+	indMap := s.loadPickIndustries(ctx, mkt, symbols)
+	researchMap := s.loadPickResearchRatings(ctx, symbols)
+	extSentMap := s.loadPickExtendedSentiment(ctx, mkt, symbols, spec.TradeDate)
+	heatAnomMap := s.loadPickHeatAnomalies(ctx, mkt, symbols)
+	secAvgChg, secAvgHeat := computeSectorSnapAverages(snaps)
+
 	extra["scoringRule"] = pm.ScoringRule
+	extra["scoringMode"] = scoringMode
+	extra["prunedFactors"] = prunedFactors
 	extra["modelVersion"] = pm.Version
 	extra["modelId"] = pm.ID
 	extra["modelSource"] = pm.Source
 	extra["exposureScale"] = exposure
 	extra["buyThreshold"] = buyTh
 	extra["symbolSentimentCovered"] = len(symSent)
-	scored := []map[string]interface{}{}
+
+	type preparedCand struct {
+		cand    market.Candidate
+		snap    snapRow
+		hasSnap bool
+		ind     string
+		metrics factor.Metrics
+		comp    factor.FamilyScore
+		csIn    factor.CrossSectionInput
+	}
+	prepared := []preparedCand{}
 	scanned := 0
 	for _, cand := range candidates {
 		if market.IsIndexSymbol(cand.Symbol, cand.Category) {
@@ -412,21 +448,100 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 			continue // 盘中无当日报价（停牌等）不入选
 		}
 		scanned++
-		res := factor.ComputeCoreFromKlines(bars, "balanced", copyWeights(pm.Weights), mkt)
-		if !res.OK {
+		m := factor.ComputeCoreMetrics(bars)
+		if !m.OK {
 			continue
 		}
-		decision := factor.DecideSignal(res.Score, "balanced", nil)
-		factorTotal := res.Score.Total
+		comp := factor.ExtractFamilyComponents(m, "balanced", mkt)
+		ind := snap.Industry
+		if ind == "" {
+			ind = indMap[cand.Symbol]
+		}
+		var multi factor.MultiSourceInputs
+		if rr, ok := researchMap[cand.Symbol]; ok {
+			multi.HasFundamental = true
+			multi.RatingScore = rr.TotalScore
+			multi.ValuationScore = rr.Valuation
+			multi.GrowthScore = rr.Growth
+			multi.QualityScore = rr.Quality
+			multi.TargetUpside = rr.Upside
+			multi.MarketCapB = rr.MarketCapB
+		}
+		if es, ok := extSentMap[cand.Symbol]; ok {
+			multi.HasSentiment = true
+			multi.SentimentScore = es.Score
+			multi.ABSAScore = es.ABSAScore
+			multi.TSZScore = es.TSZScore
+			multi.CSRank = es.CSRank
+			multi.Divergence = es.Divergence
+			multi.PropagatedScore = es.Propagated
+		} else if rawS, ok := symSent[cand.Symbol]; ok {
+			multi.HasSentiment = true
+			multi.SentimentScore = rawS
+		}
+		ar, hasAnom := heatAnomMap[cand.Symbol]
+		if hasAnom || (hasSnap && snap.HeatScore > 0) || ind != "" {
+			multi.HasSectorFlow = true
+			multi.SectorChangePct = secAvgChg[ind]
+			if ht := secAvgHeat[ind]; ht > 0 {
+				multi.SectorHeatScore = ht
+			} else if hasSnap {
+				multi.SectorHeatScore = snap.HeatScore
+			}
+			multi.AnomalyScore = ar.Score
+			multi.TurnoverZ = ar.TurnoverZ
+		}
+		mcap := snap.Cap
+		if mcap <= 0 && multi.MarketCapB > 0 {
+			mcap = multi.MarketCapB * 1e9
+		}
+		prepared = append(prepared, preparedCand{
+			cand: cand, snap: snap, hasSnap: hasSnap, ind: ind, metrics: m, comp: comp,
+			csIn: factor.CrossSectionInput{
+				Symbol:     cand.Symbol,
+				Market:     mkt,
+				Industry:   ind,
+				MarketCap:  mcap,
+				Components: comp,
+				Multi:      multi,
+			},
+		})
+	}
+
+	csInputs := make([]factor.CrossSectionInput, len(prepared))
+	for i, p := range prepared {
+		csInputs[i] = p.csIn
+	}
+	csOutputs := factor.ScoreCrossSection(csInputs, effWeights, factor.CrossSectionOptions{
+		Mode: scoringMode,
+	})
+
+	multiCovered := 0
+	neutralizedAny := false
+	scored := []map[string]interface{}{}
+	for i, prep := range prepared {
+		cand := prep.cand
+		snap := prep.snap
+		hasSnap := prep.hasSnap
+		csOut := csOutputs[i]
+		if csOut.MultiCovered > 0 {
+			multiCovered++
+		}
+		if csOut.Score.Neutralized {
+			neutralizedAny = true
+		}
+
+		decision := factor.DecideSignal(csOut.Score, "balanced", nil)
+		factorTotal := csOut.Score.Total
 		sent100 := resolveSymbolSentiment100(symSent, cand.Symbol)
 		pickScore := market.CombinePickScore(&factorTotal, &sent100, indexOpen)
 		reco, stance := market.RecoFromSignalThreshold(decision.Signal, pickScore, buyTh)
-		if pm.ScoringRule == "legacy" { // per active model (US seeded legacy)
+		if pm.ScoringRule == "legacy" && scoringMode == factor.ModeLegacy {
 			pickScore = market.CombinePickScoreLegacy(&factorTotal, sentRaw, heatScore, idxChg, indexOpen)
 			reco, stance = market.RecoFromSignal(decision.Signal, pickScore)
 			sent100 = mktSent100
 		}
-		tags := res.Score.Tags
+		tags := csOut.Score.Tags
 		if len(tags) > 6 {
 			tags = tags[:6]
 		}
@@ -449,14 +564,36 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 				name = snap.Name
 			}
 		}
-		price := res.Metrics.Get("latestClose", 0)
-		chg := res.Metrics.Get("dayChangePercent", 0)
+		price := prep.metrics.Get("latestClose", 0)
+		chg := prep.metrics.Get("dayChangePercent", 0)
 		if hasSnap && snap.Last > 0 {
 			price = snap.Last
 			chg = snap.Chg
 		}
+		metricsObj := map[string]interface{}{
+			"rsi14": prep.metrics.Get("rsi14", 0), "macdHist": prep.metrics.Get("macdHist", 0),
+			"ma20": prep.metrics.Get("ma20", 0), "volumeRatio20": prep.metrics.Get("volumeRatio20", 0),
+			"return20": prep.metrics.Get("return20", 0), "sentimentScore": sent100, "exposureScale": exposure,
+			"scoringMode": csOut.Score.ScoringMode, "neutralized": csOut.Score.Neutralized,
+			"legacyFactorScore": csOut.RawTotal,
+		}
+		if csOut.Score.Fundamental != nil {
+			metricsObj["fundamentalScore"] = *csOut.Score.Fundamental
+		}
+		if csOut.Score.Sentiment != nil {
+			metricsObj["absaSentimentScore"] = *csOut.Score.Sentiment
+		}
+		if csOut.Score.SectorFlow != nil {
+			metricsObj["sectorFlowScore"] = *csOut.Score.SectorFlow
+		}
+		if csOut.Score.CSZScore != nil {
+			metricsObj["csZScore"] = *csOut.Score.CSZScore
+		}
+		if csOut.Score.CSPercentile != nil {
+			metricsObj["csPercentile"] = *csOut.Score.CSPercentile
+		}
 		scored = append(scored, map[string]interface{}{
-			"symbol": cand.Symbol, "name": name, "market": mkt, "industry": snap.Industry,
+			"symbol": cand.Symbol, "name": name, "market": mkt, "industry": prep.ind,
 			"price": price, "changePct": chg,
 			"factorScore": factorTotal, "pickScore": pickScore, "signal": decision.Signal,
 			"recommendation": reco, "stance": stance, "confidence": decision.Confidence,
@@ -465,13 +602,11 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 			"sentimentReview": stringFrom(sentiment["summary"]),
 			"operationAdvice": reco, "riskWarning": riskWarning, "tags": tags, "source": "rule",
 			"sentimentScore": sent100, "exposureScale": exposure, "sentimentBlocked": sentBlocked,
-			"metrics": map[string]interface{}{
-				"rsi14": res.Metrics.Get("rsi14", 0), "macdHist": res.Metrics.Get("macdHist", 0),
-				"ma20": res.Metrics.Get("ma20", 0), "volumeRatio20": res.Metrics.Get("volumeRatio20", 0),
-				"return20": res.Metrics.Get("return20", 0), "sentimentScore": sent100, "exposureScale": exposure,
-			},
+			"metrics": metricsObj,
 		})
 	}
+	extra["neutralized"] = neutralizedAny
+	extra["multiSourceCoverage"] = multiCovered
 	picked := market.SelectTopPicksDiversified(scored, market.PicksPerMarket, 3)
 	for _, row := range picked {
 		row["symbolNews"] = s.loadSymbolNewsBundle(ctx, mkt, stringFrom(row["symbol"]), stringFrom(row["name"]))

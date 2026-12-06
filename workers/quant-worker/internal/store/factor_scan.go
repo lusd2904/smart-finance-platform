@@ -29,42 +29,133 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 	profile = quantfactor.NormalizeProfile(profile)
 	cfg := s.loadProfileConfig(ctx, profile, 0)
 	universe := quantfactor.ScanUniverse()
-	modelWeightsByMkt := map[string]map[string]float64{}
-	for _, inst := range universe {
-		if _, ok := modelWeightsByMkt[inst.Market]; !ok {
-			modelWeightsByMkt[inst.Market] = quantfactor.LoadActiveModelWeights(ctx, s.db, inst.Market)
-		}
-	}
-
+	symsByMkt := map[string][]string{}
 	items := make([]symbolMarket, 0, len(universe))
 	for _, inst := range universe {
 		items = append(items, symbolMarket{inst.Symbol, inst.Market})
+		symsByMkt[inst.Market] = append(symsByMkt[inst.Market], inst.Symbol)
 	}
+
+	effWeightsByMkt := map[string]map[string]float64{}
+	prunedByMkt := map[string][]string{}
+	indByMkt := map[string]map[string]string{}
+	snapByMkt := map[string]snapshotMetaMaps{}
+	sentByMkt := map[string]map[string]sentSnapshotRow{}
+	anomByMkt := map[string]map[string]heatAnomalyRow{}
+	allSyms := make([]string, 0, len(universe))
+	for _, inst := range universe {
+		allSyms = append(allSyms, inst.Symbol)
+	}
+	researchMap := loadResearchFundamentals(ctx, s.db, unique(allSyms))
+	for mkt, syms := range symsByMkt {
+		uSyms := unique(syms)
+		qcW, pruned := quantfactor.LoadEffectiveWeightsWithQC(ctx, s.db, mkt, nil)
+		effWeightsByMkt[mkt] = qcW
+		prunedByMkt[mkt] = pruned
+		indByMkt[mkt] = loadSymbolIndustries(ctx, s.db, mkt, uSyms)
+		snapByMkt[mkt] = loadSnapshotMeta(ctx, s.db, mkt, uSyms)
+		sentByMkt[mkt] = loadLatestSentimentInputs(ctx, s.db, mkt, uSyms)
+		anomByMkt[mkt] = loadHeatAnomalyLatest(ctx, s.db, mkt, uSyms)
+	}
+
 	klines, skipped := s.prefetchKlines(ctx, items, "-1y", 320)
 	skipSet := map[string]bool{}
 	for _, m := range skipped {
 		skipSet[m] = true
 	}
 
-	snaps := []factorSnap{}
+	type rawCand struct {
+		inst    quantfactor.Instrument
+		metrics quantfactor.Metrics
+		comp    quantfactor.FamilyScore
+		csIn    quantfactor.CrossSectionInput
+	}
+	rawByMkt := map[string][]rawCand{}
 	failed := []map[string]string{}
 	for _, inst := range universe {
 		if skipSet[inst.Market] {
 			failed = append(failed, map[string]string{"symbol": inst.Symbol, "reason": "K线拉取失败"})
 			continue
 		}
-		effCfg := quantfactor.MergeEvalConfig(profile, inst.Market, modelWeightsByMkt[inst.Market], cfg)
-		weights := quantfactor.MergeProfileConfig(profile, effCfg)
 		bars := toFactorBars(klines[inst.Symbol+"|"+inst.Market])
-		res := quantfactor.ComputeFromKlines(bars, profile, weights, inst.Market)
-		if !res.OK {
-			failed = append(failed, map[string]string{"symbol": inst.Symbol, "reason": res.Reason})
+		m := quantfactor.ComputeMetrics(bars)
+		if !m.OK {
+			failed = append(failed, map[string]string{"symbol": inst.Symbol, "reason": m.Reason})
 			continue
 		}
-		snaps = append(snaps, factorSnap{
-			symbol: inst.Symbol, market: inst.Market, name: inst.Name,
-			asOf: res.Metrics.TradeDate, score: res.Score, metrics: res.Metrics,
+		comp := quantfactor.ExtractFamilyComponents(m, profile, inst.Market)
+		snapMeta := snapByMkt[inst.Market]
+		ind := indByMkt[inst.Market][inst.Symbol]
+		if ind == "" {
+			ind = snapMeta.Industries[inst.Symbol]
+		}
+		var multi quantfactor.MultiSourceInputs
+		if rr, ok := researchMap[inst.Symbol]; ok {
+			multi.HasFundamental = true
+			multi.RatingScore = rr.TotalScore
+			multi.ValuationScore = rr.Valuation
+			multi.GrowthScore = rr.Growth
+			multi.QualityScore = rr.Quality
+			multi.TargetUpside = rr.Upside
+			multi.MarketCapB = rr.MarketCapB
+		}
+		if sr, ok := sentByMkt[inst.Market][inst.Symbol]; ok {
+			multi.HasSentiment = true
+			multi.SentimentScore = sr.Score
+			multi.ABSAScore = sr.ABSAScore
+			multi.TSZScore = sr.TSZScore
+			multi.CSRank = sr.CSRank
+			multi.Divergence = sr.Divergence
+			multi.PropagatedScore = sr.Propagated
+		}
+		ar, hasAnom := anomByMkt[inst.Market][inst.Symbol]
+		_, hasSnapHeat := snapMeta.HeatScores[inst.Symbol]
+		if hasAnom || hasSnapHeat {
+			multi.HasSectorFlow = true
+			multi.SectorChangePct = snapMeta.SectorAvgChg[ind]
+			if ht, ok := snapMeta.SectorAvgHt[ind]; ok && ht > 0 {
+				multi.SectorHeatScore = ht
+			} else {
+				multi.SectorHeatScore = snapMeta.HeatScores[inst.Symbol]
+			}
+			multi.AnomalyScore = ar.Score
+			multi.TurnoverZ = ar.TurnoverZ
+		}
+		rawByMkt[inst.Market] = append(rawByMkt[inst.Market], rawCand{
+			inst:    inst,
+			metrics: m,
+			comp:    comp,
+			csIn: quantfactor.CrossSectionInput{
+				Symbol:     inst.Symbol,
+				Market:     inst.Market,
+				Industry:   ind,
+				MarketCap:  snapMeta.MarketCaps[inst.Symbol],
+				Components: comp,
+				Multi:      multi,
+			},
 		})
+	}
+
+	_ = cfg // profile thresholds preserved; multi-source weights come from LoadEffectiveWeightsWithQC
+	snaps := []factorSnap{}
+	for _, mkt := range []string{"US", "HK", "CN"} {
+		cands := rawByMkt[mkt]
+		if len(cands) == 0 {
+			continue
+		}
+		csInputs := make([]quantfactor.CrossSectionInput, len(cands))
+		for i, c := range cands {
+			csInputs[i] = c.csIn
+		}
+		csOut := quantfactor.ScoreCrossSection(csInputs, effWeightsByMkt[mkt], quantfactor.CrossSectionOptions{
+			Mode: quantfactor.ModeCSNeutralV1,
+		})
+		for i, c := range cands {
+			snaps = append(snaps, factorSnap{
+				symbol: c.inst.Symbol, market: c.inst.Market, name: c.inst.Name,
+				asOf: c.metrics.TradeDate, score: csOut[i].Score, metrics: c.metrics,
+			})
+		}
 	}
 
 	csRows := make([]quantfactor.CSRow, len(snaps))
@@ -102,6 +193,8 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 			"symbol": sn.symbol, "market": sn.market, "name": sn.name,
 			"total": sn.score.Total, "riskLevel": sn.score.RiskLevel,
 			"trendDirection": sn.score.TrendDirection,
+			"scoringMode":    sn.score.ScoringMode,
+			"neutralized":    sn.score.Neutralized,
 			"alpha101Count":  sn.metrics.Alpha101N, "alpha158Count": sn.metrics.Alpha158N,
 			"alphaCsCount": csRows[i].AlphaCsCount,
 		})
@@ -116,8 +209,9 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 		failedCap = failedCap[:20]
 	}
 	payload := map[string]any{
-		"asOf": beijingNow(), "profile": profile,
-		"symbolCount": len(okItems), "failedCount": len(failed),
+		"asOf": beijingNow(), "profile": profile, "scoringMode": quantfactor.ModeCSNeutralV1,
+		"prunedFactors": prunedByMkt,
+		"symbolCount":   len(okItems), "failedCount": len(failed),
 		"items": okItems, "failed": failedCap, "readModelVersion": readModelV,
 	}
 	if err := s.addReadmodel(ctx, "factors", mustJSON(payload)); err != nil {

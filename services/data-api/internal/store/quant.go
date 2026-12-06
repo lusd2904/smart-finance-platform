@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
 )
 
 func (d *DB) ListFactorSnapshots(ctx context.Context, limit int) ([]map[string]interface{}, error) {
@@ -62,77 +65,41 @@ func (d *DB) FactorQCReport(ctx context.Context, market string) (map[string]inte
 	if mkt == "" {
 		mkt = "US"
 	}
-	rows, err := d.sql.QueryContext(ctx, `
-SELECT factor_key, factor_label, horizon, ic_mean, ic_std, ir, spread, sample_dates,
-       symbol_count, quantile_json, payload_json, as_of, create_time
-FROM quant_factor_qc WHERE market = ? ORDER BY as_of DESC, create_time DESC LIMIT 200`, mkt)
+	items, latestAsOf, asOf, engine, symCount, err := queryFactorQCRowsP5(ctx, d.sql, mkt)
 	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []map[string]interface{}{}
-	latestAsOf := ""
-	var asOf interface{}
-	var engine string
-	var symCount interface{}
-	for rows.Next() {
-		var factorKey, factorLabel, horizon string
-		var icMean, icStd, ir, spread sql.NullFloat64
-		var sampleDates, symbolCount sql.NullInt64
-		var quantileJSON, payloadJSON sql.NullString
-		var asOfVal sql.NullString
-		var createTime sql.NullTime
-		if err := rows.Scan(&factorKey, &factorLabel, &horizon, &icMean, &icStd, &ir, &spread,
-			&sampleDates, &symbolCount, &quantileJSON, &payloadJSON, &asOfVal, &createTime); err != nil {
+		items, latestAsOf, asOf, engine, symCount, err = queryFactorQCRowsLegacy(ctx, d.sql, mkt)
+		if err != nil {
 			return nil, err
 		}
-		curAsOf := strings.TrimSpace(asOfVal.String)
-		if latestAsOf == "" && curAsOf != "" {
-			latestAsOf = curAsOf
-		}
-		// Keep only the latest cross-sectional snapshot date when as_of is populated
-		// so deprecated historical factor keys never mix into current reports.
-		if latestAsOf != "" && curAsOf != latestAsOf {
-			continue
-		}
-		quantiles := map[string]interface{}{}
-		if quantileJSON.Valid && quantileJSON.String != "" {
-			_ = json.Unmarshal([]byte(quantileJSON.String), &quantiles)
-		}
-		payload := map[string]interface{}{}
-		if payloadJSON.Valid && payloadJSON.String != "" {
-			_ = json.Unmarshal([]byte(payloadJSON.String), &payload)
-		}
-		if engine == "" {
-			if e, ok := payload["engine"].(string); ok && strings.TrimSpace(e) != "" {
-				engine = strings.TrimSpace(e)
-			}
-		}
-		sc := nullInt(symbolCount)
-		if symCount == nil && sc != nil {
-			symCount = sc
-		}
-		item := map[string]interface{}{
-			"factorKey": factorKey, "factorLabel": factorLabel,
-			"family": payload["family"], "horizon": horizon,
-			"icMean": nullFloat(icMean), "icStd": nullFloat(icStd), "ir": nullFloat(ir),
-			"spread": nullFloat(spread), "sampleDates": nullInt(sampleDates),
-			"symbolCount": sc, "quantiles": quantiles,
-			"icPositiveRatio": payload["icPositiveRatio"], "ok": payload["ok"],
-			"tStat": payload["tStat"], "pValue": payload["pValue"], "turnover": payload["turnover"],
-			"asOf": nullStr(asOfVal), "createTime": fmtTime(createTime),
-		}
-		items = append(items, item)
-		if asOf == nil {
-			asOf = nullStr(asOfVal)
-		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
+	_ = latestAsOf
 	if engine == "" {
-		engine = "alphalens-style-v2"
+		engine = "alphalens-style-v3"
 	}
+
+	activeCnt, decayedCnt, prunedCnt, insuffCnt := 0, 0, 0, 0
+	prunedSeen := map[string]bool{}
+	prunedKeys := []string{}
+	for _, it := range items {
+		st, _ := it["qcStatus"].(string)
+		switch st {
+		case quantfactor.QCStatusPruned:
+			prunedCnt++
+			if fk, _ := it["factorKey"].(string); fk != "" && !prunedSeen[fk] {
+				prunedSeen[fk] = true
+				prunedKeys = append(prunedKeys, fk)
+			}
+		case quantfactor.QCStatusDecayed:
+			decayedCnt++
+		case quantfactor.QCStatusInsufficient:
+			insuffCnt++
+		default:
+			activeCnt++
+		}
+	}
+	sort.Strings(prunedKeys)
+	trends := d.queryFactorQCTrendsSafe(ctx, mkt, 5, 12)
+
 	msg := "暂无质检结果，请先运行因子质检"
 	if len(items) > 0 {
 		msg = "已加载最近一次质检"
@@ -140,11 +107,422 @@ FROM quant_factor_qc WHERE market = ? ORDER BY as_of DESC, create_time DESC LIMI
 	out := map[string]interface{}{
 		"ok": len(items) > 0, "engine": engine, "market": mkt,
 		"asOf": asOf, "itemCount": len(items), "items": items, "message": msg,
+		"summary": map[string]interface{}{
+			"activeCount":       activeCnt,
+			"decayedCount":      decayedCnt,
+			"prunedCount":       prunedCnt,
+			"insufficientCount": insuffCnt,
+			"prunedKeys":        prunedKeys,
+		},
+		"trends": trends,
 	}
 	if symCount != nil {
 		out["symbolCount"] = symCount
 	}
 	return out, nil
+}
+
+func buildFactorQCItem(
+	factorKey, factorLabel, horizon string,
+	icMean, icStd, ir, spread sql.NullFloat64,
+	sampleDates, symbolCount sql.NullInt64,
+	quantileJSON, payloadJSON, asOfVal sql.NullString,
+	createTime sql.NullTime,
+	qcStatus sql.NullString,
+	weightMult, rollingIC sql.NullFloat64,
+	failStreak sql.NullInt64,
+	statusReason sql.NullString,
+) (map[string]interface{}, string) {
+	quantiles := map[string]interface{}{}
+	if quantileJSON.Valid && quantileJSON.String != "" {
+		_ = json.Unmarshal([]byte(quantileJSON.String), &quantiles)
+	}
+	payload := map[string]interface{}{}
+	if payloadJSON.Valid && payloadJSON.String != "" {
+		_ = json.Unmarshal([]byte(payloadJSON.String), &payload)
+	}
+	engine := ""
+	if e, ok := payload["engine"].(string); ok && strings.TrimSpace(e) != "" {
+		engine = strings.TrimSpace(e)
+	}
+	effStatus := strings.TrimSpace(qcStatus.String)
+	if effStatus == "" {
+		if ps, ok := payload["qcStatus"].(string); ok && strings.TrimSpace(ps) != "" {
+			effStatus = strings.TrimSpace(ps)
+		} else {
+			effStatus = quantfactor.QCStatusActive
+		}
+	}
+	var effMult interface{} = 1.0
+	if weightMult.Valid {
+		effMult = weightMult.Float64
+	} else if pm, ok := payload["weightMult"]; ok && pm != nil {
+		effMult = pm
+	}
+	effRollIC := nullFloat(rollingIC)
+	if effRollIC == nil && payload["rollingIcMean"] != nil {
+		effRollIC = payload["rollingIcMean"]
+	}
+	var effStreak int64
+	if failStreak.Valid {
+		effStreak = failStreak.Int64
+	} else if fs, ok := payload["failStreak"].(float64); ok {
+		effStreak = int64(fs)
+	}
+	effReason := strings.TrimSpace(statusReason.String)
+	if effReason == "" {
+		if pr, ok := payload["statusReason"].(string); ok {
+			effReason = strings.TrimSpace(pr)
+		}
+	}
+
+	item := map[string]interface{}{
+		"factorKey": factorKey, "factorLabel": factorLabel,
+		"family": payload["family"], "horizon": horizon,
+		"icMean": nullFloat(icMean), "icStd": nullFloat(icStd), "ir": nullFloat(ir),
+		"spread": nullFloat(spread), "sampleDates": nullInt(sampleDates),
+		"symbolCount": nullInt(symbolCount), "quantiles": quantiles,
+		"icPositiveRatio": payload["icPositiveRatio"], "ok": payload["ok"],
+		"tStat": payload["tStat"], "pValue": payload["pValue"], "turnover": payload["turnover"],
+		"qcStatus": effStatus, "weightMult": effMult,
+		"rollingIcMean": effRollIC, "failStreak": effStreak, "statusReason": effReason,
+		"asOf": nullStr(asOfVal), "createTime": fmtTime(createTime),
+	}
+	return item, engine
+}
+
+func queryFactorQCRowsP5(ctx context.Context, db *sql.DB, mkt string) ([]map[string]interface{}, string, interface{}, string, interface{}, error) {
+	rows, err := db.QueryContext(ctx, `
+SELECT factor_key, factor_label, horizon, ic_mean, ic_std, ir, spread, sample_dates,
+       symbol_count, quantile_json, payload_json, as_of, create_time,
+       qc_status, weight_mult, rolling_ic_mean, fail_streak, IFNULL(status_reason,'')
+FROM quant_factor_qc WHERE market = ? ORDER BY as_of DESC, create_time DESC LIMIT 200`, mkt)
+	if err != nil {
+		return nil, "", nil, "", nil, err
+	}
+	defer rows.Close()
+	items := []map[string]interface{}{}
+	latestAsOf, engine := "", ""
+	var asOf, symCount interface{}
+	for rows.Next() {
+		var factorKey, factorLabel, horizon string
+		var icMean, icStd, ir, spread, weightMult, rollingIC sql.NullFloat64
+		var sampleDates, symbolCount, failStreak sql.NullInt64
+		var quantileJSON, payloadJSON, asOfVal, qcStatus, statusReason sql.NullString
+		var createTime sql.NullTime
+		if err := rows.Scan(&factorKey, &factorLabel, &horizon, &icMean, &icStd, &ir, &spread,
+			&sampleDates, &symbolCount, &quantileJSON, &payloadJSON, &asOfVal, &createTime,
+			&qcStatus, &weightMult, &rollingIC, &failStreak, &statusReason); err != nil {
+			return nil, "", nil, "", nil, err
+		}
+		curAsOf := strings.TrimSpace(asOfVal.String)
+		if latestAsOf == "" && curAsOf != "" {
+			latestAsOf = curAsOf
+		}
+		if latestAsOf != "" && curAsOf != latestAsOf {
+			continue
+		}
+		item, itemEng := buildFactorQCItem(
+			factorKey, factorLabel, horizon, icMean, icStd, ir, spread,
+			sampleDates, symbolCount, quantileJSON, payloadJSON, asOfVal, createTime,
+			qcStatus, weightMult, rollingIC, failStreak, statusReason,
+		)
+		if engine == "" && itemEng != "" {
+			engine = itemEng
+		}
+		if symCount == nil && item["symbolCount"] != nil {
+			symCount = item["symbolCount"]
+		}
+		if asOf == nil {
+			asOf = item["asOf"]
+		}
+		items = append(items, item)
+	}
+	return items, latestAsOf, asOf, engine, symCount, rows.Err()
+}
+
+func queryFactorQCRowsLegacy(ctx context.Context, db *sql.DB, mkt string) ([]map[string]interface{}, string, interface{}, string, interface{}, error) {
+	rows, err := db.QueryContext(ctx, `
+SELECT factor_key, factor_label, horizon, ic_mean, ic_std, ir, spread, sample_dates,
+       symbol_count, quantile_json, payload_json, as_of, create_time
+FROM quant_factor_qc WHERE market = ? ORDER BY as_of DESC, create_time DESC LIMIT 200`, mkt)
+	if err != nil {
+		return nil, "", nil, "", nil, err
+	}
+	defer rows.Close()
+	items := []map[string]interface{}{}
+	latestAsOf, engine := "", ""
+	var asOf, symCount interface{}
+	for rows.Next() {
+		var factorKey, factorLabel, horizon string
+		var icMean, icStd, ir, spread sql.NullFloat64
+		var sampleDates, symbolCount sql.NullInt64
+		var quantileJSON, payloadJSON, asOfVal sql.NullString
+		var createTime sql.NullTime
+		if err := rows.Scan(&factorKey, &factorLabel, &horizon, &icMean, &icStd, &ir, &spread,
+			&sampleDates, &symbolCount, &quantileJSON, &payloadJSON, &asOfVal, &createTime); err != nil {
+			return nil, "", nil, "", nil, err
+		}
+		curAsOf := strings.TrimSpace(asOfVal.String)
+		if latestAsOf == "" && curAsOf != "" {
+			latestAsOf = curAsOf
+		}
+		if latestAsOf != "" && curAsOf != latestAsOf {
+			continue
+		}
+		item, itemEng := buildFactorQCItem(
+			factorKey, factorLabel, horizon, icMean, icStd, ir, spread,
+			sampleDates, symbolCount, quantileJSON, payloadJSON, asOfVal, createTime,
+			sql.NullString{}, sql.NullFloat64{}, sql.NullFloat64{}, sql.NullInt64{}, sql.NullString{},
+		)
+		if engine == "" && itemEng != "" {
+			engine = itemEng
+		}
+		if symCount == nil && item["symbolCount"] != nil {
+			symCount = item["symbolCount"]
+		}
+		if asOf == nil {
+			asOf = item["asOf"]
+		}
+		items = append(items, item)
+	}
+	return items, latestAsOf, asOf, engine, symCount, rows.Err()
+}
+
+func (d *DB) queryFactorQCTrendsSafe(ctx context.Context, mkt string, horizon, limit int) map[string]interface{} {
+	res, err := d.FactorQCHistory(ctx, mkt, horizon, limit)
+	if err != nil || res == nil {
+		return map[string]interface{}{
+			"market": mkt, "horizon": horizon,
+			"dates": []string{}, "series": []map[string]interface{}{},
+		}
+	}
+	return res
+}
+
+// FactorQCHistory reads rolling historical IC series from quant_factor_qc_history.
+func (d *DB) FactorQCHistory(ctx context.Context, market string, horizon, limit int) (map[string]interface{}, error) {
+	mkt := strings.ToUpper(strings.TrimSpace(market))
+	if mkt == "" {
+		mkt = "US"
+	}
+	if horizon <= 0 {
+		horizon = 5
+	}
+	if limit < 1 {
+		limit = 12
+	} else if limit > 30 {
+		limit = 30
+	}
+	empty := map[string]interface{}{
+		"market": mkt, "horizon": horizon,
+		"dates": []string{}, "series": []map[string]interface{}{},
+	}
+	if d == nil || d.sql == nil {
+		return empty, nil
+	}
+	rows, err := d.sql.QueryContext(ctx, `
+SELECT factor_key, IFNULL(factor_label, factor_key), IFNULL(family,''), as_of,
+       ic_mean, IFNULL(qc_status,'active'), weight_mult
+FROM quant_factor_qc_history
+WHERE market = ? AND horizon = ?
+ORDER BY as_of DESC, factor_key ASC
+LIMIT 1500`, mkt, horizon)
+	if err != nil {
+		return empty, err
+	}
+	defer rows.Close()
+
+	type histPoint struct {
+		factorKey, label, family, asOf, status string
+		ic                                     *float64
+		mult                                   float64
+	}
+	var pts []histPoint
+	dateSet := map[string]bool{}
+	datesDesc := []string{}
+	for rows.Next() {
+		var p histPoint
+		var ic sql.NullFloat64
+		if err := rows.Scan(&p.factorKey, &p.label, &p.family, &p.asOf, &ic, &p.status, &p.mult); err != nil {
+			return empty, err
+		}
+		if ic.Valid {
+			v := ic.Float64
+			p.ic = &v
+		}
+		if !dateSet[p.asOf] {
+			if len(datesDesc) >= limit {
+				continue
+			}
+			dateSet[p.asOf] = true
+			datesDesc = append(datesDesc, p.asOf)
+		}
+		pts = append(pts, p)
+	}
+	if err := rows.Err(); err != nil {
+		return empty, err
+	}
+	if len(datesDesc) == 0 {
+		return empty, nil
+	}
+
+	dates := make([]string, len(datesDesc))
+	for i := range datesDesc {
+		dates[i] = datesDesc[len(datesDesc)-1-i]
+	}
+	dateIdx := make(map[string]int, len(dates))
+	for i, dt := range dates {
+		dateIdx[dt] = i
+	}
+
+	type seriesAcc struct {
+		key, label, family, latestStatus string
+		latestMult                       float64
+		values                           []interface{}
+	}
+	byKey := map[string]*seriesAcc{}
+	for _, p := range pts {
+		if p.family != "composite" && p.family != "family" && p.family != "multiSource" {
+			continue
+		}
+		di, ok := dateIdx[p.asOf]
+		if !ok {
+			continue
+		}
+		acc := byKey[p.factorKey]
+		if acc == nil {
+			acc = &seriesAcc{
+				key: p.factorKey, label: p.label, family: p.family,
+				latestStatus: p.status, latestMult: p.mult,
+				values: make([]interface{}, len(dates)),
+			}
+			byKey[p.factorKey] = acc
+		}
+		if p.ic != nil {
+			acc.values[di] = *p.ic
+		}
+		if di == len(dates)-1 {
+			acc.latestStatus = p.status
+			acc.latestMult = p.mult
+		}
+	}
+
+	keys := make([]string, 0, len(byKey))
+	for k := range byKey {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	series := make([]map[string]interface{}, 0, len(keys))
+	for _, k := range keys {
+		acc := byKey[k]
+		series = append(series, map[string]interface{}{
+			"factorKey":    acc.key,
+			"factorLabel":  acc.label,
+			"family":       acc.family,
+			"values":       acc.values,
+			"latestStatus": acc.latestStatus,
+			"latestMult":   acc.latestMult,
+		})
+	}
+	return map[string]interface{}{
+		"market":  mkt,
+		"horizon": horizon,
+		"dates":   dates,
+		"series":  series,
+	}, nil
+}
+
+// LoadSymbolMultiSource loads latest single-symbol multi-source signals gracefully for FactorCompute.
+func (d *DB) LoadSymbolMultiSource(ctx context.Context, symbol, market string) quantfactor.MultiSourceInputs {
+	var in quantfactor.MultiSourceInputs
+	if d == nil || d.sql == nil || strings.TrimSpace(symbol) == "" {
+		return in
+	}
+	mkt := strings.ToUpper(strings.TrimSpace(market))
+	if mkt == "" {
+		mkt = "US"
+	}
+	cands := symbolSentimentCandidates(symbol, mkt)
+	if len(cands) == 0 {
+		return in
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(cands)), ",")
+	symArgs := make([]interface{}, 0, len(cands))
+	for _, c := range cands {
+		symArgs = append(symArgs, c)
+	}
+
+	// 1. Research rating fundamentals
+	var tot, val, gro, fin, moat, upside, mcapB sql.NullFloat64
+	if err := d.sql.QueryRowContext(ctx, `
+SELECT total_score, score_valuation, score_growth, score_financial, score_moat, target_upside, market_cap_b
+FROM research_company_rating
+WHERE symbol IN (`+ph+`) AND total_score IS NOT NULL
+ORDER BY id DESC LIMIT 1`, symArgs...).Scan(&tot, &val, &gro, &fin, &moat, &upside, &mcapB); err == nil && tot.Valid {
+		in.HasFundamental = true
+		in.RatingScore = tot.Float64
+		in.ValuationScore = val.Float64
+		in.GrowthScore = gro.Float64
+		if fin.Valid && moat.Valid {
+			in.QualityScore = (fin.Float64 + moat.Float64) / 2.0
+		} else if fin.Valid {
+			in.QualityScore = fin.Float64
+		} else if moat.Valid {
+			in.QualityScore = moat.Float64
+		}
+		in.TargetUpside = upside.Float64
+		in.MarketCapB = mcapB.Float64
+	}
+
+	// 2. P4 extended sentiment & ABSA / propagation signals
+	sentArgs := append([]interface{}{mkt}, symArgs...)
+	var sScore, tsZ, csR, div, absaS, propS sql.NullFloat64
+	err := d.sql.QueryRowContext(ctx, `
+SELECT score, ts_zscore, cs_rank, divergence, absa_score, propagated_score
+FROM algo_symbol_sentiment
+WHERE market = ? AND symbol IN (`+ph+`)
+ORDER BY as_of DESC LIMIT 1`, sentArgs...).Scan(&sScore, &tsZ, &csR, &div, &absaS, &propS)
+	if err == nil && sScore.Valid {
+		in.HasSentiment = true
+		in.SentimentScore = sScore.Float64
+		in.TSZScore = tsZ.Float64
+		in.CSRank = csR.Float64
+		in.Divergence = div.Float64
+		in.ABSAScore = absaS.Float64
+		in.PropagatedScore = propS.Float64
+	} else if d.sql.QueryRowContext(ctx, `
+SELECT score FROM algo_symbol_sentiment
+WHERE market = ? AND symbol IN (`+ph+`)
+ORDER BY as_of DESC LIMIT 1`, sentArgs...).Scan(&sScore) == nil && sScore.Valid {
+		in.HasSentiment = true
+		in.SentimentScore = sScore.Float64
+	}
+
+	// 3. Sector flow & heat anomaly
+	var anomScore, tz, anomChg sql.NullFloat64
+	hasAnom := d.sql.QueryRowContext(ctx, `
+SELECT score, turnover_z, change_pct FROM algo_heat_anomaly
+WHERE market = ? AND symbol IN (`+ph+`)
+ORDER BY trade_date DESC LIMIT 1`, sentArgs...).Scan(&anomScore, &tz, &anomChg) == nil
+	var snapHeat, snapChg sql.NullFloat64
+	var ind sql.NullString
+	hasSnap := d.sql.QueryRowContext(ctx, `
+SELECT IFNULL(heat_score,0), IFNULL(change_pct,0), IFNULL(industry,'') FROM market_heat_snapshot
+WHERE market = ? AND symbol IN (`+ph+`)
+ORDER BY trade_date DESC LIMIT 1`, sentArgs...).Scan(&snapHeat, &snapChg, &ind) == nil
+	if hasAnom || hasSnap {
+		in.HasSectorFlow = true
+		in.AnomalyScore = anomScore.Float64
+		in.TurnoverZ = tz.Float64
+		if anomChg.Valid {
+			in.SectorChangePct = anomChg.Float64
+		} else {
+			in.SectorChangePct = snapChg.Float64
+		}
+		in.SectorHeatScore = snapHeat.Float64
+	}
+	return in
 }
 
 func (d *DB) QuantWatchlistPage(ctx context.Context, userID int64, symbol, market, enabled string, pageNum, pageSize int) (Page, error) {
