@@ -93,7 +93,7 @@
         <div class="panel-header">
           <div>
             <span class="panel-title">自学习权重</span>
-            <span class="panel-sub" style="margin-left: 8px">每周六 09:00 回测 120 交易日（扣成本），跑赢且前后半段都胜才切换</span>
+            <span class="panel-sub" style="margin-left: 8px">Purged+Embargo Walk-Forward CV + DSR + BH-FDR 多重检验门控（每周六 09:00 调优，扣成本）</span>
           </div>
           <el-button v-if="lrnHistory.length" size="small" plain @click="lrnLogOpen = true">运行日志 ({{ lrnHistory.length }})</el-button>
         </div>
@@ -109,6 +109,65 @@
         </el-table-column>
         <el-table-column label="最近一次" min-width="240">
           <template #default="{ row }"><span class="mono">{{ row.runAt || '--' }} {{ row.decision || '' }}</span> {{ row.reason || '' }}</template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <el-card v-if="mlEvalFiltered.length || aiAbFiltered.length" shadow="never" class="panel-card mb16">
+      <template #header>
+        <div class="panel-header">
+          <span class="panel-title">ML 排序模型监控与 AI 增量 Alpha 归因</span>
+          <span class="panel-sub">时间衰减 Ridge + 轻量 LightGBM Ranker（Purged/Embargo CV、DSR、Brier 校准、PSI 漂移及 A/B 门控）</span>
+        </div>
+      </template>
+      <div v-if="aiAbFiltered.length" class="ab-strip mb16">
+        <div v-for="ab in aiAbFiltered" :key="ab.market + '|' + ab.horizon" class="ab-chip" :class="{ degraded: ab.aiDegraded }">
+          <span class="ab-mkt">{{ marketLabel(ab.market) }} {{ ab.horizon }}D A/B</span>
+          <span class="mono">
+            AI覆写 {{ ab.overrideCount || 0 }}/{{ ab.samplePicks || 0 }}期 ·
+            ΔAlpha <b :class="chgClass(ab.deltaAlpha)">{{ fmtPct(ab.deltaAlpha) }}</b>
+            <template v-if="ab.tStat != null"> (t={{ Number(ab.tStat).toFixed(2) }})</template>
+          </span>
+          <el-tag v-if="ab.aiDegraded" size="small" type="danger" effect="dark">已降级为仅解释</el-tag>
+          <el-tag v-else size="small" type="success" effect="plain">增量有效</el-tag>
+        </div>
+      </div>
+      <el-table v-if="mlEvalFiltered.length" :data="mlEvalFiltered" size="small" border>
+        <el-table-column label="市场/周期" width="110">
+          <template #default="{ row }"><span class="mono">{{ marketLabel(row.market) }} · {{ row.horizon }}D</span></template>
+        </el-table-column>
+        <el-table-column label="模型" width="110">
+          <template #default="{ row }">{{ mlModelText(row.modelName) }}</template>
+        </el-table-column>
+        <el-table-column label="OOS RankIC/IR" width="145" align="right">
+          <template #default="{ row }">
+            <span class="mono">{{ fmtNum3(row.rankIcMean) }} / {{ fmtNum2(row.rankIcIr) }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="DSR / BH-FDR" width="145" align="right">
+          <template #default="{ row }">
+            <span class="mono">{{ fmtNum2(row.dsr) }} / {{ fmtNum3(row.bhFdrP) }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="校准 Brier (原→校)" width="175" align="right">
+          <template #default="{ row }">
+            <span class="mono">{{ fmtNum3(row.rawBrier) }} → {{ fmtNum3(row.calibratedBrier) }} ({{ row.calibrationMethod || 'none' }})</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="特征 PSI" width="120" align="center">
+          <template #default="{ row }">
+            <el-tag size="small" :type="psiTagType(row.psiStatus)" effect="plain">
+              {{ psiText(row.psiStatus) }} {{ fmtNum2(row.psiMax) }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="门控状态" min-width="200" show-overflow-tooltip>
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.gatePassed ? 'success' : 'warning'" effect="plain" style="margin-right: 6px">
+              {{ row.gatePassed ? '通过' : '未通过' }}
+            </el-tag>
+            <span>{{ row.gateReason || '--' }}</span>
+          </template>
         </el-table-column>
       </el-table>
     </el-card>
@@ -144,7 +203,8 @@
           <div class="pk-tags" @click="openDetail(row)">
             <el-tag size="small" :type="recoType(row.recommendation)">{{ row.recommendation || '--' }}</el-tag>
             <el-tag v-if="hasNegativeSentimentAlert(row)" size="small" type="danger" effect="plain">负面舆情</el-tag>
-            <el-tag size="small" :type="row.source === 'ai' ? 'warning' : 'info'" effect="plain">{{ row.source === 'ai' ? 'AI' : '规则' }}</el-tag>
+            <el-tag size="small" :type="row.source === 'ai' ? 'warning' : 'info'" effect="plain">{{ row.aiDegraded ? 'AI 仅解释' : (row.source === 'ai' ? 'AI' : '规则') }}</el-tag>
+            <el-tag v-if="rowMlProbText(row)" size="small" type="success" effect="plain">胜率 {{ rowMlProbText(row) }}</el-tag>
             <span class="pk-score">选股分 <b class="mono">{{ row.pickScore ?? '--' }}</b></span>
           </div>
           <p v-if="row.summary" class="pk-sum" @click="openDetail(row)">{{ row.summary }}</p>
@@ -184,10 +244,13 @@
             </el-tooltip>
           </template>
         </el-table-column>
-        <el-table-column label="研判" width="88" align="center">
+        <el-table-column label="研判 / 校准胜率" width="136" align="center">
           <template #default="{ row }">
-            <el-tag size="small" :type="row.source === 'ai' ? 'warning' : 'info'" effect="plain">
-              {{ row.source === 'ai' ? 'AI' : '规则' }}
+            <el-tag size="small" :type="row.aiDegraded ? 'warning' : (row.source === 'ai' ? 'warning' : 'info')" effect="plain">
+              {{ row.aiDegraded ? 'AI仅解释' : (row.source === 'ai' ? 'AI' : '规则') }}
+            </el-tag>
+            <el-tag v-if="rowMlProbText(row)" size="small" type="success" effect="plain" style="margin-left: 4px">
+              {{ rowMlProbText(row) }}
             </el-tag>
           </template>
         </el-table-column>
@@ -207,7 +270,7 @@
       </el-table>
     </el-card>
 
-    <el-drawer v-model="detailOpen" :title="detailTitle" :size="isPhone ? '88%' : '420px'" :direction="isPhone ? 'btt' : 'rtl'">
+    <el-drawer v-model="detailOpen" :title="detailTitle" :size="isPhone ? '90%' : '520px'" :direction="isPhone ? 'btt' : 'rtl'">
       <div class="drawer-block" v-if="detail">
         <el-alert
           v-if="hasNegativeSentimentAlert(detail)"
@@ -217,13 +280,40 @@
           class="mb16"
           :title="detail.riskWarning || '触发负面舆情风控降级'"
         />
+        <el-alert
+          v-if="detail.aiDegraded"
+          type="info"
+          show-icon
+          :closable="false"
+          class="mb16"
+          :title="`AI A/B 增量Alpha为负已降级：推荐保持纯规则「${detail.ruleRecommendation || detail.recommendation}」`"
+        />
         <p><b>建议</b> {{ detail.recommendation }} · {{ detail.stance }} · 置信度 {{ detail.confidence ?? '--' }}</p>
         <p><b>综合</b> {{ detail.summary || '--' }}</p>
         <p><b>指标</b> {{ detail.indicatorReview || '--' }}</p>
         <p><b>舆情</b> {{ detail.sentimentReview || '--' }}</p>
         <p><b>操作</b> {{ detail.operationAdvice || '--' }}</p>
         <p><b>风险</b> {{ detail.riskWarning || '--' }}</p>
-        <p class="drawer-src">来源 {{ detail.source === 'ai' ? 'AI 研判' : '规则打分' }}{{ latest.modelName ? ' · ' + latest.modelName : '' }}</p>
+        <div v-if="detailMlMeta" class="drawer-ml-box mb16">
+          <div class="drawer-ml-title">
+            <span>ML 排序预测（5D）</span>
+            <el-tag v-if="detailMlMeta.psiStatus" size="small" :type="psiTagType(detailMlMeta.psiStatus)" effect="plain">
+              PSI {{ psiText(detailMlMeta.psiStatus) }}
+            </el-tag>
+          </div>
+          <div class="drawer-ml-grid mono">
+            <span>融合分: <b>{{ fmtNum(detailMlMeta.ensembleScore) }}</b></span>
+            <span>Ridge: {{ fmtNum(detailMlMeta.ridgeScore) }}</span>
+            <span>LGBM: {{ fmtNum(detailMlMeta.lgbmScore) }}</span>
+            <span>校准胜率: <b>{{ detailMlMeta.calibratedProb != null ? (Number(detailMlMeta.calibratedProb) * 100).toFixed(1) + '%' : '--' }}</b></span>
+            <span>预期5D超额: <b :class="chgClass(detailMlMeta.predExcessPct)">{{ fmtPct(detailMlMeta.predExcessPct) }}</b></span>
+          </div>
+        </div>
+        <div v-if="detailShap" class="mb16">
+          <div class="drawer-ml-title" style="margin-bottom: 6px">SHAP 因子边际贡献瀑布图</div>
+          <ShapWaterfallChart ref="shapChartRef" :shap="detailShap" :height="240" :compact="isPhone" />
+        </div>
+        <p class="drawer-src">来源 {{ detail.aiDegraded ? '规则建议 + AI解释' : (detail.source === 'ai' ? 'AI 研判' : '规则打分') }}{{ latest.modelName ? ' · ' + latest.modelName : '' }}</p>
       </div>
     </el-drawer>
 
@@ -253,7 +343,15 @@ import {
   refreshStockPickMood,
   runStockPick
 } from '@/api/market'
-import { getAlgoBacktest, getAlgoLearnerModels, getAlgoLearnerRuns } from '@/api/market'
+import {
+  getAlgoBacktest,
+  getAlgoLearnerModels,
+  getAlgoLearnerRuns,
+  getAlgoMlPredictions,
+  getAlgoMlEval,
+  getAlgoAiAb
+} from '@/api/market'
+import ShapWaterfallChart from '@/components/ShapWaterfallChart/index.vue'
 import { useIsPhone } from '@/composables/useIsPhone'
 
 const router = useRouter()
@@ -362,6 +460,18 @@ function goDetail(row) {
 function openDetail(row) {
   detail.value = row
   detailOpen.value = true
+  const key = `${row.market || ''}|${row.symbol || ''}`
+  if (!mlPredMap.value[key] && row.symbol) {
+    getAlgoMlPredictions({ symbol: row.symbol, market: row.market || undefined, horizon: 5 })
+      .then((res) => {
+        const hit = (Array.isArray(res?.data) ? res.data : []).find((x) => Number(x.horizon) === 5) || (res?.data || [])[0]
+        if (hit) {
+          mlPredMap.value = { ...mlPredMap.value, [key]: hit }
+        }
+      })
+      .catch(() => { /* ignore */ })
+  }
+  nextTick(() => shapChartRef.value?.resize?.())
 }
 
 async function addWatch(row) {
@@ -548,7 +658,87 @@ async function loadLearner() {
     lrnRows.value = rows.sort((a, b) => order[a.market] - order[b.market])
   } catch { /* ignore */ }
 }
-onMounted(() => { loadAll(); loadBacktest(); loadLearner() })
+// 2026-12-06 ML 排序模型、SHAP 归因与 AI A/B 增量 Alpha 监控
+const shapChartRef = ref(null)
+const mlEvalRows = ref([])
+const aiAbRows = ref([])
+const mlPredMap = ref({})
+
+const mlEvalFiltered = computed(() => {
+  const m = market.value
+  return mlEvalRows.value.filter((r) => !m || r.market === m)
+})
+const aiAbFiltered = computed(() => {
+  const m = market.value
+  return aiAbRows.value.filter((r) => !m || r.market === m)
+})
+const detailMlMeta = computed(() => {
+  const d = detail.value
+  if (!d) return null
+  const key = `${d.market || ''}|${d.symbol || ''}`
+  const pred = mlPredMap.value[key]
+  if (pred) return pred
+  if (d.ml && typeof d.ml === 'object') {
+    return {
+      ensembleScore: d.ml.mlEnsembleScore,
+      ridgeScore: d.ml.mlRidgeScore,
+      lgbmScore: d.ml.mlLgbmScore,
+      calibratedProb: d.ml.mlCalibratedProb,
+      predExcessPct: d.ml.mlPredExcess5d,
+      psiStatus: d.ml.mlPsiStatus
+    }
+  }
+  return null
+})
+const detailShap = computed(() => detailMlMeta.value?.shap || null)
+
+function rowMlProbText(row) {
+  if (!row) return ''
+  const key = `${row.market || ''}|${row.symbol || ''}`
+  const p = row.ml?.mlCalibratedProb ?? mlPredMap.value[key]?.calibratedProb
+  const n = Number(p)
+  return Number.isFinite(n) && n > 0 ? `${(n * 100).toFixed(0)}%` : ''
+}
+function mlModelText(name) {
+  return { ensemble: '融合(Ridge+LGBM)', lgbm_ranker: 'LightGBM Ranker', ridge: '时间衰减 Ridge' }[name] || name || '--'
+}
+function psiTagType(st) {
+  if (st === 'drift') return 'danger'
+  if (st === 'warn') return 'warning'
+  return 'success'
+}
+function psiText(st) {
+  return { ok: '稳定', warn: '轻度偏移', drift: '显著漂移' }[st] || st || '稳定'
+}
+function fmtNum2(v) {
+  const n = Number(v)
+  return Number.isFinite(n) ? n.toFixed(2) : '--'
+}
+function fmtNum3(v) {
+  const n = Number(v)
+  return Number.isFinite(n) ? n.toFixed(3) : '--'
+}
+
+async function loadMlAndAb() {
+  try {
+    const [evalRes, abRes, predRes] = await Promise.all([
+      getAlgoMlEval(),
+      getAlgoAiAb(),
+      getAlgoMlPredictions({ horizon: 5, limit: 100 })
+    ])
+    mlEvalRows.value = Array.isArray(evalRes?.data) ? evalRes.data : []
+    aiAbRows.value = Array.isArray(abRes?.data) ? abRes.data : []
+    const map = {}
+    for (const p of (Array.isArray(predRes?.data) ? predRes.data : [])) {
+      if (p?.symbol) {
+        map[`${p.market || ''}|${p.symbol}`] = p
+      }
+    }
+    mlPredMap.value = map
+  } catch { /* ignore */ }
+}
+
+onMounted(() => { loadAll(); loadBacktest(); loadLearner(); loadMlAndAb() })
 </script>
 
 <style scoped lang="scss">
@@ -600,6 +790,20 @@ onMounted(() => { loadAll(); loadBacktest(); loadLearner() })
 .down { color: var(--mc-down); font-weight: 600; }
 .drawer-block p { line-height: 1.7; margin: 0 0 12px; color: var(--text-emphasis, #303133); }
 .drawer-src { font-size: 12px; color: var(--text-muted, #909399); }
+.ab-strip { display: flex; flex-wrap: wrap; gap: 10px; }
+.ab-chip {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 12px; border-radius: 10px; background: var(--el-fill-color-light);
+  border: 1px solid var(--el-border-color-lighter); font-size: 12px;
+  &.degraded { border-color: var(--el-color-danger-light-5); background: var(--el-color-danger-light-9); }
+  .ab-mkt { font-weight: 600; color: var(--el-text-color-primary); }
+}
+.drawer-ml-box {
+  padding: 10px 12px; border-radius: 10px; background: var(--el-fill-color-light);
+  border: 1px solid var(--el-border-color-lighter);
+}
+.drawer-ml-title { display: flex; justify-content: space-between; align-items: center; font-weight: 600; font-size: 13px; margin-bottom: 6px; }
+.drawer-ml-grid { display: flex; flex-wrap: wrap; gap: 10px 14px; font-size: 12px; }
 
 @include m.phone {
   .mb16 { margin-bottom: 10px; }

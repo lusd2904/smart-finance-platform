@@ -288,6 +288,15 @@ func ApplyAIResult(row map[string]interface{}, parsed map[string]interface{}) {
 	if v := parsed["confidence"]; v != nil {
 		row["confidence"] = clampInt(v, 0, 100)
 	}
+	ApplyAIResultAdvisoryOnly(row, parsed)
+}
+
+// ApplyAIResultAdvisoryOnly applies only AI narrative explanations and risk warning,
+// preserving rule recommendation, stance, confidence, and source ("rule") when AI is degraded by A/B negative alpha.
+func ApplyAIResultAdvisoryOnly(row map[string]interface{}, parsed map[string]interface{}) {
+	if parsed == nil {
+		return
+	}
 	if v := parsed["summary"]; v != nil && v != "" {
 		row["summary"] = v
 	}

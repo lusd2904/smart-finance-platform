@@ -290,7 +290,8 @@ func containsStr(list []string, v string) bool {
 func (d *DB) stockPickItems(ctx context.Context, pickID int64, market string) ([]map[string]interface{}, error) {
 	rows, err := d.sql.QueryContext(ctx, `
 SELECT symbol, market, name, rank_no, price, change_pct, factor_score, pick_score, recommendation, stance,
-       confidence, summary, indicator_review, sentiment_review, operation_advice, risk_warning, tags_json, source
+       confidence, summary, indicator_review, sentiment_review, operation_advice, risk_warning, tags_json, source,
+       IFNULL(factor_json,'{}'), IFNULL(rule_recommendation,''), IFNULL(rule_stance,''), IFNULL(ai_degraded,0)
 FROM market_stock_pick_item WHERE pick_id = ? AND market = ? ORDER BY rank_no`, pickID, market)
 	if err != nil {
 		return nil, err
@@ -300,12 +301,14 @@ FROM market_stock_pick_item WHERE pick_id = ? AND market = ? ORDER BY rank_no`, 
 	for rows.Next() {
 		var symbolVal, marketVal string
 		var name, recommendation, stance, summary, indicatorReview, sentimentReview, operationAdvice, riskWarning, tagsJSON, source sql.NullString
+		var factorJSON, ruleReco, ruleStance sql.NullString
 		var rankNo int
 		var price, changePct, factorScore, pickScore sql.NullFloat64
-		var confidence sql.NullInt64
+		var confidence, aiDegraded sql.NullInt64
 		if err := rows.Scan(&symbolVal, &marketVal, &name, &rankNo, &price, &changePct, &factorScore, &pickScore,
 			&recommendation, &stance, &confidence, &summary, &indicatorReview, &sentimentReview,
-			&operationAdvice, &riskWarning, &tagsJSON, &source); err != nil {
+			&operationAdvice, &riskWarning, &tagsJSON, &source,
+			&factorJSON, &ruleReco, &ruleStance, &aiDegraded); err != nil {
 			return nil, err
 		}
 		var conf interface{}
@@ -325,11 +328,27 @@ FROM market_stock_pick_item WHERE pick_id = ? AND market = ? ORDER BY rank_no`, 
 			"indicatorReview": nullStr(indicatorReview), "sentimentReview": nullStr(sentimentReview),
 			"operationAdvice": nullStr(operationAdvice), "riskWarning": nullStr(riskWarning),
 			"source": nullStr(source), "aiPick": source.String == "ai",
+			"ruleRecommendation": nullStr(ruleReco), "ruleStance": nullStr(ruleStance),
+			"aiDegraded": aiDegraded.Int64 != 0,
 		}
 		if tagsJSON.Valid && tagsJSON.String != "" {
 			var tags []interface{}
 			if json.Unmarshal([]byte(tagsJSON.String), &tags) == nil {
 				item["tags"] = tags
+			}
+		}
+		if factorJSON.Valid && factorJSON.String != "" {
+			var fObj map[string]interface{}
+			if json.Unmarshal([]byte(factorJSON.String), &fObj) == nil && fObj != nil {
+				mlMeta := map[string]interface{}{}
+				for _, k := range []string{"mlEnsembleScore", "mlRidgeScore", "mlLgbmScore", "mlCalibratedProb", "mlPredExcess5d", "mlPsiStatus", "mlUsed"} {
+					if v, ok := fObj[k]; ok {
+						mlMeta[k] = v
+					}
+				}
+				if len(mlMeta) > 0 {
+					item["ml"] = mlMeta
+				}
 			}
 		}
 		items = append(items, item)

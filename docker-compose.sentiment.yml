@@ -415,8 +415,8 @@ services:
     networks:
       - sentiment-network
     restart: unless-stopped
-    mem_limit: 192m
-    cpus: 0.25
+    mem_limit: 512m
+    cpus: 0.50
 
   # MySQL 主库（已全面承接 K 线读写与业务表，充足分配 Buffer Pool 与连接数）
   sentiment-mysql:

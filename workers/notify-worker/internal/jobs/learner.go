@@ -49,17 +49,24 @@ var lrnPresets = map[string]map[string]float64{
 }
 
 type lrnCand struct {
-	Name    string             `json:"name"`
-	Weights map[string]float64 `json:"weights"`
-	Rule    string             `json:"scoringRule"`
-	Target  string             `json:"target,omitempty"`
-	All     lrnStat            `json:"all"`
-	H1      lrnStat            `json:"h1"`
-	H2      lrnStat            `json:"h2"`
-	TStat   float64            `json:"tStat,omitempty"`
-	Pass    bool               `json:"pass"`
-	Why     string             `json:"why,omitempty"`
-	series  map[string]float64
+	Name         string             `json:"name"`
+	Weights      map[string]float64 `json:"weights"`
+	Rule         string             `json:"scoringRule"`
+	Target       string             `json:"target,omitempty"`
+	All          lrnStat            `json:"all"`
+	H1           lrnStat            `json:"h1"`
+	H2           lrnStat            `json:"h2"`
+	Folds        []lrnFoldStat      `json:"folds,omitempty"`
+	CVPassFolds  int                `json:"cvPassFolds,omitempty"`
+	CVTotalFolds int                `json:"cvTotalFolds,omitempty"`
+	TStat        float64            `json:"tStat,omitempty"`
+	DSR          float64            `json:"dsr,omitempty"`
+	PValue       float64            `json:"pValue,omitempty"`
+	FDRQValue    float64            `json:"fdrQValue,omitempty"`
+	NTrials      int                `json:"nTrials,omitempty"`
+	Pass         bool               `json:"pass"`
+	Why          string             `json:"why,omitempty"`
+	series       map[string]float64
 }
 type lrnStat struct {
 	Days int     `json:"days"`
@@ -370,7 +377,7 @@ func (s *Service) learnerTune(ctx context.Context, mkt string, dry bool) (map[st
 	base := cands[0]
 	base.Pass = true
 	best := evaluateCandidates(d, cache, mkt, base, cands[1:])
-	decision, reason := "keep", "无候选同时通过全窗口/前后半段 +0.02%/日、IR 不降与 tStat >= 1.50"
+	decision, reason := "keep", "无候选同时通过全窗口/+0.02%/日、Purged+Embargo CV 折、IR 不降、t>=1.50、DSR>=0.50 与 BH-FDR<=0.10"
 	var chosen sql.NullInt64
 	if best != nil {
 		if demAt, dbNow, hasDem := s.latestDemotion(ctx, mkt); hasDem && inDemoteCooldown(demAt, dbNow) {
@@ -381,11 +388,11 @@ func (s *Service) learnerTune(ctx context.Context, mkt string, dry bool) (map[st
 	}
 	if best != nil {
 		decision = "switch"
-		reason = fmt.Sprintf("%s 全窗口 %.3f%% vs %.3f%%，前半 %.3f vs %.3f，后半 %.3f vs %.3f，IR %.2f vs %.2f，t=%.2f",
-			best.Name, best.All.Ex, base.All.Ex, best.H1.Ex, base.H1.Ex, best.H2.Ex, base.H2.Ex, best.All.IR, base.All.IR, best.TStat)
+		reason = fmt.Sprintf("%s 全窗口 %.3f%% vs %.3f%%，CV %d/%d折通过，IR %.2f vs %.2f，t=%.2f，DSR=%.2f，FDR=%.3f",
+			best.Name, best.All.Ex, base.All.Ex, best.CVPassFolds, best.CVTotalFolds, best.All.IR, base.All.IR, best.TStat, best.DSR, best.FDRQValue)
 		if cRule := best.Rule; cRule != base.Rule {
-			reason = fmt.Sprintf("%s（情绪覆盖子集 %d 天）全窗口 %.3f%%，IR %.2f，t=%.2f",
-				best.Name, best.All.Days, best.All.Ex, best.All.IR, best.TStat)
+			reason = fmt.Sprintf("%s（情绪覆盖子集 %d 天）全窗口 %.3f%%，CV %d/%d折，IR %.2f，t=%.2f，DSR=%.2f，FDR=%.3f",
+				best.Name, best.All.Days, best.All.Ex, best.CVPassFolds, best.CVTotalFolds, best.All.IR, best.TStat, best.DSR, best.FDRQValue)
 		}
 		if dry {
 			decision = "would_switch"
@@ -410,12 +417,20 @@ VALUES('pick_weights',?,'tune',?,?,?,?,?,?,?)`, mkt, dry, nullID(act.ID), decisi
 	return map[string]interface{}{"decision": decision, "reason": reason, "candidates": len(cands), "active": base.All}, nil
 }
 
-// evaluateCandidates gates each candidate against base (recomputing both on sentiment-covered days
-// when c.Rule != base.Rule) and returns the candidate with highest relative excess gain.
+// evaluateCandidates gates each candidate against base via Purged+Embargo Walk-Forward CV,
+// paired Newey-West t-stat, Deflated Sharpe Ratio (DSR), and Benjamini-Hochberg FDR.
 func evaluateCandidates(d *lrnData, cache *lrnCache, mkt string, base *lrnCand, others []*lrnCand) *lrnCand {
-	var best *lrnCand
-	bestDelta := math.Inf(-1)
-	for _, c := range others {
+	nTrials := len(others)
+	if nTrials < 1 {
+		nTrials = 1
+	}
+	refs := make([]*lrnCand, len(others))
+	minDaysArr := make([]int, len(others))
+	pIndices := make([]int, 0, len(others))
+	rawPs := make([]float64, 0, len(others))
+
+	for idx, c := range others {
+		c.NTrials = nTrials
 		ref := base
 		minDays := lrnMinDays
 		if c.Rule != base.Rule {
@@ -436,21 +451,65 @@ func evaluateCandidates(d *lrnData, cache *lrnCache, mkt string, base *lrnCand, 
 			ref = baseCov
 			minDays = lrnMinRule
 		}
+		refs[idx] = ref
+		minDaysArr[idx] = minDays
+
 		c.TStat = pairedNeweyWestTStat(c.series, ref.series, lrnHoldDays-1)
+		c.PValue = oneSidedPValueFromT(c.TStat)
+		dates := sharedSortedDates(c.series, ref.series)
+		diffs := make([]float64, 0, len(dates))
+		for _, dt := range dates {
+			diffs = append(diffs, c.series[dt]-ref.series[dt])
+		}
+		c.DSR = deflatedSharpeRatio(diffs, nTrials)
+		folds, passFolds, _ := evalPurgedWalkForward(c.series, ref.series, lrnMargin, lrnCVFolds, lrnPurgeDays, lrnEmbargoDays)
+		c.Folds = folds
+		c.CVPassFolds = passFolds
+		c.CVTotalFolds = len(folds)
+
+		pIndices = append(pIndices, idx)
+		rawPs = append(rawPs, c.PValue)
+	}
+
+	if len(rawPs) > 0 {
+		qVals := benjaminiHochbergFDR(rawPs)
+		for k, idx := range pIndices {
+			others[idx].FDRQValue = qVals[k]
+		}
+	}
+
+	var best *lrnCand
+	bestDelta := math.Inf(-1)
+	for idx, c := range others {
+		ref := refs[idx]
+		if ref == nil {
+			continue
+		}
+		minDays := minDaysArr[idx]
+		reqFolds := 0
+		lastFoldPass := false
+		if len(c.Folds) > 0 {
+			reqFolds = int(math.Ceil(float64(len(c.Folds)) * 0.75))
+			lastFoldPass = c.Folds[len(c.Folds)-1].Pass
+		}
 		delta := c.All.Ex - ref.All.Ex
 		switch {
 		case c.All.Days < minDays:
 			c.Why = fmt.Sprintf("样本 %d 天 < %d", c.All.Days, minDays)
+		case len(c.Folds) < 2:
+			c.Why = "Purged+Embargo CV 有效折数不足"
 		case c.All.Ex < ref.All.Ex+lrnMargin*100:
 			c.Why = "全窗口未超 +0.02%/日"
-		case c.H1.Ex < ref.H1.Ex+lrnMargin*100:
-			c.Why = "前半段未超 +0.02%/日"
-		case c.H2.Ex < ref.H2.Ex+lrnMargin*100:
-			c.Why = "后半段未超 +0.02%/日"
+		case c.CVPassFolds < reqFolds || !lastFoldPass:
+			c.Why = fmt.Sprintf("Purged+Embargo CV 未稳定跑赢 (%d/%d折, 末折=%v)", c.CVPassFolds, c.CVTotalFolds, lastFoldPass)
 		case c.All.IR < ref.All.IR:
 			c.Why = "IR 变差"
 		case c.TStat < lrnMinTStat:
 			c.Why = fmt.Sprintf("统计检验不显著 t=%.2f < %.2f", c.TStat, lrnMinTStat)
+		case c.DSR < lrnMinDSR:
+			c.Why = fmt.Sprintf("DSR多重检验不通过 %.2f < %.2f (N=%d)", c.DSR, lrnMinDSR, c.NTrials)
+		case c.FDRQValue > lrnMaxFDR:
+			c.Why = fmt.Sprintf("BH-FDR多重校正未通过 q=%.3f > %.2f", c.FDRQValue, lrnMaxFDR)
 		default:
 			c.Pass = true
 			if best == nil || delta > bestDelta || (delta == bestDelta && c.TStat > best.TStat) {
@@ -483,7 +542,12 @@ func (s *Service) lrnPromote(ctx context.Context, mkt string, act PickModel, c *
 		return 0, err
 	}
 	pj, _ := json.Marshal(map[string]interface{}{"preset": c.Name, "weights": c.Weights, "scoringRule": c.Rule})
-	bm, _ := json.Marshal(map[string]interface{}{"all": c.All, "h1": c.H1, "h2": c.H2, "at": time.Now().Format(time.RFC3339)})
+	bm, _ := json.Marshal(map[string]interface{}{
+		"all": c.All, "h1": c.H1, "h2": c.H2,
+		"folds": c.Folds, "cvPass": c.CVPassFolds, "cvTotal": c.CVTotalFolds,
+		"dsr": c.DSR, "fdrQ": c.FDRQValue, "tStat": c.TStat,
+		"at": time.Now().Format(time.RFC3339),
+	})
 	if _, err := tx.ExecContext(ctx, `UPDATE algo_model_versions SET active=0 WHERE learner='pick_weights' AND market=? AND active=1`, mkt); err != nil {
 		return 0, err
 	}

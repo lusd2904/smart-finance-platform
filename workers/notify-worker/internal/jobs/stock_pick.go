@@ -414,6 +414,8 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 	extSentMap := s.loadPickExtendedSentiment(ctx, mkt, symbols, spec.TradeDate)
 	heatAnomMap := s.loadPickHeatAnomalies(ctx, mkt, symbols)
 	secAvgChg, secAvgHeat := computeSectorSnapAverages(snaps)
+	mlPredMap, mlEvalMeta := s.loadPickMLPredictions(ctx, mkt, spec.TradeDate, symbols)
+	abState := s.loadPickAIABState(ctx, mkt)
 
 	extra["scoringRule"] = pm.ScoringRule
 	extra["scoringMode"] = scoringMode
@@ -424,6 +426,14 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 	extra["exposureScale"] = exposure
 	extra["buyThreshold"] = buyTh
 	extra["symbolSentimentCovered"] = len(symSent)
+	extra["mlGatePassed"] = mlEvalMeta.GatePassed
+	extra["mlPsiStatus"] = mlEvalMeta.PSIStatus
+	extra["mlGateReason"] = mlEvalMeta.GateReason
+	extra["aiDegraded"] = abState.Degraded
+	extra["aiDeltaAlpha"] = abState.DeltaAlpha
+	if abState.Reason != "" {
+		extra["aiDegradeReason"] = abState.Reason
+	}
 
 	type preparedCand struct {
 		cand    market.Candidate
@@ -517,6 +527,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 	})
 
 	multiCovered := 0
+	mlCovered := 0
 	neutralizedAny := false
 	scored := []map[string]interface{}{}
 	for i, prep := range prepared {
@@ -535,9 +546,17 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 		factorTotal := csOut.Score.Total
 		sent100 := resolveSymbolSentiment100(symSent, cand.Symbol)
 		pickScore := market.CombinePickScore(&factorTotal, &sent100, indexOpen)
+		rulePickScore := pickScore
+		mlPred, hasML := mlPredMap[cand.Symbol]
+		mlUsed := false
+		if hasML && scoringMode != factor.ModeLegacy {
+			mlCovered++
+			pickScore, mlUsed = blendPickScoreWithML(rulePickScore, mlPred.EnsembleScore, mlEvalMeta.GatePassed)
+		}
 		reco, stance := market.RecoFromSignalThreshold(decision.Signal, pickScore, buyTh)
 		if pm.ScoringRule == "legacy" && scoringMode == factor.ModeLegacy {
 			pickScore = market.CombinePickScoreLegacy(&factorTotal, sentRaw, heatScore, idxChg, indexOpen)
+			rulePickScore = pickScore
 			reco, stance = market.RecoFromSignal(decision.Signal, pickScore)
 			sent100 = mktSent100
 		}
@@ -558,6 +577,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 			riskWarning = "负面舆情风控降级：" + sentBlockReason
 			tags = append(tags, "负面舆情警示")
 		}
+		ruleReco, ruleStance := reco, stance
 		name := cand.Name
 		if name == "" || name == cand.Symbol {
 			if hasSnap && snap.Name != "" {
@@ -575,7 +595,26 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 			"ma20": prep.metrics.Get("ma20", 0), "volumeRatio20": prep.metrics.Get("volumeRatio20", 0),
 			"return20": prep.metrics.Get("return20", 0), "sentimentScore": sent100, "exposureScale": exposure,
 			"scoringMode": csOut.Score.ScoringMode, "neutralized": csOut.Score.Neutralized,
-			"legacyFactorScore": csOut.RawTotal,
+			"legacyFactorScore": csOut.RawTotal, "rulePickScore": rulePickScore, "mlUsed": mlUsed,
+			"aiDegraded": abState.Degraded,
+		}
+		if hasML {
+			metricsObj["mlEnsembleScore"] = mlPred.EnsembleScore
+			if mlPred.HasRidge {
+				metricsObj["mlRidgeScore"] = mlPred.RidgeScore
+			}
+			if mlPred.HasLGBM {
+				metricsObj["mlLgbmScore"] = mlPred.LGBMScore
+			}
+			if mlPred.HasCalibratedProb {
+				metricsObj["mlCalibratedProb"] = mlPred.CalibratedProb
+			}
+			if mlPred.HasPredExcess {
+				metricsObj["mlPredExcess5d"] = mlPred.PredExcessPct
+			}
+			if mlPred.PSIStatus != "" {
+				metricsObj["mlPsiStatus"] = mlPred.PSIStatus
+			}
 		}
 		if csOut.Score.Fundamental != nil {
 			metricsObj["fundamentalScore"] = *csOut.Score.Fundamental
@@ -596,7 +635,8 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 			"symbol": cand.Symbol, "name": name, "market": mkt, "industry": prep.ind,
 			"price": price, "changePct": chg,
 			"factorScore": factorTotal, "pickScore": pickScore, "signal": decision.Signal,
-			"recommendation": reco, "stance": stance, "confidence": decision.Confidence,
+			"recommendation": reco, "stance": stance, "ruleRecommendation": ruleReco, "ruleStance": ruleStance,
+			"aiDegraded": abState.Degraded, "confidence": decision.Confidence,
 			"reason": decision.Reason, "summary": decision.Reason,
 			"indicatorReview": strings.Join(tags, "、"),
 			"sentimentReview": stringFrom(sentiment["summary"]),
@@ -607,6 +647,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 	}
 	extra["neutralized"] = neutralizedAny
 	extra["multiSourceCoverage"] = multiCovered
+	extra["mlCovered"] = mlCovered
 	picked := market.SelectTopPicksDiversified(scored, market.PicksPerMarket, 3)
 	for _, row := range picked {
 		row["symbolNews"] = s.loadSymbolNewsBundle(ctx, mkt, stringFrom(row["symbol"]), stringFrom(row["name"]))
@@ -615,12 +656,12 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 	aiCount, aiCalls := 0, 0
 	modelName, aiError := "", ""
 	if spec.UseAI && len(picked) > 0 {
-		aiCount, aiCalls, aiError = s.enrichWithAIConcurrent(ctx, picked, contextData, spec.AIConc)
+		aiCount, aiCalls, aiError = s.enrichWithAIConcurrentMode(ctx, picked, contextData, spec.AIConc, abState.Degraded, abState.Reason)
 		for _, row := range picked {
 			if sn, ok := row["symbolNews"].(map[string]interface{}); ok {
 				applyAISentimentConsistencyGuard(row, sn)
 			}
-			if stringFrom(row["source"]) == "ai" && modelName == "" {
+			if (stringFrom(row["source"]) == "ai" || abState.Degraded) && modelName == "" {
 				modelName = stringFrom(row["modelName"])
 			}
 		}
@@ -643,6 +684,9 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 	}
 	durMs := time.Since(started).Milliseconds()
 	aiPart := fmt.Sprintf("AI 研判 %d/%d", aiCount, len(picked))
+	if abState.Degraded {
+		aiPart = fmt.Sprintf("AI 已降级为仅解释 %d/%d", aiCount, len(picked))
+	}
 	if modelName != "" {
 		aiPart += fmt.Sprintf("（%s）", modelName)
 	}
@@ -711,7 +755,7 @@ func withSnapshotBar(bars []factor.Bar, tradeDate string, snap snapRow, progress
 	return append(bars, b)
 }
 
-func (s *Service) enrichWithAIConcurrent(ctx context.Context, rows []map[string]interface{}, contextData map[string]interface{}, conc int) (int, int, string) {
+func (s *Service) enrichWithAIConcurrentMode(ctx context.Context, rows []map[string]interface{}, contextData map[string]interface{}, conc int, advisoryOnly bool, degradeReason string) (int, int, string) {
 	models, err := s.listMarketModels(ctx)
 	if err != nil || len(models) == 0 {
 		return 0, 0, "未配置可用 AI 模型"
@@ -740,7 +784,22 @@ func (s *Service) enrichWithAIConcurrent(ctx context.Context, rows []map[string]
 					result := s.llm.AnalyzeStockPick(ctx, model.BaseURL, model.APIKey, model.ModelCode, row, contextData, temp)
 					if result.OK {
 						mu.Lock()
-						market.ApplyAIResult(row, result.Result)
+						if advisoryOnly {
+							market.ApplyAIResultAdvisoryOnly(row, result.Result)
+							row["aiDegraded"] = true
+							note := degradeReason
+							if note == "" {
+								note = "AI 历史覆写增量Alpha持续为负，已自动降级为仅解释与风险提示模式"
+							}
+							rw := strings.TrimSpace(stringFrom(row["riskWarning"]))
+							if rw == "" || rw == "无" {
+								row["riskWarning"] = note
+							} else if !strings.Contains(rw, "仅解释") {
+								row["riskWarning"] = rw + "；" + note
+							}
+						} else {
+							market.ApplyAIResult(row, result.Result)
+						}
 						row["modelName"] = model.ModelCode
 						mu.Unlock()
 						atomic.AddInt64(&aiCount, 1)
@@ -827,17 +886,23 @@ func (s *Service) replaceStockPickItems(ctx context.Context, pickID int64, picke
 	for _, row := range picked {
 		tagsJSON, _ := json.Marshal(row["tags"])
 		factorJSON, _ := json.Marshal(row["metrics"])
+		aiDegradedInt := 0
+		if boolFrom(row["aiDegraded"], false) {
+			aiDegradedInt = 1
+		}
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO market_stock_pick_item (
   pick_id, rank_no, symbol, name, market, price, change_pct, factor_score, pick_score,
   `+"`signal`"+`, recommendation, stance, confidence, summary, indicator_review, sentiment_review,
-  operation_advice, risk_warning, tags_json, source, factor_json, create_time
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  operation_advice, risk_warning, tags_json, source, factor_json, create_time,
+  rule_recommendation, rule_stance, ai_degraded
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			pickID, intFrom(row["rankNo"]), row["symbol"], row["name"], row["market"],
 			row["price"], row["changePct"], row["factorScore"], row["pickScore"],
 			row["signal"], row["recommendation"], row["stance"], row["confidence"],
 			row["summary"], row["indicatorReview"], row["sentimentReview"],
 			row["operationAdvice"], row["riskWarning"], string(tagsJSON), row["source"], string(factorJSON), nowBeijing(),
+			row["ruleRecommendation"], row["ruleStance"], aiDegradedInt,
 		)
 		if err != nil {
 			return err

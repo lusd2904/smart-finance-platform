@@ -93,6 +93,50 @@
       <div ref="chartRef" class="kline-chart"></div>
     </el-card>
 
+    <!-- ML 排序预测与 SHAP 因子归因 -->
+    <el-card shadow="never" class="panel mb16" v-loading="mlLoading">
+      <template #header>
+        <div class="panel-header">
+          <span class="panel-title">
+            ML 排序预测与 SHAP 因子归因
+            <span v-if="activeMlPred?.tradeDate" class="panel-sub" style="margin-left: 8px">
+              as-of {{ activeMlPred.tradeDate }} · {{ activeMlPred.modelVersion || 'p6' }}
+            </span>
+          </span>
+          <div class="ml-head-acts">
+            <el-tag v-if="activeMlPred" size="small" :type="psiTagType(activeMlPred.psiStatus)" effect="plain" style="margin-right: 8px">
+              PSI {{ psiText(activeMlPred.psiStatus) }}
+            </el-tag>
+            <el-radio-group v-model="mlHorizon" size="small">
+              <el-radio-button :label="5">5日</el-radio-button>
+              <el-radio-button :label="10">10日</el-radio-button>
+            </el-radio-group>
+          </div>
+        </div>
+      </template>
+      <template v-if="activeMlPred">
+        <el-row :gutter="12" class="quote-grid mb16">
+          <el-col :xs="12" :sm="8" :md="4"><div class="q-item"><span>ML 融合分</span><b>{{ fmt(activeMlPred.ensembleScore) }}</b></div></el-col>
+          <el-col :xs="12" :sm="8" :md="4"><div class="q-item"><span>Ridge 基线分</span><b>{{ fmt(activeMlPred.ridgeScore) }}</b></div></el-col>
+          <el-col :xs="12" :sm="8" :md="4"><div class="q-item"><span>LGBM Ranker</span><b>{{ fmt(activeMlPred.lgbmScore) }}</b></div></el-col>
+          <el-col :xs="12" :sm="8" :md="6">
+            <div class="q-item">
+              <span>预期行业中性超额</span>
+              <b :class="changeClass(activeMlPred.predExcessPct)">{{ fmtPct(activeMlPred.predExcessPct) }}</b>
+            </div>
+          </el-col>
+          <el-col :xs="24" :sm="16" :md="6">
+            <div class="q-item">
+              <span>校准胜率 ({{ activeMlPred.calibrationMethod || 'sigmoid' }})</span>
+              <b>{{ activeMlPred.calibratedProb != null ? (Number(activeMlPred.calibratedProb) * 100).toFixed(1) + '%' : '--' }}</b>
+            </div>
+          </el-col>
+        </el-row>
+        <ShapWaterfallChart :shap="activeMlPred.shap || null" :height="isPhone ? 230 : 270" :compact="isPhone" />
+      </template>
+      <el-empty v-else :image-size="56" description="暂无该标的 ML 预计算特征，等待 sfp-algo 训练周期完成" />
+    </el-card>
+
     <!-- AI 研判 -->
     <el-card shadow="never" class="panel mb16">
       <template #header>
@@ -215,7 +259,8 @@
 <script setup name="MarketSymbolIndex">
 import echarts from '@/utils/echarts'
 import { sanitizeHttpUrl } from '@/utils/validate'
-import { listInstrument, getSymbolOverview, symbolAiAnalyze, getSymbolContent, getLatestAi, pollMarketJob } from '@/api/market'
+import { listInstrument, getSymbolOverview, symbolAiAnalyze, getSymbolContent, getLatestAi, pollMarketJob, getAlgoMlPredictions } from '@/api/market'
+import ShapWaterfallChart from '@/components/ShapWaterfallChart/index.vue'
 import { getQuotesHub } from '@/composables/useMarketQuotesWs'
 import { useIsPhone } from '@/composables/useIsPhone'
 
@@ -234,6 +279,13 @@ const quote = ref({})
 const tech = ref({})
 const symbolSentiment = ref(null)
 const latestAi = ref(null)
+const mlHorizon = ref(5)
+const mlLoading = ref(false)
+const mlPreds = ref([])
+const activeMlPred = computed(() => {
+  const list = mlPreds.value || []
+  return list.find((r) => Number(r.horizon) === Number(mlHorizon.value)) || list[0] || null
+})
 const marketInsight = ref(null)
 const marketScan = ref(null)
 const historyItems = ref([])
@@ -396,6 +448,7 @@ function applyAll(data) {
 
 function loadAll() {
   coreLoading.value = true
+  loadMlPredictions()
   getSymbolOverview(symbol.value, { market: market.value, include: 'core' })
     .then(res => {
       applyCore(res.data || {})
@@ -507,6 +560,29 @@ function renderChart() {
   })
 }
 
+function psiTagType(st) {
+  if (st === 'drift') return 'danger'
+  if (st === 'warn') return 'warning'
+  return 'success'
+}
+function psiText(st) {
+  return { ok: '稳定', warn: '轻度偏移', drift: '显著漂移' }[st] || st || '稳定'
+}
+function loadMlPredictions() {
+  if (!symbol.value) return
+  mlLoading.value = true
+  getAlgoMlPredictions({ symbol: symbol.value, market: market.value })
+    .then(res => {
+      mlPreds.value = Array.isArray(res?.data) ? res.data : []
+    })
+    .catch(() => {
+      mlPreds.value = []
+    })
+    .finally(() => {
+      mlLoading.value = false
+    })
+}
+
 function handleResize() {
   chart && chart.resize()
 }
@@ -591,7 +667,15 @@ onBeforeUnmount(() => {
     }
     b {
       font-size: 14px;
+      &.up { color: #f56c6c; }
+      &.down { color: #67c23a; }
     }
+  }
+  .ml-head-acts {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
   }
   .tech-cell {
     background: var(--el-fill-color-light);

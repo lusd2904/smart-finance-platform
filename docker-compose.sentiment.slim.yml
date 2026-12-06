@@ -43,8 +43,8 @@ services:
     cpus: 0.25
 
   sfp-algo:
-    mem_limit: 192m
-    cpus: 0.25
+    mem_limit: 512m
+    cpus: 0.50
 
   sentiment-mysql:
     command: >

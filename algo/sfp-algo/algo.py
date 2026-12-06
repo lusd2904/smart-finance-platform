@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """sfp-algo：预计算算法任务（2026-11-01，2026-11-19 深度优化重构）。只读业务表，只写 algo_* 新表。
-用法：python algo.py [all|backtest|symsent|corr|event|anomaly|rating] ；--loop N 每 N 分钟跑一次。
+用法：python algo.py [all|backtest|ml_ranker|ai_ab|symsent|corr|event|anomaly|rating] ；--loop N 每 N 分钟跑一次。
 数据库连接取环境变量 DB_HOST DB_PORT DB_USER DB_PASSWORD DB_NAME（或 MYSQL_CNF 指向 my.cnf）。
 时间：库内 DATETIME 为 UTC；trade_date 为各市场当地交易日。"""
 import bisect
@@ -2150,10 +2150,31 @@ def rating(c):
     return f"rating changes={len(rows)}"
 
 
+def _ml_ranker_task(c):
+    import ml_ranker
+
+    return ml_ranker.run_ml_ranker(c)
+
+
+def _ai_ab_task(c):
+    import ml_ranker
+
+    return ml_ranker.run_ai_ab_attribution(c)
+
+
 # E6b: 进程内累计的任务失败次数（task -> count）
 TASK_FAILURES = {}
 
-TASKS = {"backtest": backtest, "symsent": symsent, "corr": corr, "event": event, "anomaly": anomaly, "rating": rating}
+TASKS = {
+    "backtest": backtest,
+    "ml_ranker": _ml_ranker_task,
+    "ai_ab": _ai_ab_task,
+    "symsent": symsent,
+    "corr": corr,
+    "event": event,
+    "anomaly": anomaly,
+    "rating": rating,
+}
 
 
 def run(names, use_lock=None):
