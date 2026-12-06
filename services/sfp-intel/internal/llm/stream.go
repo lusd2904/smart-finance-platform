@@ -24,9 +24,12 @@ func (e *HTTPStatusError) Error() string {
 }
 
 type ChatMessage struct {
-	Role    string   `json:"role"`
-	Content string   `json:"content"`
-	Images  []string `json:"images,omitempty"`
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	Images     []string   `json:"images,omitempty"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Name       string     `json:"name,omitempty"`
 }
 
 func isValidImageURL(raw string) (string, bool) {
@@ -52,11 +55,17 @@ func (m ChatMessage) MarshalJSON() ([]byte, error) {
 	}
 	if len(validImages) == 0 {
 		return json.Marshal(struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
+			Role       string     `json:"role"`
+			Content    string     `json:"content"`
+			ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+			ToolCallID string     `json:"tool_call_id,omitempty"`
+			Name       string     `json:"name,omitempty"`
 		}{
-			Role:    m.Role,
-			Content: m.Content,
+			Role:       m.Role,
+			Content:    m.Content,
+			ToolCalls:  m.ToolCalls,
+			ToolCallID: m.ToolCallID,
+			Name:       m.Name,
 		})
 	}
 	parts := make([]map[string]interface{}, 0, 1+len(validImages))
@@ -89,6 +98,8 @@ type StreamRequest struct {
 	MaxTokens   int
 	Messages    []ChatMessage
 	Reasoning   bool
+	Tools       []ToolDef
+	ToolChoice  interface{}
 }
 
 type StreamEvent struct {
@@ -98,6 +109,7 @@ type StreamEvent struct {
 	Content   string                 `json:"content,omitempty"`
 	Error     string                 `json:"error,omitempty"`
 	Metrics   map[string]interface{} `json:"metrics,omitempty"`
+	Meta      map[string]interface{} `json:"meta,omitempty"`
 }
 
 type StreamResult struct {
@@ -106,11 +118,16 @@ type StreamResult struct {
 	Metrics   map[string]interface{}
 }
 
-func (c *Client) StreamChat(ctx context.Context, req StreamRequest, runID string, emit func(StreamEvent) error) (*StreamResult, error) {
-	url := strings.TrimRight(req.BaseURL, "/")
+func chatCompletionsURL(baseURL string) string {
+	url := strings.TrimRight(baseURL, "/")
 	if !strings.HasSuffix(url, "/chat/completions") {
 		url += "/chat/completions"
 	}
+	return url
+}
+
+func (c *Client) StreamChat(ctx context.Context, req StreamRequest, runID string, emit func(StreamEvent) error) (*StreamResult, error) {
+	url := chatCompletionsURL(req.BaseURL)
 	payload := map[string]interface{}{
 		"model":       req.Model,
 		"temperature": req.Temperature,
@@ -124,11 +141,15 @@ func (c *Client) StreamChat(ctx context.Context, req StreamRequest, runID string
 	if err != nil {
 		return nil, err
 	}
+	return c.doStreamHTTP(ctx, url, req.APIKey, body, req.Reasoning, runID, emit)
+}
+
+func (c *Client) doStreamHTTP(ctx context.Context, url, apiKey string, body []byte, reasoning bool, runID string, emit func(StreamEvent) error) (*StreamResult, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("Authorization", "Bearer "+req.APIKey)
+	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
 
@@ -184,7 +205,7 @@ func (c *Client) StreamChat(ctx context.Context, req StreamRequest, runID string
 			continue
 		}
 		delta := chunk.Choices[0].Delta
-		if delta.ReasoningContent != "" && req.Reasoning {
+		if delta.ReasoningContent != "" && reasoning {
 			result.Reasoning += delta.ReasoningContent
 			if err := emit(StreamEvent{Type: "reasoning", Content: delta.ReasoningContent}); err != nil {
 				return result, err

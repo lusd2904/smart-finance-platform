@@ -118,6 +118,7 @@ func main() {
 	mux.Handle("/market/research/sectors", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchSectors)))
 	mux.Handle("/market/research/batches", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchBatches)))
 	mux.Handle("/market/research/detail/", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchDetail)))
+	mux.Handle("/market/research/financials/", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchFinancials)))
 	mux.Handle("/market/research/earnings-calendar", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchEarningsCalendar)))
 	mux.Handle("/market/research/versions/", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchVersions)))
 	mux.Handle("/market/research/reanalysis-tasks", mw.RequirePerms("market:research:list")(http.HandlerFunc(srv.ResearchReanalysisTasks)))

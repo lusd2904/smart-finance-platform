@@ -1,5 +1,17 @@
 <template>
   <div class="ai-message-container">
+    <div v-if="toolCalls && toolCalls.length" class="tool-call-strip">
+      <el-tag
+        v-for="(tc, idx) in toolCalls"
+        :key="idx"
+        size="small"
+        :type="tc.status === 'running' ? 'warning' : (tc.ok === false ? 'danger' : 'success')"
+        effect="plain"
+        class="tool-pill"
+      >
+        {{ toolLabel(tc.name) }} · {{ tc.status === 'running' ? '查询中' : (tc.ok === false ? '失败' : '已完成') }}
+      </el-tag>
+    </div>
     <div v-if="reasoningContent" class="reasoning-section">
       <div class="reasoning-header" @click="toggleReasoning">
         <el-icon :class="{ 'is-expanded': isReasoningExpanded }"><ArrowRight /></el-icon>
@@ -47,11 +59,27 @@ const props = defineProps({
     type: String,
     default: ''
   },
+  toolCalls: {
+    type: Array,
+    default: () => []
+  },
   loading: {
     type: Boolean,
     default: false
   }
 })
+
+const TOOL_LABELS = {
+  get_kline_indicators: '行情与技术指标',
+  get_longbridge_positions: '实盘/模拟持仓',
+  get_symbol_news_events: '新闻与舆情事件',
+  get_financials: '财报三表与预期差',
+  get_factor_shap: '量化因子与SHAP'
+}
+
+function toolLabel(name) {
+  return TOOL_LABELS[name] || name || '外部工具'
+}
 
 const isReasoningExpanded = ref(true)
 
@@ -67,6 +95,13 @@ function toggleReasoning() {
 <style lang="scss">
 .ai-message-container {
   width: 100%;
+
+  .tool-call-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
 
   .ai-message-content {
     font-size: 14px;

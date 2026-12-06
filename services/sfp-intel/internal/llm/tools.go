@@ -1,0 +1,327 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+)
+
+const (
+	defaultToolMaxRounds  = 3
+	maxToolResultRunes    = 4000
+	toolFinalSynthesisMsg = "工具信息已采集完毕，请立即基于以上工具返回数据给出完整、准确、简洁的最终回答，不要再调用任何工具。"
+)
+
+// ToolDef describes an OpenAI-compatible function tool schema.
+type ToolDef struct {
+	Type     string          `json:"type"`
+	Function ToolFunctionDef `json:"function"`
+}
+
+// ToolFunctionDef describes a tool name, purpose, and JSON Schema parameters.
+type ToolFunctionDef struct {
+	Name        string                 `json:"name"`
+	Description string                 `json:"description"`
+	Parameters  map[string]interface{} `json:"parameters"`
+}
+
+// ToolCall represents a single model-issued function call request.
+type ToolCall struct {
+	ID       string           `json:"id"`
+	Type     string           `json:"type"`
+	Function ToolCallFunction `json:"function"`
+}
+
+// ToolCallFunction holds the invoked function name and JSON-encoded arguments.
+type ToolCallFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// ToolExecutor executes one named read-only tool call with JSON arguments.
+type ToolExecutor func(ctx context.Context, name string, argsJSON string) (string, error)
+
+// IsToolsUnsupportedError detects upstream OpenAI-compatible gateways that reject tools/tool_choice.
+func IsToolsUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) {
+		if statusErr.StatusCode == 401 || statusErr.StatusCode == 403 || statusErr.StatusCode == 429 || statusErr.StatusCode >= 500 {
+			return false
+		}
+		if statusErr.StatusCode == 400 || statusErr.StatusCode == 404 || statusErr.StatusCode == 422 {
+			body := strings.ToLower(statusErr.Body)
+			for _, kw := range []string{"tool", "function", "unsupported", "unrecognized", "unknown field", "not supported", "not allowed", "extra inputs"} {
+				if strings.Contains(body, kw) {
+					return true
+				}
+			}
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "tools") && (strings.Contains(msg, "unsupported") || strings.Contains(msg, "not support") || strings.Contains(msg, "unrecognized"))
+}
+
+func stripToolsFromRequest(req StreamRequest) StreamRequest {
+	clean := req
+	clean.Tools = nil
+	clean.ToolChoice = nil
+	filtered := make([]ChatMessage, 0, len(req.Messages))
+	for _, m := range req.Messages {
+		if m.Role == "tool" || len(m.ToolCalls) > 0 {
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	clean.Messages = filtered
+	return clean
+}
+
+// completeChatRound executes a single non-streaming round with optional Tools.
+func (c *Client) completeChatRound(ctx context.Context, req StreamRequest) (string, []ToolCall, *usagePayload, string, error) {
+	url := chatCompletionsURL(req.BaseURL)
+	payload := map[string]interface{}{
+		"model":       req.Model,
+		"messages":    req.Messages,
+		"temperature": req.Temperature,
+		"stream":      false,
+	}
+	if req.MaxTokens > 0 {
+		payload["max_tokens"] = req.MaxTokens
+	}
+	if len(req.Tools) > 0 {
+		payload["tools"] = req.Tools
+		if req.ToolChoice != nil {
+			payload["tool_choice"] = req.ToolChoice
+		} else {
+			payload["tool_choice"] = "auto"
+		}
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", nil, nil, "", err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return "", nil, nil, "", err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+req.APIKey)
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return "", nil, nil, "", err
+	}
+	defer resp.Body.Close()
+	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMResponseBytes))
+	if err != nil {
+		return "", nil, nil, "", fmt.Errorf("读取模型响应失败: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		return "", nil, nil, "", &HTTPStatusError{StatusCode: resp.StatusCode, Body: truncate(string(rawBytes), 500)}
+	}
+	var data struct {
+		Choices []struct {
+			Message struct {
+				Content   string     `json:"content"`
+				ToolCalls []ToolCall `json:"tool_calls"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+		Usage *usagePayload `json:"usage"`
+	}
+	if err := json.Unmarshal(rawBytes, &data); err != nil {
+		return "", nil, nil, "", fmt.Errorf("解析模型响应失败")
+	}
+	if len(data.Choices) == 0 {
+		return "", nil, nil, "", fmt.Errorf("模型返回为空")
+	}
+	ch := data.Choices[0]
+	if ch.FinishReason == "length" && len(ch.Message.ToolCalls) == 0 {
+		return "", nil, nil, ch.FinishReason, fmt.Errorf("模型输出被截断(finish_reason=length)")
+	}
+	return ch.Message.Content, ch.Message.ToolCalls, data.Usage, ch.FinishReason, nil
+}
+
+// CompleteChatWithTools runs up to maxRounds (default 3) read-only tool-calling rounds,
+// gracefully falling back to plain CompleteChat if the upstream gateway rejects `tools`.
+func (c *Client) CompleteChatWithTools(ctx context.Context, req StreamRequest, exec ToolExecutor, maxRounds int) (string, error) {
+	if len(req.Tools) == 0 || exec == nil {
+		return c.CompleteChat(ctx, stripToolsFromRequest(req))
+	}
+	if maxRounds <= 0 || maxRounds > 5 {
+		maxRounds = defaultToolMaxRounds
+	}
+
+	msgs := append([]ChatMessage(nil), req.Messages...)
+	for round := 0; round < maxRounds; round++ {
+		roundReq := req
+		roundReq.Messages = msgs
+		content, toolCalls, _, _, err := c.completeChatRound(ctx, roundReq)
+		if err != nil {
+			if round == 0 && IsToolsUnsupportedError(err) {
+				return c.CompleteChat(ctx, stripToolsFromRequest(req))
+			}
+			return "", err
+		}
+		if len(toolCalls) == 0 {
+			return content, nil
+		}
+		msgs = append(msgs, ChatMessage{
+			Role:      "assistant",
+			Content:   content,
+			ToolCalls: toolCalls,
+		})
+		for _, tc := range toolCalls {
+			toolOut, terr := exec(ctx, tc.Function.Name, tc.Function.Arguments)
+			if terr != nil {
+				errObj, _ := json.Marshal(map[string]string{"error": terr.Error()})
+				toolOut = string(errObj)
+			}
+			msgs = append(msgs, ChatMessage{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       tc.Function.Name,
+				Content:    ClipRunes(toolOut, maxToolResultRunes),
+			})
+		}
+	}
+
+	finalReq := stripToolsFromRequest(req)
+	// Preserve original non-tool history + appended assistant/tool chain for synthesis
+	finalReq.Messages = append(append([]ChatMessage(nil), msgs...), ChatMessage{
+		Role:    "user",
+		Content: toolFinalSynthesisMsg,
+	})
+	// Keep raw payload via completeChatRound without Tools so server never rejects tool/tool_calls roles
+	content, _, _, _, err := c.completeChatRound(ctx, finalReq)
+	return content, err
+}
+
+// StreamChatWithTools runs read-only tool-calling rounds emitting StreamEvent{Type:"tool_call"} events,
+// then streams the final answer cleanly, falling back to plain StreamChat when tools are unsupported.
+func (c *Client) StreamChatWithTools(ctx context.Context, req StreamRequest, runID string, exec ToolExecutor, maxRounds int, emit func(StreamEvent) error) (*StreamResult, error) {
+	if len(req.Tools) == 0 || exec == nil {
+		return c.StreamChat(ctx, stripToolsFromRequest(req), runID, emit)
+	}
+	if maxRounds <= 0 || maxRounds > 5 {
+		maxRounds = defaultToolMaxRounds
+	}
+
+	msgs := append([]ChatMessage(nil), req.Messages...)
+	runInfoSent := false
+	for round := 0; round < maxRounds; round++ {
+		roundReq := req
+		roundReq.Messages = msgs
+		content, toolCalls, usage, _, err := c.completeChatRound(ctx, roundReq)
+		if err != nil {
+			if round == 0 && IsToolsUnsupportedError(err) {
+				return c.StreamChat(ctx, stripToolsFromRequest(req), runID, emit)
+			}
+			return nil, err
+		}
+		if !runInfoSent && emit != nil {
+			if eerr := emit(StreamEvent{Type: "run_info", RunID: runID}); eerr != nil {
+				return nil, eerr
+			}
+			runInfoSent = true
+		}
+		if len(toolCalls) == 0 {
+			if content != "" && emit != nil {
+				if eerr := emit(StreamEvent{Type: "content", Content: content}); eerr != nil {
+					return nil, eerr
+				}
+			}
+			var metricsMap map[string]interface{}
+			if usage != nil {
+				metricsMap = usageMetrics(usage)
+			}
+			if metricsMap != nil && emit != nil {
+				_ = emit(StreamEvent{Type: "metrics", Metrics: metricsMap})
+			}
+			return &StreamResult{
+				Content: content,
+				Metrics: metricsMap,
+			}, nil
+		}
+
+		msgs = append(msgs, ChatMessage{
+			Role:      "assistant",
+			Content:   content,
+			ToolCalls: toolCalls,
+		})
+		for _, tc := range toolCalls {
+			if emit != nil {
+				_ = emit(StreamEvent{
+					Type:    "tool_call",
+					Content: tc.Function.Name,
+					Meta: map[string]interface{}{
+						"name":      tc.Function.Name,
+						"arguments": ClipRunes(strings.TrimSpace(tc.Function.Arguments), 240),
+						"status":    "running",
+						"round":     round + 1,
+					},
+				})
+			}
+			toolOut, terr := exec(ctx, tc.Function.Name, tc.Function.Arguments)
+			if terr != nil {
+				errObj, _ := json.Marshal(map[string]string{"error": terr.Error()})
+				toolOut = string(errObj)
+			}
+			if emit != nil {
+				_ = emit(StreamEvent{
+					Type:    "tool_call",
+					Content: tc.Function.Name,
+					Meta: map[string]interface{}{
+						"name":   tc.Function.Name,
+						"status": "done",
+						"round":  round + 1,
+						"ok":     terr == nil,
+					},
+				})
+			}
+			msgs = append(msgs, ChatMessage{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       tc.Function.Name,
+				Content:    ClipRunes(toolOut, maxToolResultRunes),
+			})
+		}
+	}
+
+	finalReq := req
+	finalReq.Tools = nil
+	finalReq.ToolChoice = nil
+	finalReq.Messages = append(append([]ChatMessage(nil), msgs...), ChatMessage{
+		Role:    "user",
+		Content: toolFinalSynthesisMsg,
+	})
+	return c.StreamChatWithMessagesPayload(ctx, finalReq, runID, emit)
+}
+
+// StreamChatWithMessagesPayload streams chat completions preserving full ChatMessage fields (tool roles).
+func (c *Client) StreamChatWithMessagesPayload(ctx context.Context, req StreamRequest, runID string, emit func(StreamEvent) error) (*StreamResult, error) {
+	url := chatCompletionsURL(req.BaseURL)
+	payload := map[string]interface{}{
+		"model":          req.Model,
+		"messages":       req.Messages,
+		"temperature":    req.Temperature,
+		"stream":         true,
+		"stream_options": map[string]interface{}{"include_usage": true},
+	}
+	if req.MaxTokens > 0 {
+		payload["max_tokens"] = req.MaxTokens
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return c.doStreamHTTP(ctx, url, req.APIKey, body, req.Reasoning, runID, emit)
+}

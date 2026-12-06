@@ -259,7 +259,8 @@ async function sendRequest(text, images) {
     messageList.value.push({
       role: 'assistant',
       content: '',
-      reasoningContent: ''
+      reasoningContent: '',
+      toolCalls: []
     }) - 1
   streamRef.value?.resetAutoScroll()
 
@@ -330,6 +331,23 @@ async function sendRequest(text, images) {
           }
         } else if (data.type === 'run_info') {
           currentRunId.value = data.run_id
+        } else if (data.type === 'tool_call') {
+          const msg = messageList.value[aiMsgIndex]
+          if (msg) {
+            if (!Array.isArray(msg.toolCalls)) msg.toolCalls = []
+            const meta = data.meta || {}
+            const toolName = meta.name || data.content || ''
+            const round = meta.round || 1
+            const idx = msg.toolCalls.findIndex((t) => t.name === toolName && t.round === round)
+            const entry = {
+              name: toolName,
+              round,
+              status: meta.status || 'running',
+              ok: meta.ok !== false
+            }
+            if (idx >= 0) msg.toolCalls[idx] = entry
+            else msg.toolCalls.push(entry)
+          }
         } else if (data.type === 'metrics') {
           if (messageList.value[aiMsgIndex]) {
             messageList.value[aiMsgIndex].metrics = data.metrics

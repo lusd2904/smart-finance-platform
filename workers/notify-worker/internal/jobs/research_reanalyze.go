@@ -49,6 +49,7 @@ type rrPrompt struct {
 type rrTask struct {
 	ID       int64
 	Symbol   string
+	Market   string
 	Acc      string
 	Form     string
 	FiledAt  sql.NullTime
@@ -65,16 +66,39 @@ func (s *Service) RunResearchReanalyze(ctx context.Context, payload map[string]i
 WHERE status='running' AND started_at < UTC_TIMESTAMP() - INTERVAL 30 MINUTE`)
 
 	if sym := strings.ToUpper(strings.TrimSpace(stringFrom(payload["symbol"]))); sym != "" && rrInt(payload["task_id"], 0) == 0 {
-		// 手动：symbol [+ accession]；未给 accession 时取 EDGAR 最近 120 天的财报发布
+		// 手动：symbol [+ market] [+ accession]；未给 accession 时按市场自动抓取最新财报发布
+		mkt := normalizeResearchMarket(sym, stringFrom(payload["market"]))
 		acc := strings.TrimSpace(stringFrom(payload["accession"]))
 		form := ""
 		var filed string
 		if acc == "" {
-			hit, errMsg := s.resolveLatestRelease(ctx, sym)
+			var errMsg string
+			switch mkt {
+			case "HK":
+				hf, herr := FetchHKEXLatestFiling(ctx, s.db, sym, 60000)
+				if herr != nil {
+					errMsg = herr.Error()
+				} else {
+					acc, form, filed = hf.AccessionNo, hf.Form, hf.FiledAt
+				}
+			case "CN":
+				cf, cerr := FetchCNINFOLatestFiling(ctx, s.db, sym, 60000)
+				if cerr != nil {
+					errMsg = cerr.Error()
+				} else {
+					acc, form, filed = cf.AccessionNo, cf.Form, cf.FiledAt
+				}
+			default:
+				hit, em := s.resolveLatestRelease(ctx, sym)
+				if em != "" {
+					errMsg = em
+				} else {
+					acc, form, filed = hit.Acc, hit.Form, hit.Accepted
+				}
+			}
 			if errMsg != "" {
 				return map[string]interface{}{"ok": false, "error": errMsg}, nil
 			}
-			acc, form, filed = hit.Acc, hit.Form, hit.Accepted
 		}
 		trig := stringFrom(payload["trigger"])
 		if trig == "" {
@@ -87,8 +111,8 @@ WHERE status='running' AND started_at < UTC_TIMESTAMP() - INTERVAL 30 MINUTE`)
 		if boolFrom(payload["force"], false) {
 			_, _ = s.db.ExecContext(ctx, `UPDATE research_reanalysis_task SET status='pending', attempts=0 WHERE symbol=? AND accession_no=?`, sym, acc)
 		}
-		if _, err := s.db.ExecContext(ctx, `INSERT IGNORE INTO research_reanalysis_task(symbol,accession_no,form,filed_at,trigger_type,status) VALUES(?,?,?,?,?,'pending')`,
-			sym, acc, nullStr(form), filedArg, trig); err != nil {
+		if _, err := s.db.ExecContext(ctx, `INSERT IGNORE INTO research_reanalysis_task(symbol,market,accession_no,form,filed_at,trigger_type,status) VALUES(?,?,?,?,?,?,'pending')`,
+			sym, mkt, acc, nullStr(form), filedArg, trig); err != nil {
 			return nil, err
 		}
 		var id int64
@@ -203,11 +227,12 @@ WHERE id=? AND (status='pending' OR (status='failed' AND attempts<?))`, id, maxA
 		return map[string]interface{}{"task_id": id, "ok": false, "skipped": "not claimable"}
 	}
 	var t rrTask
-	var form sql.NullString
-	if err := s.db.QueryRowContext(ctx, `SELECT id,symbol,accession_no,form,filed_at,trigger_type,attempts FROM research_reanalysis_task WHERE id=?`, id).
-		Scan(&t.ID, &t.Symbol, &t.Acc, &form, &t.FiledAt, &t.Trigger, &t.Attempts); err != nil {
+	var form, mktCol sql.NullString
+	if err := s.db.QueryRowContext(ctx, `SELECT id,symbol,IFNULL(market,'US'),accession_no,form,filed_at,trigger_type,attempts FROM research_reanalysis_task WHERE id=?`, id).
+		Scan(&t.ID, &t.Symbol, &mktCol, &t.Acc, &form, &t.FiledAt, &t.Trigger, &t.Attempts); err != nil {
 		return map[string]interface{}{"task_id": id, "ok": false, "error": err.Error()}
 	}
+	t.Market = normalizeResearchMarket(t.Symbol, mktCol.String)
 	t.Form = form.String
 	start := time.Now()
 	out, usage, model, perr := s.rrProcess(ctx, t)
@@ -383,17 +408,47 @@ func (s *Service) rrProcess(ctx context.Context, t rrTask) (map[string]interface
 			}
 		}
 	}
-	// 新闻稿
+	// 新闻稿与三市场财报结构化抽取
 	maxChars := int(toF(p.Params["press_release_max_chars"]))
 	if maxChars <= 0 {
 		maxChars = 60000
 	}
-	pr, prURL, err := rrFetchPressRelease(ctx, s.db, t.Symbol, t.Acc, p.Params, maxChars)
-	if err != nil {
-		return carry, usage, primaryModel.ModelCode, fmt.Errorf("新闻稿获取失败: %w", err)
+	mkt := normalizeResearchMarket(t.Symbol, t.Market)
+	var (
+		pr         string
+		prURL      string
+		evidences  []EvidenceItem
+		metaPrefix = "SEC"
+	)
+	switch mkt {
+	case "HK":
+		metaPrefix = "HKEX"
+		hf, ferr := FetchHKEXLatestFiling(ctx, s.db, t.Symbol, maxChars)
+		if ferr != nil {
+			return carry, usage, primaryModel.ModelCode, fmt.Errorf("港股财报获取失败: %w", ferr)
+		}
+		pr, prURL, evidences = hf.BodyText, hf.FilingURL, hf.Evidences
+	case "CN":
+		metaPrefix = "巨潮资讯"
+		cf, cerr := FetchCNINFOLatestFiling(ctx, s.db, t.Symbol, maxChars)
+		if cerr != nil {
+			return carry, usage, primaryModel.ModelCode, fmt.Errorf("国内A股财报获取失败: %w", cerr)
+		}
+		pr, prURL, evidences = cf.BodyText, cf.FilingURL, cf.Evidences
+	default:
+		pr, prURL, err = rrFetchPressRelease(ctx, s.db, t.Symbol, t.Acc, p.Params, maxChars)
+		if err != nil {
+			return carry, usage, primaryModel.ModelCode, fmt.Errorf("新闻稿获取失败: %w", err)
+		}
+		if _, xEvs, xErr := FetchAndSyncUSCompanyFacts(ctx, s.db, t.Symbol, "", prURL); xErr == nil && len(xEvs) > 0 {
+			evidences = xEvs
+		}
 	}
 	wrappedPR, secGuard := wrapUntrustedSECFiling(pr)
-	priceBlock := s.rrPriceBlock(ctx, t.Symbol, primary)
+	priceBlock := s.rrPriceBlock(ctx, t.Symbol, mkt, primary)
+	if len(evidences) > 0 {
+		priceBlock += "\n" + formatEvidencePromptBlock(evidences)
+	}
 	cj := map[string]interface{}{}
 	for k, v := range primary.Fields {
 		if v == nil || k == "id" || k == "batch_id" || k == "version_no" {
@@ -409,7 +464,7 @@ func (s *Service) rrProcess(ctx context.Context, t rrTask) (map[string]interface
 	if t.FiledAt.Valid {
 		filed = t.FiledAt.Time.Format("2006-01-02 15:04") + " UTC"
 	}
-	meta := fmt.Sprintf("SEC %s 已发布（accession %s，%s），原文：%s", strings.TrimSpace(t.Form), t.Acc, filed, prURL)
+	meta := fmt.Sprintf("%s %s 已发布（accession %s，%s），原文：%s", metaPrefix, strings.TrimSpace(t.Form), t.Acc, filed, prURL)
 	today := nowBeijing().Format("2006-01-02")
 	vars := map[string]string{"symbol": t.Symbol, "company_json": string(cjRaw), "press_release": wrappedPR, "price_block": priceBlock,
 		"today": today, "filing_meta": meta}
@@ -424,16 +479,18 @@ func (s *Service) rrProcess(ctx context.Context, t rrTask) (map[string]interface
 	system := rrRender(p.System, vars) + secGuard
 	user := rrRender(p.User, vars)
 	var (
-		parsed         map[string]interface{}
-		md             string
-		verr           error
-		chatErr        error
-		usedModelCode  = primaryModel.ModelCode
+		parsed        map[string]interface{}
+		md            string
+		verr          error
+		chatErr       error
+		usedModelCode = primaryModel.ModelCode
+		usedModelRow  = primaryModel
 	)
 	extra, _ := p.Params["extra_body"].(map[string]interface{})
 	stream := boolFrom(p.Params["stream"], true)
 	for idx, candModel := range candidates {
 		usedModelCode = candModel.ModelCode
+		usedModelRow = candModel
 		_, _ = s.db.ExecContext(ctx, `UPDATE research_reanalysis_task SET input_chars=?, model=? WHERE id=?`,
 			len([]rune(system))+len([]rune(user)), candModel.ModelCode, t.ID)
 		temp := candModel.Temperature
@@ -474,9 +531,22 @@ func (s *Service) rrProcess(ctx context.Context, t rrTask) (map[string]interface
 		return carry, usage, usedModelCode, fmt.Errorf("校验失败(2轮): %w", verr)
 	}
 	if !strings.Contains(md, "sec.gov") && prURL != "" {
-		md += "\n\n- SEC 原文：" + prURL + "\n"
+		md += fmt.Sprintf("\n\n- %s 原文：%s\n", metaPrefix, prURL)
 	}
-	verID, verNo, err := s.rrPersist(ctx, t, p, usedModelCode, ratings, parsed, md, prURL)
+
+	if len(evidences) == 0 {
+		evidences = []EvidenceItem{{
+			ID:      "src1",
+			Source:  metaPrefix + " 财报",
+			Summary: strings.TrimSpace(priceBlock) + " " + rrTrunc(strOr(parsed["conclusion"]), 200),
+		}}
+	}
+	debCtx, debCancel := context.WithTimeout(ctx, 40*time.Second)
+	debRes := RunBullBearRiskDebate(debCtx, s.llm, usedModelRow, t.Symbol, mkt, evidences)
+	debCancel()
+	debBytes, _ := json.Marshal(debRes)
+
+	verID, verNo, err := s.rrPersist(ctx, t, p, usedModelCode, ratings, parsed, md, prURL, string(debBytes))
 	if err != nil {
 		return carry, usage, usedModelCode, fmt.Errorf("写库失败: %w", err)
 	}
@@ -522,8 +592,9 @@ func rrRender(tpl string, vars map[string]string) string {
 	return tpl
 }
 
-func (s *Service) rrPriceBlock(ctx context.Context, sym string, r rrRating) string {
-	rows, err := s.db.QueryContext(ctx, `SELECT trade_date, close_price FROM market_price_history_daily WHERE market='US' AND symbol=? ORDER BY trade_date DESC LIMIT 5`, sym)
+func (s *Service) rrPriceBlock(ctx context.Context, sym, mkt string, r rrRating) string {
+	mkt = normalizeResearchMarket(sym, mkt)
+	rows, err := s.db.QueryContext(ctx, `SELECT trade_date, close_price FROM market_price_history_daily WHERE market=? AND symbol=? ORDER BY trade_date DESC LIMIT 5`, mkt, sym)
 	var b strings.Builder
 	if err != nil {
 		slog.Warn("research_reanalyze price lookup failed", "symbol", sym, "err", err)
@@ -546,13 +617,14 @@ func (s *Service) rrPriceBlock(ctx context.Context, sym string, r rrRating) stri
 	return "平台日K（美东交易日）：\n" + b.String()
 }
 
-func (s *Service) rrPersist(ctx context.Context, t rrTask, p rrPrompt, modelCode string, ratings []rrRating, j map[string]interface{}, md, prURL string) (int64, int, error) {
+func (s *Service) rrPersist(ctx context.Context, t rrTask, p rrPrompt, modelCode string, ratings []rrRating, j map[string]interface{}, md, prURL, debateJSON string) (int64, int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer tx.Rollback()
 	primary := ratings[0]
+	mkt := normalizeResearchMarket(t.Symbol, t.Market)
 	var maxVer sql.NullInt64
 	if err := tx.QueryRowContext(ctx, `SELECT MAX(version_no) FROM research_company_rating_version WHERE symbol=? FOR UPDATE`, t.Symbol).Scan(&maxVer); err != nil {
 		return 0, 0, err
@@ -596,12 +668,12 @@ FROM research_company_rating WHERE id=?`, repMD, primary.ID)
 	plan := rrPlanText(j)
 	conclusion := strOr(j["conclusion"])
 	acct := strOr(j["account_rule"])
-	r, err := tx.ExecContext(ctx, `INSERT INTO research_company_rating_version(symbol,version_no,batch_id,rating_id,trigger_type,source_accession,source_url,task_id,rating,total_score,
- score_valuation,score_growth,score_financial,score_return,score_moat,score_catalyst,hard_flaw,account_rule,conclusion,action_plan,target_price,price,result_json,content_md,model,prompt_key,prompt_version)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		t.Symbol, verNo, primary.BatchID, primary.ID, t.Trigger, t.Acc, prURL, t.ID, j["rating"], j["total_score"],
+	r, err := tx.ExecContext(ctx, `INSERT INTO research_company_rating_version(symbol,market,version_no,batch_id,rating_id,trigger_type,source_accession,source_url,task_id,rating,total_score,
+ score_valuation,score_growth,score_financial,score_return,score_moat,score_catalyst,hard_flaw,account_rule,conclusion,action_plan,target_price,price,result_json,content_md,debate_json,model,prompt_key,prompt_version)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		t.Symbol, mkt, verNo, primary.BatchID, primary.ID, t.Trigger, t.Acc, prURL, t.ID, j["rating"], j["total_score"],
 		sc["valuation"], sc["growth"], sc["financial_quality"], sc["shareholder_return"], sc["moat"], sc["catalyst_sentiment"],
-		nullStr(hard), nullStr(acct), conclusion, plan, target, price, string(jraw), md, modelCode, p.Key, p.Version)
+		nullStr(hard), nullStr(acct), conclusion, plan, target, price, string(jraw), md, nullStr(debateJSON), modelCode, p.Key, p.Version)
 	if err != nil {
 		return 0, 0, err
 	}

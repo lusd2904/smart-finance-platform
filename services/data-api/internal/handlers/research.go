@@ -107,3 +107,28 @@ func (s *Server) ResearchDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	Success(w, data)
 }
+
+// ResearchFinancials returns structured multi-period income/balance/cashflow & EPS surprise rows.
+func (s *Server) ResearchFinancials(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	symbol := strings.Trim(strings.TrimPrefix(r.URL.Path, "/market/research/financials/"), "/")
+	if symbol == "" {
+		response.Error(w, "缺少代码")
+		return
+	}
+	market := strings.TrimSpace(r.URL.Query().Get("market"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	items, err := s.DB.ResearchFinancials(r.Context(), symbol, market, limit)
+	if err != nil {
+		response.Error(w, "结构化财报查询失败")
+		return
+	}
+	Success(w, map[string]interface{}{
+		"symbol": strings.ToUpper(symbol),
+		"market": strings.ToUpper(market),
+		"items":  items,
+	})
+}

@@ -408,6 +408,12 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 		scoringMode = factor.ModeCSNeutralV1
 	}
 	effWeights, prunedFactors := resolvePickMultiWeights(ctx, s.db, mkt, pm, scoringMode)
+	regime := s.detectPickRegime(ctx, mkt, spec.TradeDate, snaps, heatScore)
+	effWeights = factor.ApplyRegimeToWeights(effWeights, regime)
+	if regime.ExposureMultiplier > 0 && regime.ExposureMultiplier < exposure {
+		exposure = math.Round(regime.ExposureMultiplier*100) / 100
+		buyTh = market.BuyThresholdForExposure(exposure)
+	}
 
 	indMap := s.loadPickIndustries(ctx, mkt, symbols)
 	researchMap := s.loadPickResearchRatings(ctx, symbols)
@@ -420,6 +426,11 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 	extra["scoringRule"] = pm.ScoringRule
 	extra["scoringMode"] = scoringMode
 	extra["prunedFactors"] = prunedFactors
+	extra["regime"] = string(regime.Regime)
+	extra["regimeLabel"] = regime.Label
+	extra["regimeExposureMultiplier"] = regime.ExposureMultiplier
+	extra["regimeVol20"] = regime.Vol20
+	extra["regimeReason"] = regime.Reason
 	extra["modelVersion"] = pm.Version
 	extra["modelId"] = pm.ID
 	extra["modelSource"] = pm.Source
@@ -648,7 +659,14 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 	extra["neutralized"] = neutralizedAny
 	extra["multiSourceCoverage"] = multiCovered
 	extra["mlCovered"] = mlCovered
-	picked := market.SelectTopPicksDiversified(scored, market.PicksPerMarket, 3)
+	picked, portfolioRes := selectPortfolioPicks(scored, klineMap, spec.TradeDate, market.PicksPerMarket, exposure, regime)
+	extra["portfolio"] = map[string]interface{}{
+		"grossExposure":    portfolioRes.GrossExposure,
+		"avgPairwiseCorr":  portfolioRes.AvgPairwiseCorr,
+		"maxIndustryShare": portfolioRes.MaxIndustryShare,
+		"corrPenalized":    portfolioRes.CorrPenalizedCnt,
+		"selectedCount":    len(picked),
+	}
 	for _, row := range picked {
 		row["symbolNews"] = s.loadSymbolNewsBundle(ctx, mkt, stringFrom(row["symbol"]), stringFrom(row["name"]))
 	}
@@ -664,6 +682,9 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (map[st
 			if (stringFrom(row["source"]) == "ai" || abState.Degraded) && modelName == "" {
 				modelName = stringFrom(row["modelName"])
 			}
+		}
+		if !abState.Degraded {
+			s.enrichTopPicksWithDebate(ctx, mkt, picked)
 		}
 	}
 	effectiveBuyTh := buyTh

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -17,10 +18,14 @@ var researchNumericCols = map[string]bool{
 	"off_52w_high": true, "chg_1y": true, "chg_5y": true, "fwd_pe": true, "ttm_pe": true, "ev_ebitda": true,
 	"rev_growth": true, "eps_growth": true, "op_margin": true, "fcf_yield": true, "net_debt_ebitda": true,
 	"div_yield_pct": true, "shareholder_yield": true, "target_price": true, "target_upside": true, "avg_score": true, "prev_score": true,
+	"revenue": true, "revenue_yoy": true, "net_income": true, "net_income_yoy": true, "operating_income": true,
+	"gross_margin": true, "operating_margin": true, "operating_cash_flow": true, "free_cash_flow": true,
+	"total_assets": true, "total_liabilities": true, "total_equity": true,
+	"eps_actual": true, "eps_estimate": true, "eps_surprise_pct": true,
 }
 
 var researchIntCols = map[string]bool{
-	"batch_id": true, "rank_no": true, "has_kline": true, "company_count": true, "cnt": true, "id": true, "prev_rank": true, "prev_batch_id": true,
+	"batch_id": true, "rank_no": true, "has_kline": true, "company_count": true, "cnt": true, "id": true, "prev_rank": true, "prev_batch_id": true, "fiscal_year": true,
 }
 
 // 列表排序白名单：前端 key -> 列
@@ -31,7 +36,7 @@ var researchSortCols = map[string]string{
 	"nextEarnings": "next_earnings",
 }
 
-const researchListCols = `r.batch_id, r.index_code, r.symbol, r.rank_no, r.name_en, r.name_cn, r.sector, r.sector_raw,
+const researchListCols = `r.batch_id, r.index_code, IFNULL(r.market,'US') AS market, r.symbol, r.rank_no, r.name_en, r.name_cn, r.sector, r.sector_raw,
  r.sub_industry, r.rating, r.total_score, r.score_valuation, r.score_growth, r.score_financial, r.score_return,
  r.score_moat, r.score_catalyst, r.conclusion, r.price, r.market_cap_b, r.off_52w_high, r.chg_1y, r.chg_5y,
  r.fwd_pe, r.ttm_pe, r.hist_pe, r.ev_ebitda, r.rev_growth, r.eps_growth, r.op_margin, r.fcf_yield,
@@ -336,7 +341,70 @@ func (d *DB) ResearchDetail(ctx context.Context, batchID int64, symbol string) (
 	if err != nil {
 		return nil, err
 	}
-	return map[string]interface{}{"company": rows[0], "reports": reports, "history": history, "batch": batch}, nil
+	mkt := strings.ToUpper(strings.TrimSpace(fmt.Sprint(rows[0]["market"])))
+	if mkt == "" || mkt == "<nil>" {
+		mkt = "US"
+	}
+	fins, _ := d.ResearchFinancials(ctx, symbol, mkt, 8)
+	if len(fins) == 0 && mkt != "" {
+		fins, _ = d.ResearchFinancials(ctx, symbol, "", 8)
+	}
+	debate := d.LatestResearchDebate(ctx, symbol)
+	out := map[string]interface{}{
+		"company": rows[0], "reports": reports, "history": history, "batch": batch,
+		"financials": fins,
+	}
+	if debate != nil {
+		out["debate"] = debate
+	}
+	return out, nil
+}
+
+// ResearchFinancials returns up to limit quarterly/annual structured financial rows for symbol/market.
+func (d *DB) ResearchFinancials(ctx context.Context, symbol, market string, limit int) ([]map[string]interface{}, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" || d == nil || d.sql == nil {
+		return []map[string]interface{}{}, nil
+	}
+	if limit <= 0 {
+		limit = 8
+	} else if limit > 20 {
+		limit = 20
+	}
+	where := "symbol=?"
+	args := []interface{}{sym}
+	if mkt := strings.ToUpper(strings.TrimSpace(market)); mkt != "" {
+		where += " AND market=?"
+		args = append(args, mkt)
+	}
+	args = append(args, limit)
+	return d.researchQuery(ctx, `SELECT symbol, market, DATE_FORMAT(period_end,'%Y-%m-%d') AS period_end,
+ period_type, fiscal_year, fiscal_period, revenue, revenue_yoy, net_income, net_income_yoy,
+ operating_income, gross_margin, operating_margin, operating_cash_flow, free_cash_flow,
+ total_assets, total_liabilities, total_equity, eps_actual, eps_estimate, eps_surprise_pct,
+ source, filing_url
+ FROM research_company_financials
+ WHERE `+where+` ORDER BY period_end DESC, FIELD(period_type,'quarterly','annual') LIMIT ?`, args...)
+}
+
+// LatestResearchDebate returns the latest decoded Bull/Bear/Risk debate JSON for symbol, or nil.
+func (d *DB) LatestResearchDebate(ctx context.Context, symbol string) map[string]interface{} {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" || d == nil || d.sql == nil {
+		return nil
+	}
+	var raw sql.NullString
+	err := d.sql.QueryRowContext(ctx, `SELECT debate_json FROM research_company_rating_version
+ WHERE symbol=? AND debate_json IS NOT NULL AND debate_json<>''
+ ORDER BY version_no DESC, id DESC LIMIT 1`, sym).Scan(&raw)
+	if err != nil || !raw.Valid || strings.TrimSpace(raw.String) == "" {
+		return nil
+	}
+	var obj map[string]interface{}
+	if json.Unmarshal([]byte(raw.String), &obj) != nil {
+		return nil
+	}
+	return obj
 }
 
 // previousResearchBatch 同一指数上一批次（无则 0），用于"较上批"变化列。

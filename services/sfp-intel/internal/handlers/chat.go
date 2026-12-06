@@ -237,10 +237,12 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = writeEvent(llm.StreamEvent{Type: "meta", SessionID: sessionID})
 
-	result, err := s.LLM().StreamChat(streamCtx, llm.StreamRequest{
+	toolExec := s.buildChatToolExecutor(r.Header.Get("Authorization"))
+	result, err := s.LLM().StreamChatWithTools(streamCtx, llm.StreamRequest{
 		BaseURL: model.BaseURL, APIKey: model.APIKey, Model: model.ModelCode,
 		Temperature: temperature, MaxTokens: model.MaxTokens, Messages: messages, Reasoning: reasoning,
-	}, runID, writeEvent)
+		Tools: defaultAgentTools(),
+	}, runID, toolExec, 3, writeEvent)
 	if err != nil {
 		_ = writeEvent(llm.StreamEvent{Type: "error", Error: httpx.PublicErrorMsg("sfp-intel", err)})
 		return
@@ -582,11 +584,13 @@ func (s *Server) ChatConsultant(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var reply string
 	var callErr error
+	toolExec := s.buildChatToolExecutor(r.Header.Get("Authorization"))
+	tools := defaultAgentTools()
 	for idx, model := range models {
-		reply, callErr = s.LLM().CompleteChat(llmCtx, llm.StreamRequest{
+		reply, callErr = s.LLM().CompleteChatWithTools(llmCtx, llm.StreamRequest{
 			BaseURL: model.BaseURL, APIKey: model.APIKey, Model: model.ModelCode,
-			Temperature: model.Temperature, Messages: msgs,
-		})
+			Temperature: model.Temperature, Messages: msgs, Tools: tools,
+		}, toolExec, 3)
 		if callErr == nil || !shouldFailoverChatErr(callErr) || llmCtx.Err() != nil || idx+1 >= len(models) {
 			break
 		}
@@ -644,16 +648,19 @@ func (s *Server) ChatOneshot(w http.ResponseWriter, r *http.Request) {
 	var raw string
 	var callErr error
 	usedModel := models[0].ModelCode
+	toolExec := s.buildChatToolExecutor(r.Header.Get("Authorization"))
+	tools := defaultAgentTools()
 	for idx, model := range models {
 		usedModel = model.ModelCode
-		raw, callErr = s.LLM().CompleteChat(llmCtx, llm.StreamRequest{
+		raw, callErr = s.LLM().CompleteChatWithTools(llmCtx, llm.StreamRequest{
 			BaseURL: model.BaseURL, APIKey: model.APIKey, Model: model.ModelCode,
 			Temperature: 0.2,
 			Messages: []llm.ChatMessage{
 				{Role: "system", Content: sysPrompt},
 				{Role: "user", Content: prompt},
 			},
-		})
+			Tools: tools,
+		}, toolExec, 3)
 		if callErr == nil || !shouldFailoverChatErr(callErr) || llmCtx.Err() != nil || idx+1 >= len(models) {
 			break
 		}

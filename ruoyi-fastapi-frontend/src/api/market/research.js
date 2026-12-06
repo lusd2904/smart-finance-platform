@@ -19,3 +19,8 @@ export function getResearchSectors(query) {
 export function getResearchDetail(symbol, query) {
   return request({ url: '/market/research/detail/' + encodeURIComponent(symbol), method: 'get', params: query })
 }
+
+// 多市场结构化财务三表与 EPS 预期差
+export function getResearchFinancials(symbol, query) {
+  return request({ url: '/market/research/financials/' + encodeURIComponent(symbol), method: 'get', params: query })
+}

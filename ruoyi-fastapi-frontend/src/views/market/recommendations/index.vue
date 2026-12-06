@@ -186,6 +186,15 @@
           <span class="panel-title">{{ tableTitle }}</span>
           <span class="panel-sub">{{ latest.message || '入选后由模型写建议；失败则保留规则分' }}</span>
         </div>
+        <div v-if="regimeRuns.length" class="ab-strip" style="margin-top: 8px">
+          <div v-for="rg in regimeRuns" :key="rg.market" class="ab-chip">
+            <span class="ab-mkt">{{ rg.marketLabel || marketLabel(rg.market) }} 状态</span>
+            <el-tag size="small" :type="rg.regime === 'bear' ? 'danger' : (rg.regime === 'high_vol_chop' ? 'warning' : 'success')" effect="plain">
+              {{ rg.regimeLabel || rg.regime }}
+            </el-tag>
+            <span class="mono">仓位上限 {{ Math.round(Number(rg.regimeExposureMultiplier || 1) * 100) }}%<template v-if="rg.portfolio && rg.portfolio.avgPairwiseCorr != null"> · 平均相关性 {{ Number(rg.portfolio.avgPairwiseCorr).toFixed(2) }}</template></span>
+          </div>
+        </div>
       </template>
       <div v-if="isPhone" class="m-card-list pick-mlist" v-loading="loading">
         <div v-for="row in items" :key="(row.market || '') + row.symbol + (row.versionLabel || '')" class="m-card pk-card">
@@ -236,6 +245,11 @@
           <template #default="{ row }"><span class="ver">{{ row.versionLabel }}</span></template>
         </el-table-column>
         <el-table-column prop="pickScore" label="选股分" width="88" align="right" />
+        <el-table-column label="目标权重" width="90" align="right">
+          <template #default="{ row }">
+            <span class="mono">{{ row.portfolio && row.portfolio.targetWeight != null ? (Number(row.portfolio.targetWeight) * 100).toFixed(1) + '%' : '--' }}</span>
+          </template>
+        </el-table-column>
         <el-table-column prop="recommendation" label="建议" width="148" align="center">
           <template #default="{ row }">
             <el-tag size="small" :type="recoType(row.recommendation)">{{ row.recommendation || '--' }}</el-tag>
@@ -313,6 +327,30 @@
           <div class="drawer-ml-title" style="margin-bottom: 6px">SHAP 因子边际贡献瀑布图</div>
           <ShapWaterfallChart ref="shapChartRef" :shap="detailShap" :height="240" :compact="isPhone" />
         </div>
+        <div v-if="detail.portfolio" class="drawer-ml-box mb16">
+          <div class="drawer-ml-title">
+            <span>组合风控与市场状态 (P7)</span>
+            <el-tag v-if="detail.portfolio.regimeLabel" size="small" effect="plain">{{ detail.portfolio.regimeLabel }}</el-tag>
+          </div>
+          <div class="drawer-ml-grid mono">
+            <span>目标权重: <b>{{ detail.portfolio.targetWeight != null ? (Number(detail.portfolio.targetWeight) * 100).toFixed(1) + '%' : '--' }}</b></span>
+            <span>年化波动: {{ detail.portfolio.vol20 != null ? (Number(detail.portfolio.vol20) * 100).toFixed(1) + '%' : '--' }}</span>
+            <span>最大相关性: {{ detail.portfolio.maxCorr != null ? Number(detail.portfolio.maxCorr).toFixed(2) : '--' }}</span>
+          </div>
+        </div>
+        <div v-if="detail.debate" class="drawer-ml-box mb16">
+          <div class="drawer-ml-title">
+            <span>Bull / Bear / Risk 多角色辩论 (P8)</span>
+            <el-tag size="small" :type="detail.debate.citationValid && detail.debate.numberCheckPassed ? 'success' : 'warning'">
+              {{ detail.debate.verdict || '裁决' }} · {{ detail.debate.confidence ?? '--' }}分
+            </el-tag>
+          </div>
+          <div style="font-size: 12px; line-height: 1.55">
+            <div v-if="detail.debate.bull"><b>看多：</b>{{ detail.debate.bull.thesis }}</div>
+            <div v-if="detail.debate.bear"><b>看空：</b>{{ detail.debate.bear.thesis }}</div>
+            <div v-if="detail.debate.risk"><b>风控：</b>{{ detail.debate.risk.thesis }}</div>
+          </div>
+        </div>
         <p class="drawer-src">来源 {{ detail.aiDegraded ? '规则建议 + AI解释' : (detail.source === 'ai' ? 'AI 研判' : '规则打分') }}{{ latest.modelName ? ' · ' + latest.modelName : '' }}</p>
       </div>
     </el-drawer>
@@ -376,6 +414,7 @@ const detail = ref(null)
 const detailTitle = computed(() => (detail.value ? `${detail.value.name || ''} ${detail.value.symbol || ''}` : '研判'))
 
 const items = computed(() => latest.value.items || [])
+const regimeRuns = computed(() => (latest.value.runs || []).filter(r => r && r.regime))
 const headlines = computed(() => (mood.value.headlines || []).slice(0, 6))
 const emptyText = computed(() => {
   if (tradeDate.value && latest.value.empty) return '该交易日暂无选股单'

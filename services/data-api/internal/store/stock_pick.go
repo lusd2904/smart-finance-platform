@@ -112,6 +112,18 @@ func pickRunMap(r pickRun) map[string]interface{} {
 	if r.DurationMs.Valid {
 		m["durationMs"] = r.DurationMs.Int64
 	}
+	if r.ContextJSON.Valid && r.ContextJSON.String != "" {
+		var ctxObj struct {
+			Run map[string]interface{} `json:"run"`
+		}
+		if json.Unmarshal([]byte(r.ContextJSON.String), &ctxObj) == nil && ctxObj.Run != nil {
+			for _, k := range []string{"regime", "regimeLabel", "regimeExposureMultiplier", "regimeVol20", "regimeReason", "portfolio"} {
+				if v, ok := ctxObj.Run[k]; ok {
+					m[k] = v
+				}
+			}
+		}
+	}
 	return m
 }
 
@@ -348,6 +360,18 @@ FROM market_stock_pick_item WHERE pick_id = ? AND market = ? ORDER BY rank_no`, 
 				}
 				if len(mlMeta) > 0 {
 					item["ml"] = mlMeta
+				}
+				portMeta := map[string]interface{}{}
+				for _, k := range []string{"targetWeight", "vol20", "maxCorr", "corrPenalized", "corrWith", "regime", "regimeLabel"} {
+					if v, ok := fObj[k]; ok {
+						portMeta[k] = v
+					}
+				}
+				if len(portMeta) > 0 {
+					item["portfolio"] = portMeta
+				}
+				if deb, ok := fObj["debate"]; ok && deb != nil {
+					item["debate"] = deb
 				}
 			}
 		}

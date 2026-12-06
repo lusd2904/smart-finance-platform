@@ -44,6 +44,7 @@
               v-else
               :content="msg.content"
               :reasoning-content="msg.reasoningContent"
+              :tool-calls="msg.toolCalls || []"
               :loading="loading && index === messages.length - 1"
             />
           </div>

@@ -12,6 +12,8 @@
         <el-radio-group v-model="indexCode" @change="onIndexChange">
           <el-radio-button label="SP500">标普500</el-radio-button>
           <el-radio-button label="NDX100_EX_SP">纳指100（非标普）</el-radio-button>
+          <el-radio-button label="HK_CORE">港股核心</el-radio-button>
+          <el-radio-button label="CN_CORE">A股核心</el-radio-button>
         </el-radio-group>
         <el-select v-model="batchId" placeholder="最新批次" clearable class="batch-sel" style="width: 210px" @change="reloadAll">
           <el-option v-for="b in batches" :key="b.batchId" :label="b.batchCode + ' (' + b.asOfDate + ')'" :value="b.batchId" />
@@ -199,6 +201,60 @@
           <div class="conclusion" v-if="detail.company.actionPlan"><b>操作建议：</b>{{ detail.company.actionPlan }}</div>
           <div class="conclusion" v-if="detail.company.accountRule"><b>账户规则：</b>{{ detail.company.accountRule }}</div>
 
+          <el-card v-if="detail.financials && detail.financials.length" shadow="never" class="mt12">
+            <template #header><span>结构化财报三表与 EPS 预期差</span></template>
+            <el-table :data="detail.financials" size="small" border>
+              <el-table-column prop="periodEnd" label="报告期" width="102" />
+              <el-table-column label="期别" width="70">
+                <template #default="{ row }">{{ row.fiscalPeriod || row.periodType }}</template>
+              </el-table-column>
+              <el-table-column label="营收(亿)" width="96" align="right">
+                <template #default="{ row }">{{ fmtYi(row.revenue) }}</template>
+              </el-table-column>
+              <el-table-column label="营收YoY" width="84" align="right">
+                <template #default="{ row }"><span :class="sign(row.revenueYoy)">{{ num(row.revenueYoy, 1) }}%</span></template>
+              </el-table-column>
+              <el-table-column label="净利(亿)" width="96" align="right">
+                <template #default="{ row }">{{ fmtYi(row.netIncome) }}</template>
+              </el-table-column>
+              <el-table-column label="毛利率" width="76" align="right">
+                <template #default="{ row }">{{ num(row.grossMargin, 1) }}%</template>
+              </el-table-column>
+              <el-table-column label="FCF(亿)" width="88" align="right">
+                <template #default="{ row }">{{ fmtYi(row.freeCashFlow) }}</template>
+              </el-table-column>
+              <el-table-column label="EPS / 预期差" min-width="115" align="right">
+                <template #default="{ row }">
+                  {{ num(row.epsActual, 2) }}
+                  <span v-if="row.epsSurprisePct != null" :class="sign(row.epsSurprisePct)">({{ num(row.epsSurprisePct, 1) }}%)</span>
+                </template>
+              </el-table-column>
+              <el-table-column prop="source" label="来源" width="82" />
+            </el-table>
+          </el-card>
+
+          <el-card v-if="detail.debate" shadow="never" class="mt12">
+            <template #header>
+              <div class="panel-header">
+                <span>Bull / Bear / Risk 多角色投研辩论</span>
+                <span>
+                  <el-tag size="small" type="primary">{{ detail.debate.verdict || '--' }} · {{ detail.debate.confidence ?? '--' }}分</el-tag>
+                  <el-tag size="small" class="ml4" :type="detail.debate.citationValid && detail.debate.numberCheckPassed ? 'success' : 'warning'">
+                    {{ detail.debate.citationValid && detail.debate.numberCheckPassed ? '引用与数字核验通过' : '部分声明已降权' }}
+                  </el-tag>
+                </span>
+              </div>
+            </template>
+            <el-alert v-if="detail.debate.hallucinationWarnings && detail.debate.hallucinationWarnings.length"
+                      type="warning" :closable="false" class="mb8"
+                      :title="detail.debate.hallucinationWarnings.slice(0, 2).join('；')" />
+            <div class="debate-grid">
+              <div class="debate-box bull" v-if="detail.debate.bull"><b>看多 (Bull)：</b>{{ detail.debate.bull.thesis }}</div>
+              <div class="debate-box bear" v-if="detail.debate.bear"><b>看空质疑 (Bear)：</b>{{ detail.debate.bear.thesis }}</div>
+              <div class="debate-box risk" v-if="detail.debate.risk"><b>风控裁决 (Risk)：</b>{{ detail.debate.risk.thesis }}</div>
+            </div>
+          </el-card>
+
           <el-tabs v-model="reportTab" class="mt12" v-if="detail.reports && detail.reports.length">
             <el-tab-pane v-for="(rp, i) in detail.reports" :key="rp.reportType" :name="String(i)" :label="reportLabel(rp.reportType)">
               <div class="report-src muted">来源：{{ rp.sourceDoc }}</div>
@@ -292,6 +348,15 @@ function reportLabel(t) {
 }
 function num(v, d = 2) {
   return v == null || v === '' || isNaN(v) ? '--' : Number(v).toFixed(d)
+}
+function fmtYi(v) {
+  return v == null || v === '' || isNaN(v) ? '--' : (Number(v) / 1e8).toFixed(2)
+}
+function rowMarket(row) {
+  if (row && row.market) return row.market
+  if (indexCode.value === 'HK_CORE') return 'HK'
+  if (indexCode.value === 'CN_CORE') return 'CN'
+  return 'US'
 }
 function pctv(v) {
   return v == null || isNaN(v) ? '--' : (Number(v) * 100).toFixed(1) + '%'
@@ -409,11 +474,11 @@ async function openDetail(row) {
 }
 function goKline(row) {
   if (!row.hasKline) return
-  router.push({ path: '/market/kline', query: { symbol: row.symbol, market: 'US', name: row.nameCn || row.nameEn || undefined } })
+  router.push({ path: '/market/kline', query: { symbol: row.symbol, market: rowMarket(row), name: row.nameCn || row.nameEn || undefined } })
 }
 function goSymbol(row) {
   if (!row.hasKline) return
-  router.push({ path: '/market/symbol', query: { symbol: row.symbol, market: 'US' } })
+  router.push({ path: '/market/symbol', query: { symbol: row.symbol, market: rowMarket(row) } })
 }
 
 function textColor() {
@@ -511,6 +576,9 @@ onBeforeUnmount(() => {
   .mb12 { margin-bottom: 12px; }
   .mb8 { margin-bottom: 8px; }
   .mt12 { margin-top: 12px; }
+  .ml4 { margin-left: 4px; }
+  .debate-grid { display: grid; gap: 8px; }
+  .debate-box { padding: 8px 10px; border-radius: 6px; background: var(--el-fill-color-light); font-size: 13px; line-height: 1.5; }
   .stat-card { cursor: pointer; margin-bottom: 8px; transition: box-shadow .2s;
     &.active { box-shadow: 0 0 0 2px var(--el-color-primary) inset; }
     .stat-num { font-size: 26px; font-weight: 700; margin: 6px 0 2px; small { font-size: 12px; font-weight: 400; color: #909399; } }
