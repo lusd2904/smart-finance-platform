@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
+	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/store"
 )
 
 const rrPromptKey = "earnings_reanalyze"
@@ -99,6 +100,9 @@ WHERE status='running' AND started_at < UTC_TIMESTAMP() - INTERVAL 30 MINUTE`)
 	maxAttempts := rrInt(payload["max_attempts"], 3)
 	if tid := int64(rrInt(payload["task_id"], 0)); tid > 0 {
 		res := s.rrRunTask(ctx, tid, maxAttempts, logger)
+		if boolFrom(res["ok"], false) {
+			s.notifyRatingChangesIfAny(ctx, logger)
+		}
 		return res, nil
 	}
 	// 扫描：pending + failed(attempts<3)
@@ -157,10 +161,29 @@ WHERE status='running' AND started_at < UTC_TIMESTAMP() - INTERVAL 30 MINUTE`)
 		}(id)
 	}
 	wg.Wait()
+	for _, r := range results {
+		if boolFrom(r["ok"], false) {
+			s.notifyRatingChangesIfAny(ctx, logger)
+			break
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return map[string]interface{}{"ok": false, "picked": len(ids), "results": results}, err
 	}
 	return map[string]interface{}{"ok": true, "picked": len(ids), "results": results}, nil
+}
+
+func (s *Service) notifyRatingChangesIfAny(ctx context.Context, logger *slog.Logger) {
+	if s == nil || s.db == nil {
+		return
+	}
+	alertCtx, alertCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer alertCancel()
+	if pushed, aerr := store.PushRatingChangeAlerts(alertCtx, s.db); aerr != nil {
+		logger.Warn("push rating change alerts failed", "err", aerr)
+	} else if pushed > 0 {
+		logger.Info("pushed rating change alerts", "count", pushed)
+	}
 }
 
 func nullStr(s string) interface{} {

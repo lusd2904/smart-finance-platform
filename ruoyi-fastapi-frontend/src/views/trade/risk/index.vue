@@ -137,6 +137,7 @@
           <el-select v-model="form.ruleType" style="width:100%">
             <el-option label="仓位上限 position" value="position"/>
             <el-option label="亏损熔断 loss" value="loss"/>
+            <el-option label="止损线 stop_loss" value="stop_loss"/>
             <el-option label="行业集中度 concentration" value="concentration"/>
             <el-option label="最大回撤 drawdown" value="drawdown"/>
             <el-option label="因子下限 factor" value="factor"/>
@@ -146,7 +147,10 @@
         <el-form-item label="阈值">
           <el-input-number v-model="form.threshold" :min="0" :max="100" style="width:100%"/>
           <div v-if="form.ruleType === 'sentiment_guard'" class="muted">
-            输入正数（如 50）表示近72h个股舆情分 &le; -50，或资讯突增 &ge; 3&times; 且舆情分 &le; -20 时拦截买入并发出告警
+            输入正数（如 50）表示近72h个股舆情分 &le; -50 时拦截买入；该规则同时作用于手工买入下单与自动交易引擎（扫股 / 每日清单 / 持仓监控）。
+          </div>
+          <div v-else-if="form.ruleType === 'stop_loss'" class="muted">
+            输入正数（如 5 表示 -5% 止损线）；该规则将动态覆盖默认 -8% 止损线，同时作用于手工止损评估与自动持仓监控引擎。
           </div>
         </el-form-item>
         <el-form-item label="启用"><el-switch v-model="form.enabled" active-value="1" inactive-value="0"/></el-form-item>
@@ -227,6 +231,8 @@ const RULE_TYPE_LABELS = {
   position: '仓位上限',
   loss: '亏损熔断',
   daily_loss: '亏损熔断',
+  stop_loss: '止损线',
+  stoploss: '止损线',
   concentration: '行业集中度',
   drawdown: '最大回撤',
   factor: '因子下限',

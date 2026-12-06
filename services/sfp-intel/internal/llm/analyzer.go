@@ -26,10 +26,23 @@ const (
 )
 
 var (
-	GatewayFailoverCodes = map[int]bool{502: true, 503: true, 524: true}
-	codeBlockRe          = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
-	thinkBlockRe         = regexp.MustCompile("(?is)<think>.*?</think>")
+	GatewayFailoverCodes = map[int]bool{
+		401: true, 402: true, 403: true, 408: true,
+		500: true, 502: true, 503: true, 504: true, 524: true, 529: true,
+	}
+	codeBlockRe     = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
+	thinkBlockRe    = regexp.MustCompile("(?is)<think>.*?</think>")
+	trailingCommaRe = regexp.MustCompile(`,\s*([}\]])`)
+	validDirections = map[string]bool{"利多": true, "利空": true, "中性": true}
 )
+
+// ShouldFailover reports whether a non-rate-limit failure should fail over to the next model.
+func ShouldFailover(code int) bool {
+	if code == 429 {
+		return false
+	}
+	return code == 0 || GatewayFailoverCodes[code]
+}
 
 const systemPromptTemplate = `你是一名资深宏观与市场策略分析师。用户会给你一批最新财经舆情快讯，请你综合分析这批舆情对全球主要股指的短期（1-3个交易日）影响。
 
@@ -134,6 +147,7 @@ func (c *Client) Analyze(ctx context.Context, baseURL, apiKey, model string, new
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(rawBytes, &data); err != nil {
@@ -141,6 +155,9 @@ func (c *Client) Analyze(ctx context.Context, baseURL, apiKey, model string, new
 	}
 	if len(data.Choices) == 0 {
 		return AnalyzeResponse{OK: false, Error: "模型返回为空", Raw: truncate(raw, 2000)}
+	}
+	if data.Choices[0].FinishReason == "length" {
+		return AnalyzeResponse{OK: false, Error: "模型输出被截断(finish_reason=length)", Raw: truncate(data.Choices[0].Message.Content, 2000)}
 	}
 	content := data.Choices[0].Message.Content
 	parsed, err := parseJSON(content)
@@ -206,23 +223,52 @@ func randomPromptNonce() string {
 }
 
 func parseJSON(text string) (*AnalysisResult, error) {
-	cleaned := stripThinkTags(text)
+	cleaned := StripThinkTags(text)
 	if m := codeBlockRe.FindStringSubmatch(cleaned); len(m) > 1 {
 		cleaned = m[1]
 	} else {
 		start, end := strings.Index(cleaned, "{"), strings.LastIndex(cleaned, "}")
 		if start >= 0 && end > start {
 			cleaned = cleaned[start : end+1]
+		} else if start >= 0 {
+			cleaned = cleaned[start:]
 		}
 	}
 	var out AnalysisResult
 	if err := json.Unmarshal([]byte(cleaned), &out); err != nil {
-		return nil, fmt.Errorf("JSON解析失败: %w", err)
+		repaired := RepairJSON(cleaned)
+		if err2 := json.Unmarshal([]byte(repaired), &out); err2 != nil {
+			return nil, fmt.Errorf("JSON解析失败: %w", err)
+		}
 	}
-	out.US.Score = clampScore(out.US.Score)
-	out.HK.Score = clampScore(out.HK.Score)
-	out.A.Score = clampScore(out.A.Score)
+	normalizeMarketScore(&out.US)
+	normalizeMarketScore(&out.HK)
+	normalizeMarketScore(&out.A)
 	return &out, nil
+}
+
+func normalizeMarketScore(ms *MarketScore) {
+	if ms == nil {
+		return
+	}
+	ms.Score = clampScore(ms.Score)
+	d := strings.TrimSpace(ms.Direction)
+	if !validDirections[d] {
+		switch {
+		case ms.Score > 0:
+			d = "利多"
+		case ms.Score < 0:
+			d = "利空"
+		default:
+			d = "中性"
+		}
+	}
+	ms.Direction = d
+}
+
+// StripThinkTags removes <think>...</think> reasoning blocks (including unclosed trailing tags).
+func StripThinkTags(text string) string {
+	return stripThinkTags(text)
 }
 
 func stripThinkTags(text string) string {
@@ -230,6 +276,71 @@ func stripThinkTags(text string) string {
 	cleaned = strings.ReplaceAll(cleaned, "<think>", "")
 	cleaned = strings.ReplaceAll(cleaned, "</think>", "")
 	return strings.TrimSpace(cleaned)
+}
+
+// RepairJSON escapes unescaped quotes inside string values, strips trailing commas,
+// and balances unclosed quotes or brackets when LLM JSON output is slightly malformed.
+func RepairJSON(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	var stack []byte
+	inStr := false
+	esc := false
+	rs := []rune(s)
+	for i := 0; i < len(rs); i++ {
+		c := rs[i]
+		if inStr {
+			if esc {
+				esc = false
+				b.WriteRune(c)
+				continue
+			}
+			switch c {
+			case '\\':
+				esc = true
+				b.WriteRune(c)
+			case '"':
+				j := i + 1
+				for j < len(rs) && (rs[j] == ' ' || rs[j] == '\n' || rs[j] == '\r' || rs[j] == '\t') {
+					j++
+				}
+				if j >= len(rs) || rs[j] == ',' || rs[j] == '}' || rs[j] == ']' || rs[j] == ':' {
+					inStr = false
+					b.WriteRune(c)
+				} else {
+					b.WriteString(`\"`)
+				}
+			case '\n':
+				b.WriteString(`\n`)
+			case '\r':
+			case '\t':
+				b.WriteString(`\t`)
+			default:
+				b.WriteRune(c)
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		}
+		b.WriteRune(c)
+	}
+	if inStr {
+		b.WriteByte('"')
+	}
+	for i := len(stack) - 1; i >= 0; i-- {
+		b.WriteByte(stack[i])
+	}
+	return trailingCommaRe.ReplaceAllString(b.String(), "$1")
 }
 
 func clampScore(v float64) float64 {

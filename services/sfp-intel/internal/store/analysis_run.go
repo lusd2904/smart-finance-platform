@@ -19,8 +19,8 @@ func (s *Store) RunSentimentAnalysis(ctx context.Context) (map[string]interface{
 	if err != nil {
 		return nil, err
 	}
-	model, err := s.resolveSentimentModel(ctx)
-	if err != nil || model == nil {
+	models, err := s.resolveSentimentModels(ctx)
+	if err != nil || len(models) == 0 {
 		return nil, fmt.Errorf("请先在AI配置中填写Base URL、API Key与模型名称")
 	}
 	limit := cfg.MaxNewsPerRound
@@ -55,13 +55,21 @@ func (s *Store) RunSentimentAnalysis(ctx context.Context) (map[string]interface{
 		ids = append(ids, r.NewsID)
 	}
 	client := llm.NewClient()
-	apiKey := crypto.DecryptCredential(model.APIKey.String, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret)
-	temp := 0.2
-	if model.Temperature.Valid {
-		temp = model.Temperature.Float64
+	var resp llm.AnalyzeResponse
+	modelName := ""
+	for idx, model := range models {
+		apiKey := crypto.DecryptCredential(model.APIKey.String, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret)
+		temp := 0.2
+		if model.Temperature.Valid {
+			temp = model.Temperature.Float64
+		}
+		modelName = model.ModelCode.String
+		resp = client.Analyze(ctx, model.BaseURL.String, apiKey, modelName, news, temp)
+		if resp.OK || resp.Code == 429 || !llm.ShouldFailover(resp.Code) || ctx.Err() != nil || idx+1 >= len(models) {
+			break
+		}
+		slog.Warn("sentiment analyze model failover", "fromModel", modelName, "nextModel", models[idx+1].ModelCode.String, "code", resp.Code, "error", resp.Error)
 	}
-	resp := client.Analyze(ctx, model.BaseURL.String, apiKey, model.ModelCode.String, news, temp)
-	modelName := model.ModelCode.String
 	if resp.Code == 429 {
 		return map[string]interface{}{
 			"analyzed": 0, "analysisId": nil, "rateLimited": true,

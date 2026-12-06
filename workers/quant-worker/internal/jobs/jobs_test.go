@@ -165,23 +165,25 @@ type recordedRisk struct {
 }
 
 type memRepo struct {
-	users         []int
-	creds         tradeexec.Creds
-	settings      tradeexec.UserSettings
-	profile       string
-	watch         []Target
-	heat          []Target
-	todayOrders   int
-	todayNotional float64
-	todayBought   map[string]struct{}
-	queuedItems   []DailyItem
-	claimOK       map[int64]bool
-	updatedItems  []DailyItem
-	decisions     []DecisionRow
-	risks         []recordedRisk
-	pendingRisk   map[string]bool
-	runLogs       []RunLog
-	readmodels    []string
+	users            []int
+	creds            tradeexec.Creds
+	settings         tradeexec.UserSettings
+	profile          string
+	watch            []Target
+	heat             []Target
+	todayOrders      int
+	todayNotional    float64
+	todayBought      map[string]struct{}
+	queuedItems      []DailyItem
+	claimOK          map[int64]bool
+	updatedItems     []DailyItem
+	decisions        []DecisionRow
+	risks            []recordedRisk
+	pendingRisk      map[string]bool
+	runLogs          []RunLog
+	readmodels       []string
+	sentimentBlocked map[string]string
+	stopLossPct      map[string]float64
 }
 
 func (m *memRepo) ListConfiguredUserIDs(context.Context) ([]int, error)  { return m.users, nil }
@@ -225,6 +227,18 @@ func (m *memRepo) InsertRunLog(_ context.Context, row RunLog) error {
 func (m *memRepo) InsertReadmodel(_ context.Context, kind string, _ interface{}) error {
 	m.readmodels = append(m.readmodels, kind)
 	return nil
+}
+func (m *memRepo) CheckSentimentGuard(_ context.Context, _ int, symbol, _ string) (bool, string) {
+	if msg, ok := m.sentimentBlocked[strings.ToUpper(strings.TrimSpace(symbol))]; ok && msg != "" {
+		return true, msg
+	}
+	return false, ""
+}
+func (m *memRepo) EffectiveStopLossPct(_ context.Context, _ int, symbol, _ string) float64 {
+	if v, ok := m.stopLossPct[strings.ToUpper(strings.TrimSpace(symbol))]; ok && v < 0 {
+		return v
+	}
+	return StopLossPct
 }
 func (m *memRepo) ListQueuedItems(context.Context) ([]DailyItem, error) { return m.queuedItems, nil }
 func (m *memRepo) ClaimDailyItem(_ context.Context, itemID int64) (bool, error) {
@@ -809,5 +823,104 @@ func TestPositionMonitorLockAndClientOrderIDIncludesSymbol(t *testing.T) {
 	}
 	if _, stillLocked := kv.vals[userTradeLockKey(1)]; stillLocked {
 		t.Fatal("user trade lock must be released after position monitor finishes")
+	}
+}
+
+func TestAutoScanDailyListSentimentGuardAndDynamicStopLoss(t *testing.T) {
+	ctx := context.Background()
+	et, _ := time.LoadLocation("America/New_York")
+	openET := time.Date(2026, 11, 23, 10, 0, 0, 0, et)
+
+	// 1) riskSymbolCandidates handles HK 4/5-digit zero padding and US bare/suffixed codes
+	hkCands := riskSymbolCandidates("700", "HK")
+	if !containsFoldCandidate(hkCands, "0700.HK") || !containsFoldCandidate(hkCands, "00700.HK") {
+		t.Fatalf("unexpected HK candidates: %v", hkCands)
+	}
+	usCands := riskSymbolCandidates("aapl.us", "US")
+	if !containsFoldCandidate(usCands, "AAPL") || !containsFoldCandidate(usCands, "AAPL.US") {
+		t.Fatalf("unexpected US candidates: %v", usCands)
+	}
+
+	// 2) autoscan blocks BUY on sentiment_guard but never blocks SELL exits
+	mrAuto := &memRepo{
+		users:    []int{1},
+		creds:    testCreds(),
+		settings: tradeexec.UserSettings{UserID: 1, AutoTradeEnabled: true, DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.2},
+		watch: []Target{
+			{Symbol: "TSLA", Market: "US"},
+			{Symbol: "AAPL", Market: "US"},
+		},
+		sentimentBlocked: map[string]string{
+			"TSLA": "触发负面舆情熔断(舆情Guard)：近72h舆情分 -65.0 <= -50.0",
+			"AAPL": "触发负面舆情熔断(舆情Guard)：近72h舆情分 -65.0 <= -50.0",
+		},
+	}
+	brokerAuto := &fakeBroker{
+		submitOK: true,
+		account:  tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 50000, AvailableCash: 50000}}},
+		positions: []tradeexec.Position{
+			{Symbol: "AAPL.US", Quantity: 10, AvailableQuantity: 10, CostPrice: 150, LastPrice: 155},
+		},
+		quotes: []tradeexec.Quote{{Symbol: "AAPL.US", LastDone: 155}, {Symbol: "TSLA.US", LastDone: 220}},
+	}
+	stratAuto := &fakeStrategy{signals: []StrategySignal{
+		{Symbol: "TSLA", Market: "US", Signal: "BUY", Confidence: 85, Score: 80, Price: 220},
+		{Symbol: "AAPL", Market: "US", Signal: "SELL", Confidence: 80, Score: 40, Price: 155},
+	}}
+	autoRes, err := runAutoTradeScanWithStore(ctx, &Repo{mock: mrAuto}, brokerAuto, stratAuto, newMemKV(), EncKeys{}, map[string]interface{}{"userId": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(brokerAuto.submits) != 1 || brokerAuto.submits[0].Symbol != "AAPL" || brokerAuto.submits[0].Side != "SELL" {
+		t.Fatalf("expected only SELL AAPL submitted while BUY TSLA blocked, submits=%+v res=%+v", brokerAuto.submits, autoRes)
+	}
+	skips, _ := autoRes["skippedReasons"].([]map[string]string)
+	foundTSLABlock := false
+	for _, s := range skips {
+		if s["symbol"] == "TSLA" && strings.Contains(s["reason"], "负面舆情熔断") {
+			foundTSLABlock = true
+		}
+	}
+	if !foundTSLABlock {
+		t.Fatalf("expected TSLA blocked reason in skippedReasons, got %+v", skips)
+	}
+
+	// 3) dailylist open blocks BUY when CheckSentimentGuard triggers
+	mrDL := &memRepo{
+		creds:    testCreds(),
+		settings: tradeexec.UserSettings{UserID: 1, AutoTradeEnabled: true, DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.2},
+		claimOK:  map[int64]bool{61: true},
+		sentimentBlocked: map[string]string{
+			"NVDA": "触发负面舆情熔断(测试)：近72h舆情分 -72.0 <= -50.0",
+		},
+	}
+	dlItem := DailyItem{ItemID: 61, ListID: 9, UserID: 1, Symbol: "NVDA", Market: "US", Status: "queued", Price: 120}
+	dlRes := placeOrQueueWithRisk(ctx, &Repo{mock: mrDL}, brokerAuto, testCreds(), dlItem, true, "", openET, &dailyListRiskState{
+		loaded: true, account: brokerAuto.account, netAssets: 50000, availableCash: 50000, fx: tradeexec.NewFxRates(),
+		settings: mrDL.settings, todayBought: map[string]struct{}{},
+	})
+	if dlRes["ok"] != false || !strings.Contains(fmt.Sprint(dlRes["message"]), "负面舆情熔断") || len(mrDL.updatedItems) == 0 || mrDL.updatedItems[len(mrDL.updatedItems)-1].Status != "skipped" {
+		t.Fatalf("expected dailylist BUY skipped by sentiment guard, got res=%+v updated=%+v", dlRes, mrDL.updatedItems)
+	}
+
+	// 4) position monitor uses custom -5.0% stop_loss rule (triggers on -6% drop while default -8% wouldn't)
+	mrMon := &memRepo{
+		users:       []int{1},
+		creds:       testCreds(),
+		settings:    tradeexec.UserSettings{UserID: 1, AutoTradeEnabled: true},
+		stopLossPct: map[string]float64{"MSFT": -5.0},
+	}
+	brokerMon := &fakeBroker{
+		submitOK: true,
+		positions: []tradeexec.Position{
+			{Symbol: "MSFT.US", Quantity: 10, AvailableQuantity: 10, CostPrice: 100, LastPrice: 94},
+		},
+	}
+	monOut, err := runPositionMonitorWithStore(ctx, &Repo{mock: mrMon}, brokerMon, newMemKV(), EncKeys{}, nil, openET)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if monOut["soldCount"] != 1 || len(brokerMon.submits) != 1 || brokerMon.submits[0].Symbol != "MSFT" {
+		t.Fatalf("expected custom -5.0%% stop_loss to trigger sell on -6%% drop, out=%+v submits=%+v", monOut, brokerMon.submits)
 	}
 }

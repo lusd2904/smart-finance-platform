@@ -14,6 +14,15 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
+type HTTPStatusError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("http %d: %s", e.StatusCode, e.Body)
+}
+
 type ChatMessage struct {
 	Role    string   `json:"role"`
 	Content string   `json:"content"`
@@ -231,13 +240,14 @@ func (c *Client) CompleteChat(ctx context.Context, req StreamRequest) (string, e
 		return "", fmt.Errorf("读取模型响应失败: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("http %d: %s", resp.StatusCode, truncate(string(rawBytes), 500))
+		return "", &HTTPStatusError{StatusCode: resp.StatusCode, Body: truncate(string(rawBytes), 500)}
 	}
 	var data struct {
 		Choices []struct {
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(rawBytes, &data); err != nil {
@@ -245,6 +255,9 @@ func (c *Client) CompleteChat(ctx context.Context, req StreamRequest) (string, e
 	}
 	if len(data.Choices) == 0 {
 		return "", fmt.Errorf("模型返回为空")
+	}
+	if data.Choices[0].FinishReason == "length" {
+		return "", fmt.Errorf("模型输出被截断(finish_reason=length)")
 	}
 	return data.Choices[0].Message.Content, nil
 }

@@ -637,7 +637,7 @@ VALUES (?, ?, ?, ?, ?)`, maxNews, autoAnalyze, enabledSources, updateBy, now)
 	return err
 }
 
-func (s *Store) resolveSentimentModel(ctx context.Context) (*AiModelRow, error) {
+func (s *Store) resolveSentimentModels(ctx context.Context) ([]AiModelRow, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT model_id, base_url, api_key, model_code, temperature, scope, status, model_sort
 FROM ai_models WHERE status = '0' ORDER BY model_sort, model_id`)
@@ -664,38 +664,63 @@ FROM ai_models WHERE status = '0' ORDER BY model_sort, model_id`)
 	if len(complete) == 0 {
 		return nil, nil
 	}
-	return selectModelRow(complete), nil
+	return orderSentimentModelRows(complete), nil
+}
+
+func (s *Store) resolveSentimentModel(ctx context.Context) (*AiModelRow, error) {
+	models, err := s.resolveSentimentModels(ctx)
+	if err != nil || len(models) == 0 {
+		return nil, err
+	}
+	first := models[0]
+	return &first, nil
+}
+
+func orderSentimentModelRows(models []AiModelRow) []AiModelRow {
+	if len(models) <= 1 {
+		return models
+	}
+	preferredCodes := []string{"grok-4.6", "x-ai/grok-4.6"}
+	seen := make(map[int64]bool, len(models))
+	out := make([]AiModelRow, 0, len(models))
+	appendIf := func(cond func(m AiModelRow) bool) {
+		for _, m := range models {
+			if seen[m.ModelID] || !cond(m) {
+				continue
+			}
+			seen[m.ModelID] = true
+			out = append(out, m)
+		}
+	}
+	for _, code := range preferredCodes {
+		c := code
+		appendIf(func(m AiModelRow) bool {
+			return m.Scope.Valid && m.Scope.String == "sentiment" && m.ModelCode.Valid && m.ModelCode.String == c
+		})
+	}
+	for _, sc := range []string{"sentiment", "global", "chat"} {
+		s := sc
+		appendIf(func(m AiModelRow) bool {
+			return m.Scope.Valid && m.Scope.String == s
+		})
+	}
+	for _, code := range preferredCodes {
+		c := code
+		appendIf(func(m AiModelRow) bool {
+			return m.ModelCode.Valid && m.ModelCode.String == c
+		})
+	}
+	appendIf(func(AiModelRow) bool { return true })
+	return out
 }
 
 func selectModelRow(models []AiModelRow) *AiModelRow {
-	preferredCodes := []string{"grok-4.6", "x-ai/grok-4.6"}
-	for _, code := range preferredCodes {
-		for _, m := range models {
-			if m.Scope.Valid && m.Scope.String == "sentiment" && m.ModelCode.Valid && m.ModelCode.String == code {
-				copy := m
-				return &copy
-			}
-		}
+	ordered := orderSentimentModelRows(models)
+	if len(ordered) == 0 {
+		return nil
 	}
-	scopes := []string{"sentiment", "global", "chat"}
-	for _, scope := range scopes {
-		for _, m := range models {
-			if m.Scope.Valid && m.Scope.String == scope {
-				copy := m
-				return &copy
-			}
-		}
-	}
-	for _, code := range preferredCodes {
-		for _, m := range models {
-			if m.ModelCode.Valid && m.ModelCode.String == code {
-				copy := m
-				return &copy
-			}
-		}
-	}
-	copy := models[0]
-	return &copy
+	first := ordered[0]
+	return &first
 }
 
 func FormatNewsRows(rows []NewsRow) []map[string]interface{} {

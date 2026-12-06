@@ -543,7 +543,7 @@ func (s *Server) ChatConsultant(w http.ResponseWriter, r *http.Request) {
 		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", err)})
 		return
 	}
-	model, err := s.Store.ResolveChatModelByScope(r.Context(), "chat")
+	models, err := s.Store.ResolveChatModelsByScope(r.Context(), "chat")
 	if err != nil {
 		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", err)})
 		return
@@ -580,12 +580,19 @@ func (s *Server) ChatConsultant(w http.ResponseWriter, r *http.Request) {
 	msgs = append(msgs, llm.ChatMessage{Role: "user", Content: message})
 	llmCtx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
-	reply, err := s.LLM().CompleteChat(llmCtx, llm.StreamRequest{
-		BaseURL: model.BaseURL, APIKey: model.APIKey, Model: model.ModelCode,
-		Temperature: model.Temperature, Messages: msgs,
-	})
-	if err != nil {
-		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", err)})
+	var reply string
+	var callErr error
+	for idx, model := range models {
+		reply, callErr = s.LLM().CompleteChat(llmCtx, llm.StreamRequest{
+			BaseURL: model.BaseURL, APIKey: model.APIKey, Model: model.ModelCode,
+			Temperature: model.Temperature, Messages: msgs,
+		})
+		if callErr == nil || !shouldFailoverChatErr(callErr) || llmCtx.Err() != nil || idx+1 >= len(models) {
+			break
+		}
+	}
+	if callErr != nil {
+		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", callErr)})
 		return
 	}
 	response.Success(w, map[string]interface{}{"ok": true, "reply": reply})
@@ -618,7 +625,7 @@ func (s *Server) ChatOneshot(w http.ResponseWriter, r *http.Request) {
 		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", err)})
 		return
 	}
-	model, err := s.Store.ResolveChatModelByScope(r.Context(), "sentiment")
+	models, err := s.Store.ResolveChatModelsByScope(r.Context(), "sentiment")
 	if err != nil {
 		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", err)})
 		return
@@ -634,26 +641,36 @@ func (s *Server) ChatOneshot(w http.ResponseWriter, r *http.Request) {
 	prompt := buildOneshotPrompt(symbol, market, oneshotCtx, openTag, closeTag)
 	llmCtx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
-	raw, err := s.LLM().CompleteChat(llmCtx, llm.StreamRequest{
-		BaseURL: model.BaseURL, APIKey: model.APIKey, Model: model.ModelCode,
-		Temperature: 0.2,
-		Messages: []llm.ChatMessage{
-			{Role: "system", Content: sysPrompt},
-			{Role: "user", Content: prompt},
-		},
-	})
-	if err != nil {
-		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", err)})
+	var raw string
+	var callErr error
+	usedModel := models[0].ModelCode
+	for idx, model := range models {
+		usedModel = model.ModelCode
+		raw, callErr = s.LLM().CompleteChat(llmCtx, llm.StreamRequest{
+			BaseURL: model.BaseURL, APIKey: model.APIKey, Model: model.ModelCode,
+			Temperature: 0.2,
+			Messages: []llm.ChatMessage{
+				{Role: "system", Content: sysPrompt},
+				{Role: "user", Content: prompt},
+			},
+		})
+		if callErr == nil || !shouldFailoverChatErr(callErr) || llmCtx.Err() != nil || idx+1 >= len(models) {
+			break
+		}
+	}
+	if callErr != nil {
+		response.Success(w, map[string]interface{}{"ok": false, "message": httpx.PublicErrorMsg("sfp-intel", callErr)})
 		return
 	}
-	var parsed map[string]interface{}
-	if err := json.Unmarshal([]byte(extractJSON(raw)), &parsed); err != nil {
+	parsed, perr := parseOneshotJSON(raw)
+	if perr != nil {
 		response.Success(w, map[string]interface{}{"ok": false, "message": "JSON解析失败", "raw": raw})
 		return
 	}
 	if parsed == nil {
 		parsed = map[string]interface{}{}
 	}
+	applyOneshotSentimentGuard(parsed, oneshotCtx)
 	if _, ok := parsed["support_levels"].([]interface{}); !ok {
 		parsed["support_levels"] = []interface{}{}
 	}
@@ -661,17 +678,85 @@ func (s *Server) ChatOneshot(w http.ResponseWriter, r *http.Request) {
 		parsed["resistance_levels"] = []interface{}{}
 	}
 	response.Success(w, map[string]interface{}{
-		"ok": true, "symbol": symbol, "modelName": model.ModelCode, "result": parsed, "score": parsed["score"], "raw": raw,
+		"ok": true, "symbol": symbol, "modelName": usedModel, "result": parsed, "score": parsed["score"], "raw": raw,
 	})
 }
 
+func shouldFailoverChatErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *llm.HTTPStatusError
+	if errors.As(err, &httpErr) {
+		return llm.ShouldFailover(httpErr.StatusCode)
+	}
+	return true
+}
+
 func extractJSON(text string) string {
-	text = strings.TrimSpace(text)
+	text = strings.TrimSpace(llm.StripThinkTags(text))
 	start, end := strings.Index(text, "{"), strings.LastIndex(text, "}")
 	if start >= 0 && end > start {
 		return text[start : end+1]
 	}
+	if start >= 0 {
+		return text[start:]
+	}
 	return text
+}
+
+func parseOneshotJSON(raw string) (map[string]interface{}, error) {
+	cleaned := extractJSON(raw)
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
+		repaired := llm.RepairJSON(cleaned)
+		if err2 := json.Unmarshal([]byte(repaired), &parsed); err2 != nil {
+			return nil, err
+		}
+	}
+	return parsed, nil
+}
+
+func applyOneshotSentimentGuard(parsed map[string]interface{}, oneshotCtx map[string]interface{}) {
+	if parsed == nil || oneshotCtx == nil {
+		return
+	}
+	ss, ok := oneshotCtx["symbolSentiment"].(map[string]interface{})
+	if !ok || ss == nil {
+		return
+	}
+	score, ok := anyFloat(ss["score"])
+	if !ok || score > -50 {
+		return
+	}
+	if strings.TrimSpace(fmt.Sprint(parsed["decision"])) != "买入" {
+		return
+	}
+	parsed["decision"] = "观望"
+	parsed["sentimentGuard"] = true
+	guardNote := fmt.Sprintf("（系统负面舆情风控：近72h个股舆情分 %.1f <= -50.0，强制由买入降级为观望）", score)
+	adv := strings.TrimSpace(fmt.Sprint(parsed["operation_advice"]))
+	if adv == "" || adv == "<nil>" {
+		parsed["operation_advice"] = strings.TrimPrefix(strings.TrimSuffix(guardNote, "）"), "（")
+	} else {
+		parsed["operation_advice"] = adv + guardNote
+	}
+}
+
+func anyFloat(v interface{}) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case *float64:
+		if x != nil {
+			return *x, true
+		}
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	}
+	return 0, false
 }
 
 func (s *Server) OpenToken(w http.ResponseWriter, r *http.Request) {

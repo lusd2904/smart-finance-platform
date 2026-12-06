@@ -103,7 +103,8 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 				continue
 			}
 			pnlPct := (last - cost) / cost * 100
-			if pnlPct > StopLossPct {
+			stopLossPct := repo.EffectiveStopLossPct(ctx, uid, symbol, market)
+			if pnlPct > stopLossPct {
 				continue
 			}
 			alert := map[string]interface{}{
@@ -116,7 +117,7 @@ func runPositionMonitorWithStore(ctx context.Context, repo *Repo, broker tradeex
 				"pnlPct":    round4(pnlPct),
 				"level":     "danger",
 				"title":     fmt.Sprintf("持仓止损 · %s", symbol),
-				"content":   fmt.Sprintf("用户%d %s 现价 %v 相对成本 %v 浮亏 %.4f%%，触发 %.0f%% 止损线", uid, symbol, last, cost, pnlPct, StopLossPct),
+				"content":   fmt.Sprintf("用户%d %s 现价 %v 相对成本 %v 浮亏 %.4f%%，触发 %.1f%% 止损线", uid, symbol, last, cost, pnlPct, stopLossPct),
 			}
 			var orderOK bool
 			if !settings.AutoTradeEnabled {

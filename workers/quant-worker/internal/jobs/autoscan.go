@@ -228,6 +228,10 @@ func runWatchlistCycleWithStore(ctx context.Context, repo *Repo, broker tradeexe
 				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "已持有该标的，跳过重复买入"})
 				continue
 			}
+			if blocked, guardReason := repo.CheckSentimentGuard(ctx, userID, symbol, market); blocked {
+				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": guardReason})
+				continue
+			}
 			validCands = append(validCands, opp)
 		}
 

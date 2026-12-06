@@ -443,7 +443,7 @@ FROM ai_models WHERE model_id = ? AND status = '0'`, modelID)
 	return detail, nil
 }
 
-func (s *Store) ResolveChatModelByScope(ctx context.Context, scope string) (*AiModelDetail, error) {
+func (s *Store) ResolveChatModelsByScope(ctx context.Context, scope string) ([]AiModelDetail, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT model_id, model_code, model_name, provider, model_sort, scope, api_key, base_url,
        model_type, max_tokens, temperature, support_reasoning, support_images, status,
@@ -469,19 +469,35 @@ FROM ai_models WHERE status='0' ORDER BY model_sort, model_id`)
 	if len(complete) == 0 {
 		return nil, fmt.Errorf("未配置大模型连接")
 	}
-	scopes := []string{scope, "global", "chat"}
-	for _, sc := range scopes {
+	ordered := make([]AiModelDetail, 0, len(complete))
+	seen := make(map[int64]bool, len(complete))
+	appendScope := func(target string) {
 		for i := range complete {
-			if complete[i].Scope == sc {
-				copy := complete[i]
-				copy.APIKey = crypto.DecryptCredential(copy.APIKeyEnc, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret)
-				return &copy, nil
+			d := complete[i]
+			if seen[d.ModelID] || (target != "" && d.Scope != target) {
+				continue
 			}
+			seen[d.ModelID] = true
+			d.APIKey = crypto.DecryptCredential(d.APIKeyEnc, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret)
+			ordered = append(ordered, d)
 		}
 	}
-	copy := complete[0]
-	copy.APIKey = crypto.DecryptCredential(copy.APIKeyEnc, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret)
-	return &copy, nil
+	for _, sc := range []string{scope, "global", "chat"} {
+		if sc != "" {
+			appendScope(sc)
+		}
+	}
+	appendScope("")
+	return ordered, nil
+}
+
+func (s *Store) ResolveChatModelByScope(ctx context.Context, scope string) (*AiModelDetail, error) {
+	models, err := s.ResolveChatModelsByScope(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	first := models[0]
+	return &first, nil
 }
 
 func FormatChatConfig(cfg *ChatConfig) map[string]interface{} {

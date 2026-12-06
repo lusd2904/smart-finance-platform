@@ -673,3 +673,215 @@ func mustJSON(v interface{}) string {
 	raw, _ := json.Marshal(v)
 	return string(raw)
 }
+
+func riskSymbolCandidates(symbol, market string) []string {
+	symU := strings.ToUpper(strings.TrimSpace(symbol))
+	if symU == "" {
+		return nil
+	}
+	code, mkt := tradeexec.ParseSymbolMarket(symbol, market)
+	codeU := strings.ToUpper(strings.TrimSpace(code))
+	lbU := strings.ToUpper(strings.TrimSpace(tradeexec.ToLongbridgeSymbol(code, mkt)))
+	seen := map[string]struct{}{}
+	out := make([]string, 0, 8)
+	add := func(s string) {
+		s = strings.ToUpper(strings.TrimSpace(s))
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	add(symU)
+	add(codeU)
+	add(lbU)
+	bare := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(codeU, ".HK"), ".US"), ".SH"), ".SZ")
+	add(bare)
+	if mkt == "HK" && bare != "" {
+		allDigits := true
+		for i := 0; i < len(bare); i++ {
+			if bare[i] < '0' || bare[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			trimmed := strings.TrimLeft(bare, "0")
+			if trimmed == "" {
+				trimmed = "0"
+			}
+			hk4 := trimmed
+			for len(hk4) < 4 {
+				hk4 = "0" + hk4
+			}
+			hk5 := trimmed
+			for len(hk5) < 5 {
+				hk5 = "0" + hk5
+			}
+			add(hk4)
+			add(hk4 + ".HK")
+			add(hk5)
+			add(hk5 + ".HK")
+		}
+	}
+	return out
+}
+
+func containsFoldCandidate(cands []string, target string) bool {
+	target = strings.ToUpper(strings.TrimSpace(target))
+	for _, c := range cands {
+		if c == target {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckSentimentGuard checks enabled negative sentiment guard rules in plat_risk_rule
+// against 72h algo_symbol_sentiment scores. Missing sentiment rows never block orders.
+func (r *Repo) CheckSentimentGuard(ctx context.Context, userID int, symbol, market string) (bool, string) {
+	if r != nil && r.mock != nil {
+		if sg, ok := r.mock.(interface {
+			CheckSentimentGuard(context.Context, int, string, string) (bool, string)
+		}); ok {
+			return sg.CheckSentimentGuard(ctx, userID, symbol, market)
+		}
+		return false, ""
+	}
+	if r == nil || r.DB == nil || strings.TrimSpace(symbol) == "" {
+		return false, ""
+	}
+	cands := riskSymbolCandidates(symbol, market)
+	if len(cands) == 0 {
+		return false, ""
+	}
+	rows, err := r.DB.QueryContext(ctx, `
+SELECT rule_name, IFNULL(symbol,''), threshold
+FROM plat_risk_rule
+WHERE LOWER(TRIM(rule_type)) IN ('sentiment', 'sentiment_guard', 'negative_sentiment')
+  AND enabled = '1' AND threshold > 0
+  AND (user_id = 0 OR user_id = ?)`, userID)
+	if err != nil {
+		return false, ""
+	}
+	minThr := 0.0
+	minName := ""
+	for rows.Next() {
+		var rName, rSym string
+		var thr float64
+		if rows.Scan(&rName, &rSym, &thr) != nil || thr <= 0 {
+			continue
+		}
+		rSymU := strings.ToUpper(strings.TrimSpace(rSym))
+		if rSymU != "" && !containsFoldCandidate(cands, rSymU) {
+			continue
+		}
+		if minThr == 0 || thr < minThr {
+			minThr = thr
+			minName = strings.TrimSpace(rName)
+			if minName == "" {
+				minName = "舆情熔断"
+			}
+		}
+	}
+	rErr := rows.Err()
+	_ = rows.Close()
+	if rErr != nil || minThr <= 0 {
+		return false, ""
+	}
+
+	placeholders := strings.Repeat("?,", len(cands))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]interface{}, len(cands))
+	for i, c := range cands {
+		args[i] = c
+	}
+	var score float64
+	var cnt int
+	var lastTitle string
+	q := `
+SELECT score, IFNULL(news_count,0), IFNULL(last_title,'')
+FROM algo_symbol_sentiment
+WHERE as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
+  AND UPPER(symbol) IN (` + placeholders + `)
+ORDER BY as_of DESC LIMIT 1`
+	if qerr := r.DB.QueryRowContext(ctx, q, args...).Scan(&score, &cnt, &lastTitle); qerr != nil {
+		return false, ""
+	}
+	if score <= -minThr {
+		titleRunes := []rune(strings.TrimSpace(lastTitle))
+		if len(titleRunes) > 60 {
+			lastTitle = string(titleRunes[:60]) + "…"
+		} else {
+			lastTitle = string(titleRunes)
+		}
+		return true, fmt.Sprintf("触发负面舆情熔断(%s)：近72h舆情分 %.1f <= -%.1f（%d条，最新：%s）", minName, score, minThr, cnt, lastTitle)
+	}
+	return false, ""
+}
+
+// EffectiveStopLossPct resolves dynamic stop_loss threshold from plat_risk_rule
+// (precedence: user+symbol > user+global > system+symbol > system+global), falling back to StopLossPct (-8%).
+func (r *Repo) EffectiveStopLossPct(ctx context.Context, userID int, symbol, market string) float64 {
+	if r != nil && r.mock != nil {
+		if sl, ok := r.mock.(interface {
+			EffectiveStopLossPct(context.Context, int, string, string) float64
+		}); ok {
+			return sl.EffectiveStopLossPct(ctx, userID, symbol, market)
+		}
+		return StopLossPct
+	}
+	if r == nil || r.DB == nil {
+		return StopLossPct
+	}
+	rows, err := r.DB.QueryContext(ctx, `
+SELECT IFNULL(user_id, 0), IFNULL(symbol,''), threshold
+FROM plat_risk_rule
+WHERE LOWER(TRIM(rule_type)) IN ('stop_loss', 'stoploss')
+  AND enabled = '1' AND threshold > 0
+  AND (user_id = 0 OR user_id = ?)`, userID)
+	if err != nil {
+		return StopLossPct
+	}
+	cands := riskSymbolCandidates(symbol, market)
+	bestRank := 0
+	bestThr := 0.0
+	for rows.Next() {
+		var uid int
+		var rSym string
+		var thr float64
+		if rows.Scan(&uid, &rSym, &thr) != nil || thr <= 0 {
+			continue
+		}
+		rSymU := strings.ToUpper(strings.TrimSpace(rSym))
+		if rSymU != "" && !containsFoldCandidate(cands, rSymU) {
+			continue
+		}
+		rank := 1
+		switch {
+		case uid > 0 && rSymU != "":
+			rank = 4
+		case uid > 0 && rSymU == "":
+			rank = 3
+		case uid == 0 && rSymU != "":
+			rank = 2
+		}
+		if rank > bestRank || (rank == bestRank && (bestThr == 0 || thr < bestThr)) {
+			bestRank = rank
+			bestThr = thr
+		}
+	}
+	rErr := rows.Err()
+	_ = rows.Close()
+	if rErr != nil || bestRank == 0 || bestThr <= 0 {
+		return StopLossPct
+	}
+	if bestThr < 1.0 {
+		bestThr = 1.0
+	} else if bestThr > 50.0 {
+		bestThr = 50.0
+	}
+	return -bestThr
+}

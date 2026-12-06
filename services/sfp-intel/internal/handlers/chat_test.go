@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/config"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/jobs"
+	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/llm"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
 )
 
@@ -360,5 +362,36 @@ func TestExtractMentionedSymbolsAndFormatChatContext(t *testing.T) {
 	}, "<CONTEXT_DATA_t>", "</CONTEXT_DATA_t>")
 	if !strings.Contains(block, "410.2") || !strings.Contains(block, "回购公告") || strings.Count(block, "</CONTEXT_DATA_t>") != 1 {
 		t.Fatalf("unexpected formatted chat symbol context: %s", block)
+	}
+}
+
+func TestOneshotRepairAndSentimentGuardAndFailover(t *testing.T) {
+	raw := `<think>{ "decision": "回避" }</think>{"score":78,"decision":"买入","confidence":80,"risk_level":"中","trend_summary":"技术面突破 "MA20" 放量","operation_advice":"可轻仓介入",}`
+	parsed, err := parseOneshotJSON(raw)
+	if err != nil {
+		t.Fatalf("parseOneshotJSON with StripThinkTags & RepairJSON failed: %v", err)
+	}
+	if parsed["decision"] != "买入" {
+		t.Fatalf("unexpected decision: %v", parsed["decision"])
+	}
+
+	applyOneshotSentimentGuard(parsed, map[string]interface{}{
+		"symbolSentiment": map[string]interface{}{"score": -58.5},
+	})
+	if parsed["decision"] != "观望" || parsed["sentimentGuard"] != true {
+		t.Fatalf("expected negative sentiment guard downgrade to 观望, got %+v", parsed)
+	}
+	if !strings.Contains(fmt.Sprint(parsed["operation_advice"]), "-58.5") {
+		t.Fatalf("expected guard reason appended to operation_advice: %v", parsed["operation_advice"])
+	}
+
+	if shouldFailoverChatErr(&llm.HTTPStatusError{StatusCode: 429}) {
+		t.Fatal("429 must not failover")
+	}
+	if !shouldFailoverChatErr(&llm.HTTPStatusError{StatusCode: 503}) {
+		t.Fatal("503 must failover")
+	}
+	if !shouldFailoverChatErr(fmt.Errorf("stream timeout")) {
+		t.Fatal("network/timeout error must failover")
 	}
 }

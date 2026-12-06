@@ -68,3 +68,27 @@ func TestBuildSentimentAlertCardAndDedup(t *testing.T) {
 	}
 	releaseAlertDedup(context.Background(), nil, key)
 }
+
+func TestBuildRatingChangeCard(t *testing.T) {
+	upCard := buildRatingChangeCard([]RatingChangeAlertItem{
+		{ID: 1, Symbol: "AAPL", VersionNo: 2, OldRating: "持有观望", NewRating: "逢低关注", OldScore: 16, NewScore: 20, Direction: "up", ChangeTime: "2026-12-06 09:00"},
+	})
+	upHeader := upCard["card"].(map[string]interface{})["header"].(map[string]interface{})
+	if upHeader["template"] != "green" {
+		t.Fatalf("pure upgrade card should use green header template, got %v", upHeader["template"])
+	}
+
+	mixedCard := buildRatingChangeCard([]RatingChangeAlertItem{
+		{ID: 1, Symbol: "AAPL", VersionNo: 2, OldRating: "持有观望", NewRating: "逢低关注", OldScore: 16, NewScore: 20, Direction: "up", ChangeTime: "2026-12-06 09:00"},
+		{ID: 2, Symbol: "TSLA", VersionNo: 3, OldRating: "逢低关注", NewRating: "不建议买入", OldScore: 19, NewScore: 12, Direction: "down", ChangeTime: "2026-12-06 09:05"},
+	})
+	mixHeader := mixedCard["card"].(map[string]interface{})["header"].(map[string]interface{})
+	if mixHeader["template"] != "red" {
+		t.Fatalf("card with downgrade should use red header template, got %v", mixHeader["template"])
+	}
+	elems := mixedCard["card"].(map[string]interface{})["elements"].([]map[string]interface{})
+	bodyText := elems[1]["text"].(map[string]interface{})["content"].(string)
+	if !strings.Contains(bodyText, "TSLA") || !strings.Contains(bodyText, "下调") || !strings.Contains(bodyText, "AAPL") || !strings.Contains(bodyText, "上调") {
+		t.Fatalf("unexpected rating change body: %s", bodyText)
+	}
+}

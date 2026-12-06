@@ -155,6 +155,40 @@
       </el-table>
       <el-empty v-if="!sentimentCorrRows.length && !corrLoading" description="暂无相关性验证数据（需积累 >= 10 个对应交易日分析样本）" :image-size="60" />
     </el-card>
+
+    <!-- 近期美股研究评级变动 -->
+    <el-card v-if="ratingChanges.length" shadow="never" class="panel-card" style="margin-top: 16px">
+      <template #header>
+        <div class="panel-header">
+          <span class="panel-title">近期美股评级变动</span>
+          <span class="panel-sub">最新 {{ ratingChanges.length }} 条 · 财报/重分析版本对比</span>
+        </div>
+      </template>
+      <el-table :data="ratingChanges" size="small">
+        <el-table-column label="标的" width="100">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="goSymbol(row.symbol)">{{ row.symbol }}</el-button>
+          </template>
+        </el-table-column>
+        <el-table-column label="版本" width="70" align="center">
+          <template #default="{ row }">v{{ row.versionNo }}</template>
+        </el-table-column>
+        <el-table-column label="评级变化" min-width="180">
+          <template #default="{ row }">{{ row.oldRating || '--' }} &rarr; {{ row.newRating || '--' }}</template>
+        </el-table-column>
+        <el-table-column label="评分变化" width="140" align="right">
+          <template #default="{ row }">{{ row.oldScore ?? '--' }} &rarr; {{ row.newScore ?? '--' }}</template>
+        </el-table-column>
+        <el-table-column label="方向" width="84" align="center">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.direction === 'up' ? 'danger' : row.direction === 'down' ? 'success' : 'info'" effect="plain">
+              {{ row.direction === 'up' ? '上调' : row.direction === 'down' ? '下调' : '调整' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="changeTime" label="变动时间" width="150" />
+      </el-table>
+    </el-card>
   </div>
 </template>
 
@@ -162,11 +196,12 @@
 import { applyChartTheme } from '@/utils/echartsTheme';
 import { useEChart } from '@/composables/useEChart';
 import { getStats, getTrend, listAnalysis, collectNews, runAnalysis } from '@/api/sentiment';
-import { getAlgoSentimentCorr } from '@/api/market';
+import { getAlgoSentimentCorr, getAlgoRatingChanges } from '@/api/market';
 import { formatBeijingTime, formatBeijingTimeShort } from '@/utils/beijingTime';
 import { useIsPhone } from '@/composables/useIsPhone';
 
 const { proxy } = getCurrentInstance();
+const router = useRouter();
 
 const indexStripRef = ref(null);
 const isPhone = useIsPhone();
@@ -182,6 +217,7 @@ const retryLeft = ref(0);
 const rateLimitMessage = ref('');
 const sentimentCorrRows = ref([]);
 const corrLoading = ref(false);
+const ratingChanges = ref([]);
 let retryTimer = null;
 
 /** 只展示可读时间，避免把整条 analysis 对象渲染成 JSON */
@@ -382,12 +418,27 @@ async function getSentimentCorrData() {
   }
 }
 
+async function getRatingChangesData() {
+  try {
+    const res = await getAlgoRatingChanges();
+    ratingChanges.value = Array.isArray(res?.data) ? res.data.slice(0, 10) : [];
+  } catch {
+    ratingChanges.value = [];
+  }
+}
+
+function goSymbol(sym) {
+  if (!sym) return;
+  router.push({ path: '/market/symbol', query: { symbol: sym, market: 'US' } });
+}
+
 /** 刷新全部数据 */
 function refreshAll() {
   getStatsData();
   getLatestAnalysis();
   getTrendData();
   getSentimentCorrData();
+  getRatingChangesData();
   indexStripRef.value && indexStripRef.value.loadQuotes();
 }
 

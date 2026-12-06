@@ -55,8 +55,9 @@ func (s *Service) Close() error {
 }
 
 func (s *Service) RunFeishuPush(ctx context.Context) (map[string]interface{}, error) {
+	ratingAlertsSent, _ := PushRatingChangeAlerts(ctx, s.db)
 	if !timeutil.IsCNTradingDay(time.Now()) {
-		return map[string]interface{}{"skipped": true, "reason": "non_trading_day"}, nil
+		return map[string]interface{}{"skipped": true, "reason": "non_trading_day", "ratingAlertsSent": ratingAlertsSent}, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT sub_id, user_id, personal_enabled, group_enabled, personal_webhook, group_webhook,
@@ -127,7 +128,7 @@ FROM plat_feishu_subscription`)
 			_, _ = s.db.ExecContext(ctx, `UPDATE plat_feishu_subscription SET last_error=?, update_time=NOW() WHERE sub_id=?`, lastErr, sub.subID)
 		}
 	}
-	return map[string]interface{}{"skipped": false, "sent": sent, "silent": silent}, nil
+	return map[string]interface{}{"skipped": false, "sent": sent, "silent": silent, "ratingAlertsSent": ratingAlertsSent}, nil
 }
 
 func (s *Service) latestOpenList(ctx context.Context, userID int64) (map[string]interface{}, []map[string]interface{}, string, error) {
@@ -335,6 +336,41 @@ func buildSentimentAlertCard(items []SentimentAlertItem, day string) map[string]
 	}
 }
 
+type feishuSubWebhook struct {
+	subID           int64
+	userID          int64
+	personalEnabled string
+	groupEnabled    string
+	personalWebhook sql.NullString
+	groupWebhook    sql.NullString
+}
+
+func listActiveFeishuSubscribers(ctx context.Context, db *sql.DB) ([]feishuSubWebhook, map[int64]feishuSubWebhook, error) {
+	subRows, err := db.QueryContext(ctx, `
+SELECT sub_id, user_id, personal_enabled, group_enabled, personal_webhook, group_webhook
+FROM plat_feishu_subscription
+WHERE (personal_enabled='1' AND IFNULL(personal_webhook,'') != '')
+   OR (group_enabled='1' AND IFNULL(group_webhook,'') != '')`)
+	if err != nil {
+		return nil, nil, err
+	}
+	var list []feishuSubWebhook
+	byUser := map[int64]feishuSubWebhook{}
+	for subRows.Next() {
+		var sub feishuSubWebhook
+		if err := subRows.Scan(&sub.subID, &sub.userID, &sub.personalEnabled, &sub.groupEnabled, &sub.personalWebhook, &sub.groupWebhook); err == nil {
+			list = append(list, sub)
+			byUser[sub.userID] = sub
+		}
+	}
+	if err := subRows.Err(); err != nil {
+		_ = subRows.Close()
+		return nil, nil, err
+	}
+	_ = subRows.Close()
+	return list, byUser, nil
+}
+
 // PushSentimentRiskAlerts sends per-user Feishu red alert cards when watchlist symbols hit negative sentiment thresholds.
 func PushSentimentRiskAlerts(ctx context.Context, db *sql.DB, rdb *redis.Client) (int, error) {
 	return pushSentimentRiskAlertsWithSender(ctx, db, rdb, time.Now(), postWebhook)
@@ -350,34 +386,10 @@ func pushSentimentRiskAlertsWithSender(
 	if db == nil {
 		return 0, nil
 	}
-	type subWebhook struct {
-		subID           int64
-		userID          int64
-		personalEnabled string
-		groupEnabled    string
-		personalWebhook sql.NullString
-		groupWebhook    sql.NullString
-	}
-	subRows, err := db.QueryContext(ctx, `
-SELECT sub_id, user_id, personal_enabled, group_enabled, personal_webhook, group_webhook
-FROM plat_feishu_subscription
-WHERE (personal_enabled='1' AND IFNULL(personal_webhook,'') != '')
-   OR (group_enabled='1' AND IFNULL(group_webhook,'') != '')`)
+	_, subsByUser, err := listActiveFeishuSubscribers(ctx, db)
 	if err != nil {
 		return 0, err
 	}
-	subsByUser := map[int64]subWebhook{}
-	for subRows.Next() {
-		var sub subWebhook
-		if err := subRows.Scan(&sub.subID, &sub.userID, &sub.personalEnabled, &sub.groupEnabled, &sub.personalWebhook, &sub.groupWebhook); err == nil {
-			subsByUser[sub.userID] = sub
-		}
-	}
-	if err := subRows.Err(); err != nil {
-		_ = subRows.Close()
-		return 0, err
-	}
-	_ = subRows.Close()
 	if len(subsByUser) == 0 {
 		return 0, nil
 	}
@@ -454,6 +466,137 @@ ORDER BY ss.score ASC`)
 				releaseAlertDedup(ctx, rdb, dkey)
 			}
 		}
+	}
+	return sent, nil
+}
+
+type RatingChangeAlertItem struct {
+	ID          int64
+	Symbol      string
+	VersionNo   int
+	OldRating   string
+	NewRating   string
+	OldScore    float64
+	NewScore    float64
+	Direction   string
+	TriggerType string
+	ChangeTime  string
+}
+
+func buildRatingChangeCard(items []RatingChangeAlertItem) map[string]interface{} {
+	hasDown, hasUp := false, false
+	lines := make([]string, 0, len(items))
+	for i, it := range items {
+		dir := strings.ToLower(strings.TrimSpace(it.Direction))
+		dirLabel := "调整"
+		switch dir {
+		case "down":
+			hasDown = true
+			dirLabel = "下调"
+		case "up":
+			hasUp = true
+			dirLabel = "上调"
+		}
+		if i < 12 {
+			lines = append(lines, fmt.Sprintf("- **%s** v%d（%s）：%s(%.1f) → %s(%.1f) · %s",
+				it.Symbol, it.VersionNo, dirLabel, it.OldRating, it.OldScore, it.NewRating, it.NewScore, it.ChangeTime))
+		}
+	}
+	tpl := "blue"
+	if hasDown {
+		tpl = "red"
+	} else if hasUp {
+		tpl = "green"
+	}
+	body := strings.Join(lines, "\n")
+	if body == "" {
+		body = "美股研究公司评级发生变动"
+	}
+	return map[string]interface{}{
+		"msg_type": "interactive",
+		"card": map[string]interface{}{
+			"header": map[string]interface{}{
+				"title":    map[string]interface{}{"tag": "plain_text", "content": "美股研究评级变动提醒"},
+				"template": tpl,
+			},
+			"elements": []map[string]interface{}{
+				{"tag": "div", "text": map[string]interface{}{"tag": "lark_md", "content": fmt.Sprintf("共检测到 **%d** 条美股研究评级变动", len(items))}},
+				{"tag": "div", "text": map[string]interface{}{"tag": "lark_md", "content": body}},
+				{"tag": "hr"},
+				{"tag": "note", "elements": []map[string]interface{}{{"tag": "plain_text", "content": disclaimer}}},
+			},
+		},
+	}
+}
+
+// PushRatingChangeAlerts broadcasts unnotified algo_rating_change rows to active Feishu subscribers
+// and marks notified=1 once at least one webhook succeeds.
+func PushRatingChangeAlerts(ctx context.Context, db *sql.DB) (int, error) {
+	return pushRatingChangeAlertsWithSender(ctx, db, postWebhook)
+}
+
+func pushRatingChangeAlertsWithSender(
+	ctx context.Context,
+	db *sql.DB,
+	sender func(context.Context, string, map[string]interface{}) (bool, string),
+) (int, error) {
+	if db == nil {
+		return 0, nil
+	}
+	rows, err := db.QueryContext(ctx, `
+SELECT id, symbol, version_no, IFNULL(old_rating,''), IFNULL(new_rating,''),
+       IFNULL(old_score,0), IFNULL(new_score,0), IFNULL(direction,''),
+       IFNULL(trigger_type,''), DATE_FORMAT(DATE_ADD(change_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i')
+FROM algo_rating_change
+WHERE notified = 0
+ORDER BY change_time DESC LIMIT 20`)
+	if err != nil {
+		return 0, err
+	}
+	items := []RatingChangeAlertItem{}
+	for rows.Next() {
+		var it RatingChangeAlertItem
+		if rows.Scan(&it.ID, &it.Symbol, &it.VersionNo, &it.OldRating, &it.NewRating, &it.OldScore, &it.NewScore, &it.Direction, &it.TriggerType, &it.ChangeTime) == nil {
+			items = append(items, it)
+		}
+	}
+	rErr := rows.Err()
+	_ = rows.Close()
+	if rErr != nil {
+		return 0, rErr
+	}
+	if len(items) == 0 {
+		return 0, nil
+	}
+	subs, _, err := listActiveFeishuSubscribers(ctx, db)
+	if err != nil {
+		return 0, err
+	}
+	if len(subs) == 0 {
+		return 0, nil
+	}
+	card := buildRatingChangeCard(items)
+	sent := 0
+	for _, sub := range subs {
+		if sub.personalEnabled == "1" && sub.personalWebhook.Valid && sub.personalWebhook.String != "" {
+			if ok, _ := sender(ctx, sub.personalWebhook.String, card); ok {
+				sent++
+			}
+		}
+		if sub.groupEnabled == "1" && sub.groupWebhook.Valid && sub.groupWebhook.String != "" {
+			if ok, _ := sender(ctx, sub.groupWebhook.String, card); ok {
+				sent++
+			}
+		}
+	}
+	if sent > 0 {
+		ph := strings.Repeat("?,", len(items))
+		ph = ph[:len(ph)-1]
+		args := make([]interface{}, len(items))
+		for i, it := range items {
+			args[i] = it.ID
+		}
+		_, _ = db.ExecContext(ctx, "UPDATE algo_rating_change SET notified = 1, update_time = NOW() WHERE id IN ("+ph+")", args...)
 	}
 	return sent, nil
 }

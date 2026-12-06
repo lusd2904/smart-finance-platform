@@ -225,6 +225,9 @@ func placeOrQueueWithRisk(ctx context.Context, repo *Repo, broker tradeexec.Brok
 	if tradeexec.ShouldSkipHeldBuy(pos) {
 		return skipWith("已持有该标的，跳过重复买入")
 	}
+	if blocked, guardReason := repo.CheckSentimentGuard(ctx, row.UserID, row.Symbol, row.Market); blocked {
+		return skipWith(guardReason)
+	}
 
 	quotes, qerr := broker.RealtimeQuotes(ctx, creds, []string{row.Symbol}, row.Market)
 	quoteLast := 0.0

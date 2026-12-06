@@ -141,3 +141,39 @@ func TestAnalyzeSendsMaxTokensAndParsesResponse(t *testing.T) {
 		t.Fatalf("scores not clamped: us=%v a=%v", out.Result.US.Score, out.Result.A.Score)
 	}
 }
+
+func TestShouldFailoverAndRepairJSONAndDirectionNorm(t *testing.T) {
+	for _, code := range []int{0, 401, 402, 403, 408, 500, 502, 503, 504, 524, 529} {
+		if !ShouldFailover(code) {
+			t.Fatalf("ShouldFailover(%d) want true", code)
+		}
+	}
+	for _, code := range []int{200, 400, 404, 429} {
+		if ShouldFailover(code) {
+			t.Fatalf("ShouldFailover(%d) want false", code)
+		}
+	}
+
+	malformed := `<think>reasoning {noise}</think>{
+		"summary": "市场因 "Tariff" 波动加剧",
+		"us": {"direction": "bullish", "score": 6.5, "reason": "科技领涨"},
+		"hk": {"direction": "invalid", "score": -4, "reason": "承压"},
+		"a": {"direction": "unknown", "score": 0, "reason": "震荡"},
+		"risk_events": "无",
+	}`
+	res, err := parseJSON(malformed)
+	if err != nil {
+		t.Fatalf("parseJSON with RepairJSON failed: %v", err)
+	}
+	if !strings.Contains(res.Summary, "Tariff") {
+		t.Fatalf("expected repaired summary quotes, got %q", res.Summary)
+	}
+	if res.US.Direction != "利多" || res.HK.Direction != "利空" || res.A.Direction != "中性" {
+		t.Fatalf("direction normalization failed: us=%s hk=%s a=%s", res.US.Direction, res.HK.Direction, res.A.Direction)
+	}
+
+	httpErr := &HTTPStatusError{StatusCode: 503, Body: "upstream down"}
+	if !strings.Contains(httpErr.Error(), "http 503") {
+		t.Fatalf("unexpected HTTPStatusError format: %s", httpErr.Error())
+	}
+}
