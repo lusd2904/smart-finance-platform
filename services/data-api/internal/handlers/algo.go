@@ -4,10 +4,15 @@ package handlers
 
 import (
 	"database/sql"
+	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 )
+
+const algoSymbolSentimentCols = `symbol, market, name, score, news_count AS newsCount, last_title AS lastTitle, DATE_FORMAT(as_of,'%Y-%m-%d') AS asOf,
+ts_zscore AS tsZscore, cs_rank AS csRank, divergence, absa_score AS absaScore, event_count AS eventCount, dominant_event AS dominantEvent, propagated_score AS propagatedScore`
 
 func algoRows(r *http.Request, db *sql.DB, query string, args ...interface{}) ([]map[string]interface{}, error) {
 	rs, err := db.QueryContext(r.Context(), query, args...)
@@ -49,6 +54,10 @@ func algoMarket(v string) string {
 }
 
 func (s *Server) algoReply(w http.ResponseWriter, r *http.Request, query string, args ...interface{}) {
+	if s == nil || s.DB == nil || s.DB.SQL() == nil {
+		Success(w, []map[string]interface{}{})
+		return
+	}
 	rows, err := algoRows(r, s.DB.SQL(), query, args...)
 	if err != nil {
 		slog.Error("algo query failed", "path", r.URL.Path, "err", err)
@@ -80,7 +89,7 @@ FROM algo_sentiment_price_corr WHERE (?='' OR market=?) ORDER BY market, window_
 func (s *Server) AlgoSymbolSentiment(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if sym := strings.TrimSpace(q.Get("symbol")); sym != "" {
-		s.algoReply(w, r, `SELECT symbol, market, name, score, news_count AS newsCount, last_title AS lastTitle, DATE_FORMAT(as_of,'%Y-%m-%d') AS asOf
+		s.algoReply(w, r, `SELECT `+algoSymbolSentimentCols+`
 FROM algo_symbol_sentiment WHERE symbol=? ORDER BY as_of DESC LIMIT 1`, sym)
 		return
 	}
@@ -91,8 +100,152 @@ FROM algo_symbol_sentiment WHERE symbol=? ORDER BY as_of DESC LIMIT 1`, sym)
 	} else if limit > 100 {
 		limit = 100
 	}
-	s.algoReply(w, r, `SELECT symbol, market, name, score, news_count AS newsCount, last_title AS lastTitle, DATE_FORMAT(as_of,'%Y-%m-%d') AS asOf
+	s.algoReply(w, r, `SELECT `+algoSymbolSentimentCols+`
 FROM algo_symbol_sentiment WHERE as_of=(SELECT MAX(as_of) FROM algo_symbol_sentiment) AND (?='' OR market=?) ORDER BY news_count DESC LIMIT ?`, m, m, limit)
+}
+
+// GET /market/algo/event-clusters[?eventType=earnings&highRiskOnly=1&limit=20&hours=48]
+func (s *Server) AlgoEventClusters(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.DB == nil || s.DB.SQL() == nil {
+		Success(w, []map[string]interface{}{})
+		return
+	}
+	q := r.URL.Query()
+	eventType := strings.TrimSpace(q.Get("eventType"))
+	highRiskOnly := 0
+	if parseBoolQuery(q.Get("highRiskOnly")) {
+		highRiskOnly = 1
+	}
+	limit := clampInt(intQuery(q.Get("limit"), 20), 1, 100)
+	hours := clampInt(intQuery(q.Get("hours"), 48), 1, 168)
+
+	clusterQuery := `SELECT c.cluster_id AS clusterId, c.fingerprint, c.rep_news_id AS repNewsId,
+IFNULL(c.rep_source,'') AS repSource, c.rep_title AS repTitle, IFNULL(c.rep_url,'') AS repUrl,
+c.event_type AS eventType, c.novelty, c.surprise, c.sentiment, c.horizon_hours AS horizonHours,
+DATE_FORMAT(DATE_ADD(c.first_seen_at, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS firstSeenAt,
+DATE_FORMAT(DATE_ADD(c.last_seen_at, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS lastSeenAt,
+c.news_count AS newsCount, c.source_count AS sourceCount, IFNULL(c.sources_json,'[]') AS sourcesJson,
+c.cascade_velocity AS cascadeVelocity, c.absa_status AS absaStatus, IFNULL(c.absa_model,'') AS absaModel
+FROM sentiment_event_cluster c
+WHERE c.last_seen_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL ? HOUR)
+  AND (? = '' OR c.event_type = ?)
+  AND (? = 0 OR EXISTS (
+    SELECT 1 FROM sentiment_entity_impact ei
+    WHERE ei.cluster_id = c.cluster_id AND ei.high_risk = 1
+  ))
+ORDER BY c.last_seen_at DESC, ABS(c.surprise) DESC, c.news_count DESC
+LIMIT ?`
+
+	clusters, err := algoRows(r, s.DB.SQL(), clusterQuery, hours, eventType, eventType, highRiskOnly, limit)
+	if err != nil {
+		slog.Error("algo event-clusters query failed", "path", r.URL.Path, "err", err)
+		Success(w, []map[string]interface{}{})
+		return
+	}
+	if len(clusters) == 0 {
+		Success(w, clusters)
+		return
+	}
+
+	clusterIDs := make([]interface{}, 0, len(clusters))
+	seenIDs := make(map[int64]bool, len(clusters))
+	for _, c := range clusters {
+		if cid, ok := asInt64(c["clusterId"]); ok && cid > 0 && !seenIDs[cid] {
+			seenIDs[cid] = true
+			clusterIDs = append(clusterIDs, cid)
+		}
+	}
+
+	impactsByCluster := make(map[int64][]map[string]interface{}, len(clusterIDs))
+	if len(clusterIDs) > 0 {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(clusterIDs)), ",")
+		impactQuery := `SELECT cluster_id AS clusterId, symbol, market, role, event_type AS eventType,
+sentiment, surprise, novelty, horizon_hours AS horizonHours, high_risk AS highRisk,
+IFNULL(summary,'') AS summary, DATE_FORMAT(DATE_ADD(event_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS eventTime
+FROM sentiment_entity_impact
+WHERE cluster_id IN (` + placeholders + `)
+ORDER BY high_risk DESC, ABS(surprise) DESC, ABS(sentiment) DESC, id ASC`
+		impRows, ierr := algoRows(r, s.DB.SQL(), impactQuery, clusterIDs...)
+		if ierr != nil {
+			slog.Error("algo event-cluster impacts query failed", "path", r.URL.Path, "err", ierr)
+		} else {
+			for _, imp := range impRows {
+				if cid, ok := asInt64(imp["clusterId"]); ok {
+					imp["highRisk"] = asBool(imp["highRisk"])
+					impactsByCluster[cid] = append(impactsByCluster[cid], imp)
+				}
+			}
+		}
+	}
+
+	for _, c := range clusters {
+		c["sources"] = decodeStringSlice(c["sourcesJson"])
+		cid, _ := asInt64(c["clusterId"])
+		imps := impactsByCluster[cid]
+		if imps == nil {
+			imps = []map[string]interface{}{}
+		}
+		hasHighRisk := false
+		for _, imp := range imps {
+			if asBool(imp["highRisk"]) {
+				hasHighRisk = true
+				break
+			}
+		}
+		c["entityImpacts"] = imps
+		c["hasHighRisk"] = hasHighRisk
+	}
+	Success(w, clusters)
+}
+
+func parseBoolQuery(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
+}
+
+func decodeStringSlice(raw interface{}) []string {
+	s, ok := raw.(string)
+	if !ok || strings.TrimSpace(s) == "" {
+		return []string{}
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(s), &out); err != nil || out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func asInt64(v interface{}) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case int32:
+		return int64(n), true
+	case uint64:
+		return int64(n), true
+	case float64:
+		return int64(n), true
+	case string:
+		parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func asBool(v interface{}) bool {
+	switch b := v.(type) {
+	case bool:
+		return b
+	default:
+		n, ok := asInt64(v)
+		return ok && n != 0
+	}
 }
 
 // GET /market/algo/events

@@ -29,6 +29,11 @@ func New(cfg *config.Config) (*DB, error) {
 	return &DB{sql: db}, nil
 }
 
+// NewWithSQL wraps an existing *sql.DB, intended for unit tests with stub drivers.
+func NewWithSQL(sqlDB *sql.DB) *DB {
+	return &DB{sql: sqlDB}
+}
+
 func (d *DB) Close() error { return d.sql.Close() }
 
 func (d *DB) SQL() *sql.DB { return d.sql }

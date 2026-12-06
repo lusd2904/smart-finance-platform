@@ -1409,8 +1409,212 @@ def match_news(c, hours):
     return matcher, hits
 
 
+def _load_absa_impacts(c, now):
+    """按事件类型差异化半衰期聚合近 45 天结构化 ABSA 实体情感。"""
+    if not table_columns(c, "sentiment_entity_impact"):
+        return {}
+    rows = q(
+        c,
+        "SELECT symbol, COALESCE(market,''), role, event_type, sentiment, "
+        "COALESCE(surprise,0), COALESCE(novelty,0.7), COALESCE(horizon_hours,24), "
+        "COALESCE(summary,''), event_time "
+        "FROM sentiment_entity_impact "
+        "WHERE event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 45 DAY) "
+        "ORDER BY event_time DESC",
+    )
+    acc = {}
+    for sym, mkt, _role, ev_type, sent, surp, nov, h_hours, summary, ev_time in rows:
+        sym_u = str(sym or "").strip().upper()
+        if not sym_u:
+            continue
+        ts = _to_utc_naive(ev_time)
+        if ts is None:
+            continue
+        hh = max(1.0, float(h_hours or 24.0))
+        age = max(0.0, (now - ts).total_seconds() / 3600.0)
+        if age > 3.0 * hh:
+            continue
+        w = (0.5 ** (age / hh)) * (0.5 + 0.5 * max(0.0, min(1.0, float(nov or 0.7)))) * (1.0 + 0.25 * abs(float(surp or 0.0)))
+        if w <= 0:
+            continue
+        a = acc.setdefault(
+            sym_u,
+            {
+                "m": str(mkt or "").strip().upper(),
+                "s": 0.0,
+                "w": 0.0,
+                "c": 0,
+                "dom_w": -1.0,
+                "dom_ev": str(ev_type or "general"),
+                "latest_t": ts,
+                "latest_title": str(summary or ""),
+            },
+        )
+        a["s"] += float(sent or 0.0) * w
+        a["w"] += w
+        a["c"] += 1
+        if w > a["dom_w"]:
+            a["dom_w"] = w
+            a["dom_ev"] = str(ev_type or "general")
+        if ts > a["latest_t"] and summary:
+            a["latest_t"] = ts
+            a["latest_title"] = str(summary)
+    out = {}
+    for sym_u, a in acc.items():
+        raw = 100.0 * a["s"] / (a["w"] + 0.35) if a["w"] > 0 else 0.0
+        out[sym_u] = {
+            "market": a["m"],
+            "absa_score": round(max(-100.0, min(100.0, raw)), 1),
+            "event_count": a["c"],
+            "dominant_event": a["dom_ev"],
+            "latest_title": a["latest_title"],
+        }
+    return out
+
+
+def _propagate_entity_graph(c, direct_scores):
+    """基于轻量产业链/竞品知识图谱执行一跳到二跳情绪传导。"""
+    if not direct_scores or not table_columns(c, "symbol_entity_graph"):
+        return {}
+    edges = q(
+        c,
+        "SELECT src_symbol, COALESCE(src_market,''), dst_symbol, COALESCE(dst_market,''), COALESCE(weight,0.35) "
+        "FROM symbol_entity_graph WHERE enabled = '1'",
+    )
+    prop = {}
+    for src, _sm, dst, dm, weight in edges:
+        src_u = str(src or "").strip().upper()
+        dst_u = str(dst or "").strip().upper()
+        if not src_u or not dst_u:
+            continue
+        src_info = direct_scores.get(src_u)
+        if src_info is None and "." in src_u:
+            src_info = direct_scores.get(src_u.split(".", 1)[0])
+        if src_info is None:
+            continue
+        contrib = float(src_info["absa_score"]) * float(weight or 0.0)
+        entry = prop.setdefault(dst_u, {"market": str(dm or "").strip().upper(), "val": 0.0})
+        entry["val"] += contrib
+        if not entry["market"] and dm:
+            entry["market"] = str(dm).strip().upper()
+    for _dst, entry in prop.items():
+        entry["val"] = round(max(-40.0, min(40.0, entry["val"])), 1)
+    return prop
+
+
+def _compute_ts_zscores(c, today, current_scores):
+    """计算标的相对自身近 90 日常态的时序 Z-Score。"""
+    out = {}
+    if not current_scores:
+        return out
+    try:
+        rows = q(
+            c,
+            "SELECT symbol, score FROM algo_symbol_sentiment "
+            "WHERE as_of >= DATE_SUB(%s, INTERVAL 90 DAY) AND as_of < %s AND score IS NOT NULL "
+            "ORDER BY symbol, as_of",
+            (today, today),
+        )
+    except (pymysql.MySQLError, RuntimeError):
+        return out
+    hist = {}
+    for sym, sc in rows:
+        sym_u = str(sym or "").strip().upper()
+        if sym_u in current_scores and sc is not None:
+            hist.setdefault(sym_u, []).append(float(sc))
+    for sym_u, cur in current_scores.items():
+        vals = hist.get(sym_u, [])
+        if len(vals) < 5:
+            continue
+        mu = statistics.mean(vals)
+        sd = statistics.stdev(vals)
+        if sd <= 1e-6:
+            continue
+        z = max(-5.0, min(5.0, (cur - mu) / sd))
+        out[sym_u] = round(z, 2)
+    return out
+
+
+def _compute_cs_ranks(c, sym_markets, current_scores):
+    """按行业（样本不足 5 只时按市场）做横截面百分位标准化 [-1, 1]。"""
+    out = {}
+    if not current_scores:
+        return out
+    ind_map = {}
+    if table_columns(c, "market_symbol_industry"):
+        try:
+            for sym, mkt, ind in q(c, "SELECT symbol, COALESCE(market,''), COALESCE(industry,'') FROM market_symbol_industry"):
+                su = str(sym or "").strip().upper()
+                mu = str(mkt or "").strip().upper()
+                iu = str(ind or "").strip()
+                if su and iu:
+                    ind_map[(su, mu)] = iu
+                    ind_map.setdefault((su, ""), iu)
+        except (pymysql.MySQLError, RuntimeError):
+            pass
+    by_ind = {}
+    for sym_u in current_scores:
+        mkt = sym_markets.get(sym_u, "US")
+        ind = ind_map.get((sym_u, mkt)) or ind_map.get((sym_u, "")) or ""
+        if ind:
+            by_ind.setdefault((mkt, ind), []).append(sym_u)
+    groups = {}
+    for sym_u in current_scores:
+        mkt = sym_markets.get(sym_u, "US")
+        ind = ind_map.get((sym_u, mkt)) or ind_map.get((sym_u, "")) or ""
+        if ind and len(by_ind.get((mkt, ind), [])) >= 5:
+            groups.setdefault((mkt, ind), []).append(sym_u)
+        else:
+            groups.setdefault((mkt, ""), []).append(sym_u)
+    for syms in groups.values():
+        if len(syms) < 2:
+            for sym_u in syms:
+                out[sym_u] = 0.0
+            continue
+        ranks = _average_ranks([current_scores[s] for s in syms])
+        n = len(syms)
+        for sym_u, rk in zip(syms, ranks):
+            out[sym_u] = round(2.0 * (rk - 1.0) / (n - 1.0) - 1.0, 3)
+    return out
+
+
+def _compute_divergences(c, today, current_scores):
+    """计算舆情方向与最近交易日涨跌幅的背离度：正值=强利好但放量滞涨/下跌（谨防利好兑现），负值=利空但企稳。"""
+    out = {}
+    syms = list(current_scores.keys())
+    if not syms or not table_columns(c, "market_price_history_daily"):
+        return out
+    closes_map = {}
+    for batch in _chunks(syms, 200):
+        ph = ",".join(["%s"] * len(batch))
+        try:
+            rows = q(
+                c,
+                f"SELECT symbol, trade_date, close_price FROM market_price_history_daily "
+                f"WHERE trade_date >= DATE_SUB(%s, INTERVAL 10 DAY) AND trade_date <= %s "
+                f"AND close_price > 0 AND symbol IN ({ph}) ORDER BY symbol, trade_date DESC",
+                [str(today), str(today), *batch],
+            )
+        except (pymysql.MySQLError, RuntimeError):
+            break
+        for sym, _td, cl in rows:
+            su = str(sym or "").strip().upper()
+            lst = closes_map.setdefault(su, [])
+            if len(lst) < 2:
+                lst.append(float(cl))
+    for sym_u, cur_score in current_scores.items():
+        pair = closes_map.get(sym_u)
+        if not pair or len(pair) < 2 or pair[1] <= 0:
+            continue
+        chg_pct = 100.0 * (pair[0] - pair[1]) / pair[1]
+        sent_z = max(-3.0, min(3.0, cur_score / 33.3))
+        ret_z = max(-3.0, min(3.0, chg_pct / 3.0))
+        out[sym_u] = round(sent_z - ret_z, 2)
+    return out
+
+
 def symsent(c):
-    _, hits = match_news(c, 72)
+    matcher, hits = match_news(c, 72)
     now = NOW()
     acc = {}
     for (sym, mkt, name), title, pol, eff_t, sw, _ in hits:
@@ -1423,20 +1627,102 @@ def symsent(c):
         if eff_t > a["t"][0]:
             a["t"] = (eff_t, title)
 
-    today = now.replace(tzinfo=TZ_UTC).astimezone(TZ_CN).date()
-    rows = []
+    lex_scores = {}
     for s, a in acc.items():
         # 贝叶斯收缩：防止单条标题党新闻直接打满 ±100 分
         raw_score = 100.0 * a["s"] / (a["w"] + BAYES_PRIOR_K) if a["w"] > 0 else 0.0
-        score = round(max(-100.0, min(100.0, raw_score)), 1)
-        rows.append((s, a["m"], today, a["n"], score, a["c"], a["t"][1][:500], now))
+        lex_scores[s] = round(max(-100.0, min(100.0, raw_score)), 1)
 
-    ex(
-        c,
-        "REPLACE INTO algo_symbol_sentiment (symbol,market,as_of,name,score,news_count,last_title,update_time) "
-        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-        rows,
-    )
+    absa_raw = _load_absa_impacts(c, now)
+    absa_map = {}
+    for sym_u, val in absa_raw.items():
+        canon = sym_u
+        if matcher:
+            info = matcher.ticker_map.get(sym_u) or matcher.code_map.get(sym_u)
+            if not info and "." in sym_u:
+                info = matcher.ticker_map.get(sym_u.split(".", 1)[0]) or matcher.code_map.get(sym_u.split(".", 1)[0])
+            if info:
+                canon = info[0]
+                if not val["market"]:
+                    val["market"] = info[1]
+        absa_map[canon] = val
+    prop_map = _propagate_entity_graph(c, absa_map)
+
+    all_syms = sorted(set(acc.keys()) | set(absa_map.keys()) | set(prop_map.keys()))
+    sym_meta = {}
+    for s in all_syms:
+        if s in acc:
+            sym_meta[s] = (acc[s]["m"], acc[s]["n"], acc[s]["c"], acc[s]["t"][1])
+            continue
+        info = None
+        if matcher:
+            info = matcher.ticker_map.get(s) or matcher.code_map.get(s)
+        mkt = (info[1] if info else "") or (absa_map[s]["market"] if s in absa_map else "") or (prop_map[s]["market"] if s in prop_map else "") or "US"
+        name = (info[2] if info else "") or s
+        ttl = (absa_map[s]["latest_title"] if s in absa_map else "") or f"图谱二跳传导关联情绪 ({s})"
+        cnt = absa_map[s]["event_count"] if s in absa_map else 0
+        sym_meta[s] = (mkt, name, cnt, ttl)
+
+    final_scores = {}
+    sym_markets = {}
+    for s in all_syms:
+        lex_sc = lex_scores.get(s)
+        absa_info = absa_map.get(s)
+        absa_sc = absa_info["absa_score"] if absa_info else None
+        prop_sc = prop_map[s]["val"] if s in prop_map else 0.0
+        if absa_sc is not None and lex_sc is not None:
+            base = 0.70 * absa_sc + 0.30 * lex_sc
+        elif absa_sc is not None:
+            base = absa_sc
+        elif lex_sc is not None:
+            base = lex_sc
+        else:
+            base = 0.0
+        final_scores[s] = round(max(-100.0, min(100.0, base + prop_sc)), 1)
+        sym_markets[s] = sym_meta[s][0]
+
+    today = now.replace(tzinfo=TZ_UTC).astimezone(TZ_CN).date()
+    ass_cols = table_columns(c, "algo_symbol_sentiment")
+    has_ext = {"ts_zscore", "cs_rank", "divergence", "absa_score", "event_count", "dominant_event", "propagated_score"}.issubset(ass_cols)
+
+    ts_zscores = _compute_ts_zscores(c, today, final_scores) if has_ext else {}
+    cs_ranks = _compute_cs_ranks(c, sym_markets, final_scores) if has_ext else {}
+    divergences = _compute_divergences(c, today, final_scores) if has_ext else {}
+
+    rows = []
+    for s in all_syms:
+        mkt, name, cnt, ttl = sym_meta[s]
+        sc = final_scores[s]
+        if has_ext:
+            absa_info = absa_map.get(s)
+            absa_sc = absa_info["absa_score"] if absa_info else None
+            ev_cnt = absa_info["event_count"] if absa_info else 0
+            dom_ev = absa_info["dominant_event"][:32] if absa_info else None
+            prop_sc = prop_map[s]["val"] if s in prop_map else 0.0
+            rows.append((
+                s, mkt, today, name, sc, cnt, (ttl or "")[:500], now,
+                ts_zscores.get(s), cs_ranks.get(s), divergences.get(s),
+                absa_sc, ev_cnt, dom_ev, prop_sc,
+            ))
+        else:
+            rows.append((s, mkt, today, name, sc, cnt, (ttl or "")[:500], now))
+
+    if has_ext:
+        ex(
+            c,
+            "REPLACE INTO algo_symbol_sentiment "
+            "(symbol,market,as_of,name,score,news_count,last_title,update_time,"
+            "ts_zscore,cs_rank,divergence,absa_score,event_count,dominant_event,propagated_score) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            rows,
+        )
+    else:
+        ex(
+            c,
+            "REPLACE INTO algo_symbol_sentiment (symbol,market,as_of,name,score,news_count,last_title,update_time) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+            rows,
+        )
     # 保留 210 天，覆盖 learner.go 120 交易日（≈180 自然日）
     # E6c: 保留天数强制转为整数后再拼接（常量，不接受外部输入）
     q(c, f"DELETE FROM algo_symbol_sentiment WHERE as_of < DATE_SUB(CURDATE(), INTERVAL {int(SENTIMENT_RETENTION_DAYS)} DAY)")

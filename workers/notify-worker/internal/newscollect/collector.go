@@ -29,6 +29,9 @@ var googleQueries = []string{
 	"原油 OR 黄金 OR 通胀",
 }
 
+// FilingSources are official exchange / regulatory filing feeds appended in collection jobs.
+var FilingSources = []string{"sec_edgar", "hkex", "cninfo"}
+
 // Supported public sources. x_monitor is ingest-only and never fetched here.
 var Supported = map[string]bool{
 	"eastmoney":    true,
@@ -38,6 +41,9 @@ var Supported = map[string]bool{
 	"wallstreetcn": true,
 	"google_news":  true,
 	"jin10":        true,
+	"sec_edgar":    true,
+	"hkex":         true,
+	"cninfo":       true,
 }
 
 type Client struct {
@@ -126,6 +132,12 @@ func (c *Client) fetchSource(ctx context.Context, name string) ([]Item, error) {
 		return c.fetchGoogleNews(ctx)
 	case "jin10":
 		return c.fetchJin10(ctx)
+	case "sec_edgar":
+		return c.fetchSECEdgar(ctx)
+	case "hkex":
+		return c.fetchHKEX(ctx)
+	case "cninfo":
+		return c.fetchCNInfo(ctx)
 	default:
 		return nil, fmt.Errorf("unknown source %s", name)
 	}

@@ -933,6 +933,40 @@ WHERE LOWER(TRIM(rule_type)) IN ('sentiment', 'sentiment_guard', 'negative_senti
 		return false, ""
 	}
 
+	hrCands := []string{symU}
+	if codeU != "" && codeU != symU {
+		hrCands = append(hrCands, codeU)
+	}
+	if lbU != "" && lbU != symU && lbU != codeU {
+		hrCands = append(hrCands, lbU)
+	}
+	hrPH := strings.Repeat("?,", len(hrCands))
+	hrPH = hrPH[:len(hrPH)-1]
+	hrArgs := make([]interface{}, len(hrCands))
+	for i, c := range hrCands {
+		hrArgs[i] = c
+	}
+	var evType, evSummary string
+	var evSent, evSurp float64
+	if hErr := db.QueryRowContext(ctx, `
+SELECT IFNULL(event_type,''), IFNULL(summary,''), IFNULL(sentiment,0), IFNULL(surprise,0)
+FROM sentiment_entity_impact
+WHERE high_risk = 1
+  AND event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
+  AND UPPER(symbol) IN (`+hrPH+`)
+ORDER BY event_time DESC, ABS(surprise) DESC LIMIT 1`, hrArgs...).Scan(&evType, &evSummary, &evSent, &evSurp); hErr == nil {
+		sumRunes := []rune(strings.TrimSpace(evSummary))
+		if len(sumRunes) > 60 {
+			evSummary = string(sumRunes[:60]) + "…"
+		} else {
+			evSummary = string(sumRunes)
+		}
+		if evSummary == "" {
+			evSummary = "突发高危负面事件"
+		}
+		return true, fmt.Sprintf("[高危事件直通熔断(%s)] 近24h突发 %s（情感 %.2f / 预期差 %+.2f）：%s", minName, evType, evSent, evSurp, evSummary)
+	}
+
 	var score float64
 	var cnt int
 	var lastTitle string

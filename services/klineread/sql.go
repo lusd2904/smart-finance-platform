@@ -9,17 +9,41 @@ import (
 )
 
 const (
-	dailySelectCols        = `trade_date, open_price, high_price, low_price, close_price, volume`
-	minuteSelectCols       = `bar_time, open_price, high_price, low_price, close_price, volume`
-	minuteSelectFormatted  = `DATE_FORMAT(bar_time, '%Y-%m-%d %H:%i') AS bar_time_fmt, open_price, high_price, low_price, close_price, volume`
+	dailySelectCols           = `trade_date, open_price, high_price, low_price, close_price, volume`
+	dailySelectWithSourceCols = `trade_date, open_price, high_price, low_price, close_price, volume, IFNULL(source,'')`
+	minuteSelectCols          = `bar_time, open_price, high_price, low_price, close_price, volume`
+	minuteSelectFormatted     = `DATE_FORMAT(bar_time, '%Y-%m-%d %H:%i') AS bar_time_fmt, open_price, high_price, low_price, close_price, volume`
 )
 
 // SQLStore reads daily/minute bars from MySQL. Empty results are not an error.
 type SQLStore struct {
-	DB *sql.DB
+	DB      *sql.DB
+	AdjMode AdjMode
+}
+
+func (s *SQLStore) effectiveAdjMode() AdjMode {
+	if s == nil || s.AdjMode == "" {
+		return AdjQFQSplit
+	}
+	return s.AdjMode
+}
+
+func hasUnadjustedRows(alreadyAdjusted []bool) bool {
+	for _, done := range alreadyAdjusted {
+		if !done {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *SQLStore) QueryDaily(ctx context.Context, market, symbol, start, stop string, limit *int) ([]Bar, error) {
+	return s.QueryDailyWithMode(ctx, market, symbol, start, stop, limit, s.effectiveAdjMode())
+}
+
+// QueryDailyWithMode reads daily bars from MySQL and applies dynamic forward
+// adjustment according to mode while skipping rows already adjusted in place.
+func (s *SQLStore) QueryDailyWithMode(ctx context.Context, market, symbol, start, stop string, limit *int, mode AdjMode) ([]Bar, error) {
 	if s == nil || s.DB == nil {
 		return []Bar{}, nil
 	}
@@ -31,22 +55,29 @@ func (s *SQLStore) QueryDaily(ctx context.Context, market, symbol, start, stop s
 	startDate := formatDailyDate(from)
 	endDate := formatDailyDate(to)
 	lim := clampLimit(limit)
+	if mode == "" {
+		mode = s.effectiveAdjMode()
+	}
 	for _, cand := range symbolLookupOrder(symbol) {
-		bars, err := s.queryDailyExact(ctx, mkt, cand, startDate, endDate, lim)
+		bars, adjFlags, err := s.queryDailyExact(ctx, mkt, cand, startDate, endDate, lim)
 		if err != nil {
 			return nil, err
 		}
 		if len(bars) > 0 {
+			if mode != AdjNone && hasUnadjustedRows(adjFlags) {
+				pf, sf := s.queryAdjBoth(ctx, mkt, cand, startDate, endDate, mode)
+				bars = ApplyAdjFactorsSafe(bars, adjFlags, pf, sf, mode)
+			}
 			return bars, nil
 		}
 	}
 	return []Bar{}, nil
 }
 
-func (s *SQLStore) queryDailyExact(ctx context.Context, market, symbol, startDate, endDate string, limit int) ([]Bar, error) {
+func (s *SQLStore) queryDailyExact(ctx context.Context, market, symbol, startDate, endDate string, limit int) ([]Bar, []bool, error) {
 	query := fmt.Sprintf(`SELECT %s FROM market_price_history_daily
 WHERE symbol=? AND market=? AND trade_date>=? AND trade_date<=?
-ORDER BY trade_date`, dailySelectCols)
+ORDER BY trade_date`, dailySelectWithSourceCols)
 	args := []interface{}{symbol, market, startDate, endDate}
 	if limit > 0 {
 		query = fmt.Sprintf(`SELECT %s FROM (
@@ -54,15 +85,15 @@ SELECT %s FROM market_price_history_daily
 WHERE symbol=? AND market=? AND trade_date>=? AND trade_date<=?
 ORDER BY trade_date DESC
 LIMIT ?
-) t ORDER BY trade_date`, dailySelectCols, dailySelectCols)
+) t ORDER BY trade_date`, dailySelectCols+", src_col", dailySelectCols+", IFNULL(source,'') AS src_col")
 		args = append(args, limit)
 	}
 	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
-	return scanDailyRows(rows)
+	return scanDailyRowsWithSource(rows)
 }
 
 func (s *SQLStore) QueryMinute(ctx context.Context, market, symbol, start, stop string, limit *int) ([]Bar, error) {
@@ -178,30 +209,50 @@ func (s *SQLStore) queryDailyChunk(ctx context.Context, market string, symbols [
 	defer rows.Close()
 
 	byCand := map[string][]Bar{}
+	byCandAdj := map[string][]bool{}
 	for rows.Next() {
-		var sym string
+		var sym, src string
 		var raw interface{}
 		var open, high, low, close, volume sql.NullFloat64
-		if err := rows.Scan(&sym, &raw, &open, &high, &low, &close, &volume); err != nil {
+		if err := rows.Scan(&sym, &raw, &open, &high, &low, &close, &volume, &src); err != nil {
 			return nil, err
 		}
 		byCand[sym] = append(byCand[sym], nullBar(coerceDate(raw), open, high, low, close, volume))
+		byCandAdj[sym] = append(byCandAdj[sym], strings.Contains(src, "|"))
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 
+	flagsBySym := make(map[string][]bool, len(symbols))
+	var needAdjSyms []string
+	mode := s.effectiveAdjMode()
 	for _, sym := range symbols {
 		for _, cand := range lookupBySym[sym] {
 			bars := byCand[cand]
 			if len(bars) == 0 {
 				continue
 			}
+			flags := byCandAdj[cand]
 			if lim > 0 && len(bars) > lim {
-				bars = bars[len(bars)-lim:]
+				cut := len(bars) - lim
+				bars = bars[cut:]
+				flags = flags[cut:]
 			}
 			out[sym] = bars
+			flagsBySym[sym] = flags
+			if mode != AdjNone && hasUnadjustedRows(flags) {
+				needAdjSyms = append(needAdjSyms, sym)
+			}
 			break
+		}
+	}
+	if len(needAdjSyms) > 0 && mode != AdjNone {
+		pfMap, sfMap := s.queryAdjManyBoth(ctx, mkt, needAdjSyms, startDate, endDate, mode)
+		for _, sym := range needAdjSyms {
+			if len(pfMap[sym]) > 0 || len(sfMap[sym]) > 0 {
+				out[sym] = ApplyAdjFactorsSafe(out[sym], flagsBySym[sym], pfMap[sym], sfMap[sym], mode)
+			}
 		}
 	}
 	return out, nil
@@ -218,7 +269,7 @@ func dailyBatchSQL(market string, candidates []string, startDate, endDate string
 	args = append(args, startDate, endDate)
 	query := fmt.Sprintf(`SELECT symbol, %s FROM market_price_history_daily
 WHERE market=? AND symbol IN (%s) AND trade_date>=? AND trade_date<=?
-ORDER BY symbol, trade_date`, dailySelectCols, strings.Join(ph, ","))
+ORDER BY symbol, trade_date`, dailySelectWithSourceCols, strings.Join(ph, ","))
 	return query, args
 }
 
@@ -239,7 +290,7 @@ SELECT symbol, %s, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DE
 FROM market_price_history_daily
 WHERE market=? AND symbol IN (%s) AND trade_date>=? AND trade_date<=?
 ) t WHERE rn <= ?
-ORDER BY symbol, trade_date`, dailySelectCols, dailySelectCols, strings.Join(ph, ","))
+ORDER BY symbol, trade_date`, dailySelectCols+", src_col", dailySelectCols+", IFNULL(source,'') AS src_col", strings.Join(ph, ","))
 	return query, args
 }
 
@@ -270,18 +321,21 @@ ORDER BY trade_date DESC LIMIT 1`, cand, mkt).Scan(&tradeDate)
 	return "", nil
 }
 
-func scanDailyRows(rows *sql.Rows) ([]Bar, error) {
+func scanDailyRowsWithSource(rows *sql.Rows) ([]Bar, []bool, error) {
 	out := make([]Bar, 0)
+	adjFlags := make([]bool, 0)
 	for rows.Next() {
 		var raw interface{}
 		var open, high, low, close, volume sql.NullFloat64
-		if err := rows.Scan(&raw, &open, &high, &low, &close, &volume); err != nil {
-			return nil, err
+		var src string
+		if err := rows.Scan(&raw, &open, &high, &low, &close, &volume, &src); err != nil {
+			return nil, nil, err
 		}
 		tradeDate := coerceDate(raw)
 		out = append(out, nullBar(tradeDate, open, high, low, close, volume))
+		adjFlags = append(adjFlags, strings.Contains(src, "|"))
 	}
-	return out, rows.Err()
+	return out, adjFlags, rows.Err()
 }
 
 func scanMinuteRows(rows *sql.Rows) ([]Bar, error) {

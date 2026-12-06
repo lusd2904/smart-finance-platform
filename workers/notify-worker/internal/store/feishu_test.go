@@ -92,3 +92,32 @@ func TestBuildRatingChangeCard(t *testing.T) {
 		t.Fatalf("unexpected rating change body: %s", bodyText)
 	}
 }
+
+func TestBuildHighRiskEventCard(t *testing.T) {
+	card := buildHighRiskEventCard([]HighRiskEventAlertItem{
+		{
+			ImpactID:     1,
+			ClusterID:    10,
+			Symbol:       "NVDA",
+			Market:       "US",
+			EventType:    "regulatory_probe",
+			Sentiment:    -0.85,
+			Surprise:     -1.8,
+			RepTitle:     "[SEC 8-K] NVIDIA Investigation",
+			RepSource:    "sec_edgar",
+			RepURL:       "https://www.sec.gov/1",
+			Summary:      "监管立案调查",
+			WatchlistHit: true,
+		},
+	})
+	cardMap := card["card"].(map[string]interface{})
+	header := cardMap["header"].(map[string]interface{})
+	if header["template"] != "red" {
+		t.Fatalf("high risk card must use red header template, got %v", header["template"])
+	}
+	elems := cardMap["elements"].([]map[string]interface{})
+	body := elems[1]["text"].(map[string]interface{})["content"].(string)
+	if !strings.Contains(body, "NVDA/US") || !strings.Contains(body, "[自选命中]") || !strings.Contains(body, "regulatory_probe") {
+		t.Fatalf("unexpected high risk card body: %s", body)
+	}
+}

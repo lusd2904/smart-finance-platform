@@ -62,8 +62,20 @@ var splitHTTP = httpx.NewSafePublicHTTPClient(25 * time.Second)
 
 const splitUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
-// SplitAdjust is the daily split-detection + forward-adjust job (market queue, slow lane).
+// SplitAdjust is the daily split-detection / forward-adjust job (market queue, slow lane).
+// Supports payload.market = US (default, in-place split adjust + market_adj_factor),
+// HK / CN (non-destructive market_adj_factor sync), or ALL.
 func (s *Service) SplitAdjust(ctx context.Context, payload map[string]any) (map[string]any, error) {
+	market := ""
+	if payload != nil {
+		if raw, ok := payload["market"]; ok && raw != nil {
+			market = fmt.Sprint(raw)
+		}
+	}
+	return s.runSplitAdjustForMarket(ctx, market, payload)
+}
+
+func (s *Service) splitAdjustUS(ctx context.Context, payload map[string]any) (map[string]any, error) {
 	market := "US"
 	dry := false
 	if v, ok := payload["dryRun"].(bool); ok {

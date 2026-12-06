@@ -92,6 +92,7 @@ func main() {
 	mux.Handle("/market/algo/backtest", algoPerm(http.HandlerFunc(srv.AlgoBacktest)))
 	mux.Handle("/market/algo/symbol-sentiment", algoPerm(http.HandlerFunc(srv.AlgoSymbolSentiment)))
 	mux.Handle("/market/algo/events", algoPerm(http.HandlerFunc(srv.AlgoEvents)))
+	mux.Handle("/market/algo/event-clusters", algoPerm(http.HandlerFunc(srv.AlgoEventClusters)))
 	mux.Handle("/market/algo/heat-anomaly", algoPerm(http.HandlerFunc(srv.AlgoHeatAnomaly)))
 	mux.Handle("/market/algo/rating-changes", algoPerm(http.HandlerFunc(srv.AlgoRatingChanges)))
 	mux.Handle("/market/algo/sentiment-corr", algoPerm(http.HandlerFunc(srv.AlgoSentimentCorr)))

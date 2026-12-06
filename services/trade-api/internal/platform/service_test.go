@@ -1,7 +1,12 @@
 package platform
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"testing"
@@ -197,5 +202,54 @@ func TestEvaluateRiskRulesSectorConcentrationAndSentimentGuard(t *testing.T) {
 	}
 	if hits[1].RuleID != 11 || hits[1].Symbol != "AMD" || hits[1].Level != "danger" {
 		t.Fatalf("unexpected sentiment_guard hit: %+v", hits[1])
+	}
+}
+
+type hrGuardConn struct{}
+
+func (c *hrGuardConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *hrGuardConn) Driver() driver.Driver                        { return nil }
+func (c *hrGuardConn) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
+func (c *hrGuardConn) Close() error                                 { return nil }
+func (c *hrGuardConn) Begin() (driver.Tx, error)                    { return nil, errors.New("unused") }
+func (c *hrGuardConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "FROM plat_risk_rule") {
+		return &hrGuardRows{
+			cols: []string{"rule_name", "symbol", "threshold"},
+			vals: [][]driver.Value{{"舆情熔断", "", 50.0}},
+		}, nil
+	}
+	if strings.Contains(query, "FROM sentiment_entity_impact") {
+		return &hrGuardRows{
+			cols: []string{"event_type", "summary", "sentiment", "surprise"},
+			vals: [][]driver.Value{{"regulatory_probe", "公司突遭监管立案调查", -0.85, -1.8}},
+		}, nil
+	}
+	return &hrGuardRows{}, nil
+}
+
+type hrGuardRows struct {
+	cols []string
+	vals [][]driver.Value
+	idx  int
+}
+
+func (r *hrGuardRows) Columns() []string { return r.cols }
+func (r *hrGuardRows) Close() error      { return nil }
+func (r *hrGuardRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.vals) {
+		return io.EOF
+	}
+	copy(dest, r.vals[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestCheckSentimentGuardWithDBHighRiskFastCircuit(t *testing.T) {
+	db := sql.OpenDB(&hrGuardConn{})
+	defer db.Close()
+	blocked, reason := CheckSentimentGuardWithDB(context.Background(), db, 1, "NVDA", "US")
+	if !blocked || !strings.Contains(reason, "高危事件直通熔断") || !strings.Contains(reason, "regulatory_probe") {
+		t.Fatalf("expected immediate high-risk circuit breaker block, got blocked=%v reason=%q", blocked, reason)
 	}
 }

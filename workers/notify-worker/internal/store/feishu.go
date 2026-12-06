@@ -600,3 +600,189 @@ ORDER BY change_time DESC LIMIT 20`)
 	}
 	return sent, nil
 }
+
+// HighRiskEventAlertItem represents a newly detected severe negative corporate event impact.
+type HighRiskEventAlertItem struct {
+	ImpactID     int64
+	ClusterID    int64
+	Symbol       string
+	Market       string
+	EventType    string
+	Sentiment    float64
+	Surprise     float64
+	RepTitle     string
+	RepSource    string
+	RepURL       string
+	Summary      string
+	WatchlistHit bool
+}
+
+func buildHighRiskEventCard(items []HighRiskEventAlertItem) map[string]interface{} {
+	lines := make([]string, 0, len(items))
+	for i, it := range items {
+		if i >= 10 {
+			break
+		}
+		watchBadge := ""
+		if it.WatchlistHit {
+			watchBadge = " `[自选命中]`"
+		}
+		src := strings.TrimSpace(it.RepSource)
+		if src == "" {
+			src = "news"
+		}
+		titleLine := strings.TrimSpace(it.RepTitle)
+		if titleLine == "" {
+			titleLine = strings.TrimSpace(it.Summary)
+		}
+		line := fmt.Sprintf("- **%s/%s**%s 【%s】情感 `%.2f` / 预期差 `%+.2f`\n  %s · %s",
+			it.Symbol, it.Market, watchBadge, it.EventType, it.Sentiment, it.Surprise, titleLine, src)
+		if strings.TrimSpace(it.RepURL) != "" {
+			line += fmt.Sprintf(" ([原文](%s))", it.RepURL)
+		}
+		lines = append(lines, line)
+	}
+	body := strings.Join(lines, "\n")
+	if body == "" {
+		body = "检测到高危负面企业事件"
+	}
+	return map[string]interface{}{
+		"msg_type": "interactive",
+		"card": map[string]interface{}{
+			"header": map[string]interface{}{
+				"title":    map[string]interface{}{"tag": "plain_text", "content": "高危负面事件即时预警"},
+				"template": "red",
+			},
+			"elements": []map[string]interface{}{
+				{"tag": "div", "text": map[string]interface{}{"tag": "lark_md", "content": fmt.Sprintf("检测到 **%d** 条高危负面事件（建议关注买入风控阻断与持仓敞口）", len(items))}},
+				{"tag": "div", "text": map[string]interface{}{"tag": "lark_md", "content": body}},
+				{"tag": "hr"},
+				{"tag": "note", "elements": []map[string]interface{}{{"tag": "plain_text", "content": disclaimer}}},
+			},
+		},
+	}
+}
+
+// PushHighRiskEventAlerts sends immediate red Feishu alerts for newly detected high-risk
+// cluster entity impacts (e.g. regulatory_probe / delisting_risk / earnings_miss).
+func PushHighRiskEventAlerts(ctx context.Context, db *sql.DB, rdb *redis.Client) (int, error) {
+	return pushHighRiskEventAlertsWithSender(ctx, db, rdb, postWebhook)
+}
+
+func pushHighRiskEventAlertsWithSender(
+	ctx context.Context,
+	db *sql.DB,
+	rdb *redis.Client,
+	sender func(context.Context, string, map[string]interface{}) (bool, string),
+) (int, error) {
+	if db == nil {
+		return 0, nil
+	}
+	rows, err := db.QueryContext(ctx, `
+SELECT i.id, i.cluster_id, i.symbol, IFNULL(i.market,''), IFNULL(i.event_type,''),
+       i.sentiment, i.surprise, IFNULL(i.summary,''),
+       IFNULL(c.rep_title,''), IFNULL(c.rep_source,''), IFNULL(c.rep_url,'')
+FROM sentiment_entity_impact i
+JOIN sentiment_event_cluster c ON c.cluster_id = i.cluster_id
+WHERE i.high_risk = 1
+  AND i.alerted = 0
+  AND i.event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
+ORDER BY i.event_time DESC, ABS(i.surprise) DESC
+LIMIT 15`)
+	if err != nil {
+		if strings.Contains(err.Error(), "1146") {
+			err = nil
+		}
+		return 0, err
+	}
+	items := []HighRiskEventAlertItem{}
+	for rows.Next() {
+		var it HighRiskEventAlertItem
+		if rows.Scan(
+			&it.ImpactID, &it.ClusterID, &it.Symbol, &it.Market, &it.EventType,
+			&it.Sentiment, &it.Surprise, &it.Summary,
+			&it.RepTitle, &it.RepSource, &it.RepURL,
+		) == nil {
+			items = append(items, it)
+		}
+	}
+	rErr := rows.Err()
+	_ = rows.Close()
+	if rErr != nil {
+		return 0, rErr
+	}
+	if len(items) == 0 {
+		return 0, nil
+	}
+
+	subs, _, err := listActiveFeishuSubscribers(ctx, db)
+	if err != nil {
+		return 0, err
+	}
+	if len(subs) == 0 {
+		return 0, nil
+	}
+
+	watched := map[string]bool{}
+	if wRows, wErr := db.QueryContext(ctx, `SELECT DISTINCT UPPER(symbol) FROM market_watchlist WHERE enabled='1'`); wErr == nil {
+		for wRows.Next() {
+			var sym string
+			if wRows.Scan(&sym) == nil {
+				watched[strings.TrimSpace(sym)] = true
+			}
+		}
+		_ = wRows.Close()
+	}
+	for idx := range items {
+		symU := strings.ToUpper(strings.TrimSpace(items[idx].Symbol))
+		base := symU
+		if dot := strings.IndexByte(base, '.'); dot > 0 {
+			base = base[:dot]
+		}
+		items[idx].WatchlistHit = watched[symU] || watched[base]
+	}
+
+	if rdb != nil {
+		filtered := make([]HighRiskEventAlertItem, 0, len(items))
+		now := time.Now()
+		for _, it := range items {
+			dkey := fmt.Sprintf("sfp:notify:hr_event:%d", it.ImpactID)
+			if claimAlertDedup(ctx, rdb, dkey, now) {
+				filtered = append(filtered, it)
+			}
+		}
+		items = filtered
+		if len(items) == 0 {
+			return 0, nil
+		}
+	}
+
+	card := buildHighRiskEventCard(items)
+	sent := 0
+	for _, sub := range subs {
+		if sub.personalEnabled == "1" && sub.personalWebhook.Valid && sub.personalWebhook.String != "" {
+			if ok, _ := sender(ctx, sub.personalWebhook.String, card); ok {
+				sent++
+			}
+		}
+		if sub.groupEnabled == "1" && sub.groupWebhook.Valid && sub.groupWebhook.String != "" {
+			if ok, _ := sender(ctx, sub.groupWebhook.String, card); ok {
+				sent++
+			}
+		}
+	}
+	if sent > 0 {
+		ph := strings.Repeat("?,", len(items))
+		ph = ph[:len(ph)-1]
+		args := make([]interface{}, len(items))
+		for i, it := range items {
+			args[i] = it.ImpactID
+		}
+		_, _ = db.ExecContext(ctx, "UPDATE sentiment_entity_impact SET alerted = 1 WHERE id IN ("+ph+")", args...)
+	} else if rdb != nil {
+		for _, it := range items {
+			releaseAlertDedup(ctx, rdb, fmt.Sprintf("sfp:notify:hr_event:%d", it.ImpactID))
+		}
+	}
+	return sent, nil
+}

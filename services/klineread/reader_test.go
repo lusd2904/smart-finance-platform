@@ -284,3 +284,154 @@ func TestQueryAdjFactorsAnchorAndRowsErr(t *testing.T) {
 		t.Fatalf("rows.Err must discard partial factors, got %+v", mErr)
 	}
 }
+
+type p4SqlRow struct {
+	vals []driver.Value
+}
+
+type p4SqlStubConnector struct {
+	queries         []string
+	failAdjMissing  bool
+	usTaggedInPlace bool
+}
+
+func (c *p4SqlStubConnector) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *p4SqlStubConnector) Driver() driver.Driver                        { return nil }
+func (c *p4SqlStubConnector) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
+func (c *p4SqlStubConnector) Close() error                                 { return nil }
+func (c *p4SqlStubConnector) Begin() (driver.Tx, error)                    { return nil, errors.New("unused") }
+func (c *p4SqlStubConnector) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.queries = append(c.queries, query)
+	if strings.Contains(query, "FROM market_adj_factor") {
+		if c.failAdjMissing {
+			return nil, errors.New("Error 1146: Table 'market_adj_factor' doesn't exist")
+		}
+		if strings.Contains(query, "symbol IN (") {
+			if strings.Contains(query, "ROW_NUMBER()") {
+				return &p4StubRows{cols: []string{"symbol", "trade_date", "total_adj_factor", "split_factor"}, rows: nil}, nil
+			}
+			return &p4StubRows{
+				cols: []string{"symbol", "trade_date", "total_adj_factor", "split_factor"},
+				rows: []p4SqlRow{
+					{vals: []driver.Value{"0700.HK", "2026-01-02", 0.4, 0.5}},
+					{vals: []driver.Value{"0700.HK", "2026-01-03", 1.0, 1.0}},
+				},
+			}, nil
+		}
+		if strings.Contains(query, "total_adj_factor, split_factor") {
+			return &p4StubRows{
+				cols: []string{"trade_date", "total_adj_factor", "split_factor"},
+				rows: []p4SqlRow{
+					{vals: []driver.Value{"2026-01-02", 0.4, 0.5}},
+					{vals: []driver.Value{"2026-01-03", 1.0, 1.0}},
+				},
+			}, nil
+		}
+		return &p4StubRows{
+			cols: []string{"trade_date", "split_factor"},
+			rows: []p4SqlRow{
+				{vals: []driver.Value{"2026-01-02", 0.5}},
+				{vals: []driver.Value{"2026-01-03", 1.0}},
+			},
+		}, nil
+	}
+
+	if strings.Contains(query, "symbol IN (") {
+		return &p4StubRows{
+			cols: []string{"symbol", "trade_date", "open_price", "high_price", "low_price", "close_price", "volume", "src_col"},
+			rows: []p4SqlRow{
+				{vals: []driver.Value{"0700.HK", "2026-01-02", 400.0, 410.0, 390.0, 400.0, 1000.0, "tencent"}},
+				{vals: []driver.Value{"0700.HK", "2026-01-03", 200.0, 205.0, 195.0, 200.0, 2000.0, "tencent"}},
+			},
+		}, nil
+	}
+
+	src1 := "tencent"
+	if c.usTaggedInPlace {
+		src1 = "sina|qfq"
+	}
+	sym := ""
+	if len(args) > 0 {
+		sym, _ = args[0].Value.(string)
+	}
+	if sym == "MISS" {
+		return &p4StubRows{cols: []string{"trade_date", "open_price", "high_price", "low_price", "close_price", "volume", "src"}, rows: nil}, nil
+	}
+	return &p4StubRows{
+		cols: []string{"trade_date", "open_price", "high_price", "low_price", "close_price", "volume", "src"},
+		rows: []p4SqlRow{
+			{vals: []driver.Value{"2026-01-02", 400.0, 410.0, 390.0, 400.0, 1000.0, src1}},
+			{vals: []driver.Value{"2026-01-03", 200.0, 205.0, 195.0, 200.0, 2000.0, "tencent"}},
+		},
+	}, nil
+}
+
+type p4StubRows struct {
+	cols []string
+	rows []p4SqlRow
+	idx  int
+}
+
+func (r *p4StubRows) Columns() []string { return r.cols }
+func (r *p4StubRows) Close() error      { return nil }
+func (r *p4StubRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx].vals)
+	r.idx++
+	return nil
+}
+
+func TestSQLStoreAutoQFQAndPreventsDoubleAdjust(t *testing.T) {
+	conn := &p4SqlStubConnector{}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+
+	// 1. Default NewSQL adjusts unadjusted HK rows using split_factor (0.5 -> 400*0.5=200, vol=2000)
+	r := NewSQL(db)
+	bars, err := r.QueryDaily(context.Background(), "HK", "0700.HK", "2026-01-01", "2026-01-05", nil)
+	if err != nil || len(bars) != 2 {
+		t.Fatalf("QueryDaily failed: bars=%d err=%v", len(bars), err)
+	}
+	if deref(bars[0].Close) != 200.0 || deref(bars[0].Volume) != 2000.0 {
+		t.Fatalf("expected QFQ split adjust close=200 vol=2000, got close=%v vol=%v", deref(bars[0].Close), deref(bars[0].Volume))
+	}
+
+	// 2. Explicit AdjNone returns raw unadjusted prices without touching market_adj_factor
+	rawBars, err := r.QueryDailyWithAdj(context.Background(), "HK", "0700.HK", "2026-01-01", "2026-01-05", nil, AdjNone)
+	if err != nil || deref(rawBars[0].Close) != 400.0 {
+		t.Fatalf("AdjNone must return raw 400, got %v err=%v", deref(rawBars[0].Close), err)
+	}
+
+	// 3. Explicit AdjQFQTotal separates dividend price factor (0.4 -> 160) from split volume factor (0.5 -> 2000)
+	totReader := NewSQLWithAdj(db, AdjQFQTotal)
+	totBars, err := totReader.QueryDaily(context.Background(), "HK", "0700.HK", "2026-01-01", "2026-01-05", nil)
+	if err != nil || deref(totBars[0].Close) != 160.0 || deref(totBars[0].Volume) != 2000.0 {
+		t.Fatalf("AdjQFQTotal expected close=160 vol=2000, got close=%v vol=%v err=%v", deref(totBars[0].Close), deref(totBars[0].Volume), err)
+	}
+
+	// 4. QueryDailyMany applies batch adjustment cleanly
+	many, err := r.QueryDailyMany(context.Background(), "HK", []string{"0700.HK"}, "2026-01-01", 60)
+	if err != nil || len(many["0700.HK"]) != 2 || deref(many["0700.HK"][0].Close) != 200.0 {
+		t.Fatalf("QueryDailyMany expected adjusted close=200, got %+v err=%v", many, err)
+	}
+
+	// 5. Already adjusted US rows ("sina|qfq") must NEVER be double-adjusted
+	usConn := &p4SqlStubConnector{usTaggedInPlace: true}
+	usDB := sql.OpenDB(usConn)
+	defer usDB.Close()
+	usBars, err := NewSQL(usDB).QueryDaily(context.Background(), "US", "AAPL", "2026-01-01", "2026-01-05", nil)
+	if err != nil || deref(usBars[0].Close) != 400.0 {
+		t.Fatalf("tagged |qfq row must remain untouched at 400, got %v err=%v", deref(usBars[0].Close), err)
+	}
+
+	// 6. Missing market_adj_factor table gracefully falls back to raw bars
+	missConn := &p4SqlStubConnector{failAdjMissing: true}
+	missDB := sql.OpenDB(missConn)
+	defer missDB.Close()
+	missBars, err := NewSQL(missDB).QueryDaily(context.Background(), "CN", "600519.SH", "2026-01-01", "2026-01-05", nil)
+	if err != nil || deref(missBars[0].Close) != 400.0 {
+		t.Fatalf("missing adj table must gracefully return raw 400, got %v err=%v", deref(missBars[0].Close), err)
+	}
+}

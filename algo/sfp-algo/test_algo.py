@@ -920,6 +920,71 @@ class TestAuditHardening20261204(unittest.TestCase):
         self.assertEqual(rows[0][7], "down")
         self.assertIn("direction=VALUES(direction)", sql)
 
+    def test_symsent_p4_half_life_graph_propagation_standardization_and_divergence(self):
+        fixed_now = dt.datetime(2026, 12, 6, 8, 0, 0)
+
+        def handler(sql, args, many):
+            if sql == "SHOW COLUMNS FROM `sentiment_entity_impact`":
+                return [("symbol",), ("market",), ("role",), ("event_type",), ("sentiment",), ("surprise",), ("novelty",), ("horizon_hours",), ("summary",), ("event_time",)]
+            if sql == "SHOW COLUMNS FROM `symbol_entity_graph`":
+                return [("src_symbol",), ("src_market",), ("dst_symbol",), ("dst_market",), ("weight",)]
+            if sql == "SHOW COLUMNS FROM `market_symbol_industry`":
+                return [("symbol",), ("market",), ("industry",)]
+            if sql == "SHOW COLUMNS FROM `market_price_history_daily`":
+                return [("symbol",), ("trade_date",), ("close_price",)]
+            if sql == "SHOW COLUMNS FROM `algo_symbol_sentiment`":
+                return [
+                    ("symbol",), ("market",), ("as_of",), ("name",), ("score",), ("news_count",), ("last_title",), ("update_time",),
+                    ("ts_zscore",), ("cs_rank",), ("divergence",), ("absa_score",), ("event_count",), ("dominant_event",), ("propagated_score",),
+                ]
+            if "FROM market_heat_snapshot" in sql:
+                return [("NVDA", "英伟达", "US"), ("TSM", "台积电", "US"), ("AMD", "超威半导体", "US")]
+            if "FROM sentiment_news" in sql:
+                return []
+            if "FROM sentiment_entity_impact" in sql:
+                return [
+                    # NVDA: 72h 前发的 earnings_beat（半衰期 360h，依然强烈有效）
+                    ("NVDA", "US", "direct", "earnings_beat", 0.85, 1.5, 1.0, 360.0, "NVDA 业绩超预期", fixed_now - dt.timedelta(hours=72)),
+                    # RUMORX: 48h 前发的 rumor（半衰期 6h，age=48 > 3*6=18h 已完全衰减过期！）
+                    ("RUMORX", "US", "direct", "rumor", -0.90, -1.0, 0.4, 6.0, "过期传闻", fixed_now - dt.timedelta(hours=48)),
+                ]
+            if "FROM symbol_entity_graph" in sql:
+                return [
+                    ("NVDA", "US", "TSM", "US", 0.35),
+                    ("NVDA", "US", "AMD", "US", -0.20),
+                ]
+            if "FROM algo_symbol_sentiment" in sql and "SELECT symbol, score" in sql:
+                return [("NVDA", float(x)) for x in (10, 12, 11, 13, 9, 11)]
+            if "FROM market_symbol_industry" in sql:
+                return [("NVDA", "US", "Semis"), ("TSM", "US", "Semis"), ("AMD", "US", "Semis")]
+            if "FROM market_price_history_daily" in sql:
+                # NVDA 强利好舆情但股价大跌 -> 强正背离
+                return [
+                    ("NVDA", "2026-12-06", 94.0),
+                    ("NVDA", "2026-12-05", 100.0),
+                ]
+            return []
+
+        c = MockConn(handler)
+        with mock.patch.object(algo, "NOW", return_value=fixed_now):
+            res = algo.symsent(c)
+
+        self.assertIn("symbols=3", res)  # RUMORX 过期不进入；NVDA + TSM + AMD
+        sql, rows = c.executed_many[0]
+        self.assertIn("ts_zscore,cs_rank,divergence,absa_score,event_count,dominant_event,propagated_score", sql)
+        saved = {r[0]: r for r in rows}
+
+        self.assertNotIn("RUMORX", saved)
+        self.assertGreater(saved["NVDA"][4], 50.0)        # score
+        self.assertGreater(saved["NVDA"][8], 2.0)         # ts_zscore (>5)
+        self.assertEqual(saved["NVDA"][9], 1.0)           # cs_rank highest among 3
+        self.assertGreater(saved["NVDA"][10], 3.0)        # divergence (bullish sentiment vs -6% drop)
+        self.assertEqual(saved["NVDA"][12], 1)            # event_count
+        self.assertEqual(saved["NVDA"][13], "earnings_beat")
+        # Graph propagation: TSM (+0.35), AMD (-0.20)
+        self.assertGreater(saved["TSM"][14], 15.0)
+        self.assertLess(saved["AMD"][14], -10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

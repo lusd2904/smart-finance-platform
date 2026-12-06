@@ -924,3 +924,53 @@ func TestAutoScanDailyListSentimentGuardAndDynamicStopLoss(t *testing.T) {
 		t.Fatalf("expected custom -5.0%% stop_loss to trigger sell on -6%% drop, out=%+v submits=%+v", monOut, brokerMon.submits)
 	}
 }
+
+type quantHRGuardConn struct{}
+
+func (c *quantHRGuardConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *quantHRGuardConn) Driver() driver.Driver                        { return nil }
+func (c *quantHRGuardConn) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
+func (c *quantHRGuardConn) Close() error                                 { return nil }
+func (c *quantHRGuardConn) Begin() (driver.Tx, error)                    { return nil, errors.New("unused") }
+func (c *quantHRGuardConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "FROM plat_risk_rule") {
+		return &quantHRGuardRows{
+			cols: []string{"rule_name", "symbol", "threshold"},
+			vals: [][]driver.Value{{"舆情熔断", "", 50.0}},
+		}, nil
+	}
+	if strings.Contains(query, "FROM sentiment_entity_impact") {
+		return &quantHRGuardRows{
+			cols: []string{"event_type", "summary", "sentiment", "surprise"},
+			vals: [][]driver.Value{{"delisting_risk", "收到退市风险警示", -0.95, -2.0}},
+		}, nil
+	}
+	return &quantHRGuardRows{}, nil
+}
+
+type quantHRGuardRows struct {
+	cols []string
+	vals [][]driver.Value
+	idx  int
+}
+
+func (r *quantHRGuardRows) Columns() []string { return r.cols }
+func (r *quantHRGuardRows) Close() error      { return nil }
+func (r *quantHRGuardRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.vals) {
+		return io.EOF
+	}
+	copy(dest, r.vals[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestRepoCheckSentimentGuardHighRiskFastCircuit(t *testing.T) {
+	db := sql.OpenDB(&quantHRGuardConn{})
+	defer db.Close()
+	repo := &Repo{DB: db}
+	blocked, reason := repo.CheckSentimentGuard(context.Background(), 1, "0700.HK", "HK")
+	if !blocked || !strings.Contains(reason, "高危事件直通熔断") || !strings.Contains(reason, "delisting_risk") {
+		t.Fatalf("expected immediate high-risk circuit breaker block, got blocked=%v reason=%q", blocked, reason)
+	}
+}

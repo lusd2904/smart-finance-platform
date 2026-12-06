@@ -13,6 +13,9 @@ RUN npm ci
 
 # 复制源代码并执行docker构建命令
 COPY . .
+# 显式提升构建阶段 Node 堆上限，避免低内存（~2GiB）Docker VM 中 V8 默认 ~1GiB 上限触发 Vite OOM
+ARG NODE_MAX_OLD_SPACE_SIZE=2048
+ENV NODE_OPTIONS=--max-old-space-size=${NODE_MAX_OLD_SPACE_SIZE}
 RUN npm run build:docker
 
 # 运行阶段：非root nginx，统一监听8080

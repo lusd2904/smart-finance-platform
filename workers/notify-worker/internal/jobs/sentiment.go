@@ -29,7 +29,9 @@ type unanalyzedNews struct {
 	Source  string
 	Title   string
 	Content string
+	URL     string
 	PubTime string
+	PubAt   time.Time
 }
 
 type aiModelRow struct {
@@ -46,21 +48,38 @@ func (s *Service) RunSentimentCollect(ctx context.Context, payload map[string]in
 	if err != nil {
 		return nil, err
 	}
+	if boolFrom(payload["includeFilings"], true) {
+		seen := make(map[string]bool, len(sources)+len(newscollect.FilingSources))
+		for _, src := range sources {
+			seen[strings.ToLower(strings.TrimSpace(src))] = true
+		}
+		for _, f := range newscollect.FilingSources {
+			if !seen[f] {
+				seen[f] = true
+				sources = append(sources, f)
+			}
+		}
+	}
 	items, reports := newscollect.Collect(ctx, s.newsClient(), sources)
 	saved, err := s.insertSentimentNews(ctx, items)
 	if err != nil {
 		return nil, err
+	}
+	lbSynced, lbErr := s.syncSymbolContentToSentimentNews(ctx)
+	if lbErr != nil {
+		slog.Warn("sync symbol_content_cache to sentiment_news failed", "err", lbErr)
 	}
 	pending, err := s.countPendingSentimentNews(ctx, analyzeWindowMinutes)
 	if err != nil {
 		return nil, err
 	}
 	result := map[string]interface{}{
-		"fetched": len(items),
-		"saved":   saved,
-		"pending": pending,
-		"sources": sourceReports(reports),
-		"message": newscollect.Summarize(len(items), saved, pending, analyzeWindowMinutes, reports),
+		"fetched":          len(items),
+		"saved":            saved,
+		"longbridgeSynced": lbSynced,
+		"pending":          pending,
+		"sources":          sourceReports(reports),
+		"message":          newscollect.Summarize(len(items), saved+lbSynced, pending, analyzeWindowMinutes, reports),
 	}
 	// Empty cron job_kwargs (job 100) omit analyze. Default true and honor
 	// sentiment_ai_config.auto_analyze (also defaults to on).
@@ -292,15 +311,30 @@ func (s *Service) RunSentimentAnalyze(ctx context.Context) (map[string]interface
 	if err != nil {
 		return nil, err
 	}
+	clusterStats, cerr := s.ClusterAndAnalyzeEvents(ctx, newsRows, candidates)
+	if cerr != nil {
+		slog.Warn("cluster and analyze events failed", "err", cerr)
+	}
 	alertCtx, alertCancel := context.WithTimeout(ctx, 5*time.Second)
 	if pushed, aerr := store.PushSentimentRiskAlerts(alertCtx, s.db, s.rdb); aerr != nil {
 		slog.Warn("push sentiment risk alerts failed", "err", aerr)
 	} else if pushed > 0 {
 		slog.Info("pushed sentiment risk alerts", "count", pushed)
 	}
+	if hrPushed, herr := store.PushHighRiskEventAlerts(alertCtx, s.db, s.rdb); herr != nil {
+		slog.Warn("push high risk event alerts failed", "err", herr)
+	} else if hrPushed > 0 {
+		slog.Info("pushed high risk event alerts", "count", hrPushed)
+	}
 	alertCancel()
 	return map[string]interface{}{
-		"analyzed": len(newsIDs), "analysisId": analysisID, "message": "分析成功",
+		"analyzed":      len(newsIDs),
+		"analysisId":    analysisID,
+		"clustersNew":   clusterStats.NewClusters,
+		"clustersHit":   clusterStats.MatchedClusters,
+		"absaImpacts":   clusterStats.ImpactsWritten,
+		"highRiskCount": clusterStats.HighRiskCount,
+		"message":       "分析成功",
 	}, nil
 }
 
@@ -338,7 +372,7 @@ SELECT max_news_per_round FROM sentiment_ai_config ORDER BY config_id LIMIT 1`).
 
 func (s *Service) listUnanalyzedNews(ctx context.Context, limit int, windowMinutes int) ([]unanalyzedNews, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT news_id, source, title, COALESCE(content, ''), pub_time
+SELECT news_id, source, title, COALESCE(content, ''), COALESCE(url, ''), pub_time
 FROM sentiment_news
 WHERE skip_analysis = 0 AND analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
   AND pub_time >= DATE_SUB(NOW(), INTERVAL ? HOUR)
@@ -351,17 +385,79 @@ ORDER BY pub_time DESC LIMIT ?`, windowMinutes, liveMaxPubAgeHours, limit)
 	for rows.Next() {
 		var row unanalyzedNews
 		var pub sql.NullTime
-		var content string
-		if err := rows.Scan(&row.NewsID, &row.Source, &row.Title, &content, &pub); err != nil {
+		var content, link string
+		if err := rows.Scan(&row.NewsID, &row.Source, &row.Title, &content, &link, &pub); err != nil {
 			return nil, err
 		}
 		row.Content = llm.TruncateRunes(content, 800)
+		row.URL = strings.TrimSpace(link)
 		if pub.Valid {
 			row.PubTime = formatBeijing(pub.Time)
+			row.PubAt = pub.Time.UTC()
+		} else {
+			row.PubAt = time.Now().UTC()
 		}
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+func (s *Service) syncSymbolContentToSentimentNews(ctx context.Context) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT symbol, source_item_id, title, COALESCE(summary, ''), COALESCE(source_link, ''), COALESCE(published_at, fetched_at)
+FROM symbol_content_cache
+WHERE content_type IN ('news', 'announcement')
+  AND fetched_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
+  AND TRIM(COALESCE(title, '')) != ''
+ORDER BY fetched_at DESC LIMIT 80`)
+	if err != nil {
+		if strings.Contains(err.Error(), "1146") {
+			return 0, nil
+		}
+		return 0, err
+	}
+	var items []newscollect.Item
+	for rows.Next() {
+		var sym, itemID, title, summary, link string
+		var pub sql.NullTime
+		if rows.Scan(&sym, &itemID, &title, &summary, &link, &pub) != nil {
+			continue
+		}
+		symU := strings.ToUpper(strings.TrimSpace(sym))
+		cleanTitle := strings.TrimSpace(title)
+		if symU != "" && !strings.Contains(strings.ToUpper(cleanTitle), symU) {
+			cleanTitle = fmt.Sprintf("[%s] %s", symU, cleanTitle)
+		}
+		content := strings.TrimSpace(summary)
+		if content == "" {
+			content = cleanTitle
+		}
+		key := strings.TrimSpace(itemID)
+		if key == "" {
+			key = symU + ":" + cleanTitle
+		}
+		pubT := time.Now().UTC()
+		if pub.Valid {
+			pubT = pub.Time
+		}
+		items = append(items, newscollect.Item{
+			Source:   "longbridge",
+			Title:    newscollect.Truncate(cleanTitle, 500),
+			Content:  newscollect.Truncate(content, 4000),
+			URL:      strings.TrimSpace(link),
+			PubTime:  pubT,
+			UniqHash: newscollect.MakeHash("longbridge", key),
+		})
+	}
+	rErr := rows.Err()
+	_ = rows.Close()
+	if rErr != nil {
+		return 0, rErr
+	}
+	return s.insertSentimentNews(ctx, items)
 }
 
 func (s *Service) listRecentAnalyzedTitles(ctx context.Context, lookbackHours, limit int) ([]string, error) {

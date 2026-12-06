@@ -101,6 +101,14 @@ func NewClient() *Client {
 	return &Client{http: httpx.NewLLMHTTPClient(300 * time.Second)}
 }
 
+// NewClientWithHTTP creates a Client using a custom HTTP client (primarily for tests).
+func NewClientWithHTTP(hc *http.Client) *Client {
+	if hc == nil {
+		return NewClient()
+	}
+	return &Client{http: hc}
+}
+
 func (c *Client) Analyze(ctx context.Context, baseURL, apiKey, model string, news []NewsItem, temperature float64) AnalyzeResponse {
 	url := strings.TrimRight(baseURL, "/")
 	if !strings.HasSuffix(url, "/chat/completions") {

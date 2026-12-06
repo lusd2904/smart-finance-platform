@@ -372,6 +372,7 @@ function algoGet(path, params) {
 export const getAlgoBacktest = (q) => algoGet('backtest', q)
 export const getAlgoSymbolSentiment = (q) => algoGet('symbol-sentiment', q)
 export const getAlgoEvents = (q) => algoGet('events', q)
+export const getAlgoEventClusters = (q) => algoGet('event-clusters', q)
 export const getAlgoHeatAnomaly = (q) => algoGet('heat-anomaly', q)
 export const getAlgoRatingChanges = (q) => algoGet('rating-changes', q)
 export const getAlgoSentimentCorr = (q) => algoGet('sentiment-corr', q)

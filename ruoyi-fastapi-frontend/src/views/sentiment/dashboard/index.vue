@@ -156,6 +156,82 @@
       <el-empty v-if="!sentimentCorrRows.length && !corrLoading" description="暂无相关性验证数据（需积累 >= 10 个对应交易日分析样本）" :image-size="60" />
     </el-card>
 
+    <!-- 48h 语义事件簇 & 预期差监控 -->
+    <el-card shadow="never" class="panel-card" style="margin-top: 16px">
+      <template #header>
+        <div class="panel-header cluster-header">
+          <div>
+            <span class="panel-title">48h 语义事件簇 &amp; 预期差监控</span>
+            <span class="panel-sub" style="margin-left: 10px">同事件跨源聚类 · ABSA 多实体定向影响</span>
+          </div>
+          <div class="cluster-toolbar">
+            <el-select
+              v-model="clusterEventType"
+              size="small"
+              clearable
+              placeholder="全部事件类型"
+              style="width: 136px"
+              @change="getEventClustersData"
+            >
+              <el-option v-for="opt in clusterEventOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
+            </el-select>
+            <el-switch v-model="clusterHighRiskOnly" size="small" active-text="仅高危风控" @change="getEventClustersData" />
+          </div>
+        </div>
+      </template>
+      <el-table :data="eventClusters" size="small" v-loading="clusterLoading">
+        <el-table-column label="事件主标题" min-width="260">
+          <template #default="{ row }">
+            <div class="cluster-title-row">
+              <el-tag v-if="row.hasHighRisk" size="small" type="danger" effect="dark" style="margin-right: 6px">高危</el-tag>
+              <a
+                v-if="safeClusterUrl(row.repUrl)"
+                :href="safeClusterUrl(row.repUrl)"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="cluster-link"
+              >{{ row.repTitle }}</a>
+              <span v-else>{{ row.repTitle }}</span>
+            </div>
+            <div class="cluster-meta">
+              {{ row.repSource || '综合信源' }} · {{ row.newsCount || 1 }}篇/{{ row.sourceCount || 1 }}源
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="类型" width="88" align="center">
+          <template #default="{ row }">
+            <el-tag size="small" effect="plain">{{ clusterEventLabel(row.eventType) }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="预期差" width="88" align="right">
+          <template #default="{ row }">{{ fmtSignedNum(row.surprise) }}</template>
+        </el-table-column>
+        <el-table-column label="情感分" width="88" align="right">
+          <template #default="{ row }">
+            <span :style="{ color: Number(row.sentiment) > 0 ? '#f56c6c' : Number(row.sentiment) < 0 ? '#67c23a' : '' }">
+              {{ fmtSignedNum(row.sentiment) }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="影响标的" min-width="220">
+          <template #default="{ row }">
+            <div v-if="row.entityImpacts && row.entityImpacts.length" class="impact-list">
+              <span v-for="(imp, idx) in row.entityImpacts.slice(0, 5)" :key="idx" class="impact-chip">
+                <el-button link size="small" :type="imp.highRisk ? 'danger' : 'primary'" @click="goSymbol(imp.symbol, imp.market || 'US')">
+                  {{ imp.symbol }}
+                </el-button>
+                <span class="impact-score">{{ fmtSignedNum(imp.sentiment) }}</span>
+                <el-tag v-if="imp.highRisk" size="small" type="danger" effect="plain">高危</el-tag>
+              </span>
+            </div>
+            <span v-else style="color: #909399">待ABSA解析</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="lastSeenAt" label="更新时间" width="145" />
+      </el-table>
+      <el-empty v-if="!eventClusters.length && !clusterLoading" description="暂无48小时语义事件簇（请等待舆情聚类任务完成）" :image-size="60" />
+    </el-card>
+
     <!-- 近期美股研究评级变动 -->
     <el-card v-if="ratingChanges.length" shadow="never" class="panel-card" style="margin-top: 16px">
       <template #header>
@@ -196,7 +272,7 @@
 import { applyChartTheme } from '@/utils/echartsTheme';
 import { useEChart } from '@/composables/useEChart';
 import { getStats, getTrend, listAnalysis, collectNews, runAnalysis } from '@/api/sentiment';
-import { getAlgoSentimentCorr, getAlgoRatingChanges } from '@/api/market';
+import { getAlgoSentimentCorr, getAlgoRatingChanges, getAlgoEventClusters } from '@/api/market';
 import { formatBeijingTime, formatBeijingTimeShort } from '@/utils/beijingTime';
 import { useIsPhone } from '@/composables/useIsPhone';
 
@@ -218,6 +294,19 @@ const rateLimitMessage = ref('');
 const sentimentCorrRows = ref([]);
 const corrLoading = ref(false);
 const ratingChanges = ref([]);
+const eventClusters = ref([]);
+const clusterLoading = ref(false);
+const clusterHighRiskOnly = ref(false);
+const clusterEventType = ref('');
+const clusterEventOptions = [
+  { value: 'earnings', label: '财报业绩' },
+  { value: 'guidance', label: '业绩指引' },
+  { value: 'regulatory', label: '监管政策' },
+  { value: 'mna', label: '并购重组' },
+  { value: 'product', label: '产品技术' },
+  { value: 'macro', label: '宏观利率' },
+  { value: 'general', label: '综合事件' }
+];
 let retryTimer = null;
 
 /** 只展示可读时间，避免把整条 analysis 对象渲染成 JSON */
@@ -427,9 +516,48 @@ async function getRatingChangesData() {
   }
 }
 
-function goSymbol(sym) {
+function clusterEventLabel(t) {
+  const m = {
+    earnings: '财报业绩',
+    guidance: '业绩指引',
+    regulatory: '监管政策',
+    mna: '并购重组',
+    product: '产品技术',
+    macro: '宏观利率',
+    general: '综合事件'
+  };
+  return m[t] || (t || '综合');
+}
+
+function fmtSignedNum(v) {
+  if (v == null || Number.isNaN(Number(v))) return '--';
+  const n = Number(v);
+  return (n > 0 ? '+' : '') + n.toFixed(2);
+}
+
+function safeClusterUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  return /^https?:\/\//i.test(raw.trim()) ? raw.trim() : '';
+}
+
+async function getEventClustersData() {
+  clusterLoading.value = true;
+  try {
+    const params = { limit: 20 };
+    if (clusterEventType.value) params.eventType = clusterEventType.value;
+    if (clusterHighRiskOnly.value) params.highRiskOnly = 1;
+    const res = await getAlgoEventClusters(params);
+    eventClusters.value = Array.isArray(res?.data) ? res.data : [];
+  } catch {
+    eventClusters.value = [];
+  } finally {
+    clusterLoading.value = false;
+  }
+}
+
+function goSymbol(sym, mkt = 'US') {
   if (!sym) return;
-  router.push({ path: '/market/symbol', query: { symbol: sym, market: 'US' } });
+  router.push({ path: '/market/symbol', query: { symbol: sym, market: mkt || 'US' } });
 }
 
 /** 刷新全部数据 */
@@ -438,6 +566,7 @@ function refreshAll() {
   getLatestAnalysis();
   getTrendData();
   getSentimentCorrData();
+  getEventClustersData();
   getRatingChangesData();
   indexStripRef.value && indexStripRef.value.loadQuotes();
 }
@@ -615,6 +744,50 @@ onBeforeUnmount(() => {
       color: #e6a23c;
       flex-shrink: 0;
     }
+  }
+  .cluster-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .cluster-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .cluster-title-row {
+    line-height: 1.45;
+    font-weight: 500;
+  }
+  .cluster-link {
+    color: var(--el-color-primary);
+    text-decoration: none;
+    &:hover {
+      text-decoration: underline;
+    }
+  }
+  .cluster-meta {
+    margin-top: 2px;
+    font-size: 12px;
+    color: #909399;
+  }
+  .impact-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    align-items: center;
+  }
+  .impact-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .impact-score {
+    font-size: 12px;
+    color: #606266;
   }
 }
 

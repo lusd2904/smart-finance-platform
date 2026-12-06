@@ -16,8 +16,17 @@ func NewSQL(db *sql.DB) *Reader {
 	return &Reader{Store: &SQLStore{DB: db}}
 }
 
+// NewSQLWithAdj creates a SQL-backed kline reader with an explicit AdjMode.
+func NewSQLWithAdj(db *sql.DB, mode AdjMode) *Reader {
+	return &Reader{Store: &SQLStore{DB: db, AdjMode: mode}}
+}
+
 func New(store Store) *Reader {
 	return &Reader{Store: store}
+}
+
+type dailyModeStore interface {
+	QueryDailyWithMode(ctx context.Context, market, symbol, start, stop string, limit *int, mode AdjMode) ([]Bar, error)
 }
 
 func (r *Reader) QueryDaily(ctx context.Context, market, symbol, start, stop string, limit *int) ([]Bar, error) {
@@ -26,6 +35,29 @@ func (r *Reader) QueryDaily(ctx context.Context, market, symbol, start, stop str
 		return []Bar{}, nil
 	}
 	bars, err := r.Store.QueryDaily(ctx, market, symbol, start, stop, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(bars) == 0 {
+		logEmpty("daily", market, symbol, start, stop, 0)
+		return []Bar{}, nil
+	}
+	return bars, nil
+}
+
+// QueryDailyWithAdj queries daily bars with an explicit adjustment mode when supported by the Store.
+func (r *Reader) QueryDailyWithAdj(ctx context.Context, market, symbol, start, stop string, limit *int, mode AdjMode) ([]Bar, error) {
+	if r == nil || r.Store == nil {
+		logEmpty("daily", market, symbol, start, stop, 0)
+		return []Bar{}, nil
+	}
+	var bars []Bar
+	var err error
+	if ms, ok := r.Store.(dailyModeStore); ok {
+		bars, err = ms.QueryDailyWithMode(ctx, market, symbol, start, stop, limit, mode)
+	} else {
+		bars, err = r.Store.QueryDaily(ctx, market, symbol, start, stop, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
