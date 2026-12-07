@@ -8,14 +8,14 @@ import (
 	"time"
 )
 
-// StockPickRanking 只读：区间内全部推荐（每个交易日每市场最新一版）按推荐日收盘→最新收盘收益排名。
-// days: 7/30/90，0=全部（自然日）；firstOnly: 同一标的只保留最早一次推荐。
+// StockPickRanking 只读：区间内推荐（每个交易日每市场最新一版）按首次推荐日收盘→最新收盘收益排名。
+// days: 7/30/90，0=全部（自然日）；firstOnly: true=按标的合并重复推荐并记录首次日期与次数。
 func (d *DB) StockPickRanking(ctx context.Context, market string, days int, firstOnly bool) (map[string]interface{}, error) {
 	market = strings.ToUpper(strings.TrimSpace(market))
 	if days < 0 || days > 3650 {
 		days = 0
 	}
-	key := fmt.Sprintf("rank|%s|%d|%v", market, days, firstOnly)
+	key := fmt.Sprintf("rank|v2|%s|%d|%v", market, days, firstOnly)
 	perfMu.Lock()
 	if e, ok := perfCache[key]; ok && time.Since(e.at) < 60*time.Second {
 		perfMu.Unlock()
@@ -48,19 +48,6 @@ func (d *DB) StockPickRanking(ctx context.Context, market string, days int, firs
 	if err != nil {
 		return nil, err
 	}
-	if firstOnly {
-		sort.SliceStable(items, func(i, j int) bool { return items[i].TradeDate < items[j].TradeDate })
-		seen := map[string]bool{}
-		kept := items[:0]
-		for _, it := range items {
-			k := it.Mkt + "|" + it.Symbol
-			if !seen[k] {
-				seen[k] = true
-				kept = append(kept, it)
-			}
-		}
-		items = kept
-	}
 	minDate := "9999-12-31"
 	symSet := map[string]bool{}
 	for _, m := range markets {
@@ -86,17 +73,130 @@ func (d *DB) StockPickRanking(ctx context.Context, market string, days int, firs
 			return nil, err
 		}
 	}
-	type rr struct {
-		row map[string]interface{}
-		ret float64
-		ok  bool
+	list, so := buildStockPickRanking(items, bars, firstOnly)
+	bench := []map[string]interface{}{}
+	for _, m := range markets {
+		bench = append(bench, map[string]interface{}{"market": m, "symbol": pickBench[m][0], "name": pickBench[m][1]})
 	}
-	all := []rr{}
+	data := map[string]interface{}{
+		"market": market, "days": days, "since": cutoff, "firstOnly": firstOnly, "merged": firstOnly, "runs": len(runs),
+		"items": list, "summary": so, "benchmarks": bench,
+		"note": "同一标的在区间内已合并，按首次推荐日收盘→最新收盘计算收益；超额=同期减同市场指数（标普500/恒指/上证）。美股前复权；港股/A股未复权，疑似除权或无行情的标的单独标注、不参与排名与统计。",
+	}
+	perfMu.Lock()
+	if len(perfCache) > 200 {
+		perfCache = map[string]perfCacheEntry{}
+	}
+	perfCache[key] = perfCacheEntry{at: time.Now(), data: data}
+	perfMu.Unlock()
+	return data, nil
+}
+
+type rankedPickItem struct {
+	item           perfItem
+	firstTradeDate string
+	lastTradeDate  string
+	pickCount      int
+	datesSeen      map[string]bool
+}
+
+func aggregateRankingItems(items []perfItem, merge bool) ([]rankedPickItem, int) {
+	if !merge {
+		out := make([]rankedPickItem, 0, len(items))
+		for _, it := range items {
+			out = append(out, rankedPickItem{
+				item:           it,
+				firstTradeDate: it.TradeDate,
+				lastTradeDate:  it.TradeDate,
+				pickCount:      1,
+			})
+		}
+		return out, len(items)
+	}
+	sorted := make([]perfItem, len(items))
+	copy(sorted, items)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].TradeDate != sorted[j].TradeDate {
+			return sorted[i].TradeDate < sorted[j].TradeDate
+		}
+		if sorted[i].PickID != sorted[j].PickID {
+			return sorted[i].PickID < sorted[j].PickID
+		}
+		if sorted[i].Rank != sorted[j].Rank {
+			return sorted[i].Rank < sorted[j].Rank
+		}
+		if sorted[i].Mkt != sorted[j].Mkt {
+			return sorted[i].Mkt < sorted[j].Mkt
+		}
+		return sorted[i].Symbol < sorted[j].Symbol
+	})
+
+	out := make([]rankedPickItem, 0, len(sorted))
+	idxByKey := make(map[string]int, len(sorted))
+	for _, it := range sorted {
+		k := it.Mkt + "|" + it.Symbol
+		idx, exists := idxByKey[k]
+		if !exists {
+			idxByKey[k] = len(out)
+			out = append(out, rankedPickItem{
+				item:           it,
+				firstTradeDate: it.TradeDate,
+				lastTradeDate:  it.TradeDate,
+				pickCount:      1,
+				datesSeen:      map[string]bool{it.TradeDate: true},
+			})
+			continue
+		}
+		cur := &out[idx]
+		if !cur.datesSeen[it.TradeDate] {
+			cur.datesSeen[it.TradeDate] = true
+			cur.pickCount++
+		}
+		if it.TradeDate >= cur.lastTradeDate {
+			cur.lastTradeDate = it.TradeDate
+		}
+		if strings.TrimSpace(it.Name) != "" {
+			cur.item.Name = it.Name
+		}
+		if it.Rec.Valid && strings.TrimSpace(it.Rec.String) != "" {
+			cur.item.Rec = it.Rec
+		}
+		if it.Stance.Valid && strings.TrimSpace(it.Stance.String) != "" {
+			cur.item.Stance = it.Stance
+		}
+	}
+	totalPicks := 0
+	for i := range out {
+		totalPicks += out[i].pickCount
+	}
+	return out, totalPicks
+}
+
+func buildStockPickRanking(items []perfItem, bars map[string][]perfBar, merge bool) ([]map[string]interface{}, map[string]interface{}) {
+	agg, totalPicks := aggregateRankingItems(items, merge)
+	type rr struct {
+		row       map[string]interface{}
+		ret       float64
+		pickCount int
+		firstDate string
+		symbol    string
+		ok        bool
+	}
+	all := make([]rr, 0, len(agg))
 	var sum perfSum
 	excluded := 0
-	for _, it := range items {
-		c := perfCompute(it, bars)
-		x := rr{row: c.row, ok: c.ok}
+	for _, rp := range agg {
+		c := perfCompute(rp.item, bars)
+		c.row["firstTradeDate"] = rp.firstTradeDate
+		c.row["lastTradeDate"] = rp.lastTradeDate
+		c.row["pickCount"] = rp.pickCount
+		x := rr{
+			row:       c.row,
+			pickCount: rp.pickCount,
+			firstDate: rp.firstTradeDate,
+			symbol:    rp.item.Symbol,
+			ok:        c.ok,
+		}
 		if c.ok {
 			x.ret = *c.ret
 			sum.add(*c.ret, c.ex)
@@ -112,7 +212,13 @@ func (d *DB) StockPickRanking(ctx context.Context, market string, days int, firs
 		if all[i].ret != all[j].ret {
 			return all[i].ret > all[j].ret
 		}
-		return all[i].row["tradeDate"].(string) > all[j].row["tradeDate"].(string)
+		if all[i].pickCount != all[j].pickCount {
+			return all[i].pickCount > all[j].pickCount
+		}
+		if all[i].firstDate != all[j].firstDate {
+			return all[i].firstDate > all[j].firstDate
+		}
+		return all[i].symbol < all[j].symbol
 	})
 	list := make([]map[string]interface{}, 0, len(all))
 	for i, x := range all {
@@ -123,17 +229,6 @@ func (d *DB) StockPickRanking(ctx context.Context, market string, days int, firs
 	}
 	so := sum.out()
 	so["excluded"] = excluded
-	bench := []map[string]interface{}{}
-	for _, m := range markets {
-		bench = append(bench, map[string]interface{}{"market": m, "symbol": pickBench[m][0], "name": pickBench[m][1]})
-	}
-	data := map[string]interface{}{
-		"market": market, "days": days, "since": cutoff, "firstOnly": firstOnly, "runs": len(runs),
-		"items": list, "summary": so, "benchmarks": bench,
-		"note": "收益=推荐日收盘→最新收盘；超额=同期减同市场指数（标普500/恒指/上证）。美股前复权；港股/A股未复权，疑似除权的标的单独标注、不参与排名与统计。",
-	}
-	perfMu.Lock()
-	perfCache[key] = perfCacheEntry{at: time.Now(), data: data}
-	perfMu.Unlock()
-	return data, nil
+	so["totalPicks"] = totalPicks
+	return list, so
 }

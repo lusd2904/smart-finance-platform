@@ -15,16 +15,15 @@
           <el-radio-button :label="90">近 90 天</el-radio-button>
           <el-radio-button :label="0">全部</el-radio-button>
         </el-radio-group>
-        <el-checkbox v-model="firstOnly" @change="load">同一标的只看首次推荐</el-checkbox>
         <el-button icon="Refresh" :loading="loading" @click="load">刷新</el-button>
       </div>
       <div v-if="sum" class="rk-sum">
-        <span>{{ sum.count }} 次推荐</span>
+        <span><b class="mono">{{ sum.count }}</b> 只标的<span v-if="sum.totalPicks && sum.totalPicks > sum.count" class="rk-muted">（共 {{ sum.totalPicks }} 次推荐）</span></span>
         <span>平均收益 <b class="mono" :class="cls(sum.avgReturn)">{{ pct(sum.avgReturn) }}</b></span>
         <span>胜率 <b class="mono">{{ Math.round(sum.winRate || 0) }}%</b></span>
         <span>平均超额 <b class="mono" :class="cls(sum.avgExcess)">{{ pct(sum.avgExcess) }}</b></span>
         <span>跑赢指数 <b class="mono">{{ Math.round(sum.excessWinRate || 0) }}%</b></span>
-        <span v-if="sum.excluded" class="rk-muted">疑似除权 {{ sum.excluded }} 次未计入</span>
+        <span v-if="sum.excluded" class="rk-muted">疑似除权/无行情 {{ sum.excluded }} 只未计入</span>
       </div>
     </el-card>
     <el-card shadow="never">
@@ -33,8 +32,19 @@
         <el-table-column label="代码/名称" min-width="170">
           <template #default="{ row }"><span class="mono">{{ row.symbol }}</span> {{ row.name }} <el-tag size="small" effect="plain">{{ mk(row.market) }}</el-tag></template>
         </el-table-column>
-        <el-table-column prop="tradeDate" label="推荐日期" width="115" sortable />
-        <el-table-column prop="baseClose" label="推荐日收盘" width="115" align="right" sortable :sort-method="byNum('baseClose')">
+        <el-table-column prop="firstTradeDate" label="首次推荐时间" width="135" sortable :sort-method="byFirstDate">
+          <template #default="{ row }">
+            <span class="mono">{{ row.firstTradeDate || row.tradeDate || '--' }}</span>
+            <div v-if="(row.pickCount || 1) > 1 && row.lastTradeDate && row.lastTradeDate !== (row.firstTradeDate || row.tradeDate)" class="rk-d">最近 {{ row.lastTradeDate }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column prop="pickCount" label="推荐次数" width="100" align="right" sortable :sort-method="byNum('pickCount')">
+          <template #default="{ row }">
+            <el-tag v-if="(row.pickCount || 1) > 1" size="small" type="info" effect="plain" class="mono">{{ row.pickCount }} 次</el-tag>
+            <span v-else class="mono rk-muted">1 次</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="baseClose" label="首次推荐收盘" width="120" align="right" sortable :sort-method="byNum('baseClose')">
           <template #default="{ row }"><span class="mono">{{ fmt(row.baseClose) }}</span></template>
         </el-table-column>
         <el-table-column prop="lastClose" label="最新收盘" width="130" align="right" sortable :sort-method="byNum('lastClose')">
@@ -62,7 +72,6 @@ import { getStockPickRanking } from '@/api/market'
 const router = useRouter()
 const market = ref('')
 const days = ref(30)
-const firstOnly = ref(false)
 const rows = ref([])
 const sum = ref(null)
 const note = ref('')
@@ -74,6 +83,11 @@ function n(v) { return v == null || v === '' || isNaN(Number(v)) ? null : Number
 function pct(v) { const x = n(v); return x == null ? '--' : (x > 0 ? '+' : '') + x.toFixed(2) + '%' }
 function fmt(v) { const x = n(v); return x == null ? '--' : String(x) }
 function cls(v) { const x = n(v); return x == null || x === 0 ? '' : x > 0 ? 'rk-up' : 'rk-down' }
+function byFirstDate(a, b) {
+  const x = String(a.firstTradeDate || a.tradeDate || '')
+  const y = String(b.firstTradeDate || b.tradeDate || '')
+  return x.localeCompare(y)
+}
 function byNum(k) {
   return (a, b) => {
     const x = n(a[k]); const y = n(b[k])
@@ -88,7 +102,7 @@ async function load() {
   const my = ++seq
   loading.value = true
   try {
-    const res = await getStockPickRanking({ market: market.value || undefined, days: days.value, firstOnly: firstOnly.value ? 1 : 0 })
+    const res = await getStockPickRanking({ market: market.value || undefined, days: days.value })
     if (my !== seq) return
     const d = res.data || {}
     rows.value = d.items || []
