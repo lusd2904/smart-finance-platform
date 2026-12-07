@@ -3,6 +3,51 @@
 所有项目的重要更改都将记录在此文件中。
 
 
+## 2026-12-07 量化模型升级与投研闭环（Phase P6–P8）
+
+- **Phase P8：Agentic 工具调用、多角色投资辩论与三市场财报研究（`f47db21`）**：
+  - 新增增量 SQL [sql/fix-20261207-p8-agentic-research-financials.sql](sql/fix-20261207-p8-agentic-research-financials.sql)，新建 `research_company_financials` 并为 `research_company_rating`、`research_company_rating_version`、`research_reanalysis_task` 幂等补齐 `market` 与 `debate_json` 字段。
+  - `services/sfp-intel` 在 `ChatSend` / `ChatConsultant` / `ChatOneshot` 中接入 5 个只读 Agentic 工具调用循环与流式 `tool_calls` 协议（含网关不兼容自动降级；持仓类工具严格透传当前登录用户 `Authorization`）。
+  - `workers/notify-worker` 新增 Bull/Bear/Risk 多角色投资辩论（`debate.go`，含 `[src#]` 引用与数值一致性 Fail-Closed 校验）、SEC XBRL CompanyFacts 结构化财报与 EPS 预期差解析（`research_xbrl.go`）以及 HKEX / CNINFO 港A股财报检索（`research_hk_cn.go`）。
+  - `services/data-api` 注册 `GET /market/research/financials/{symbol}`，在研报详情附加 `financials` / `debate` 并在最新选股接口透传 `regime` / `portfolio` / `debate`（兼容 `HK_CORE` / `CN_CORE`）；前端更新研报详情、AI 对话工具调用展示与选股页（`ruoyi-fastapi-frontend/src/views/market/research/index.vue`、`src/views/ai/chat/`、`src/views/market/recommendations/index.vue`）。
+- **Phase P7：市场状态切换、组合风控、ATR 动态出场与组合回测（`7f93ebe`）**：
+  - 新增增量 SQL [sql/fix-20261207-p7-regime-atr-portfolio.sql](sql/fix-20261207-p7-regime-atr-portfolio.sql)，新建 `quant_position_exit_state` 并为 `plat_backtest_run` 幂等追加 `run_type`、`symbols_json`、`metrics_json`。
+  - `services/quantfactor` 新增市场状态识别与组合风控工具（`regime.go`、`portfolio.go`）；`workers/quant-worker` 落地保底硬止损 + ATR14 追踪止损 + 12%/22% 分批止盈 + 20 日时间止损（`monitor_atr.go`），以及 Regime 总仓位缩放、近 60 日相关性 `>0.75` 去重、35% 行业上限与 Risk Parity 仓位分配（`portfolio_sizing.go`）。
+  - `services/trade-api` 新增多标的组合回测引擎与实盘滑点归因服务，注册 `POST /trade/backtest/portfolio` 与 `GET /trade/execution/slippage`；前端回测页（`src/views/trade/backtest/index.vue`）升级为单标的回测 / 多标的组合回测 / 实盘执行滑点归因三 Tab（双曲线与 4 档滑点敏感性）。
+- **Phase P6：Ridge+LightGBM 排序模型、SHAP 瀑布图与统计校准门控（`984a725`）**：
+  - 新增增量 SQL [sql/fix-20261206-p6-ml-ranker-calibration.sql](sql/fix-20261206-p6-ml-ranker-calibration.sql)，建表 `algo_ml_prediction`、`algo_ml_model_eval`、`algo_ai_ab_attribution` 并扩展选股明细 ML 字段。
+  - `algo/sfp-algo` 新增 Ridge + LightGBM 排序模型、Purged-Embargo 时序评估、概率校准、特征 PSI 监控与 AI A/B 归因（`ml_ranker.py`、`ml_stats.py`）；`workers/notify-worker` 将 ML 排序分与统计校准门控接入选股与自学习引擎（`stock_pick_ml.go`、`learner_stats.go`）。
+  - `services/data-api` 注册 `/market/algo/ml-predictions`、`/market/algo/ml-eval`、`/market/algo/ai-ab`；前端新增 `ShapWaterfallChart` 组件并集成至选股推荐页与个股详情页。
+
+
+## 2026-12-06 量化因子治理、舆情 ABSA 与跨服务风控闭环（Phase P1–P5）
+
+- **Phase P5：因子横截面中性化、多源融合与滚动 RankIC 自动淘汰（`ede58b2`）**：
+  - 新增增量 SQL [sql/fix-20261206-p5-factor-neutral-qc.sql](sql/fix-20261206-p5-factor-neutral-qc.sql)，建表 `quant_factor_qc_history` 并扩展质检淘汰状态字段。
+  - `services/quantfactor` 实现行业/市值横截面中性化（`neutralize.go`）；`workers/quant-worker` 新增多源特征融合（`store/multisource.go`）与多期滚动 RankIC 自动淘汰（`factorqc/pruning.go`）；`workers/notify-worker` 选股接入多源融合（`stock_pick_multisource.go`）；`services/data-api` 与前端因子质检页补齐历史趋势与淘汰状态展示。
+- **Phase P4：全市场动态前复权、官方公告与 48h 语义事件聚类 ABSA 及高危熔断（`ed5e62d`）**：
+  - 新增增量 SQL [sql/fix-20261206-p4-sentiment-absa.sql](sql/fix-20261206-p4-sentiment-absa.sql)，建表 `sentiment_event_cluster`、`sentiment_cluster_news`、`sentiment_entity_impact`、`symbol_entity_graph` 并扩展 `algo_symbol_sentiment`。
+  - `workers/market-worker` 与 `services/klineread` 落地全市场动态复权因子同步与读路径前复权（`adj_factor_sync.go`、`klineread/adj.go`）。
+  - `workers/notify-worker` 新增官方公告采集（`newscollect/filings.go`）、48 小时语义事件聚类（`sentiment_cluster.go`、`llm/embedding.go`）、簇级 ABSA 实体影响分析（`llm/absa.go`）、二跳产业链传导及 24 小时高危舆情飞书熔断告警；`algo/sfp-algo`、`services/data-api` 与前端舆情驾驶舱同步接入事件聚类与传导视图。
+- **Phase P3：跨服务风控联动、AI 多模型容灾与评级变动告警（`d70390e`）**：
+  - `workers/quant-worker` 接入 `CheckSentimentGuard` 负面舆情买入阻断与 `EffectiveStopLossPct` 动态止损联动；`services/sfp-intel` 增强多模型网关故障转移、截断/脏 JSON 修复、方向归一化与 One-Shot 情绪拦截；`workers/notify-worker` 新增 `algo_rating_change` 评级变动实时飞书推送；前端情绪驾驶舱与风控规则页完成对齐。
+- **Phase P2：全 8 因子族质检、舆情跨轮去重与财报 AI 防注入（`b2362ec`）**：
+  - `workers/quant-worker` 扩展全部 8 个因子族质检与权重接入；`workers/notify-worker` 补齐舆情跨轮去重、财报研判 Prompt 防注入隔离与校验（`research_reanalyze.go`）；`services/data-api` 与前端个股页、选股页、因子页打通个股舆情闭环。
+- **Phase P1：选股行业分散、负面舆情风控与对话/自选上下文闭环（`888694f`）**：
+  - 强化 `notify-worker` / `sfp-algo` 选股行业分散与负面舆情风控规则，补齐 `sfp-intel` 对话上下文与 `data-api` 自选分析上下文，并完善前端自选、情绪驾驶舱与风控规则页交互。
+
+
+## 2026-12-04 全仓安全审计加固与量化/AI 基线修复（Phase P0）
+
+- **Phase P0：统一量化选股口径、回测成本与个股舆情上下文（`21ad5a9`）**：
+  - 选股与量化口径：透传 `stock_pick_run` `job_kwargs`、补齐短历史 Warmup 门控、对齐活跃权重与策略阈值（`70/42/62/38/56/34`）、解除市值上限截断并补齐 ST 5% 限价、行业集中度与 `sentiment_guard` 买入风控。
+  - 算法与回测：`sfp-algo` 接入双边交易成本、`T+1 Open` 入场、停牌/A 股一字板及 `skip_analysis` 过滤；`data-api` 扩展回测指标并新增 `/market/algo/sentiment-corr`、`WatchlistBacktest` 与 `WatchlistCorrelation`。
+  - AI 与舆情：`notify-worker` 统一 UTC DSN、向 AI 提示词注入个股近 72 小时舆情/新闻/突增事件并落地负面舆情红色飞书告警；`sfp-intel` 支持多模态图片透传并在 `OneShot`/`Consultant` 注入真实 K 线、因子、舆情、新闻、自选与持仓上下文；前端修复 `ai-workbench`、移动端 `Picks`/`Signals`、`factor` 质检与 `trade/backtest` 指标展示。
+- **全仓安全加固、并发/事务修复与工程治理（`0deaffc`）**：
+  - 新增增量 SQL [sql/fix-20261204-audit-hardening.sql](sql/fix-20261204-audit-hardening.sql)，为 `plat_ai_batch_run` 补充 `user_id` 租户隔离列与索引、为 `sfp_cluster_leader` 补充 `heartbeat_seq` 同秒续租递增序号。
+  - 全仓 9 个 Go 服务、Nginx 代理配置与 Vue3 前端完成一轮并发锁/事务收敛、传输加密 AAD 校验（`transportCryptoAad.js`）、WebSocket/请求鉴权加固、Docker Compose 配置对齐与 CI 门禁清理。
+
+
 ## 2026-11-23 三阶段全量优化、安全/CI 全门禁与结构治理
 
 > 详细变更对照与实机验证见 [FIX_CHANGES_20261122.md](FIX_CHANGES_20261122.md) 第九节。
