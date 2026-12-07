@@ -87,6 +87,9 @@ func main() {
 	mux.Handle("/market/picks/mood", mw.RequirePerms("market:picks:list", "market:heat:list", "market:instrument:list")(http.HandlerFunc(srv.StockPickMood)))
 	mux.Handle("/market/picks/dates", mw.RequirePerms("market:picks:list", "market:heat:list", "market:instrument:list")(http.HandlerFunc(srv.StockPickDates)))
 	mux.Handle("/market/picks/latest", mw.RequirePerms("market:picks:list", "market:heat:list", "market:instrument:list")(http.HandlerFunc(srv.StockPickLatest)))
+	// 2026-12-07 推荐后表现与排行（只读，价格取 market_price_history_daily）
+	mux.Handle("/market/picks/performance", mw.RequirePerms("market:picks:list", "market:heat:list", "market:instrument:list")(http.HandlerFunc(srv.StockPickPerformance)))
+	mux.Handle("/market/picks/ranking", mw.RequirePerms("market:picks:list", "market:heat:list", "market:instrument:list")(http.HandlerFunc(srv.StockPickRanking)))
 	// 2026-11-01 算法结果（只读预计算表）
 	algoPerm := mw.RequirePerms("market:picks:list", "market:heat:list", "market:instrument:list")
 	mux.Handle("/market/algo/backtest", algoPerm(http.HandlerFunc(srv.AlgoBacktest)))

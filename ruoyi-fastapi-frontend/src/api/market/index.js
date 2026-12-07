@@ -315,6 +315,28 @@ export function getStockPickDates(query) {
   })
 }
 
+// 推荐后表现：所选日期选股单 + 推荐后涨跌/超额
+export function getStockPickPerformance(query) {
+  return request({
+    url: '/market/picks/performance',
+    method: 'get',
+    params: query,
+    timeout: 30000,
+    silent: true
+  })
+}
+
+// 推荐排行：区间内推荐标的按推荐后收益排名
+export function getStockPickRanking(query) {
+  return request({
+    url: '/market/picks/ranking',
+    method: 'get',
+    params: query,
+    timeout: 30000,
+    silent: true
+  })
+}
+
 export function runStockPick() {
   return request({
     url: '/market/picks/run',
