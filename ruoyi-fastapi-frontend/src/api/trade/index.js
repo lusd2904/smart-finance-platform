@@ -24,6 +24,10 @@ export function getTradePositions() {
   return request({ url: '/trade/positions', method: 'get', timeout: 30000 })
 }
 
+export function getTradePositionExitStates() {
+  return request({ url: '/trade/positions/exit-states', method: 'get', timeout: 30000 })
+}
+
 export function getTradeOrders(scope = 'today') {
   return request({ url: '/trade/orders', method: 'get', params: { scope }, timeout: 30000 })
 }

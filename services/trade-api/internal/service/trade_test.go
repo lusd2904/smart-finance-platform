@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/repo"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/redis/go-redis/v9"
 )
@@ -156,14 +157,21 @@ func readRESP(r *bufio.Reader) ([]string, error) {
 }
 
 type fakeRepo struct {
-	creds         tradeexec.Creds
-	settings      tradeexec.UserSettings
-	settingsErr   error
-	intents       []string
-	sentGuardDeny map[string]string
+	creds          tradeexec.Creds
+	settings       tradeexec.UserSettings
+	settingsErr    error
+	intents        []string
+	sentGuardDeny  map[string]string
+	exitStates     []repo.PositionExitState
+	exitStatesErr  error
+	exitStatesUser int
 }
 
 func (f *fakeRepo) LoadCreds(context.Context, int) (tradeexec.Creds, error) { return f.creds, nil }
+func (f *fakeRepo) ListPositionExitStates(_ context.Context, userID int) ([]repo.PositionExitState, error) {
+	f.exitStatesUser = userID
+	return f.exitStates, f.exitStatesErr
+}
 func (f *fakeRepo) LoadSettings(context.Context, int) (tradeexec.UserSettings, error) {
 	return f.settings, f.settingsErr
 }
@@ -183,6 +191,22 @@ func (f *fakeRepo) CreatePendingOrderIntent(_ context.Context, clientOrderID str
 func (f *fakeRepo) UpdateOrderIntent(_ context.Context, clientOrderID string, userID int, status, brokerOrderID, _ string) error {
 	f.intents = append(f.intents, fmt.Sprintf("update:%s:%d:%s:%s", clientOrderID, userID, status, brokerOrderID))
 	return nil
+}
+
+func TestPositionExitStatesUserValidationAndList(t *testing.T) {
+	want := []repo.PositionExitState{{Market: "US", Symbol: "AAPL", TPStage: 2}}
+	rp := &fakeRepo{exitStates: want}
+	svc := &Trade{Repo: rp}
+	if _, err := svc.PositionExitStates(context.Background(), 0); err == nil {
+		t.Fatal("missing user must fail closed")
+	}
+	if rp.exitStatesUser != 0 {
+		t.Fatalf("invalid user unexpectedly queried repo: %d", rp.exitStatesUser)
+	}
+	got, err := svc.PositionExitStates(context.Background(), 27)
+	if err != nil || len(got) != 1 || got[0].Symbol != "AAPL" || rp.exitStatesUser != 27 {
+		t.Fatalf("unexpected exit states: got=%+v user=%d err=%v", got, rp.exitStatesUser, err)
+	}
 }
 
 type fakeTradeBroker struct {

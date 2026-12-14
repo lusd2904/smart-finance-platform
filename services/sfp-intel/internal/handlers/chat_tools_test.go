@@ -53,7 +53,7 @@ func TestBuildChatToolExecutorPositionsRequiresAuthAndDispatchesTools(t *testing
 		t.Fatalf("expected error on unknown tool")
 	}
 
-	// 4. Schema list exposes all 5 expected tools
+	// 4. Schema list exposes all 7 expected tools
 	defs := defaultAgentTools()
 	names := map[string]bool{}
 	for _, d := range defs {
@@ -64,7 +64,7 @@ func TestBuildChatToolExecutorPositionsRequiresAuthAndDispatchesTools(t *testing
 		}
 	}
 	for _, reqName := range []string{
-		"get_kline_indicators", "get_longbridge_positions", "get_symbol_news_events", "get_financials", "get_factor_shap",
+		"get_kline_indicators", "get_longbridge_positions", "get_symbol_news_events", "get_financials", "get_factor_shap", "get_pick_ranking_and_latest", "get_research_debate",
 	} {
 		if !names[reqName] {
 			t.Fatalf("missing required tool %s in defaultAgentTools", reqName)

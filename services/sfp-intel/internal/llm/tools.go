@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 )
 
 const (
@@ -150,6 +151,88 @@ func (c *Client) completeChatRound(ctx context.Context, req StreamRequest) (stri
 	return ch.Message.Content, ch.Message.ToolCalls, data.Usage, ch.FinishReason, nil
 }
 
+// executeToolCalls bounds parallel work and stores each result at its original call index.
+func executeToolCalls(ctx context.Context, calls []ToolCall, exec ToolExecutor, event func(int, ToolCall, string, bool) error) ([]string, error) {
+	results := make([]string, len(calls))
+	if len(calls) <= 1 {
+		for i, tc := range calls {
+			if event != nil {
+				if err := event(i, tc, "running", false); err != nil {
+					return nil, err
+				}
+			}
+			out, err := exec(ctx, tc.Function.Name, tc.Function.Arguments)
+			if err != nil {
+				b, _ := json.Marshal(map[string]string{"error": err.Error()})
+				out = string(b)
+			}
+			results[i] = out
+			if event != nil {
+				if e := event(i, tc, "done", err == nil); e != nil {
+					return nil, e
+				}
+			}
+		}
+		return results, nil
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var mu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for i, tc := range calls {
+		if workCtx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(i int, tc ToolCall) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-workCtx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			if event != nil {
+				mu.Lock()
+				e := event(i, tc, "running", false)
+				if e != nil && firstErr == nil {
+					firstErr = e
+					cancel()
+				}
+				mu.Unlock()
+				if e != nil {
+					return
+				}
+			}
+			out, err := exec(workCtx, tc.Function.Name, tc.Function.Arguments)
+			if err != nil {
+				b, _ := json.Marshal(map[string]string{"error": err.Error()})
+				out = string(b)
+			}
+			results[i] = out
+			if event != nil {
+				mu.Lock()
+				e := event(i, tc, "done", err == nil)
+				if e != nil && firstErr == nil {
+					firstErr = e
+					cancel()
+				}
+				mu.Unlock()
+			}
+		}(i, tc)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
 // CompleteChatWithTools runs up to maxRounds (default 3) read-only tool-calling rounds,
 // gracefully falling back to plain CompleteChat if the upstream gateway rejects `tools`.
 func (c *Client) CompleteChatWithTools(ctx context.Context, req StreamRequest, exec ToolExecutor, maxRounds int) (string, error) {
@@ -179,18 +262,12 @@ func (c *Client) CompleteChatWithTools(ctx context.Context, req StreamRequest, e
 			Content:   content,
 			ToolCalls: toolCalls,
 		})
-		for _, tc := range toolCalls {
-			toolOut, terr := exec(ctx, tc.Function.Name, tc.Function.Arguments)
-			if terr != nil {
-				errObj, _ := json.Marshal(map[string]string{"error": terr.Error()})
-				toolOut = string(errObj)
-			}
-			msgs = append(msgs, ChatMessage{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Name:       tc.Function.Name,
-				Content:    ClipRunes(toolOut, maxToolResultRunes),
-			})
+		results, runErr := executeToolCalls(ctx, toolCalls, exec, nil)
+		if runErr != nil {
+			return "", runErr
+		}
+		for i, tc := range toolCalls {
+			msgs = append(msgs, ChatMessage{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: ClipRunes(results[i], maxToolResultRunes)})
 		}
 	}
 
@@ -257,42 +334,23 @@ func (c *Client) StreamChatWithTools(ctx context.Context, req StreamRequest, run
 			Content:   content,
 			ToolCalls: toolCalls,
 		})
-		for _, tc := range toolCalls {
-			if emit != nil {
-				_ = emit(StreamEvent{
-					Type:    "tool_call",
-					Content: tc.Function.Name,
-					Meta: map[string]interface{}{
-						"name":      tc.Function.Name,
-						"arguments": ClipRunes(strings.TrimSpace(tc.Function.Arguments), 240),
-						"status":    "running",
-						"round":     round + 1,
-					},
-				})
+		results, runErr := executeToolCalls(ctx, toolCalls, exec, func(i int, tc ToolCall, status string, ok bool) error {
+			if emit == nil {
+				return nil
 			}
-			toolOut, terr := exec(ctx, tc.Function.Name, tc.Function.Arguments)
-			if terr != nil {
-				errObj, _ := json.Marshal(map[string]string{"error": terr.Error()})
-				toolOut = string(errObj)
+			meta := map[string]interface{}{"name": tc.Function.Name, "status": status, "round": round + 1}
+			if status == "running" {
+				meta["arguments"] = ClipRunes(strings.TrimSpace(tc.Function.Arguments), 240)
+			} else {
+				meta["ok"] = ok
 			}
-			if emit != nil {
-				_ = emit(StreamEvent{
-					Type:    "tool_call",
-					Content: tc.Function.Name,
-					Meta: map[string]interface{}{
-						"name":   tc.Function.Name,
-						"status": "done",
-						"round":  round + 1,
-						"ok":     terr == nil,
-					},
-				})
-			}
-			msgs = append(msgs, ChatMessage{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Name:       tc.Function.Name,
-				Content:    ClipRunes(toolOut, maxToolResultRunes),
-			})
+			return emit(StreamEvent{Type: "tool_call", Content: tc.Function.Name, Meta: meta})
+		})
+		if runErr != nil {
+			return nil, runErr
+		}
+		for i, tc := range toolCalls {
+			msgs = append(msgs, ChatMessage{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: ClipRunes(results[i], maxToolResultRunes)})
 		}
 	}
 

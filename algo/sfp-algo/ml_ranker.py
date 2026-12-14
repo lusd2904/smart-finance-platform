@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 import json
+import logging
 import math
 import re
 import statistics
@@ -847,6 +849,25 @@ def train_and_evaluate_panel(
     }
 
 
+def _adj_ratios_to_latest(
+    series: Sequence[Tuple[str, float]],
+    trade_dates: Sequence[str],
+    sources: Optional[Sequence[Optional[str]]] = None,
+) -> List[float]:
+    """按升序因子计算 f(td)/f(latest)；已前复权或缺失历史因子的行情保持原价。"""
+    dates = [d for d, _ in series]
+    f_latest = series[-1][1] if series else 0.0
+    ratios = []
+    for i, td in enumerate(trade_dates):
+        source = sources[i] if sources is not None and i < len(sources) else None
+        pos = bisect.bisect_right(dates, td) - 1
+        if "|qfq" in str(source or "").lower() or pos < 0 or f_latest <= 0 or series[pos][1] <= 0:
+            ratios.append(1.0)
+        else:
+            ratios.append(series[pos][1] / f_latest)
+    return ratios
+
+
 def _load_market_panels(c: Any, market: str, horizons: Sequence[int]) -> Tuple[List[Dict[str, Any]], int]:
     """按市场从 MySQL 加载近 420 日顶池行情、复权、行业、舆情与评级，构建横截面面板。"""
     cutoff = (_now_utc_naive().date() - dt.timedelta(days=LOOKBACK_CAL_DAYS)).isoformat()
@@ -878,17 +899,21 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int]) -> Tuple[L
         return [], 0
 
     ph = ",".join(["%s"] * len(symbols))
+    source_expr = ", source" if "source" in _table_columns(c, "market_price_history_daily") else ""
     kline_rows = _q(
         c,
-        f"""SELECT symbol, trade_date, open_price, close_price, high_price, low_price, volume, IFNULL(turnover,0)
+        f"""SELECT symbol, trade_date, open_price, close_price, high_price, low_price, volume, IFNULL(turnover,0){source_expr}
             FROM market_price_history_daily
             WHERE market=%s AND trade_date >= %s AND symbol IN ({ph}) AND close_price > 0
             ORDER BY symbol, trade_date""",
         [market, cutoff, *symbols],
     )
     bars_by_sym: Dict[str, List[Tuple[str, Optional[float], float, Optional[float], Optional[float], Optional[float], float]]] = {}
+    sources_by_sym: Dict[str, List[Optional[str]]] = {}
     date_set: set[str] = set()
-    for sym, td, op, cl, hi, lo, vol, turn in kline_rows:
+    for row in kline_rows:
+        sym, td, op, cl, hi, lo, vol, turn = row[:8]
+        source = row[8] if len(row) > 8 else None
         td_s = str(td)
         cl_f = float(cl)
         op_f = float(op) if op is not None and float(op) > 0 else None
@@ -897,6 +922,7 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int]) -> Tuple[L
         vol_f = float(vol) if vol is not None else None
         dv = float(turn) if turn is not None and float(turn) > 0 else (cl_f * vol_f if vol_f and vol_f > 0 else 0.0)
         bars_by_sym.setdefault(str(sym), []).append((td_s, op_f, cl_f, hi_f, lo_f, vol_f, dv))
+        sources_by_sym.setdefault(str(sym), []).append(source)
         date_set.add(td_s)
 
     # 复权因子
@@ -912,25 +938,25 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int]) -> Tuple[L
                 f"SELECT symbol, trade_date, {f_col} FROM market_adj_factor WHERE {where_mkt}trade_date>=%s AND symbol IN ({ph}) AND {f_col}>0 ORDER BY symbol, trade_date",
                 args,
             )
-            raw_adj: Dict[str, List[Tuple[str, float]]] = {}
-            for sym, td, fv in adj_rows:
-                raw_adj.setdefault(str(sym), []).append((str(td), float(fv)))
-            import bisect
-
+            # 每支标的补齐窗口前最后一个有效因子；内外均按市场过滤，兼容 ONLY_FULL_GROUP_BY。
+            outer_mkt = "a.market=%s AND " if "market" in adj_cols else ""
+            anchor_rows = _q(
+                c,
+                f"SELECT a.symbol, a.trade_date, a.{f_col} FROM market_adj_factor a "
+                "INNER JOIN (SELECT symbol, MAX(trade_date) AS anchor_date FROM market_adj_factor "
+                f"WHERE {where_mkt}trade_date<%s AND symbol IN ({ph}) AND {f_col}>0 GROUP BY symbol) anchor "
+                "ON a.symbol=anchor.symbol AND a.trade_date=anchor.anchor_date "
+                f"WHERE {outer_mkt}a.{f_col}>0 ORDER BY a.symbol, a.trade_date",
+                [*args, market] if "market" in adj_cols else args,
+            )
+            raw_adj: Dict[str, Dict[str, float]] = {}
+            for sym, td, fv in [*anchor_rows, *adj_rows]:
+                raw_adj.setdefault(str(sym), {})[str(td)] = float(fv)
             for sym, bars in bars_by_sym.items():
-                series = raw_adj.get(sym)
-                if not series:
-                    continue
-                f_latest = series[-1][1]
-                if f_latest <= 0:
-                    continue
-                adates = [d for d, _ in series]
-                ratios = []
-                for b in bars:
-                    pos = bisect.bisect_right(adates, b[0]) - 1
-                    ratios.append((series[pos][1] / f_latest) if pos >= 0 else 1.0)
-                adj_ratios_by_sym[sym] = ratios
-        except Exception:
+                series = sorted(raw_adj.get(sym, {}).items())
+                adj_ratios_by_sym[sym] = _adj_ratios_to_latest(series, [b[0] for b in bars], sources_by_sym[sym])
+        except Exception as exc:
+            logging.getLogger(__name__).warning("复权因子加载失败，降级为原始行情 market=%s: %s", market, exc)
             adj_ratios_by_sym = {}
 
     # 行业映射
@@ -942,11 +968,13 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int]) -> Tuple[L
 
     # 基本面研究评分（取最新）
     fund_map: Dict[str, float] = {}
-    if _table_columns(c, "research_company_rating"):
+    rating_cols = _table_columns(c, "research_company_rating")
+    if rating_cols:
+        rating_mkt = " AND market=%s" if "market" in rating_cols else ""
         for sym, tot in _q(
             c,
-            f"SELECT symbol, total_score FROM research_company_rating WHERE symbol IN ({ph}) AND total_score IS NOT NULL ORDER BY id DESC",
-            symbols,
+            f"SELECT symbol, total_score FROM research_company_rating WHERE symbol IN ({ph}){rating_mkt} AND total_score IS NOT NULL ORDER BY id DESC",
+            [*symbols, market] if rating_mkt else symbols,
         ):
             s_key = str(sym)
             if s_key not in fund_map:
@@ -971,8 +999,6 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int]) -> Tuple[L
     }
     sorted_dates = sorted(date_set)
     strict_lt = str(market).upper() != "US"
-
-    import bisect
 
     def _lookup_sent(sym: str, td: str) -> Tuple[Optional[float], Optional[float]]:
         arr = sent_by_sym.get(sym)

@@ -117,6 +117,7 @@ func main() {
 		Native: map[string]http.Handler{
 			"GET /trade/account":                  wrap([]string{"trade:account:list"}, srv.Account),
 			"GET /trade/positions":                wrap([]string{"trade:position:list"}, srv.Positions),
+			"GET /trade/positions/exit-states":    wrap([]string{"trade:position:list"}, srv.PositionExitStates),
 			"GET /trade/orders":                   wrap([]string{"trade:order:list"}, srv.Orders),
 			"GET /trade/order/{id}":               wrap([]string{"trade:order:list"}, srv.OrderDetail),
 			"POST /trade/order":                   wrap([]string{"trade:order:submit"}, srv.SubmitOrder),

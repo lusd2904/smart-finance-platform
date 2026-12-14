@@ -1,8 +1,10 @@
+import datetime as dt
 import json
 import math
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -167,6 +169,127 @@ class TestMLStatsAndRanker(unittest.TestCase):
         db_good, _ = ml_ranker.evaluate_ai_ab_rows("CN", good_rows)
         self.assertEqual(db_good[13], 0)
         self.assertGreater(db_good[8], 0.0)
+
+
+class TestMarketPanelAdjustments(unittest.TestCase):
+    def _load_panels(self, *, market="US", factor_market=True, source_column=True,
+                     mixed_sources=False, short_rows=False, factors_missing=False,
+                     factor_error=None, rating_market=True):
+        now = dt.datetime(2026, 12, 14)
+        cutoff = now.date() - dt.timedelta(days=ml_ranker.LOOKBACK_CAL_DAYS)
+        split_day = (cutoff + dt.timedelta(days=23)).isoformat()
+        self.queries = []
+
+        def columns(_c, table):
+            if table == "market_adj_factor":
+                return set() if factors_missing else {"symbol", "trade_date", "total_adj_factor"} | ({"market"} if factor_market else set())
+            if table == "market_price_history_daily":
+                return {"source"} if source_column else set()
+            if table == "research_company_rating":
+                return {"symbol", "total_score"} | ({"market"} if rating_market else set())
+            return set()
+
+        def query(_c, sql, args=None):
+            self.queries.append((sql, args))
+            if "AS avg_dv" in sql:
+                return [("AAA", "示例")]
+            if "FROM market_price_history_daily" in sql:
+                self.assertEqual(", source" in sql, source_column)
+                rows = []
+                for i in range(31):
+                    adjusted = mixed_sources and i % 2 == 0
+                    price = 50.0 if adjusted or i >= 23 else 100.0
+                    row = ("AAA", (cutoff + dt.timedelta(days=i)).isoformat(), price, price, price, price, 1000.0, 100000.0)
+                    if source_column and not short_rows:
+                        row += ("yahoo|QfQ" if adjusted else "yahoo",)
+                    rows.append(row)
+                return rows
+            if "FROM market_adj_factor" in sql:
+                anchor = "INNER JOIN" in sql
+                if factor_error == ("anchor" if anchor else "window"):
+                    raise RuntimeError("模拟因子查询失败")
+                expected_args = ([market] if factor_market else []) + [cutoff.isoformat(), "AAA"]
+                if anchor and factor_market:
+                    expected_args.append(market)
+                self.assertEqual(args, expected_args)
+                if factor_market:
+                    self.assertIn("WHERE market=%s AND trade_date", sql)
+                    if anchor:
+                        self.assertIn("WHERE a.market=%s AND", sql)
+                else:
+                    self.assertNotIn("market=%s", sql)
+                if anchor:
+                    self.assertIn("SELECT symbol, MAX(trade_date)", sql)
+                    self.assertIn("GROUP BY symbol", sql)
+                    self.assertIn("total_adj_factor>0", sql)
+                    return [("AAA", (cutoff - dt.timedelta(days=10)).isoformat(), 2.0)]
+                # 重复同日因子也不能改变复权序列。
+                return [("AAA", split_day, 4.0), ("AAA", split_day, 4.0)]
+            if "FROM research_company_rating" in sql:
+                self.assertEqual("AND market=%s" in sql, rating_market)
+                self.assertEqual(args, ["AAA", market] if rating_market else ["AAA"])
+                return [("AAA", {"US": 70.0, "HK": 80.0, "CN": 90.0}[market])]
+            return []
+
+        with mock.patch.object(ml_ranker, "_q", side_effect=query), \
+             mock.patch.object(ml_ranker, "_table_columns", side_effect=columns), \
+             mock.patch.object(ml_ranker, "_now_utc_naive", return_value=now), \
+             mock.patch.object(ml_ranker, "MIN_CROSS_SECTION", 1), \
+             mock.patch.object(ml_ranker, "_mad_winsorize_and_neutralize", side_effect=lambda fs, _inds: [[0.0] * len(ml_ranker.FEATURE_NAMES) for _ in fs]):
+            panels, n = ml_ranker._load_market_panels(object(), market, [5])
+        self.assertEqual(n, 1)
+        self.assertTrue(panels)
+        return panels
+
+    def test_anchor_prevents_false_split_gap_for_both_factor_schemas(self):
+        for has_market in (True, False):
+            with self.subTest(factor_market=has_market):
+                panels = self._load_panels(factor_market=has_market)
+                for panel in panels:
+                    row = panel["rows"][0]
+                    self.assertAlmostEqual(row["raw_features"]["ret_20d"], 0.0)
+                    self.assertAlmostEqual(row["raw_features"]["vol_20d"], 0.0)
+                    if row["fwd"][5] is not None:
+                        self.assertAlmostEqual(row["fwd"][5], 0.0)
+                self.assertEqual(sum("FROM market_adj_factor" in sql for sql, _ in self.queries), 2)
+
+    def test_mixed_qfq_and_raw_rows_share_one_price_basis(self):
+        panels = self._load_panels(mixed_sources=True)
+        for panel in panels:
+            row = panel["rows"][0]
+            self.assertAlmostEqual(row["raw_features"]["ret_5d"], 0.0)
+            self.assertAlmostEqual(row["raw_features"]["ret_20d"], 0.0)
+            if row["fwd"][5] is not None:
+                self.assertAlmostEqual(row["fwd"][5], 0.0)
+
+    def test_ratings_are_market_scoped_and_support_legacy_schema(self):
+        for market, score in (("US", 70.0), ("HK", 80.0), ("CN", 90.0)):
+            with self.subTest(market=market):
+                panels = self._load_panels(market=market)
+                self.assertEqual(panels[0]["rows"][0]["raw_features"]["fundamental_score"], score)
+        self._load_panels(rating_market=False)
+
+    def test_missing_factor_table_and_source_column_degrade(self):
+        self._load_panels(factors_missing=True, source_column=False)
+        self.assertFalse(any("FROM market_adj_factor" in sql for sql, _ in self.queries))
+        panels = self._load_panels(source_column=False)
+        self.assertTrue(all(abs(p["rows"][0]["raw_features"]["ret_20d"]) < 1e-9 for p in panels))
+        self._load_panels(short_rows=True)
+
+    def test_factor_query_errors_log_warning_and_degrade(self):
+        for query in ("window", "anchor"):
+            with self.subTest(query=query), self.assertLogs("ml_ranker", level="WARNING") as logs:
+                self._load_panels(factor_error=query)
+            self.assertIn("模拟因子查询失败", logs.output[0])
+            self.assertIn("market=US", logs.output[0])
+
+    def test_ratio_lookup_conservative_fallback_and_qfq(self):
+        series = [("2026-01-01", 2.0), ("2026-02-01", 4.0)]
+        dates = ["2025-12-31", "2026-01-01", "2026-01-31", "2026-02-01"]
+        self.assertEqual(ml_ranker._adj_ratios_to_latest(series, dates), [1.0, 0.5, 0.5, 1.0])
+        self.assertEqual(ml_ranker._adj_ratios_to_latest(series, dates, [None, "yahoo|qfq", "stooq|QFQ", "yahoo"]), [1.0, 1.0, 1.0, 1.0])
+        self.assertEqual(ml_ranker._adj_ratios_to_latest([], dates), [1.0] * 4)
+        self.assertEqual(ml_ranker._adj_ratios_to_latest([("2026-01-01", 0.0), ("2026-02-01", 4.0)], ["2026-01-05", "2026-02-01"]), [1.0, 1.0])
 
 
 if __name__ == "__main__":

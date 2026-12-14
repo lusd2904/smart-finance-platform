@@ -3,8 +3,12 @@
 所有项目的重要更改都将记录在此文件中。
 
 
-## 2026-12-14 组合风控闭环、排行全市场前复权、移动端 P6–P8 与 Go 安全升级
+## 2026-12-14 组合风控闭环、Agentic 投研提速、复权锚点、持仓出场透明化与 Go 安全升级
 
+- **Phase P10：Agentic 工具补全与并发提速、量化复权锚点防二次复权与持仓 ATR 出场透出**：
+  - `services/sfp-intel` 在 [llm/tools.go](services/sfp-intel/internal/llm/tools.go) 将单轮多工具调用升级为有界并发执行并严格保序回填（流式 `tool_call` 回调加锁隔离、修补取消上下文错误透传）；在 [handlers/chat_tools.go](services/sfp-intel/internal/handlers/chat_tools.go) 与 [store/tools.go](services/sfp-intel/internal/store/tools.go) 新增 `get_pick_ranking_and_latest`（三市场最新选股/Regime 与按交易日去重排行，安全处理可空列）与 `get_research_debate`（港A股后缀推断、市场隔离与辩论裁决解码），并为 `ToolFinancials` 补齐市场隔离、旧列降级与 SQL 行为级单测（[store/tools_test.go](services/sfp-intel/internal/store/tools_test.go)）。
+  - `algo/sfp-algo` 修复 [algo.py](algo/sfp-algo/algo.py) 与 [ml_ranker.py](algo/sfp-algo/ml_ranker.py) 加载 `market_adj_factor` 缺失窗口前锚点因子缺陷，按 `source` 跳过 `|qfq` 行防二次前复权，补齐 `research_company_rating` 市场隔离与异常告警日志，新增 10 项回归测试（[test_algo.py](algo/sfp-algo/test_algo.py)、[test_ml_ranker.py](algo/sfp-algo/test_ml_ranker.py)）。
+  - `services/trade-api` 注册 `GET /trade/positions/exit-states`（复用 `trade:position:list` 权限、按登录 `user_id` 严格隔离、缺表 `1146` 优雅降级，补齐 handler/service/repo 单测）；前端 [views/trade/positions/index.vue](ruoyi-fastapi-frontend/src/views/trade/positions/index.vue) 与 [positionExitHelper.js](ruoyi-fastapi-frontend/src/utils/positionExitHelper.js) 实时透出动态追踪止损价（含最高水线/ATR14/入场提示）、距止损%、分批止盈阶段及 20 日时间止损提醒。
 - **Phase P9：每日清单组合风控闭环、排行动态前复权与移动端 P6–P8 视图（`9464076`、`84ccd47`）**：
   - `workers/quant-worker` 修复 [portfolio_sizing.go](workers/quant-worker/internal/jobs/portfolio_sizing.go) Regime 暴露倍数二次缩放缺陷，并在 [dailylist.go](workers/quant-worker/internal/jobs/dailylist.go) 每日清单开盘链路接入按市场维度的组合风控（被拦截项先原子抢占再记录跳过原因，保留项按组合预算与 Regime 暴露上限收敛，缺数据时优雅降级；兼容 `DailyItem.Side` 与 `Signal` 口径），补齐 [portfolio_sizing_test.go](workers/quant-worker/internal/jobs/portfolio_sizing_test.go) 与 [dailylist_portfolio_test.go](workers/quant-worker/internal/jobs/dailylist_portfolio_test.go)。
   - `services/data-api` 将推荐表现与排行 [stock_pick_perf.go](services/data-api/internal/store/stock_pick_perf.go) / [stock_pick_rank.go](services/data-api/internal/store/stock_pick_rank.go) 升级为批量 SQL 查询与全市场动态前复权（按窗口前锚点因子对齐、自动跳过 `|qfq` 防二次复权、缺表优雅降级、补齐 `rows.Err()` 校验、市场名归一化与按交易日去重），补齐 [stock_pick_perf_test.go](services/data-api/internal/store/stock_pick_perf_test.go)（含 `84ccd47` 修复 `staticcheck S1016`）与 [stock_pick_rank_test.go](services/data-api/internal/store/stock_pick_rank_test.go)。

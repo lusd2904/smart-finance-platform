@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -126,5 +127,96 @@ func TestToolsUnsupportedAutoFallback(t *testing.T) {
 	}
 	if atomic.LoadInt32(&seenWithTools) != 2 || atomic.LoadInt32(&seenWithoutTools) != 2 {
 		t.Fatalf("unexpected call counts withTools=%d withoutTools=%d", seenWithTools, seenWithoutTools)
+	}
+}
+
+func TestExecuteToolCallsParallelAndOrdered(t *testing.T) {
+	calls := []ToolCall{{ID: "a", Function: ToolCallFunction{Name: "slow"}}, {ID: "b", Function: ToolCallFunction{Name: "fast"}}}
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	type result struct {
+		values []string
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		values, err := executeToolCalls(context.Background(), calls, func(ctx context.Context, name, _ string) (string, error) {
+			entered <- struct{}{}
+			<-release
+			return name, nil
+		}, nil)
+		done <- result{values, err}
+	}()
+	<-entered
+	<-entered
+	close(release)
+	got := <-done
+	if got.err != nil {
+		t.Fatal(got.err)
+	}
+	if got.values[0] != "slow" || got.values[1] != "fast" {
+		t.Fatalf("results not ordered: %#v", got.values)
+	}
+}
+
+func TestExecuteToolCallsSerializesConcurrentEvents(t *testing.T) {
+	calls := []ToolCall{{ID: "a", Function: ToolCallFunction{Name: "a"}}, {ID: "b", Function: ToolCallFunction{Name: "b"}}}
+	var inEvent atomic.Int32
+	_, err := executeToolCalls(context.Background(), calls, func(context.Context, string, string) (string, error) { time.Sleep(time.Millisecond); return "ok", nil }, func(_ int, _ ToolCall, _ string, _ bool) error {
+		if inEvent.Add(1) != 1 {
+			t.Error("event callback ran concurrently")
+		}
+		time.Sleep(time.Millisecond)
+		inEvent.Add(-1)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCompleteChatWithToolsReturnsErrorOnCanceledContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"choices": []map[string]interface{}{
+				{
+					"finish_reason": "tool_calls",
+					"message": map[string]interface{}{
+						"role":    "assistant",
+						"content": "",
+						"tool_calls": []map[string]interface{}{
+							{
+								"id":       "call_1",
+								"type":     "function",
+								"function": map[string]string{"name": "t1", "arguments": `{}`},
+							},
+							{
+								"id":       "call_2",
+								"type":     "function",
+								"function": map[string]string{"name": "t2", "arguments": `{}`},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	client := NewStreamClient(5 * time.Second)
+	_, err := client.CompleteChatWithTools(ctx, StreamRequest{
+		BaseURL:  srv.URL,
+		APIKey:   "test-key",
+		Model:    "mock-model",
+		Messages: []ChatMessage{{Role: "user", Content: "test"}},
+		Tools:    []ToolDef{{Type: "function", Function: ToolFunctionDef{Name: "t1"}}},
+	}, func(_ context.Context, _ string, _ string) (string, error) {
+		cancel()
+		return "", context.Canceled
+	}, 3)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }

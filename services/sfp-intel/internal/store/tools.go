@@ -41,6 +41,10 @@ ORDER BY trade_date DESC LIMIT ?`, cand, normMkt, days)
 				tmp = append(tmp, b)
 			}
 		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			continue
+		}
 		_ = rows.Close()
 		if len(tmp) > 0 {
 			for i, j := 0, len(tmp)-1; i < j; i, j = i+1, j-1 {
@@ -136,6 +140,10 @@ ORDER BY day DESC LIMIT ?`, cand, limit)
 					"day": day, "newsCount": cnt, "surgeRatio": ratio, "sampleTitle": strings.TrimSpace(sample),
 				})
 			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			continue
 		}
 		_ = rows.Close()
 		if len(events) > 0 {
@@ -233,6 +241,10 @@ ORDER BY period_end DESC LIMIT 6`, cand, normMkt)
 				periods = append(periods, row)
 			}
 		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			continue
+		}
 		_ = rows.Close()
 		if len(periods) > 0 {
 			break
@@ -240,23 +252,274 @@ ORDER BY period_end DESC LIMIT 6`, cand, normMkt)
 	}
 	out["financialPeriods"] = periods
 
+	if r, ok := s.latestResearchRating(ctx, cands, normMkt); ok {
+		rObj := map[string]interface{}{
+			"rating":     r.Rating,
+			"conclusion": r.Conclusion,
+		}
+		setOptFloat(rObj, "totalScore", r.TotalScore)
+		setOptFloat(rObj, "fwdPe", r.FwdPE)
+		setOptFloat(rObj, "targetPrice", r.TargetPrice)
+		setOptFloat(rObj, "targetUpsidePct", r.TargetUpside)
+		out["researchRating"] = rObj
+	}
+	return out
+}
+
+type researchRatingRow struct {
+	Rating       string
+	Conclusion   string
+	TotalScore   sql.NullFloat64
+	FwdPE        sql.NullFloat64
+	TargetPrice  sql.NullFloat64
+	TargetUpside sql.NullFloat64
+}
+
+func inferToolMarket(symbol, market string) string {
+	if m := normalizeContextMarket(market); m == "US" || m == "HK" || m == "CN" {
+		return m
+	}
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	switch {
+	case strings.HasSuffix(sym, ".HK"):
+		return "HK"
+	case strings.HasSuffix(sym, ".SH"), strings.HasSuffix(sym, ".SZ"), strings.HasSuffix(sym, ".SS"):
+		return "CN"
+	case strings.HasSuffix(sym, ".US"):
+		return "US"
+	default:
+		return "US"
+	}
+}
+
+func (s *Store) latestResearchRating(ctx context.Context, cands []string, normMkt string) (researchRatingRow, bool) {
 	for _, cand := range cands {
+		var row researchRatingRow
 		var rating, conclusion sql.NullString
-		var totalScore, fwdPE, targetPrice, targetUpside sql.NullFloat64
-		if err := s.db.QueryRowContext(ctx, `
+		err := s.db.QueryRowContext(ctx, `
+SELECT rating, total_score, fwd_pe, target_price, target_upside, IFNULL(conclusion,'')
+FROM research_company_rating
+WHERE symbol=? AND market=?
+ORDER BY batch_id DESC LIMIT 1`, cand, normMkt).Scan(
+			&rating, &row.TotalScore, &row.FwdPE, &row.TargetPrice, &row.TargetUpside, &conclusion,
+		)
+		if err != nil && strings.Contains(strings.ToLower(err.Error()), "unknown column") {
+			err = s.db.QueryRowContext(ctx, `
 SELECT rating, total_score, fwd_pe, target_price, target_upside, IFNULL(conclusion,'')
 FROM research_company_rating
 WHERE symbol=?
-ORDER BY batch_id DESC LIMIT 1`, cand).Scan(&rating, &totalScore, &fwdPE, &targetPrice, &targetUpside, &conclusion); err == nil && rating.Valid {
-			rObj := map[string]interface{}{
-				"rating":     rating.String,
-				"conclusion": strings.TrimSpace(conclusion.String),
+ORDER BY batch_id DESC LIMIT 1`, cand).Scan(
+				&rating, &row.TotalScore, &row.FwdPE, &row.TargetPrice, &row.TargetUpside, &conclusion,
+			)
+		}
+		if err == nil && rating.Valid {
+			row.Rating = rating.String
+			row.Conclusion = strings.TrimSpace(conclusion.String)
+			return row, true
+		}
+	}
+	return researchRatingRow{}, false
+}
+
+func (s *Store) loadLatestPickRun(ctx context.Context, mkt string, limit int) map[string]interface{} {
+	var id int64
+	var date, rm, status, raw sql.NullString
+	err := s.db.QueryRowContext(ctx, `
+SELECT pick_id, trade_date, market, status, context_json
+FROM market_stock_pick
+WHERE status IN ('ok','partial','empty') AND market=?
+ORDER BY trade_date DESC, pick_id DESC LIMIT 1`, mkt).Scan(&id, &date, &rm, &status, &raw)
+	if err != nil {
+		return nil
+	}
+	latest := map[string]interface{}{
+		"pickId":    id,
+		"tradeDate": strings.TrimSpace(date.String),
+		"market":    strings.TrimSpace(rm.String),
+	}
+	if status.Valid && strings.TrimSpace(status.String) != "" {
+		latest["status"] = strings.TrimSpace(status.String)
+	}
+	if raw.Valid && strings.TrimSpace(raw.String) != "" {
+		var run struct {
+			Run map[string]interface{} `json:"run"`
+		}
+		if json.Unmarshal([]byte(raw.String), &run) == nil && run.Run != nil {
+			for _, key := range []string{"regime", "regimeLabel", "regimeExposureMultiplier", "regimeVol20", "regimeReason"} {
+				if v, ok := run.Run[key]; ok {
+					latest[key] = v
+				}
 			}
-			setOptFloat(rObj, "totalScore", totalScore)
-			setOptFloat(rObj, "fwdPe", fwdPE)
-			setOptFloat(rObj, "targetPrice", targetPrice)
-			setOptFloat(rObj, "targetUpsidePct", targetUpside)
-			out["researchRating"] = rObj
+		}
+	}
+	pickRows, err := s.db.QueryContext(ctx, `
+SELECT symbol, name, rank_no, pick_score, `+"`signal`"+`, recommendation, summary
+FROM market_stock_pick_item
+WHERE pick_id=?
+ORDER BY rank_no LIMIT ?`, id, limit)
+	if err != nil {
+		return latest
+	}
+	defer pickRows.Close()
+	picks := []map[string]interface{}{}
+	for pickRows.Next() {
+		var sym string
+		var name, sig, reco, summary sql.NullString
+		var rank sql.NullInt64
+		var score sql.NullFloat64
+		if pickRows.Scan(&sym, &name, &rank, &score, &sig, &reco, &summary) == nil {
+			x := map[string]interface{}{
+				"symbol":         strings.TrimSpace(sym),
+				"name":           strings.TrimSpace(name.String),
+				"rank":           rank.Int64,
+				"signal":         strings.TrimSpace(sig.String),
+				"recommendation": strings.TrimSpace(reco.String),
+				"summary":        strings.TrimSpace(summary.String),
+			}
+			setOptFloat(x, "pickScore", score)
+			picks = append(picks, x)
+		}
+	}
+	if pickRows.Err() == nil {
+		latest["items"] = picks
+	}
+	return latest
+}
+
+// ToolPickRankingLatest returns the newest pick run and most frequently picked symbols.
+func (s *Store) ToolPickRankingLatest(ctx context.Context, market string, days, limit int) map[string]interface{} {
+	mkt := normalizeContextMarket(market)
+	if mkt != "US" && mkt != "HK" && mkt != "CN" {
+		mkt = ""
+	}
+	if days < 1 || days > 180 {
+		days = 30
+	}
+	if limit < 1 || limit > 20 {
+		limit = 10
+	}
+	out := map[string]interface{}{"market": mkt, "days": days}
+	if s == nil || s.db == nil {
+		out["message"] = "选股数据暂不可用"
+		return out
+	}
+
+	if mkt != "" {
+		if latest := s.loadLatestPickRun(ctx, mkt, limit); latest != nil {
+			out["latest"] = latest
+		}
+	} else {
+		var byMarket []map[string]interface{}
+		var newest map[string]interface{}
+		newestDate := ""
+		var newestID int64
+		for _, m := range []string{"US", "HK", "CN"} {
+			if run := s.loadLatestPickRun(ctx, m, limit); run != nil {
+				byMarket = append(byMarket, run)
+				td, _ := run["tradeDate"].(string)
+				pid, _ := run["pickId"].(int64)
+				if newest == nil || td > newestDate || (td == newestDate && pid > newestID) {
+					newestDate = td
+					newestID = pid
+					newest = run
+				}
+			}
+		}
+		if len(byMarket) > 0 {
+			out["latestByMarket"] = byMarket
+			out["latest"] = newest
+		}
+	}
+
+	query := `
+SELECT i.symbol, i.market, MIN(p.trade_date), MAX(p.trade_date), COUNT(DISTINCT p.trade_date),
+       MAX(i.pick_score),
+       SUBSTRING_INDEX(GROUP_CONCAT(i.` + "`signal`" + ` ORDER BY p.trade_date DESC, p.pick_id DESC), ',', 1)
+FROM market_stock_pick_item i
+JOIN market_stock_pick p ON p.pick_id=i.pick_id
+WHERE p.trade_date>=DATE_SUB(CURDATE(), INTERVAL ? DAY) AND p.status IN ('ok','partial','empty')`
+	args := []interface{}{days}
+	if mkt != "" {
+		query += ` AND i.market=?`
+		args = append(args, mkt)
+	}
+	query += ` GROUP BY i.symbol, i.market ORDER BY COUNT(DISTINCT p.trade_date) DESC, MAX(p.trade_date) DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err == nil {
+		defer rows.Close()
+		items := []map[string]interface{}{}
+		for rows.Next() {
+			var sym, m, first, last string
+			var sig sql.NullString
+			var cnt int
+			var score sql.NullFloat64
+			if rows.Scan(&sym, &m, &first, &last, &cnt, &score, &sig) == nil {
+				x := map[string]interface{}{
+					"symbol":              sym,
+					"market":              m,
+					"firstRecommended":    first,
+					"lastRecommended":     last,
+					"recommendationCount": cnt,
+					"signal":              strings.TrimSpace(sig.String),
+				}
+				setOptFloat(x, "latestPickScore", score)
+				items = append(items, x)
+			}
+		}
+		if rows.Err() == nil {
+			out["ranking"] = items
+		}
+	}
+	if out["ranking"] == nil {
+		out["ranking"] = []map[string]interface{}{}
+	}
+	return out
+}
+
+// ToolResearchDebate returns latest rating plus the latest available structured debate.
+func (s *Store) ToolResearchDebate(ctx context.Context, symbol, market string) map[string]interface{} {
+	normMkt := inferToolMarket(symbol, market)
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	out := map[string]interface{}{"symbol": sym, "market": normMkt}
+	if s == nil || s.db == nil || sym == "" {
+		out["error"] = "研究数据源不可用或标的为空"
+		return out
+	}
+
+	cands := contextSymbolCandidates(sym, normMkt)
+	if r, ok := s.latestResearchRating(ctx, cands, normMkt); ok {
+		rObj := map[string]interface{}{
+			"rating":     r.Rating,
+			"conclusion": r.Conclusion,
+		}
+		setOptFloat(rObj, "total_score", r.TotalScore)
+		setOptFloat(rObj, "fwd_pe", r.FwdPE)
+		setOptFloat(rObj, "target_price", r.TargetPrice)
+		setOptFloat(rObj, "target_upside", r.TargetUpside)
+		out["rating"] = rObj
+	}
+
+	for _, cand := range cands {
+		var raw sql.NullString
+		err := s.db.QueryRowContext(ctx, `
+SELECT debate_json FROM research_company_rating_version
+WHERE symbol=? AND market=? AND debate_json IS NOT NULL AND debate_json<>''
+ORDER BY version_no DESC, id DESC LIMIT 1`, cand, normMkt).Scan(&raw)
+		if err != nil {
+			low := strings.ToLower(err.Error())
+			if strings.Contains(low, "unknown column") && !strings.Contains(low, "debate_json") {
+				err = s.db.QueryRowContext(ctx, `
+SELECT debate_json FROM research_company_rating_version
+WHERE symbol=? AND debate_json IS NOT NULL AND debate_json<>''
+ORDER BY version_no DESC, id DESC LIMIT 1`, cand).Scan(&raw)
+			}
+		}
+		if err == nil && raw.Valid && strings.TrimSpace(raw.String) != "" {
+			var debate interface{}
+			if json.Unmarshal([]byte(raw.String), &debate) == nil {
+				out["debate"] = debate
+			}
 			break
 		}
 	}

@@ -22,6 +22,32 @@
           <span :class="chgClass(row.pnlPct)">{{ fmtPct(row.pnlPct) }}</span>
         </template>
       </el-table-column>
+      <el-table-column label="动态止损价" width="125">
+        <template #default="{row}">
+          <el-tooltip v-if="row.exitState" placement="top">
+            <template #content>最高水线 {{ fmtNum(row.highWaterMark) }} · ATR14 {{ fmtNum(row.lastAtr) }}<br>入场 {{ fmtNum(row.entryPrice) }} · {{ row.entryDate || '--' }}</template>
+            <span>{{ fmtNum(row.trailingStopPrice) }}</span>
+          </el-tooltip>
+          <span v-else>--</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="距止损%" width="105">
+        <template #default="{row}">
+          <span :class="stopClass(row.distanceToStopPct)">{{ fmtPct(row.distanceToStopPct) }}</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="止盈阶段" width="145">
+        <template #default="{row}">
+          <el-tag v-if="row.exitState" :type="Number(row.tpStage) >= 2 ? 'success' : Number(row.tpStage) === 1 ? 'warning' : 'info'">{{ Number(row.tpStage) }}/2 {{ row.tpStageLabel }}</el-tag>
+          <span v-else>--</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="持有天数" width="120">
+        <template #default="{row}">
+          <span v-if="row.holdingDays != null" :class="holdingClass(row.timeStopStatus)">{{ row.holdingDays }}天 / 20日</span>
+          <span v-else>--</span>
+        </template>
+      </el-table-column>
       <el-table-column prop="currency" label="币种" width="80"/>
       <el-table-column label="操作" width="120">
         <template #default="{row}">
@@ -32,8 +58,9 @@
   </div>
 </template>
 <script setup name="TradePositions">
-import { getTradePositions } from '@/api/trade'
+import { getTradePositionExitStates, getTradePositions } from '@/api/trade'
 import { getQuotesHub } from '@/composables/useMarketQuotesWs'
+import { mergePositionExitStates, updatePositionExitDistance } from '@/utils/positionExitHelper'
 const loading=ref(false); const list=ref([]); const msg=ref('')
 let unsubQuotes=null
 function posPair(row){
@@ -45,9 +72,11 @@ function posPair(row){
   else if(raw.endsWith('.SH')||raw.endsWith('.SZ')||raw.endsWith('.SS')){ symbol=raw.split('.')[0]; market='CN' }
   return {symbol, market}
 }
-function fmtNum(v){ const n=Number(v); return Number.isFinite(n)?n.toFixed(2):'--' }
-function fmtPct(v){ const n=Number(v); if(!Number.isFinite(n)) return '--'; return `${n>0?'+':''}${n.toFixed(2)}%` }
+function fmtNum(v){ const n=Number(v); return v!=null&&Number.isFinite(n)?n.toFixed(2):'--' }
+function fmtPct(v){ const n=Number(v); if(v==null||!Number.isFinite(n)) return '--'; return `${n>0?'+':''}${n.toFixed(2)}%` }
 function chgClass(v){ const n=Number(v); if(!Number.isFinite(n)||n===0) return ''; return n>0?'up':'down' }
+function stopClass(v){ const n=Number(v); if(v==null||!Number.isFinite(n)) return ''; return n<=0?'stop-breached':n<=3?'stop-near':'' }
+function holdingClass(status){ return status==='overdue'?'time-overdue':status==='soon'?'time-soon':'' }
 function dropQuoteSub(){ if(unsubQuotes){ unsubQuotes(); unsubQuotes=null } }
 function applyLive(payload){
   const items=(payload&&payload.items)||[]
@@ -61,7 +90,7 @@ function applyLive(payload){
     const cost=Number(row.costPrice)
     const chg=hit.changePct??hit.changeRate
     const pnl=cost? (last/cost-1)*100 : row.pnlPct
-    return {...row, last, changePct: chg!=null?Number(chg):row.changePct, pnlPct: Number.isFinite(pnl)?pnl:row.pnlPct, quoteSource:'live'}
+    return {...updatePositionExitDistance(row, last), changePct: chg!=null?Number(chg):row.changePct, pnlPct: Number.isFinite(pnl)?pnl:row.pnlPct, quoteSource:'live'}
   })
 }
 function syncQuoteSub(){
@@ -73,8 +102,8 @@ function syncQuoteSub(){
 async function load(){
   loading.value=true
   try{
-    const res=await getTradePositions(); const d=res.data||{}
-    list.value=d.positions||[]; msg.value=d.message||(d.configured===false?'未配置长桥凭证':'')
+    const [res, exitRes]=await Promise.all([getTradePositions(), getTradePositionExitStates().catch(()=>({data:{items:[]}}))]); const d=res.data||{}
+    list.value=mergePositionExitStates(d.positions||[], exitRes.data?.items||[]); msg.value=d.message||(d.configured===false?'未配置长桥凭证':'')
     syncQuoteSub()
   } finally { loading.value=false }
 }
@@ -87,4 +116,8 @@ onBeforeUnmount(dropQuoteSub)
 .mb16{margin-bottom:16px}
 .up{color:var(--el-color-danger)}
 .down{color:var(--el-color-success)}
+.stop-near{color:var(--el-color-warning);font-weight:700}
+.stop-breached{color:var(--el-color-danger);font-weight:700}
+.time-soon{color:var(--el-color-warning);font-weight:700}
+.time-overdue{color:var(--el-color-danger);font-weight:700}
 </style>

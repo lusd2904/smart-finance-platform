@@ -182,15 +182,17 @@ def compound_range(series_dates, bench, start_excl, end_incl):
 
 def load_daily_bars_batch(c, market, symbols, min_td):
     """按 (market, min_trade_date) 批量拉取相关股票日线到内存索引，彻底消除 N+1 SQL。
-    返回 {symbol: [(trade_date_str, open_or_None, close, high_or_None, low_or_None, vol_or_None), ...]}（按 trade_date 升序）。
+    返回 {symbol: [(trade_date_str, open_or_None, close, high_or_None, low_or_None, vol_or_None, source), ...]}（按 trade_date 升序）。
+    旧 4 列 stub 保持原有 6 元组；缺 source 列的完整日线以空来源表示原始行情。
     """
     bars = {}
     if not symbols:
         return bars
+    source_expr = ", source" if "source" in table_columns(c, "market_price_history_daily") else ""
     for batch in _chunks(sorted(set(symbols)), 500):
         ph = ",".join(["%s"] * len(batch))
         sql = (
-            "SELECT symbol, trade_date, open_price, high_price, low_price, close_price, volume "
+            f"SELECT symbol, trade_date, open_price, high_price, low_price, close_price, volume{source_expr} "
             "FROM market_price_history_daily "
             f"WHERE market=%s AND trade_date>=%s AND symbol IN ({ph}) AND close_price>0 "
             "ORDER BY symbol, trade_date"
@@ -207,7 +209,10 @@ def load_daily_bars_batch(c, market, symbols, min_td):
             hi_f = float(hi) if hi is not None and float(hi) > 0 else None
             lo_f = float(lo) if lo is not None and float(lo) > 0 else None
             vol_f = float(vol) if vol is not None else None
-            bars.setdefault(sym, []).append((str(d), op_f, float(cl), hi_f, lo_f, vol_f))
+            bar = (str(d), op_f, float(cl), hi_f, lo_f, vol_f)
+            if len(row) >= 7:
+                bar += (row[7] if len(row) > 7 else None,)
+            bars.setdefault(sym, []).append(bar)
     return bars
 
 
@@ -239,30 +244,64 @@ def load_adj_factors_batch(c, market, symbols, min_td):
             args = [min_td, *batch]
         try:
             rows = q(c, sql, args)
+            where_mkt = "market=%s AND " if has_mkt else ""
+            outer_mkt = "a.market=%s AND " if has_mkt else ""
+            anchors = q(
+                c,
+                f"SELECT a.symbol, a.trade_date, a.{factor_col} FROM market_adj_factor a "
+                "INNER JOIN (SELECT symbol, MAX(trade_date) AS anchor_date FROM market_adj_factor "
+                f"WHERE {where_mkt}trade_date<%s AND symbol IN ({ph}) AND {factor_col}>0 GROUP BY symbol) anchor "
+                "ON a.symbol=anchor.symbol AND a.trade_date=anchor.anchor_date "
+                f"WHERE {outer_mkt}a.{factor_col}>0 ORDER BY a.symbol, a.trade_date",
+                [*args, market] if has_mkt else args,
+            )
         except (pymysql.MySQLError, RuntimeError):
             return {}
-        for sym, d, f in rows:
-            adj.setdefault(sym, []).append((str(d), float(f)))
-    return adj
+        for sym, d, f in [*anchors, *rows]:
+            adj.setdefault(sym, {})[str(d)] = float(f)
+    return {sym: sorted(series.items()) for sym, series in adj.items()}
 
 
 def adj_ratio_to_latest(adj_series, td):
     """计算 td 当日相对最新复权基准的复权比 f(td)/f(latest)。
     无论是前复权因子还是后复权因子，f(td)/f(latest) 恒等于 qfq(td)/raw(td)。
     """
-    if not adj_series:
-        return None
-    f_latest = adj_series[-1][1]
-    if f_latest <= 0:
-        return None
-    dates = [d for d, _ in adj_series]
-    idx = bisect.bisect_right(dates, td) - 1
-    if idx < 0:
-        return None
-    f_td = adj_series[idx][1]
-    if f_td <= 0:
-        return None
-    return f_td / f_latest
+    return adj_ratios_to_latest(adj_series, [td])[0]
+
+
+def adj_ratios_to_latest(adj_series, trade_dates, sources=None):
+    """纯函数：按升序因子计算比值序列，缺历史返回 None，已前复权行固定为 1。"""
+    series = adj_series or []
+    dates = [d for d, _ in series]
+    f_latest = series[-1][1] if series else 0.0
+    ratios = []
+    for i, td in enumerate(trade_dates):
+        source = sources[i] if sources is not None and i < len(sources) else None
+        pos = bisect.bisect_right(dates, td) - 1
+        if "|qfq" in str(source or "").lower():
+            ratios.append(1.0)
+        elif pos < 0 or f_latest <= 0 or series[pos][1] <= 0:
+            ratios.append(None)
+        else:
+            ratios.append(series[pos][1] / f_latest)
+    return ratios
+
+
+def adjusted_daily_bars(bars, adj_series):
+    """将完整日线 OHLC 对齐最新基准；保留已前复权行及旧短元组的历史约定。"""
+    ratios = adj_ratios_to_latest(adj_series, [b[0] for b in bars], [b[6] if len(b) > 6 else None for b in bars])
+    out = []
+    for bar, ratio in zip(bars, ratios):
+        if len(bar) <= 6 or ratio is None or ratio == 1.0:
+            out.append(bar)
+            continue
+        adjusted = list(bar)
+        for i in (1, 2, 3, 4):
+            if adjusted[i] is not None:
+                adjusted[i] *= ratio
+        adjusted[6] = str(bar[6] or "") + "|qfq"
+        out.append(tuple(adjusted))
+    return out
 
 
 def _is_untradable_t1(bar, prev_close, market):
@@ -291,6 +330,7 @@ def resolve_entry_price(sess, td, item_price, bars, adj_series=None, market=""):
     盘中版优先复权盘中价，否则退回 T+1 开盘价。
     返回 (entry_price, after_bars)，其中 after_bars 为 trade_date > td 的日线序列。
     """
+    bars = adjusted_daily_bars(bars, adj_series) if bars else []
     prev_close = None
     after = []
     if bars:

@@ -8,14 +8,20 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 type repoState struct {
-	ownerID     int64
-	hasCredRow  bool
-	hasIntent   bool
-	rowsAffZero bool
-	failSettings bool
+	ownerID       int64
+	hasCredRow    bool
+	hasIntent     bool
+	rowsAffZero   bool
+	failSettings  bool
+	exitRows      []driver.Value
+	exitErr       error
+	exitQueryUser int64
 }
 
 type repoConnector struct{ st *repoState }
@@ -52,6 +58,18 @@ func (c *repoConn) ExecContext(_ context.Context, query string, args []driver.Na
 
 func (c *repoConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	q := strings.ToUpper(query)
+	if strings.Contains(q, "FROM QUANT_POSITION_EXIT_STATE") {
+		uid, _ := args[0].Value.(int64)
+		c.st.exitQueryUser = uid
+		if c.st.exitErr != nil {
+			return nil, c.st.exitErr
+		}
+		rows := &memRepoRows{cols: []string{"market", "symbol", "entry_date", "entry_price", "high_water_mark", "tp_stage", "last_atr", "trailing_stop_price", "update_time"}}
+		if c.st.exitRows != nil {
+			rows.rows = [][]driver.Value{c.st.exitRows}
+		}
+		return rows, nil
+	}
 	switch {
 	case strings.Contains(q, "FROM TRADE_ORDER_INTENT"):
 		reqUID, _ := args[1].Value.(int64)
@@ -142,5 +160,31 @@ func TestRepoSettingsAndOrderIntentIsolation(t *testing.T) {
 	}
 	if err := rp.UpdateOrderIntent(ctx, "ord-new", 1, "submitted", "B-1", "ok"); err != nil {
 		t.Fatalf("UpdateOrderIntent failed: %v", err)
+	}
+}
+
+func TestListPositionExitStatesTenantIsolationAndMissingTable(t *testing.T) {
+	st := &repoState{exitRows: []driver.Value{"US", "AAPL", "2026-12-01", 100.0, 110.0, int64(1), 2.5, 105.0, time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC)}}
+	db := sql.OpenDB(&repoConnector{st: st})
+	defer db.Close()
+	rp := &Repo{DB: db}
+	items, err := rp.ListPositionExitStates(context.Background(), 42)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("ListPositionExitStates items=%+v err=%v", items, err)
+	}
+	if st.exitQueryUser != 42 || items[0].Symbol != "AAPL" || items[0].TPStage != 1 {
+		t.Fatalf("tenant filtering or scan incorrect: uid=%d items=%+v", st.exitQueryUser, items)
+	}
+	if _, err := rp.ListPositionExitStates(context.Background(), 0); err == nil {
+		t.Fatal("non-positive userID must fail closed")
+	}
+	st.exitErr = &mysql.MySQLError{Number: 1146, Message: "Table 'db.quant_position_exit_state' doesn't exist"}
+	items, err = rp.ListPositionExitStates(context.Background(), 42)
+	if err != nil || items == nil || len(items) != 0 {
+		t.Fatalf("missing table must return empty slice, items=%v err=%v", items, err)
+	}
+	st.exitErr = fmt.Errorf("connection reset")
+	if _, err := rp.ListPositionExitStates(context.Background(), 42); err == nil || err.Error() != "connection reset" {
+		t.Fatalf("non-1146 errors must propagate, got %v", err)
 	}
 }

@@ -3,9 +3,12 @@ package repo
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/platform"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
@@ -15,6 +18,54 @@ type Repo struct {
 	CredentialKey string
 	JWTSecret     string
 	AppEnv        string
+}
+
+// PositionExitState is the read-only ATR exit snapshot for one user's position.
+type PositionExitState struct {
+	Market            string    `json:"market"`
+	Symbol            string    `json:"symbol"`
+	EntryDate         string    `json:"entryDate"`
+	EntryPrice        float64   `json:"entryPrice"`
+	HighWaterMark     float64   `json:"highWaterMark"`
+	TPStage           int       `json:"tpStage"`
+	LastATR           float64   `json:"lastAtr"`
+	TrailingStopPrice float64   `json:"trailingStopPrice"`
+	UpdateTime        time.Time `json:"updateTime"`
+}
+
+// ListPositionExitStates returns only the authenticated user's exit-state rows.
+func (r *Repo) ListPositionExitStates(ctx context.Context, userID int) ([]PositionExitState, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("invalid user ID")
+	}
+	if r == nil || r.DB == nil {
+		return nil, fmt.Errorf("position exit state db is nil")
+	}
+	rows, err := r.DB.QueryContext(ctx, `
+SELECT market, symbol, entry_date, entry_price, high_water_mark, tp_stage, last_atr, trailing_stop_price, update_time
+FROM quant_position_exit_state
+WHERE user_id = ?
+ORDER BY market, symbol`, userID)
+	if err != nil {
+		var mysqlErr *mysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1146 {
+			return []PositionExitState{}, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]PositionExitState, 0)
+	for rows.Next() {
+		var item PositionExitState
+		if err := rows.Scan(&item.Market, &item.Symbol, &item.EntryDate, &item.EntryPrice, &item.HighWaterMark, &item.TPStage, &item.LastATR, &item.TrailingStopPrice, &item.UpdateTime); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 func (r *Repo) LoadCreds(ctx context.Context, userID int) (tradeexec.Creds, error) {

@@ -85,6 +85,12 @@ func defaultAgentTools() []llm.ToolDef {
 				},
 			},
 		},
+		{
+			Type: "function", Function: llm.ToolFunctionDef{Name: "get_pick_ranking_and_latest", Description: "查询最新选股结果与近期高频推荐排名", Parameters: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"market": map[string]interface{}{"type": "string"}, "days": map[string]interface{}{"type": "integer"}, "limit": map[string]interface{}{"type": "integer"}}}},
+		},
+		{
+			Type: "function", Function: llm.ToolFunctionDef{Name: "get_research_debate", Description: "查询公司最新研究评级与 Bull/Bear/Risk 辩论", Parameters: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"symbol": map[string]interface{}{"type": "string"}, "market": map[string]interface{}{"type": "string"}}, "required": []string{"symbol"}}},
+		},
 	}
 }
 
@@ -134,6 +140,10 @@ func (s *Server) buildChatToolExecutor(authHeader string) llm.ToolExecutor {
 			return marshalToolPayload(s.Store.ToolFinancials(tctx, args.Symbol, args.Market)), nil
 		case "get_factor_shap":
 			return marshalToolPayload(s.Store.ToolFactorShap(tctx, args.Symbol, args.Market)), nil
+		case "get_pick_ranking_and_latest":
+			return marshalToolPayload(s.Store.ToolPickRankingLatest(tctx, args.Market, args.Days, args.Limit)), nil
+		case "get_research_debate":
+			return marshalToolPayload(s.Store.ToolResearchDebate(tctx, args.Symbol, args.Market)), nil
 		default:
 			return "", fmt.Errorf("未知只读工具: %s", name)
 		}

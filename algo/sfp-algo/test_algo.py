@@ -986,5 +986,95 @@ class TestAuditHardening20261204(unittest.TestCase):
         self.assertLess(saved["AMD"][14], -10.0)
 
 
+class TestAdjustmentAnchorAndSources(unittest.TestCase):
+    def test_anchor_merge_and_ratios_for_both_factor_schemas(self):
+        for has_market in (True, False):
+            with self.subTest(market_column=has_market):
+                def handler(sql, args, many):
+                    if "SHOW COLUMNS" in sql:
+                        cols = ["symbol", "trade_date", "total_adj_factor", "adj_factor"] + (["market"] if has_market else [])
+                        return [(col,) for col in cols]
+                    expected_args = (["US"] if has_market else []) + ["2026-11-01", "AAA", "BBB"]
+                    if "INNER JOIN" in sql:
+                        if has_market:
+                            expected_args.append("US")
+                            self.assertIn("WHERE a.market=%s AND", sql)
+                        self.assertIn("SELECT symbol, MAX(trade_date)", sql)
+                        self.assertIn("trade_date<%s", sql)
+                        self.assertIn("GROUP BY symbol", sql)
+                        self.assertEqual(args, expected_args)
+                        return [("BBB", "2026-10-20", 3.0), ("AAA", "2026-10-10", 2.0)]
+                    self.assertIn("total_adj_factor", sql)
+                    self.assertEqual(args, expected_args)
+                    return [("AAA", "2026-11-03", 4.0), ("BBB", "2026-11-03", 6.0), ("AAA", "2026-11-03", 4.0)]
+
+                c = MockConn(handler)
+                got = algo.load_adj_factors_batch(c, "US", ["BBB", "AAA", "AAA"], "2026-11-01")
+                self.assertEqual(got["AAA"], [("2026-10-10", 2.0), ("2026-11-03", 4.0)])
+                self.assertEqual(got["BBB"], [("2026-10-20", 3.0), ("2026-11-03", 6.0)])
+                self.assertEqual(algo.adj_ratios_to_latest(got["AAA"], ["2026-10-09", "2026-11-01", "2026-11-03"]), [None, 0.5, 1.0])
+                self.assertEqual(len(c.executed), 3)
+                # 窗口前端原价 100 与拆股后 50 应归一到连续的 50。
+                bars = [("2026-11-01", 100.0, 100.0, 100.0, 100.0, 1000.0, "yahoo"),
+                        ("2026-11-03", 50.0, 50.0, 50.0, 50.0, 2000.0, "yahoo")]
+                adjusted = algo.adjusted_daily_bars(bars, got["AAA"])
+                self.assertEqual([b[2] for b in adjusted], [50.0, 50.0])
+
+    def test_loaded_qfq_and_raw_bars_are_adjusted_once(self):
+        def handler(sql, args, many):
+            if "SHOW COLUMNS" in sql:
+                return [("source",)]
+            self.assertIn("volume, source", sql)
+            return [
+                ("AAA", "2026-11-01", 50.0, 55.0, 45.0, 50.0, 1000.0, "yahoo|qfq"),
+                ("AAA", "2026-11-02", 100.0, 110.0, 90.0, 100.0, 1000.0, "yahoo"),
+                ("AAA", "2026-11-03", 50.0, 55.0, 45.0, 50.0, 1000.0, "stooq|QFQ"),
+                ("AAA", "2026-11-04", 50.0, 55.0, 45.0, 50.0, 1000.0, None),
+            ]
+
+        bars = algo.load_daily_bars_batch(MockConn(handler), "US", ["AAA"], "2026-11-01")["AAA"]
+        factors = [("2026-10-01", 2.0), ("2026-11-04", 4.0)]
+        adjusted = algo.adjusted_daily_bars(bars, factors)
+        self.assertEqual([b[1:6] for b in adjusted], [(50.0, 50.0, 55.0, 45.0, 1000.0)] * 4)
+        self.assertEqual(algo.adjusted_daily_bars(adjusted, factors), adjusted)
+        self.assertEqual(bars[1][2], 100.0)  # 纯函数不污染原始缓存。
+        entry, after = algo.resolve_entry_price("close", "2026-11-01", 100.0, bars, factors, "US")
+        self.assertEqual(entry, 50.0)
+        self.assertEqual([b[2] for b in after], [50.0, 50.0, 50.0])
+        # 选股盘中价来自独立原始报价，不能继承日线的 |qfq 标记而跳过复权。
+        intraday, _ = algo.resolve_entry_price("intraday", "2026-11-01", 100.0, bars, factors, "US")
+        self.assertEqual(intraday, 50.0)
+
+    def test_missing_optional_schema_and_short_stubs_degrade(self):
+        def handler(sql, args, many):
+            if "SHOW COLUMNS FROM `market_adj_factor`" in sql:
+                raise RuntimeError("table missing")
+            if "SHOW COLUMNS" in sql:
+                return [("symbol",), ("trade_date",)]
+            self.assertNotIn("volume, source", sql)
+            return [("AAA", "2026-11-01", 100.0, 110.0, 90.0, 100.0, 1000.0)]
+
+        c = MockConn(handler)
+        bars = algo.load_daily_bars_batch(c, "US", ["AAA"], "2026-11-01")["AAA"]
+        self.assertEqual(algo.load_adj_factors_batch(c, "US", ["AAA"], "2026-11-01"), {})
+        self.assertEqual(algo.adjusted_daily_bars(bars, None), bars)
+        factors = [("2026-10-01", 2.0), ("2026-11-04", 4.0)]
+        self.assertEqual(algo.adjusted_daily_bars(bars, factors)[0][2], 50.0)
+        # 探测到 source 列，但旧测试仍返回 4 列时保持既有前复权约定。
+        def short_handler(sql, args, many):
+            if "SHOW COLUMNS" in sql:
+                return [("source",)]
+            return [("AAA", "2026-11-01", 25.0, 25.0)]
+        short = algo.load_daily_bars_batch(MockConn(short_handler), "US", ["AAA"], "2026-11-01")["AAA"]
+        self.assertEqual(len(short[0]), 6)
+        self.assertEqual(algo.adjusted_daily_bars(short, factors), short)
+
+    def test_ratio_unknown_history_and_qfq_without_factors(self):
+        dates = ["2026-11-01", "2026-11-02", "2026-11-03"]
+        self.assertEqual(algo.adj_ratios_to_latest(None, dates), [None] * 3)
+        self.assertEqual(algo.adj_ratios_to_latest(None, dates, ["yahoo|qfq", None, "stooq|QFQ"]), [1.0, None, 1.0])
+        self.assertIsNone(algo.adj_ratio_to_latest([("2026-11-03", 4.0)], "2026-11-02"))
+
+
 if __name__ == "__main__":
     unittest.main()

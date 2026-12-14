@@ -14,6 +14,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/autoscan"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/platform"
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/repo"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/response"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/service"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
@@ -73,6 +74,23 @@ func (s *Server) Positions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.Success(w, data)
+}
+
+func (s *Server) PositionExitStates(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	if uid <= 0 {
+		response.Error(w, "无法识别当前用户")
+		return
+	}
+	items, err := s.Trade.PositionExitStates(r.Context(), uid)
+	if err != nil {
+		writeSafeErr(w, err)
+		return
+	}
+	if items == nil {
+		items = []repo.PositionExitState{}
+	}
+	response.Success(w, map[string]interface{}{"items": items})
 }
 
 func (s *Server) Orders(w http.ResponseWriter, r *http.Request) {

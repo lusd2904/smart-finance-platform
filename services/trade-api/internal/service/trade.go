@@ -15,12 +15,14 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/auth"
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/repo"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/redis/go-redis/v9"
 )
 
 type TradeRepo interface {
 	LoadCreds(ctx context.Context, userID int) (tradeexec.Creds, error)
+	ListPositionExitStates(ctx context.Context, userID int) ([]repo.PositionExitState, error)
 	LoadSettings(ctx context.Context, userID int) (tradeexec.UserSettings, error)
 	SaveAutoSettings(ctx context.Context, userID int, enabled bool, dailyBuyRatio, maxSymbolPct float64) error
 	CreatePendingOrderIntent(ctx context.Context, clientOrderID string, userID int, market, symbol, side, orderType string, qty, price float64, message string) error
@@ -232,6 +234,16 @@ func (s *Trade) Positions(ctx context.Context, userID int) (map[string]interface
 		"positions":    tradeexec.MergePositionQuotes(positions, quotes),
 		"quotesSource": "longbridge",
 	}, nil
+}
+
+func (s *Trade) PositionExitStates(ctx context.Context, userID int) ([]repo.PositionExitState, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("invalid user ID")
+	}
+	if s == nil || s.Repo == nil {
+		return nil, fmt.Errorf("trade repo is nil")
+	}
+	return s.Repo.ListPositionExitStates(ctx, userID)
 }
 
 func (s *Trade) Orders(ctx context.Context, userID int, scope string) (map[string]interface{}, error) {
