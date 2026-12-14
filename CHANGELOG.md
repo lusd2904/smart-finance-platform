@@ -3,6 +3,27 @@
 所有项目的重要更改都将记录在此文件中。
 
 
+## 2026-12-14 组合风控闭环、排行全市场前复权、移动端 P6–P8 与 Go 安全升级
+
+- **Phase P9：每日清单组合风控闭环、排行动态前复权与移动端 P6–P8 视图（`9464076`、`84ccd47`）**：
+  - `workers/quant-worker` 修复 [portfolio_sizing.go](workers/quant-worker/internal/jobs/portfolio_sizing.go) Regime 暴露倍数二次缩放缺陷，并在 [dailylist.go](workers/quant-worker/internal/jobs/dailylist.go) 每日清单开盘链路接入按市场维度的组合风控（被拦截项先原子抢占再记录跳过原因，保留项按组合预算与 Regime 暴露上限收敛，缺数据时优雅降级；兼容 `DailyItem.Side` 与 `Signal` 口径），补齐 [portfolio_sizing_test.go](workers/quant-worker/internal/jobs/portfolio_sizing_test.go) 与 [dailylist_portfolio_test.go](workers/quant-worker/internal/jobs/dailylist_portfolio_test.go)。
+  - `services/data-api` 将推荐表现与排行 [stock_pick_perf.go](services/data-api/internal/store/stock_pick_perf.go) / [stock_pick_rank.go](services/data-api/internal/store/stock_pick_rank.go) 升级为批量 SQL 查询与全市场动态前复权（按窗口前锚点因子对齐、自动跳过 `|qfq` 防二次复权、缺表优雅降级、补齐 `rows.Err()` 校验、市场名归一化与按交易日去重），补齐 [stock_pick_perf_test.go](services/data-api/internal/store/stock_pick_perf_test.go)（含 `84ccd47` 修复 `staticcheck S1016`）与 [stock_pick_rank_test.go](services/data-api/internal/store/stock_pick_rank_test.go)。
+  - 前端桌面推荐排行（`ruoyi-fastapi-frontend/src/views/market/ranking/index.vue`、`src/utils/rankingHelper.js`）支持搜索、展开查看推荐轨迹与防 CSV 公式注入导出；移动端新增推荐排行页（`src/app/views/Ranking.vue`、`src/app/routes.js`），并在选股与研报视图（`src/app/views/Picks.vue`、`Research.vue`、`ResearchReport.vue`、`src/app/utils/researchHelper.js`）补齐 Phase P6–P8 的 ML 胜率/Regime 展示、三市场研报、财报与 Bull/Bear/Risk 辩论闭环及前端单测。
+- **Go 依赖与 CI 工具链安全升级（`7328e4e`）**：
+  - 将 `data-api`、`market-read`、`sfp-backend`、`trade-api`、`trade-exec`、`quant-worker` 共 6 个 Go 模块的 `golang.org/x/net` 升级至 `v0.64.0`。
+  - 在 [.github/workflows/ci.yml](.github/workflows/ci.yml) 全部 14 处 `actions/setup-go` 启用 `check-latest: true` 自动拉取 `go1.26.12`，消除 `govulncheck` 报告的 Go 标准库与 `x/net` 漏洞，CI 30/30 作业全绿通过。
+
+
+## 2026-12-07（续）侧边栏修复与推荐排行按标的合并
+
+- **推荐排行默认按标的合并与推荐轨迹展示（`30878cc`）**：
+  - `services/data-api` 在 [stock_pick_rank.go](services/data-api/internal/store/stock_pick_rank.go) 与 [stock_pick_perf.go](services/data-api/internal/handlers/stock_pick_perf.go) 默认按标的合并区间重复推荐记录，输出首次推荐时间与推荐次数并补充单测。
+  - 前端 [views/market/ranking/index.vue](ruoyi-fastapi-frontend/src/views/market/ranking/index.vue) 同步改为默认合并视图，展示首次推荐时间与推荐次数。
+- **侧边栏渲染修复与推荐排行/表现能力补回（`a0337dc`、`0d461fa`）**：
+  - 修复 `ruoyi-fastapi-frontend/src/layout/index.vue` 未显式导入 `Sidebar` 组件导致的侧边栏空白问题（`0d461fa` 修正标签大小写满足 ESLint 规则）。
+  - `services/data-api` 补回 `/market/picks/ranking` 与 `/market/picks/performance` 只读接口（[stock_pick_perf.go](services/data-api/internal/store/stock_pick_perf.go)、[stock_pick_rank.go](services/data-api/internal/store/stock_pick_rank.go)），前端补齐 [views/market/ranking/index.vue](ruoyi-fastapi-frontend/src/views/market/ranking/index.vue) 与 `src/api/market/index.js` 调用。
+
+
 ## 2026-12-07 量化模型升级与投研闭环（Phase P6–P8）
 
 - **Phase P8：Agentic 工具调用、多角色投资辩论与三市场财报研究（`f47db21`）**：
