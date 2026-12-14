@@ -1,6 +1,6 @@
 module github.com/lusd2904/smart-finance-platform/services/trade-exec
 
-go 1.24.0
+go 1.26.0
 
 require (
 	github.com/fernet/fernet-go v0.0.0-20240119011108-303da6aec611
@@ -20,7 +20,7 @@ require (
 	github.com/longbridge/openapi-protobufs/gen/go v0.7.0 // indirect
 	github.com/longbridge/openapi-protocol/go v0.5.0 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
-	golang.org/x/net v0.26.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/oauth2 v0.35.0 // indirect
 	google.golang.org/protobuf v1.28.1 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
