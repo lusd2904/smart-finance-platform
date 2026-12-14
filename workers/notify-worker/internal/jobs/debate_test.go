@@ -124,7 +124,7 @@ func TestEnrichTopPicksDebateFailsOverAfterBullOnlySuccess(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		stance := "谨慎"
+		var stance string
 		if req.Model == "first" {
 			if firstCalls.Add(1) > 1 {
 				http.Error(w, "upstream unavailable", http.StatusBadGateway)

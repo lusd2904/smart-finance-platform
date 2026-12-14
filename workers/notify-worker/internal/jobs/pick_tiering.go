@@ -86,7 +86,7 @@ func applyPickTieringWithRegime(picked []map[string]interface{}, buyTh float64, 
 	if n == 0 {
 		return
 	}
-	limit := 1
+	var limit int
 	switch strings.ToLower(strings.TrimSpace(regime)) {
 	case "bull":
 		limit = min(4, int(math.Ceil(float64(n)*0.40)))

@@ -17,7 +17,7 @@ type streakConnector struct {
 }
 
 func (c streakConnector) Connect(context.Context) (driver.Conn, error) {
-	return streakConn{c.query}, nil
+	return streakConn(c), nil
 }
 func (c streakConnector) Driver() driver.Driver { return streakDriver{} }
 

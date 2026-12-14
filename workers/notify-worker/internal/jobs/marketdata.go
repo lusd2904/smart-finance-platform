@@ -226,7 +226,7 @@ func (s *Service) loadLatestSentiment(ctx context.Context, mkt, asOf string) (ma
 	noData := map[string]interface{}{"stale": true, "ageMin": -1}
 	d, backfill, err := pickBackfillAsOf(mkt, asOf)
 	if err != nil {
-		return noData, nil
+		return noData, nil //nolint:nilerr // 非法 asOf fail-closed：不查库，返回 stale=true 的无数据结果
 	}
 	q := `
 SELECT summary, us_score, hk_score, a_score, us_direction, hk_direction, a_direction,
@@ -663,7 +663,7 @@ func (s *Service) loadSymbolNewsEventRatiosWithErr(ctx context.Context, mkt stri
 	}
 	asOfDay, backfill, err := pickBackfillAsOf(mkt, asOf)
 	if err != nil {
-		return out, nil
+		return out, fmt.Errorf("pickBackfillAsOf: %w", err)
 	}
 	dayCond := "day >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)"
 	var dayArgs []any

@@ -253,12 +253,3 @@ func blendPickScoreWithMLV2(rule, ml5, ml10, rankIC, calibrated float64, has10, 
 	}
 	return math.Round(((1-w)*rule+w*target)*100) / 100, w, true
 }
-
-// blendPickScoreWithML merges rule pickScore and ML ensemble score only when ML CV+DSR+PSI gate passes.
-func blendPickScoreWithML(rulePickScore, mlEnsembleScore float64, gatePassed bool) (float64, bool) {
-	if !gatePassed || mlEnsembleScore <= 0 || math.IsNaN(mlEnsembleScore) || math.IsInf(mlEnsembleScore, 0) {
-		return rulePickScore, false
-	}
-	blended := 0.70*rulePickScore + 0.30*mlEnsembleScore
-	return math.Round(blended*100) / 100, true
-}
