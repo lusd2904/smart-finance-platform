@@ -27,8 +27,10 @@ func TestDecryptOrRawRoundTrip(t *testing.T) {
 }
 
 func TestProdRequiresDedicatedKey(t *testing.T) {
-	_, err := DecryptCredential("gAAAAA", "", "jwt-only", "prod")
-	if err == nil {
-		t.Fatal("prod must require CREDENTIAL_ENCRYPTION_KEY")
+	for _, env := range []string{"prod", "production", "staging", ""} {
+		_, err := DecryptCredential("gAAAAA", "", "jwt-only", env)
+		if err == nil {
+			t.Fatalf("env=%q must require CREDENTIAL_ENCRYPTION_KEY and reject JWT fallback", env)
+		}
 	}
 }

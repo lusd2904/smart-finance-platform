@@ -6,14 +6,21 @@ import (
 	"strings"
 )
 
+// DatedReturn associates a daily return with its trading date.
+type DatedReturn struct {
+	Date string
+	Ret  float64
+}
+
 // PortfolioCandidate represents one candidate asset entering portfolio construction.
 type PortfolioCandidate struct {
-	Symbol     string
-	Market     string
-	Industry   string
-	Score      float64
-	Volatility float64   // Annualized volatility (e.g. 0.25 = 25%); computed from Returns if <= 0
-	Returns    []float64 // Trailing ~60d daily returns for correlation & vol calculation
+	Symbol       string
+	Market       string
+	Industry     string
+	Score        float64
+	Volatility   float64       // Annualized volatility (e.g. 0.25 = 25%); computed from Returns if <= 0
+	Returns      []float64     // Trailing ~60d daily returns for backward-compatible correlation & vol calculation
+	DatedReturns []DatedReturn // Optional returns aligned by trading date
 }
 
 // PortfolioOptions controls correlation deduplication, sector caps, and Risk Parity weighting.
@@ -42,12 +49,12 @@ type PortfolioAllocation struct {
 
 // PortfolioResult summarizes constructed portfolio allocations and diversification metrics.
 type PortfolioResult struct {
-	Allocations      []PortfolioAllocation `json:"allocations"`
+	Allocations      []PortfolioAllocation          `json:"allocations"`
 	BySymbol         map[string]PortfolioAllocation `json:"-"`
-	GrossExposure    float64               `json:"grossExposure"`
-	AvgPairwiseCorr  float64               `json:"avgPairwiseCorr"`
-	MaxIndustryShare float64               `json:"maxIndustryShare"`
-	CorrPenalizedCnt int                   `json:"corrPenalizedCount"`
+	GrossExposure    float64                        `json:"grossExposure"`
+	AvgPairwiseCorr  float64                        `json:"avgPairwiseCorr"`
+	MaxIndustryShare float64                        `json:"maxIndustryShare"`
+	CorrPenalizedCnt int                            `json:"corrPenalizedCount"`
 }
 
 func tailCorrelation(a, b []float64) (float64, bool) {
@@ -77,9 +84,70 @@ func tailCorrelation(a, b []float64) (float64, bool) {
 	return num / denom, true
 }
 
+func datedCorrelation(a, b []DatedReturn) (float64, bool) {
+	bm := make(map[string]float64, len(b))
+	for _, r := range b {
+		date := strings.TrimSpace(r.Date)
+		if len(date) >= 10 {
+			date = date[:10]
+		}
+		if date != "" {
+			bm[date] = r.Ret
+		}
+	}
+	var x, y []float64
+	seenA := make(map[string]struct{}, len(a))
+	for _, r := range a {
+		date := strings.TrimSpace(r.Date)
+		if len(date) >= 10 {
+			date = date[:10]
+		}
+		if date == "" {
+			continue
+		}
+		if _, exists := seenA[date]; exists {
+			continue
+		}
+		seenA[date] = struct{}{}
+		if v, ok := bm[date]; ok {
+			x = append(x, r.Ret)
+			y = append(y, v)
+		}
+	}
+	if len(x) < 15 {
+		return 0, false
+	}
+	ma, mb := meanSlice(x), meanSlice(y)
+	var num, da, db float64
+	for i := range x {
+		dx, dy := x[i]-ma, y[i]-mb
+		num += dx * dy
+		da += dx * dx
+		db += dy * dy
+	}
+	denom := math.Sqrt(da * db)
+	if denom <= 1e-12 {
+		return 0, false
+	}
+	return num / denom, true
+}
+
 func resolveCandidateVol(c PortfolioCandidate) float64 {
 	if c.Volatility > 0 && !math.IsNaN(c.Volatility) && !math.IsInf(c.Volatility, 0) {
 		return math.Min(math.Max(c.Volatility, 0.06), 1.50)
+	}
+	if len(c.DatedReturns) > 0 {
+		if len(c.DatedReturns) >= 10 {
+			r := make([]float64, 0, len(c.DatedReturns))
+			for _, d := range c.DatedReturns {
+				r = append(r, d.Ret)
+			}
+			v := annualizedVol(r)
+			if v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+				return math.Min(math.Max(v, 0.06), 1.50)
+			}
+		}
+		return 0.25
 	}
 	if len(c.Returns) >= 10 {
 		v := annualizedVol(c.Returns)
@@ -88,6 +156,13 @@ func resolveCandidateVol(c PortfolioCandidate) float64 {
 		}
 	}
 	return 0.25
+}
+
+func candidateCorrelation(a, b PortfolioCandidate) (float64, bool) {
+	if len(a.DatedReturns) > 0 && len(b.DatedReturns) > 0 {
+		return datedCorrelation(a.DatedReturns, b.DatedReturns)
+	}
+	return tailCorrelation(a.Returns, b.Returns)
 }
 
 // ConstructPortfolio builds an industry-capped, correlation-deduplicated Risk Parity portfolio.
@@ -142,7 +217,7 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 		bestC := 0.0
 		bestSym := ""
 		for _, sel := range selected {
-			corr, ok := tailCorrelation(c.Returns, sel.cand.Returns)
+			corr, ok := candidateCorrelation(c, sel.cand)
 			if ok && corr > bestC {
 				bestC = corr
 				bestSym = sel.cand.Symbol
@@ -304,7 +379,7 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 	pairCnt := 0
 	for i := 0; i < n; i++ {
 		for j := i + 1; j < n; j++ {
-			if c, ok := tailCorrelation(selected[i].cand.Returns, selected[j].cand.Returns); ok {
+			if c, ok := candidateCorrelation(selected[i].cand, selected[j].cand); ok {
 				pairSum += c
 				pairCnt++
 			}

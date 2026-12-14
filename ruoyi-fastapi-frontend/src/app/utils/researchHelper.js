@@ -22,6 +22,22 @@ export function normalizePickInsight(row = {}) {
   }
 }
 
+export function normalizePickTracking(row = {}) {
+  const days = Number(row?.consecutiveDays)
+  const entryBadge = row?.entryStatus === 'new' ? '新入选' : (Number.isFinite(days) && days >= 2 ? '连选' + days + '天' : '')
+  const resonance = row?.ml?.mlResonance === true
+  return { entryBadge, resonance, resonanceText: resonance ? '5D+10D共振' : '' }
+}
+
+export function normalizeDroppedPicks(items, market = '') {
+  return (Array.isArray(items) ? items : []).filter((item) => item && (!market || item.market === market)).map((item) => ({
+    symbol: item.symbol || '',
+    name: item.name || item.symbol || '--',
+    market: item.market || '',
+    previous: [item.prevRecommendation, item.prevPickScore == null ? '' : '分 ' + item.prevPickScore].filter(Boolean).join(' · ')
+  }))
+}
+
 export function normalizeResearchDetail(data = {}) {
   const debate = data?.debate || {}
   return {
@@ -67,4 +83,15 @@ function debateThesis(item) {
 
 function numberOrNull(value) {
   return value == null || value === '' || typeof value === 'boolean' || !Number.isFinite(Number(value)) ? null : Number(value)
+}
+
+// 移动端选股切换市场时必须清空的状态，避免新市场请求失败时仍展示旧市场列表。
+export function emptyPicksMarketState() {
+  return { items: [], droppedItems: [], regimeRuns: [], tradeDate: '', expanded: '', emptyMsg: '', error: '' }
+}
+
+// 报错展示位置：有列表时在列表上方提示（inline），无列表时用空态（empty），确保失败始终可见。
+export function picksErrorPlacement(error, itemCount) {
+  if (!error) return 'none'
+  return Number(itemCount) > 0 ? 'inline' : 'empty'
 }

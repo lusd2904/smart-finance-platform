@@ -56,7 +56,7 @@ func (s *Service) detectPickRegime(ctx context.Context, mkt, tradeDate string, s
 	return factor.DetectRegime(in)
 }
 
-func trailingReturns60(bars []factor.Bar) []float64 {
+func trailingDatedReturns60(bars []factor.Bar) []factor.DatedReturn {
 	if len(bars) < 2 {
 		return nil
 	}
@@ -65,10 +65,10 @@ func trailingReturns60(bars []factor.Bar) []float64 {
 		start = 0
 	}
 	sub := bars[start:]
-	rets := make([]float64, 0, len(sub)-1)
+	rets := make([]factor.DatedReturn, 0, len(sub)-1)
 	for i := 1; i < len(sub); i++ {
 		if sub[i-1].Close > 0 && sub[i].Close > 0 {
-			rets = append(rets, sub[i].Close/sub[i-1].Close-1.0)
+			rets = append(rets, factor.DatedReturn{Date: sub[i].Date, Ret: sub[i].Close/sub[i-1].Close - 1.0})
 		}
 	}
 	return rets
@@ -98,7 +98,7 @@ func selectPortfolioPicks(
 	cands := make([]factor.PortfolioCandidate, 0, len(scored))
 	for _, row := range scored {
 		sym := stringFrom(row["symbol"])
-		if sym == "" {
+		if sym == "" || boolFrom(row["sentimentBlocked"], false) || stringFrom(row["recommendation"]) == "回避" || strings.EqualFold(stringFrom(row["signal"]), "SELL") {
 			continue
 		}
 		bySym[sym] = row
@@ -107,13 +107,18 @@ func selectPortfolioPicks(
 			effScore += 1000.0
 		}
 		bars := trimBars(klineMap[sym], tradeDate)
-		rets := trailingReturns60(bars)
+		datedRets := trailingDatedReturns60(bars)
+		rets := make([]float64, 0, len(datedRets))
+		for _, r := range datedRets {
+			rets = append(rets, r.Ret)
+		}
 		cands = append(cands, factor.PortfolioCandidate{
-			Symbol:   sym,
-			Market:   stringFrom(row["market"]),
-			Industry: stringFrom(row["industry"]),
-			Score:    effScore,
-			Returns:  rets,
+			Symbol:       sym,
+			Market:       stringFrom(row["market"]),
+			Industry:     stringFrom(row["industry"]),
+			Score:        effScore,
+			Returns:      rets,
+			DatedReturns: datedRets,
 		})
 	}
 

@@ -37,7 +37,7 @@ except ImportError:  # pragma: no cover
 import ml_stats
 
 
-MODEL_VERSION = "p6-v1"
+MODEL_VERSION = "p11-v1"
 COST_PCT_MAP = {"US": 0.14, "HK": 0.24, "CN": 0.15}
 HORIZONS = (5, 10)
 DEFAULT_PURGE_DAYS = 5
@@ -62,6 +62,9 @@ FEATURE_NAMES: List[str] = [
     "sent_score",
     "sent_ts_z",
     "fundamental_score",
+    "rev_yoy",
+    "gross_margin",
+    "eps_surprise",
 ]
 
 FEATURE_LABELS: Dict[str, str] = {
@@ -77,6 +80,9 @@ FEATURE_LABELS: Dict[str, str] = {
     "sent_score": "个股舆情分",
     "sent_ts_z": "舆情突增Z",
     "fundamental_score": "基本面评分",
+    "rev_yoy": "营收同比%",
+    "gross_margin": "毛利率%",
+    "eps_surprise": "EPS预期差%",
 }
 
 
@@ -231,8 +237,11 @@ def compute_bar_features(
     sent_score: Optional[float],
     sent_ts_z: Optional[float],
     fundamental_score: Optional[float],
+    rev_yoy: Optional[float] = None,
+    gross_margin: Optional[float] = None,
+    eps_surprise: Optional[float] = None,
 ) -> Dict[str, Optional[float]]:
-    """根据截止 idx 日的历史 K 线与点时因子计算 12 维无前视原始特征。
+    """根据截止 idx 日的历史 K 线与点时因子计算 15 维无前视原始特征。
 
     bars[k] = (trade_date, open, close, high, low, volume, dollar_vol)
     adj_ratios[k]: f(k) / f(latest)，使历史复权价在同一基准下连续可比。
@@ -307,6 +316,9 @@ def compute_bar_features(
         "sent_score": ml_stats.safe_float(sent_score, math.nan) if sent_score is not None else None,
         "sent_ts_z": ml_stats.safe_float(sent_ts_z, math.nan) if sent_ts_z is not None else None,
         "fundamental_score": ml_stats.safe_float(fundamental_score, math.nan) if fundamental_score is not None else None,
+        "rev_yoy": ml_stats.safe_float(rev_yoy, math.nan) if rev_yoy is not None else None,
+        "gross_margin": ml_stats.safe_float(gross_margin, math.nan) if gross_margin is not None else None,
+        "eps_surprise": ml_stats.safe_float(eps_surprise, math.nan) if eps_surprise is not None else None,
     }
 
 
@@ -868,25 +880,40 @@ def _adj_ratios_to_latest(
     return ratios
 
 
+def _lookup_pit_value(
+    series: Sequence[Tuple[str, Any]], td: str, max_age_days: Optional[int] = None,
+) -> Any:
+    """在按生效日升序排列的序列中，仅取 td 当日已知且未过期的最新值。"""
+    pos = bisect.bisect_right(series, td, key=lambda item: item[0]) - 1
+    if pos < 0:
+        return None
+    as_of, value = series[pos]
+    if max_age_days is not None:
+        age = (dt.date.fromisoformat(td) - dt.date.fromisoformat(as_of)).days
+        if age > max_age_days:
+            return None
+    return value
+
+
 def _load_market_panels(c: Any, market: str, horizons: Sequence[int]) -> Tuple[List[Dict[str, Any]], int]:
-    """按市场从 MySQL 加载近 420 日顶池行情、复权、行业、舆情与评级，构建横截面面板。"""
+    """按市场加载近 420 日行情与严格点时的评级、财报、舆情，构建横截面面板。"""
     cutoff = (_now_utc_naive().date() - dt.timedelta(days=LOOKBACK_CAL_DAYS)).isoformat()
     pool_rows = _q(
         c,
-        """SELECT p.symbol, MAX(IFNULL(i.name, p.symbol)) AS name
+        """SELECT u.symbol, MAX(IFNULL(i.name, u.symbol)) AS name
            FROM (
              SELECT symbol, AVG(IF(turnover>0, turnover, close_price*volume)) AS avg_dv
              FROM market_price_history_daily
-             WHERE market=%s AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 90 DAY)
+             WHERE market=%s AND trade_date >= %s
                AND symbol NOT LIKE '^%%' AND close_price > 0
              GROUP BY symbol
-             ORDER BY avg_dv DESC
+             HAVING COUNT(DISTINCT trade_date) >= 25
+             ORDER BY avg_dv DESC, symbol
              LIMIT %s
            ) u
-           JOIN market_price_history_daily p ON p.symbol=u.symbol AND p.market=%s
-           LEFT JOIN market_instrument i ON i.symbol=p.symbol AND i.market=p.market
-           GROUP BY p.symbol""",
-        (market, POOL_CAP, market),
+           LEFT JOIN market_instrument i ON i.symbol=u.symbol AND i.market=%s
+           GROUP BY u.symbol""",
+        (market, cutoff, POOL_CAP * 4, market),
     )
     if not pool_rows:
         return [], 0
@@ -966,19 +993,86 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int]) -> Tuple[L
             if ind:
                 ind_map[str(sym)] = str(ind).strip()
 
-    # 基本面研究评分（取最新）
-    fund_map: Dict[str, float] = {}
-    rating_cols = _table_columns(c, "research_company_rating")
-    if rating_cols:
+    # 版本历史优先；当前表若事后重分析过，只能从重分析日开始使用覆盖后的分数。
+    fund_values: Dict[str, Dict[str, float]] = {}
+    for table in ("research_company_rating_version", "research_company_rating"):
+        rating_cols = _table_columns(c, table)
+        if not {"symbol", "total_score"}.issubset(rating_cols):
+            continue
+        if "create_time" in rating_cols:
+            as_of_expr = "create_time"
+            if table == "research_company_rating" and "analyzed_at" in rating_cols:
+                as_of_expr = "CASE WHEN create_time IS NULL OR analyzed_at > create_time THEN analyzed_at ELSE create_time END"
+        elif table == "research_company_rating" and "analyzed_at" in rating_cols:
+            as_of_expr = "analyzed_at"
+        else:
+            # 没有任何可信时间的旧表不得回填历史。
+            logging.getLogger(__name__).warning("评级缺少点时时间列，跳过 market=%s table=%s", market, table)
+            continue
         rating_mkt = " AND market=%s" if "market" in rating_cols else ""
-        for sym, tot in _q(
-            c,
-            f"SELECT symbol, total_score FROM research_company_rating WHERE symbol IN ({ph}){rating_mkt} AND total_score IS NOT NULL ORDER BY id DESC",
-            [*symbols, market] if rating_mkt else symbols,
-        ):
-            s_key = str(sym)
-            if s_key not in fund_map:
-                fund_map[s_key] = float(tot)
+        id_order = ", id" if "id" in rating_cols else ""
+        try:
+            rating_rows = _q(
+                c,
+                f"SELECT symbol, DATE_FORMAT({as_of_expr},'%%Y-%%m-%%d'), total_score "
+                f"FROM {table} WHERE symbol IN ({ph}){rating_mkt} AND total_score IS NOT NULL "
+                f"ORDER BY symbol, {as_of_expr}{id_order}",
+                [*symbols, market] if rating_mkt else symbols,
+            )
+            table_values: Dict[str, Dict[str, float]] = {}
+            for sym, as_of, tot in rating_rows:
+                if as_of is not None and tot is not None and math.isfinite(float(tot)):
+                    table_values.setdefault(str(sym), {})[str(as_of)] = float(tot)
+            for sym, values in table_values.items():
+                for as_of, score in values.items():
+                    fund_values.setdefault(sym, {}).setdefault(as_of, score)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("点时评级加载失败，降级 market=%s table=%s: %s", market, table, exc)
+    fund_by_sym: Dict[str, List[Tuple[str, float]]] = {
+        sym: sorted(values.items()) for sym, values in fund_values.items()
+    }
+
+    # 优先使用最晚申报日，避免修订后的财报值倒灌；无申报日时保守滞后。
+    financial_by_sym: Dict[str, List[Tuple[str, Tuple[Optional[float], ...]]]] = {}
+    financial_cols = _table_columns(c, "research_company_financials")
+    if {"symbol", "period_end"}.issubset(financial_cols):
+        period_expr = "IFNULL(period_type,'quarterly')" if "period_type" in financial_cols else "'quarterly'"
+        metric_exprs = [col if col in financial_cols else "NULL" for col in ("revenue_yoy", "gross_margin", "eps_surprise_pct")]
+        filed_expr = "DATE_FORMAT(filed_date,'%%Y-%%m-%%d')" if "filed_date" in financial_cols else "NULL"
+        financial_mkt = " AND market=%s" if "market" in financial_cols else ""
+        try:
+            financial_rows = _q(
+                c,
+                f"SELECT symbol, DATE_FORMAT(period_end,'%%Y-%%m-%%d'), {period_expr}, {', '.join(metric_exprs)}, {filed_expr} "
+                f"FROM research_company_financials WHERE symbol IN ({ph}){financial_mkt} ORDER BY symbol, period_end",
+                [*symbols, market] if financial_mkt else symbols,
+            )
+            financial_raw: Dict[str, List[Tuple[str, str, Tuple[Optional[float], ...]]]] = {}
+            for sym, period_end, period_type, rev, margin, surprise, filed_date in financial_rows:
+                if period_end is None:
+                    continue
+                kind = str(period_type or "quarterly").strip().lower()
+                if kind not in ("quarterly", "h1", "annual"):
+                    continue
+                period_date = dt.date.fromisoformat(str(period_end))
+                effective = period_date + dt.timedelta(days=90 if kind == "annual" else 45)
+                if filed_date is not None:
+                    try:
+                        filed = dt.date.fromisoformat(str(filed_date))
+                    except ValueError:
+                        filed = None
+                    if filed is not None and filed >= period_date:
+                        effective = filed
+                values = tuple(float(v) if v is not None and math.isfinite(float(v)) else None for v in (rev, margin, surprise))
+                financial_raw.setdefault(str(sym), []).append((effective.isoformat(), str(period_end), values))
+            for sym, series in financial_raw.items():
+                sorted_series = sorted(series, key=lambda item: (item[0], item[1]))
+                financial_by_sym[sym] = [(eff, vals) for eff, _, vals in sorted_series]
+        except Exception as exc:
+            logging.getLogger(__name__).warning("点时财报加载失败，降级 market=%s: %s", market, exc)
+            financial_by_sym = {}
+    else:
+        logging.getLogger(__name__).warning("财报表缺失或缺少 symbol/period_end 列，降级 market=%s", market)
 
     # 个股历史舆情
     sent_by_sym: Dict[str, List[Tuple[str, float, Optional[float]]]] = {}
@@ -992,6 +1086,20 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int]) -> Tuple[L
         ):
             sent_by_sym.setdefault(str(sym), []).append((str(as_of_d), float(sc), float(tsz) if tsz is not None else None))
 
+    sent_dates_by_sym = {sym: [x[0] for x in arr] for sym, arr in sent_by_sym.items()}
+
+    # 宽池仅限制加载内存；每日成员由截至当日的 60 个交易日均成交额决定。
+    rolling_dv_by_sym: Dict[str, List[float]] = {}
+    for sym, bars in bars_by_sym.items():
+        rolling_dv: List[float] = []
+        total_dv = 0.0
+        for idx, bar in enumerate(bars):
+            total_dv += bar[6]
+            if idx >= 60:
+                total_dv -= bars[idx - 60][6]
+            rolling_dv.append(total_dv / min(idx + 1, 60) if idx >= 19 else 0.0)
+        rolling_dv_by_sym[sym] = rolling_dv
+
     # 预建每支标的日期->下标索引
     sym_date_idx: Dict[str, Dict[str, int]] = {
         sym: {b[0]: idx for idx, b in enumerate(bars)}
@@ -1004,7 +1112,7 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int]) -> Tuple[L
         arr = sent_by_sym.get(sym)
         if not arr:
             return None, None
-        dates_only = [x[0] for x in arr]
+        dates_only = sent_dates_by_sym[sym]
         pos = (bisect.bisect_left(dates_only, td) - 1) if strict_lt else (bisect.bisect_right(dates_only, td) - 1)
         if pos < 0:
             return None, None
@@ -1020,8 +1128,6 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int]) -> Tuple[L
     panels: List[Dict[str, Any]] = []
     for td in sorted_dates:
         raw_list: List[Dict[str, Any]] = []
-        raw_feats: List[Dict[str, Optional[float]]] = []
-        inds: List[str] = []
         for sym in symbols:
             bars = bars_by_sym.get(sym)
             if not bars:
@@ -1030,7 +1136,13 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int]) -> Tuple[L
             if idx is None or idx < 20:
                 continue
             sc, tsz = _lookup_sent(sym, td)
-            rf = compute_bar_features(bars, idx, adj_ratios_by_sym.get(sym), sc, tsz, fund_map.get(sym))
+            fundamental_score = _lookup_pit_value(fund_by_sym.get(sym, []), td)
+            financial = _lookup_pit_value(financial_by_sym.get(sym, []), td, max_age_days=400)
+            rev_yoy, gross_margin, eps_surprise = financial if financial is not None else (None, None, None)
+            rf = compute_bar_features(
+                bars, idx, adj_ratios_by_sym.get(sym), sc, tsz, fundamental_score,
+                rev_yoy=rev_yoy, gross_margin=gross_margin, eps_surprise=eps_surprise,
+            )
             if not rf:
                 continue
             fwd: Dict[int, Optional[float]] = {
@@ -1039,12 +1151,16 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int]) -> Tuple[L
             }
             ind = ind_map.get(sym, "")
             raw_list.append({"symbol": sym, "name": sym_names[sym], "industry": ind, "raw_features": rf, "fwd": fwd})
-            raw_feats.append(rf)
-            inds.append(ind)
+
+        if len(raw_list) > POOL_CAP:
+            raw_list.sort(key=lambda rec: (-rolling_dv_by_sym[rec["symbol"]][sym_date_idx[rec["symbol"]][td]], rec["symbol"]))
+            raw_list = raw_list[:POOL_CAP]
 
         if len(raw_list) < MIN_CROSS_SECTION:
             continue
 
+        raw_feats = [rec["raw_features"] for rec in raw_list]
+        inds = [rec["industry"] for rec in raw_list]
         x_mat = _mad_winsorize_and_neutralize(raw_feats, inds)
         # 计算各 horizon 行业中性超额收益
         ind_fwd_groups: Dict[Tuple[int, str], List[float]] = {}

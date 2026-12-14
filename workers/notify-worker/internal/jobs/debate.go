@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 )
@@ -218,6 +220,11 @@ func RunBullBearRiskDebate(
 	symbol, market string,
 	evidences []EvidenceItem,
 ) DebateResult {
+	res, _ := runBullBearRiskDebateWithStatus(ctx, client, model, symbol, market, evidences)
+	return res
+}
+
+func runBullBearRiskDebateWithStatus(ctx context.Context, client *llm.Client, model aiModelRow, symbol, market string, evidences []EvidenceItem) (DebateResult, bool) {
 	res := DebateResult{
 		Symbol:            symbol,
 		Market:            market,
@@ -230,7 +237,7 @@ func RunBullBearRiskDebate(
 	}
 	if len(evidences) == 0 {
 		res.JudgeSummary = "证据不足，跳过多角色辩论"
-		return res
+		return res, false
 	}
 	for i := range evidences {
 		if strings.TrimSpace(evidences[i].ID) == "" {
@@ -263,7 +270,7 @@ func RunBullBearRiskDebate(
 		}
 		res.JudgeSummary = "规则兜底：多空观点聚焦仓位与回撤纪律"
 		res.CitationValid = true
-		return res
+		return res, false
 	}
 
 	temp := model.Temperature
@@ -271,21 +278,34 @@ func RunBullBearRiskDebate(
 		temp = 0.25
 	}
 
-	askRole := func(roleName, rolePrompt, priorContext, defStance string) DebateRoleOutput {
+	askRole := func(roleName, rolePrompt, priorContext, defStance string) (DebateRoleOutput, bool) {
 		sys := "你是机构投研团队成员。严格基于给定 [srcN] 证据输出纯 JSON（不含 markdown 代码块）：{\"stance\":\"看多/谨慎/中性/回避\",\"thesis\":\"100字内核心论点(须包含[src1]等引用)\",\"keyPoints\":[\"要点1 [src1]\"],\"citedSources\":[\"src1\"],\"confidence\":70}。禁止编造证据中不存在的数值！"
 		user := fmt.Sprintf("标的：%s（%s）\n角色要求：%s\n\n%s\n%s", symbol, market, rolePrompt, evBlock, priorContext)
 		raw, err := client.ChatCompletion(ctx, model.BaseURL, model.APIKey, model.ModelCode, sys, nil, user, temp)
 		if err != nil {
-			return DebateRoleOutput{Role: roleName, Stance: defStance, Thesis: llm.TruncateRunes(evidences[0].Summary, 120) + fmt.Sprintf(" [%s]", evidences[0].ID), CitedSources: []string{evidences[0].ID}, Confidence: 50}
+			return DebateRoleOutput{Role: roleName, Stance: defStance, Thesis: llm.TruncateRunes(evidences[0].Summary, 120) + fmt.Sprintf(" [%s]", evidences[0].ID), CitedSources: []string{evidences[0].ID}, Confidence: 50}, false
 		}
-		return parseRoleOutputJSON(raw, roleName, defStance)
+		return parseRoleOutputJSON(raw, roleName, defStance), true
 	}
 
-	res.Bull = askRole("bull", "作为【多头研究员】，挖掘基本面增速、量价动量与正向催化剂。", "", "看多")
+	var roleOK int
+	var bullOK bool
+	res.Bull, bullOK = askRole("bull", "作为【多头研究员】，挖掘基本面增速、量价动量与正向催化剂。", "", "看多")
+	if bullOK {
+		roleOK++
+	}
 	bearCtx := fmt.Sprintf("\n【多头观点供你反驳质疑】：%s\n", res.Bull.Thesis)
-	res.Bear = askRole("bear", "作为【空头质疑研究员】，逐条反驳多头盲区，聚焦估值泡沫、业绩风险与负面事件。", bearCtx, "谨慎")
+	var bearOK bool
+	res.Bear, bearOK = askRole("bear", "作为【空头质疑研究员】，逐条反驳多头盲区，聚焦估值泡沫、业绩风险与负面事件。", bearCtx, "谨慎")
+	if bearOK {
+		roleOK++
+	}
 	riskCtx := fmt.Sprintf("\n【多头】%s\n【空头】%s\n", res.Bull.Thesis, res.Bear.Thesis)
-	res.Risk = askRole("risk", "作为【首席风控与裁决官】，权衡多空论据并给出最终仓位纪律与结论（verdict）。", riskCtx, "中性")
+	var riskOK bool
+	res.Risk, riskOK = askRole("risk", "作为【首席风控与裁决官】，权衡多空论据并给出最终仓位纪律与结论（verdict）。", riskCtx, "中性")
+	if riskOK {
+		roleOK++
+	}
 
 	// Collect all arguments & run anti-hallucination validator
 	var allText strings.Builder
@@ -317,75 +337,102 @@ func RunBullBearRiskDebate(
 		res.Verdict = "持有观望"
 	}
 	res.JudgeSummary = res.Risk.Thesis
-	return res
+	return res, riskOK && roleOK >= 2
 }
 
 func (s *Service) enrichTopPicksWithDebate(ctx context.Context, mkt string, picked []map[string]interface{}) {
 	if s == nil || len(picked) == 0 {
 		return
 	}
-	models, err := s.listAllModels(ctx)
+	models, err := s.listMarketModels(ctx)
 	if err != nil || len(models) == 0 {
 		return
 	}
-	model := models[0]
 	topN := 3
 	if len(picked) < topN {
 		topN = len(picked)
 	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 3)
 	for i := 0; i < topN; i++ {
 		row := picked[i]
-		sym := stringFrom(row["symbol"])
-		m, _ := row["metrics"].(map[string]interface{})
-		if sym == "" || m == nil {
-			continue
-		}
-		evidences := []EvidenceItem{
-			{
-				ID:     "src1",
-				Source: "量化多因子",
-				Summary: fmt.Sprintf("选股综合分 %.2f，20日涨幅 %.2f%%，RSI14=%.1f，舆情分=%.1f，目标权重=%.1f%%",
-					floatFrom(row["pickScore"]),
-					floatFrom(m["return20"])*100,
-					floatFrom(m["rsi14"]),
-					floatFrom(row["sentimentScore"]),
-					floatFrom(m["targetWeight"])*100,
-				),
-			},
-		}
-		if mlScore, ok := m["mlEnsembleScore"]; ok {
-			evidences = append(evidences, EvidenceItem{
-				ID:     fmt.Sprintf("src%d", len(evidences)+1),
-				Source: "ML排序模型",
-				Summary: fmt.Sprintf("ML集成评分 %.2f，校准上涨概率 %.1f%%，预测5日超额 %.2f%%",
-					floatFrom(mlScore),
-					floatFrom(m["mlCalibratedProb"])*100,
-					floatFrom(m["mlPredExcess5d"]),
-				),
-			})
-		}
-		if sn, ok := row["symbolNews"].(map[string]interface{}); ok {
-			if newsArr, ok2 := sn["news"].([]map[string]interface{}); ok2 && len(newsArr) > 0 {
-				var titles []string
-				for k, nw := range newsArr {
-					if k >= 3 {
-						break
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(row map[string]interface{}) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			sym := stringFrom(row["symbol"])
+			m, _ := row["metrics"].(map[string]interface{})
+			if sym == "" || m == nil {
+				return
+			}
+			evidences := []EvidenceItem{{ID: "src1", Source: "量化多因子", Summary: fmt.Sprintf("选股综合分 %.2f，20日涨幅 %s，RSI14=%.1f，舆情分=%.1f，目标权重=%.1f%%", floatFrom(row["pickScore"]), formatDebateReturn20(floatFrom(m["return20"])), floatFrom(m["rsi14"]), floatFrom(row["sentimentScore"]), floatFrom(m["targetWeight"])*100)}}
+			if v, ok := m["mlEnsembleScore"]; ok {
+				evidences = append(evidences, EvidenceItem{ID: fmt.Sprintf("src%d", len(evidences)+1), Source: "ML排序模型", Summary: fmt.Sprintf("ML集成评分 %.2f，校准上涨概率 %.1f%%，预测5日超额 %.2f%%", floatFrom(v), floatFrom(m["mlCalibratedProb"])*100, floatFrom(m["mlPredExcess5d"]))})
+			}
+			if sn, ok := row["symbolNews"].(map[string]interface{}); ok {
+				if arr, ok := sn["news"].([]map[string]interface{}); ok && len(arr) > 0 {
+					var titles []string
+					for j, nw := range arr {
+						if j >= 3 {
+							break
+						}
+						titles = append(titles, stringFrom(nw["title"]))
 					}
-					titles = append(titles, stringFrom(nw["title"]))
-				}
-				if len(titles) > 0 {
-					evidences = append(evidences, EvidenceItem{
-						ID:      fmt.Sprintf("src%d", len(evidences)+1),
-						Source:  "近期新闻事件",
-						Summary: strings.Join(titles, "；"),
-					})
+					if len(titles) > 0 {
+						evidences = append(evidences, EvidenceItem{ID: fmt.Sprintf("src%d", len(evidences)+1), Source: "近期新闻事件", Summary: strings.Join(titles, "；")})
+					}
 				}
 			}
-		}
-		dCtx, cancel := context.WithTimeout(ctx, 25*1e9)
-		dRes := RunBullBearRiskDebate(dCtx, s.llm, model, sym, mkt, evidences)
-		cancel()
-		m["debate"] = dRes
-		row["metrics"] = m
+			var result DebateResult
+			debateCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			defer cancel()
+			for _, model := range models {
+				if debateCtx.Err() != nil {
+					break
+				}
+				attempt, ok := runBullBearRiskDebateWithStatus(debateCtx, s.llm, model, sym, mkt, evidences)
+				result = attempt
+				if ok {
+					break
+				}
+			}
+			m["debate"] = result
+			applyDebateRecommendation(row, m, result)
+			row["metrics"] = m
+		}(row)
 	}
+	wg.Wait()
 }
+
+func applyDebateRecommendation(row, metrics map[string]interface{}, result DebateResult) {
+	v := strings.ToUpper(strings.TrimSpace(result.Verdict + " " + result.Risk.Stance))
+	avoid := strings.Contains(v, "回避") || strings.Contains(v, "卖出") || strings.Contains(v, "AVOID") || strings.Contains(v, "SELL")
+	highRisk := !result.NumberCheckPassed || len(result.HallucinationWarnings) > 0 || strings.Contains(result.Risk.Thesis, "高危") || strings.Contains(result.Risk.Thesis, "风险")
+	rec := stringFrom(row["recommendation"])
+	note := ""
+	switch {
+	case avoid && (rec == "买入" || rec == "关注"):
+		row["recommendation"], row["stance"], row["operationAdvice"] = "观望", "中性", "观望"
+		note = "多空辩论裁决偏空，已将建议降级为观望"
+	case (strings.Contains(v, "不建议买入") || strings.Contains(v, "偏空") || strings.Contains(v, "看空")) && rec == "买入":
+		row["recommendation"], row["stance"], row["operationAdvice"] = "关注", "偏多", "关注"
+		note = "多空辩论提示偏空，已将买入建议降级为关注"
+	case !result.CitationValid && highRisk && rec == "买入":
+		row["recommendation"], row["stance"], row["operationAdvice"] = "关注", "偏多", "关注"
+		note = "辩论证据校验未通过且存在高危风险，已降低建议等级"
+	}
+	if note == "" {
+		return
+	}
+	warning := strings.TrimSpace(stringFrom(row["riskWarning"]))
+	if warning == "" || warning == "无" {
+		row["riskWarning"] = note
+	} else {
+		row["riskWarning"] = warning + "；" + note
+	}
+	metrics["debateDowngraded"] = true
+	metrics["debateRiskNote"] = note
+}
+
+func formatDebateReturn20(returnPct float64) string { return fmt.Sprintf("%.2f%%", returnPct) }

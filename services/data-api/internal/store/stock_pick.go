@@ -232,9 +232,10 @@ ORDER BY IFNULL(run_time, update_time) DESC`, m, r.TradeDate)
 		}
 	}
 	if len(chosen) == 0 {
-		return map[string]interface{}{"empty": true, "tradeDate": td, "items": []interface{}{}, "runs": []interface{}{}, "versions": []interface{}{}}, nil
+		return map[string]interface{}{"empty": true, "tradeDate": td, "items": []interface{}{}, "runs": []interface{}{}, "versions": []interface{}{}, "droppedItems": []interface{}{}}, nil
 	}
 	items := []map[string]interface{}{}
+	currentByMarket := map[string][]map[string]interface{}{}
 	runs := []map[string]interface{}{}
 	models := []string{}
 	msgs := []string{}
@@ -251,6 +252,7 @@ ORDER BY IFNULL(run_time, update_time) DESC`, m, r.TradeDate)
 			it["tradeDate"] = r.TradeDate
 		}
 		items = append(items, its...)
+		currentByMarket[r.Market] = its
 		rm := pickRunMap(r)
 		rm["label"] = label
 		runs = append(runs, rm)
@@ -271,9 +273,28 @@ ORDER BY IFNULL(run_time, update_time) DESC`, m, r.TradeDate)
 			latestUpd = t.Time
 		}
 	}
+	droppedItems := []map[string]interface{}{}
+	history, historyErr := d.stockPickHistory(ctx, chosen)
+	if historyErr != nil {
+		history = nil
+	}
+	for _, r := range chosen {
+		status, dropped := calculatePickStreak(currentByMarket[r.Market], history[r.Market], r.TradeDate, r.Market)
+		droppedItems = append(droppedItems, dropped...)
+		for _, it := range currentByMarket[r.Market] {
+			if sym, ok := it["symbol"].(string); ok {
+				if v, ok := status[sym]; ok {
+					for k, value := range v {
+						it[k] = value
+					}
+				}
+			}
+		}
+	}
 	out := map[string]interface{}{
 		"tradeDate": maxDate, "items": items, "runs": runs, "pickedCount": len(items),
-		"modelName": strings.Join(models, " / "), "message": strings.Join(msgs, " "),
+		"droppedItems": droppedItems,
+		"modelName":    strings.Join(models, " / "), "message": strings.Join(msgs, " "),
 		"versions": versions,
 	}
 	if versions == nil {
@@ -288,6 +309,142 @@ ORDER BY IFNULL(run_time, update_time) DESC`, m, r.TradeDate)
 		out["versionLabel"] = pickVersionLabel(chosen[0])
 	}
 	return out, nil
+}
+
+type pickHistoryDay struct {
+	tradeDate string
+	items     []map[string]interface{}
+}
+
+func (d *DB) stockPickHistory(ctx context.Context, chosen []pickRun) (map[string][]pickHistoryDay, error) {
+	history := map[string][]pickHistoryDay{}
+	markets, latestDates := []string{}, map[string]string{}
+	for _, r := range chosen {
+		if !containsStr(markets, r.Market) {
+			markets = append(markets, r.Market)
+		}
+		latestDates[r.Market] = r.TradeDate
+	}
+	if len(markets) == 0 {
+		return history, nil
+	}
+	args := []interface{}{}
+	branches := make([]string, 0, len(markets))
+	for _, m := range markets {
+		args = append(args, m, m, latestDates[m], m)
+		if len(markets) == 1 {
+			branches = append(branches, `SELECT ? AS market, d.trade_date, i.symbol, i.name, i.recommendation, i.pick_score
+FROM (
+  SELECT pick_id, trade_date FROM (
+    SELECT p.pick_id, p.trade_date,
+           ROW_NUMBER() OVER (PARTITION BY p.trade_date ORDER BY (p.market = 'ALL') ASC, IFNULL(p.run_time,p.update_time) DESC, p.pick_id DESC) AS version_rank
+    FROM market_stock_pick p
+    WHERE p.market IN (?, 'ALL') AND p.status IN ('ok','partial','empty') AND p.trade_date < ?
+  ) r WHERE r.version_rank = 1
+  ORDER BY trade_date DESC LIMIT 30
+) d
+LEFT JOIN market_stock_pick_item i ON i.pick_id = d.pick_id AND i.market = ?
+ORDER BY d.trade_date DESC, i.rank_no`)
+		} else {
+			branches = append(branches, `(SELECT ? AS market, d.trade_date, i.symbol, i.name, i.recommendation, i.pick_score, i.rank_no
+FROM (
+  SELECT pick_id, trade_date FROM (
+    SELECT p.pick_id, p.trade_date,
+           ROW_NUMBER() OVER (PARTITION BY p.trade_date ORDER BY (p.market = 'ALL') ASC, IFNULL(p.run_time,p.update_time) DESC, p.pick_id DESC) AS version_rank
+    FROM market_stock_pick p
+    WHERE p.market IN (?, 'ALL') AND p.status IN ('ok','partial','empty') AND p.trade_date < ?
+  ) r WHERE r.version_rank = 1
+    ORDER BY trade_date DESC LIMIT 30
+) d
+LEFT JOIN market_stock_pick_item i ON i.pick_id = d.pick_id AND i.market = ?)`)
+		}
+	}
+	q := branches[0]
+	if len(branches) > 1 {
+		q = `SELECT t.market, t.trade_date, t.symbol, t.name, t.recommendation, t.pick_score
+FROM (` + strings.Join(branches, " UNION ALL ") + `) t
+ORDER BY t.market, t.trade_date DESC, t.rank_no`
+	}
+	rows, err := d.sql.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byDate := map[string]map[string][]map[string]interface{}{}
+	for rows.Next() {
+		var m, td string
+		var symbol, name, recommendation sql.NullString
+		var score sql.NullFloat64
+		if err := rows.Scan(&m, &td, &symbol, &name, &recommendation, &score); err != nil {
+			return nil, err
+		}
+		if byDate[m] == nil {
+			byDate[m] = map[string][]map[string]interface{}{}
+		}
+		if symbol.Valid {
+			byDate[m][td] = append(byDate[m][td], map[string]interface{}{"symbol": symbol.String, "name": nullStr(name), "recommendation": nullStr(recommendation), "pickScore": nullFloat(score), "market": m})
+		} else {
+			byDate[m][td] = []map[string]interface{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for m, days := range byDate {
+		dates := make([]string, 0, len(days))
+		for td := range days {
+			dates = append(dates, td)
+		}
+		sort.Sort(sort.Reverse(sort.StringSlice(dates)))
+		for _, td := range dates {
+			history[m] = append(history[m], pickHistoryDay{tradeDate: td, items: days[td]})
+		}
+	}
+	return history, nil
+}
+
+func calculatePickStreak(current []map[string]interface{}, history []pickHistoryDay, tradeDate, market string) (map[string]map[string]interface{}, []map[string]interface{}) {
+	status, currentSymbols := map[string]map[string]interface{}{}, map[string]bool{}
+	for _, item := range current {
+		symbol, _ := item["symbol"].(string)
+		if symbol == "" {
+			continue
+		}
+		currentSymbols[symbol] = true
+		days, first := 1, tradeDate
+		for _, day := range history {
+			if !containsSymbol(day.items, symbol) {
+				break
+			}
+			days++
+			first = day.tradeDate
+		}
+		entry := "new"
+		if len(history) > 0 && containsSymbol(history[0].items, symbol) {
+			entry = "continued"
+		}
+		status[symbol] = map[string]interface{}{"entryStatus": entry, "consecutiveDays": days, "firstPickedDate": first}
+	}
+	dropped := []map[string]interface{}{}
+	if len(history) > 0 {
+		for _, previous := range history[0].items {
+			symbol, _ := previous["symbol"].(string)
+			if currentSymbols[symbol] {
+				continue
+			}
+			dropped = append(dropped, map[string]interface{}{"symbol": symbol, "name": previous["name"], "market": market, "prevRecommendation": previous["recommendation"], "prevPickScore": previous["pickScore"], "prevTradeDate": history[0].tradeDate, "reason": "较上期调出"})
+		}
+	}
+	return status, dropped
+}
+
+func containsSymbol(items []map[string]interface{}, symbol string) bool {
+	for _, item := range items {
+		if item["symbol"] == symbol {
+			return true
+		}
+	}
+	return false
 }
 
 func containsStr(list []string, v string) bool {
@@ -350,34 +507,44 @@ FROM market_stock_pick_item WHERE pick_id = ? AND market = ? ORDER BY rank_no`, 
 			}
 		}
 		if factorJSON.Valid && factorJSON.String != "" {
-			var fObj map[string]interface{}
-			if json.Unmarshal([]byte(factorJSON.String), &fObj) == nil && fObj != nil {
-				mlMeta := map[string]interface{}{}
-				for _, k := range []string{"mlEnsembleScore", "mlRidgeScore", "mlLgbmScore", "mlCalibratedProb", "mlPredExcess5d", "mlPsiStatus", "mlUsed"} {
-					if v, ok := fObj[k]; ok {
-						mlMeta[k] = v
-					}
-				}
-				if len(mlMeta) > 0 {
-					item["ml"] = mlMeta
-				}
-				portMeta := map[string]interface{}{}
-				for _, k := range []string{"targetWeight", "vol20", "maxCorr", "corrPenalized", "corrWith", "regime", "regimeLabel"} {
-					if v, ok := fObj[k]; ok {
-						portMeta[k] = v
-					}
-				}
-				if len(portMeta) > 0 {
-					item["portfolio"] = portMeta
-				}
-				if deb, ok := fObj["debate"]; ok && deb != nil {
-					item["debate"] = deb
-				}
-			}
+			attachPickFactorMetadata(item, factorJSON.String)
 		}
 		items = append(items, item)
 	}
 	return items, rows.Err()
+}
+
+func attachPickFactorMetadata(item map[string]interface{}, raw string) {
+	var fObj map[string]interface{}
+	if json.Unmarshal([]byte(raw), &fObj) != nil || fObj == nil {
+		return
+	}
+	mlMeta := map[string]interface{}{}
+	for _, k := range []string{"mlEnsembleScore", "mlRidgeScore", "mlLgbmScore", "mlCalibratedProb", "mlPredExcess5d", "mlPsiStatus", "mlUsed", "mlEnsemble10d", "mlResonance", "mlBlendWeight", "mlFromPool"} {
+		if v, ok := fObj[k]; ok {
+			mlMeta[k] = v
+		}
+	}
+	if len(mlMeta) > 0 {
+		item["ml"] = mlMeta
+	}
+	portMeta := map[string]interface{}{}
+	for _, k := range []string{"targetWeight", "vol20", "maxCorr", "corrPenalized", "corrWith", "regime", "regimeLabel", "liquidityAvg20"} {
+		if v, ok := fObj[k]; ok {
+			portMeta[k] = v
+		}
+	}
+	if len(portMeta) > 0 {
+		item["portfolio"] = portMeta
+	}
+	if deb, ok := fObj["debate"]; ok && deb != nil {
+		item["debate"] = deb
+	}
+	if downgraded, ok := fObj["debateDowngraded"]; ok {
+		item["debateGuard"] = map[string]interface{}{"downgraded": downgraded, "riskNote": fObj["debateRiskNote"]}
+	} else if note, ok := fObj["debateRiskNote"]; ok {
+		item["debateGuard"] = map[string]interface{}{"downgraded": false, "riskNote": note}
+	}
 }
 
 // StockPickMood：交易时段（时区 + 当日行情快照判断节假日）、各市场指数（热度快照）、最新舆情。

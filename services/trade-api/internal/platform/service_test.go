@@ -205,6 +205,218 @@ func TestEvaluateRiskRulesSectorConcentrationAndSentimentGuard(t *testing.T) {
 	}
 }
 
+type riskDataConn struct {
+	query func(string, []driver.NamedValue) (driver.Rows, error)
+}
+
+func (c *riskDataConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *riskDataConn) Driver() driver.Driver                        { return nil }
+func (c *riskDataConn) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
+func (c *riskDataConn) Close() error                                 { return nil }
+func (c *riskDataConn) Begin() (driver.Tx, error)                    { return nil, errors.New("unused") }
+func (c *riskDataConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	return c.query(query, args)
+}
+
+type riskDataBroker struct {
+	tradeexec.Broker
+	t                 *testing.T
+	accountErr        error
+	positionsErr      error
+	positions         []tradeexec.Position
+	accountCalls      int
+	positionsCalls    int
+}
+
+func (b *riskDataBroker) AccountBalance(_ context.Context, creds tradeexec.Creds) (tradeexec.Account, error) {
+	b.accountCalls++
+	if creds.UserID != 42 || !creds.Configured() {
+		b.t.Fatalf("unexpected broker credentials: user=%d configured=%v", creds.UserID, creds.Configured())
+	}
+	return tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 10000}}}, b.accountErr
+}
+
+func (b *riskDataBroker) Positions(_ context.Context, creds tradeexec.Creds) ([]tradeexec.Position, error) {
+	b.positionsCalls++
+	if creds.UserID != 42 {
+		b.t.Fatalf("unexpected position user: %d", creds.UserID)
+	}
+	return b.positions, b.positionsErr
+}
+
+func (b *riskDataBroker) RealtimeQuotes(context.Context, tradeexec.Creds, []string, string) ([]tradeexec.Quote, error) {
+	return nil, nil
+}
+
+func riskDataService(t *testing.T, rules []RiskRuleView, failure string) (*Service, *riskDataBroker, *int) {
+	t.Helper()
+	queries := 0
+	db := sql.OpenDB(&riskDataConn{query: func(query string, args []driver.NamedValue) (driver.Rows, error) {
+		switch {
+		case strings.Contains(query, "SELECT profile_id"), strings.Contains(query, "SELECT COUNT(*) FROM plat_risk_rule"):
+			return &hrGuardRows{cols: []string{"id"}, vals: [][]driver.Value{{int64(1)}}}, nil
+		case strings.Contains(query, "FROM plat_risk_rule"):
+			if len(args) != 1 || args[0].Value != int64(42) {
+				t.Fatalf("risk rules lost user isolation: %v", args)
+			}
+			rows := &hrGuardRows{cols: []string{"id", "user_id", "name", "type", "symbol", "threshold", "enabled", "remark", "created"}}
+			for i, rule := range rules {
+				rows.vals = append(rows.vals, []driver.Value{int64(i + 1), int64(42), "风控", rule.RuleType, "", float64(50), rule.Enabled, "", nil})
+			}
+			return rows, nil
+		case strings.Contains(query, "FROM quant_longbridge_config"):
+			if len(args) != 1 || args[0].Value != int64(42) {
+				t.Fatalf("credentials lost user isolation: %v", args)
+			}
+			if failure == "credentials" {
+				return nil, errors.New("credentials unavailable")
+			}
+			rows := &hrGuardRows{cols: []string{"app_key", "app_secret", "access_token", "region"}}
+			if failure != "unconfigured" {
+				rows.vals = [][]driver.Value{{"test-app", "test-secret", "test-token", "us"}}
+			}
+			return rows, nil
+		case strings.Contains(query, "FROM quant_strategy_signal"):
+			queries++
+			if len(args) != 2 || args[0].Value != int64(42) {
+				t.Fatalf("signals lost user isolation: %v", args)
+			}
+			if failure == "signals" {
+				return nil, errors.New("signals unavailable")
+			}
+			return &hrGuardRows{cols: []string{"user_id", "symbol", "score", "signal"}}, nil
+		case strings.Contains(query, "FROM algo_symbol_sentiment"), strings.Contains(query, "FROM algo_news_event"):
+			if failure != "" && strings.Contains(query, "FROM "+failure) {
+				return nil, errors.New("sentiment database unavailable")
+			}
+			return &hrGuardRows{cols: []string{"symbol", "market", "score", "count", "title"}}, nil
+		case strings.Contains(query, "market_symbol_industry"), strings.Contains(query, "market_heat_snapshot"), strings.Contains(query, "research_company_rating"):
+			return &hrGuardRows{}, nil
+		default:
+			t.Fatalf("unexpected query: %s", query)
+			return nil, errors.New("unexpected query")
+		}
+	}})
+	t.Cleanup(func() { _ = db.Close() })
+	broker := &riskDataBroker{t: t}
+	if failure == "account" {
+		broker.accountErr = errors.New("account unavailable")
+	}
+	if failure == "positions" {
+		broker.positionsErr = errors.New("positions unavailable")
+	}
+	return &Service{Repo: &Repo{DB: db}, Broker: broker}, broker, &queries
+}
+
+func TestEvaluateRiskAccountSourcesFailClosed(t *testing.T) {
+	for _, ruleType := range []string{"max_position", "concentration", "daily_loss", "drawdown", "sentiment_guard", "position", "loss", "max_drawdown", "sentiment", "negative_sentiment"} {
+		for failure, message := range map[string]string{"broker": "券商服务不可用", "credentials": "凭据", "account": "账户", "positions": "持仓"} {
+			t.Run(ruleType+"/"+failure, func(t *testing.T) {
+				svc, broker, _ := riskDataService(t, []RiskRuleView{{RuleType: ruleType, Enabled: "1"}}, failure)
+				if failure == "broker" {
+					svc.Broker = nil
+				}
+				result, err := svc.EvaluateRisk(context.Background(), 42)
+				if err == nil || result != nil || !strings.Contains(err.Error(), message) {
+					t.Fatalf("expected fail-closed %s error, result=%+v err=%v", message, result, err)
+				}
+				if failure == "account" && broker.positionsCalls != 0 {
+					t.Fatal("continued reading positions after account failure")
+				}
+			})
+		}
+	}
+}
+
+func TestEvaluateRiskSentimentSourcesFailClosed(t *testing.T) {
+	for _, table := range []string{"algo_symbol_sentiment", "algo_news_event"} {
+		t.Run(table, func(t *testing.T) {
+			svc, broker, _ := riskDataService(t, []RiskRuleView{{RuleType: "sentiment_guard", Enabled: "1"}}, table)
+			broker.positions = []tradeexec.Position{{Symbol: "AAPL.US", Quantity: 1, LastPrice: 100, Currency: "USD"}}
+			result, err := svc.EvaluateRisk(context.Background(), 42)
+			if err == nil || result != nil || !strings.Contains(err.Error(), "舆情信号") {
+				t.Fatalf("expected sentiment fail-closed error, result=%+v err=%v", result, err)
+			}
+		})
+	}
+}
+
+func TestEvaluateRiskSignalSourcesFailClosed(t *testing.T) {
+	for _, ruleType := range []string{"factor", "score", "signal"} {
+		t.Run(ruleType, func(t *testing.T) {
+			svc, broker, queries := riskDataService(t, []RiskRuleView{{RuleType: ruleType, Enabled: "1"}}, "signals")
+			svc.Broker = nil
+			result, err := svc.EvaluateRisk(context.Background(), 42)
+			if err == nil || result != nil || !strings.Contains(err.Error(), "策略信号") || *queries != 1 || broker.accountCalls != 0 {
+				t.Fatalf("expected signal fail-closed error without account access, result=%+v err=%v queries=%d", result, err, *queries)
+			}
+		})
+	}
+}
+
+func TestEvaluateRiskZeroRiskAndUnconfiguredCredentials(t *testing.T) {
+	for _, failure := range []string{"", "unconfigured"} {
+		t.Run(failure, func(t *testing.T) {
+			svc, broker, queries := riskDataService(t, []RiskRuleView{
+				{RuleType: "max_position", Enabled: "1"}, {RuleType: "sentiment_guard", Enabled: "1"}, {RuleType: "factor", Enabled: "0"},
+			}, failure)
+			if failure == "" {
+				broker.positions = []tradeexec.Position{{Symbol: "AAPL.US", Quantity: 1, LastPrice: 100, Currency: "USD"}}
+			}
+			result, err := svc.EvaluateRisk(context.Background(), 42)
+			if err != nil || result == nil || result.Created != 0 || *queries != 0 {
+				t.Fatalf("expected successful zero-risk scan, result=%+v err=%v signalQueries=%d", result, err, *queries)
+			}
+			if failure == "unconfigured" && (broker.accountCalls != 0 || broker.positionsCalls != 0) {
+				t.Fatal("unconfigured credentials must not reach broker")
+			}
+		})
+	}
+	svc, _, _ := riskDataService(t, []RiskRuleView{{RuleType: "max_position", Enabled: "0"}}, "credentials")
+	svc.Broker = nil
+	result, err := svc.EvaluateRisk(context.Background(), 42)
+	if err != nil || result == nil || result.Created != 0 || result.Rules != 0 {
+		t.Fatalf("disabled rules should not require data sources, result=%+v err=%v", result, err)
+	}
+}
+
+type sentimentErrorRows struct {
+	hrGuardRows
+	err error
+}
+
+func (r *sentimentErrorRows) Next([]driver.Value) error { return r.err }
+
+func TestLoadSymbolSentimentSignalsWithErr(t *testing.T) {
+	for _, table := range []string{"algo_symbol_sentiment", "algo_news_event"} {
+		for _, failure := range []string{"query", "rows", "scan", "Error 1146 (42S02)", "table doesn't exist", "no such table"} {
+			t.Run(table+"/"+failure, func(t *testing.T) {
+				db := sql.OpenDB(&riskDataConn{query: func(query string, _ []driver.NamedValue) (driver.Rows, error) {
+					rows := &hrGuardRows{cols: []string{"symbol", "market", "score", "count", "title"}}
+					if !strings.Contains(query, "FROM "+table) {
+						return rows, nil
+					}
+					switch failure {
+					case "rows":
+						return &sentimentErrorRows{hrGuardRows: *rows, err: errors.New("read failed")}, nil
+					case "scan":
+						rows.vals = [][]driver.Value{{"AAPL", "US", "invalid-number", int64(1), "title"}}
+						return rows, nil
+					default:
+						return nil, errors.New(failure)
+					}
+				}})
+				defer db.Close()
+				_, err := (&Repo{DB: db}).LoadSymbolSentimentSignalsWithErr(context.Background(), []Target{{Symbol: "AAPL", Market: "US"}})
+				wantErr := failure == "query" || failure == "rows" || failure == "scan"
+				if (err != nil) != wantErr {
+					t.Fatalf("unexpected error: %v, wantErr=%v", err, wantErr)
+				}
+			})
+		}
+	}
+}
+
 type hrGuardConn struct{}
 
 func (c *hrGuardConn) Connect(context.Context) (driver.Conn, error) { return c, nil }

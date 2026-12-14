@@ -171,7 +171,8 @@ func TestRunStockPickP6MLGatePassedBlendsScore(t *testing.T) {
 	}
 	ruleScore := floatFrom(it.Metrics["rulePickScore"])
 	mlEns := floatFrom(it.Metrics["mlEnsembleScore"])
-	want := math.Round((0.70*ruleScore+0.30*mlEns)*100) / 100
+	weight := floatFrom(it.Metrics["mlBlendWeight"])
+	want := math.Round(((1-weight)*ruleScore+weight*mlEns)*100) / 100
 	if math.Abs(it.PickScore-want) > 0.02 {
 		t.Fatalf("expected blended pickScore=%.2f, got %.2f (rule=%.2f ml=%.2f)", want, it.PickScore, ruleScore, mlEns)
 	}

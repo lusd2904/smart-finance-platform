@@ -171,7 +171,7 @@ func (s *Service) loadMood(ctx context.Context) (moodPayload, error) {
 			openMarkets = append(openMarkets, mkt)
 		}
 	}
-	sentiment, err := s.loadLatestSentiment(ctx)
+	sentiment, err := s.loadLatestSentiment(ctx, "", "")
 	if err != nil {
 		return moodPayload{}, err
 	}
@@ -194,16 +194,59 @@ func (s *Service) loadMood(ctx context.Context) (moodPayload, error) {
 	}, nil
 }
 
-func (s *Service) loadLatestSentiment(ctx context.Context) (map[string]interface{}, error) {
-	row := s.db.QueryRowContext(ctx, `
+// marketSentimentStaleAfter 实时运行时市场级舆情（sentiment_analysis 最新一条）的最大可用年龄，超过即视为过期。
+const marketSentimentStaleAfter = 6 * time.Hour
+
+// marketSentimentStale 判定市场级舆情是否过期，并返回数据年龄（分钟，向下取整）。
+// createTime 为零值表示无数据：stale=true、ageMin=-1。
+// backfill 时不判过期，now 传补跑截断时点（asOf+1天 00:00 UTC），年龄仅供记录。
+// createTime 晚于 now（时钟偏差）时年龄按 0 计，ageMin 不为负。「超过」6 小时才过期：恰好 6 小时不过期。
+func marketSentimentStale(createTime, now time.Time, backfill bool) (bool, int) {
+	if createTime.IsZero() {
+		return true, -1
+	}
+	age := now.Sub(createTime)
+	if age < 0 {
+		age = 0
+	}
+	ageMin := int(age / time.Minute)
+	if backfill {
+		return false, ageMin
+	}
+	return age > marketSentimentStaleAfter, ageMin
+}
+
+// loadLatestSentiment 读取市场级舆情（sentiment_analysis 不分市场）最新一条成功记录，附带 stale/ageMin。
+// mkt 只用于按该市场当前本地日期判定 asOf 是否补跑（与多源因子加载同口径，见 pickBackfillAsOf）。
+// asOf 为空、等于或晚于该市场今天：取全局最新一条，以当前时间判过期；
+// 补跑：只取 create_time < asOf+1天 的最新一条，不判过期。
+// create_time 由驱动按 DSN loc=UTC 写入与读回，是真实时刻，按 time 运算求年龄无需时区修正。
+// 非法 asOf fail-closed：不查库，返回无数据（stale=true、ageMin=-1）。
+func (s *Service) loadLatestSentiment(ctx context.Context, mkt, asOf string) (map[string]interface{}, error) {
+	noData := map[string]interface{}{"stale": true, "ageMin": -1}
+	d, backfill, err := pickBackfillAsOf(mkt, asOf)
+	if err != nil {
+		return noData, nil
+	}
+	q := `
 SELECT summary, us_score, hk_score, a_score, us_direction, hk_direction, a_direction,
        us_reason, hk_reason, a_reason, create_time, model_name
-FROM sentiment_analysis WHERE status = '0' ORDER BY create_time DESC LIMIT 1`)
+FROM sentiment_analysis WHERE status = '0'`
+	var args []any
+	ref := time.Now()
+	if backfill {
+		upper := d.AddDate(0, 0, 1)
+		q += " AND create_time < ?"
+		args = append(args, upper.Format(pickAsOfLayout))
+		ref = upper
+	}
+	q += " ORDER BY create_time DESC LIMIT 1"
+	row := s.db.QueryRowContext(ctx, q, args...)
 	var summary, usDir, hkDir, aDir, usReason, hkReason, aReason, model sql.NullString
 	var usScore, hkScore, aScore sql.NullFloat64
 	var createTime sql.NullTime
 	if err := row.Scan(&summary, &usScore, &hkScore, &aScore, &usDir, &hkDir, &aDir, &usReason, &hkReason, &aReason, &createTime, &model); err == sql.ErrNoRows {
-		return map[string]interface{}{}, nil
+		return noData, nil
 	} else if err != nil {
 		return nil, err
 	}
@@ -214,9 +257,14 @@ FROM sentiment_analysis WHERE status = '0' ORDER BY create_time DESC LIMIT 1`)
 		"usReason": usReason.String, "hkReason": hkReason.String, "aReason": aReason.String,
 		"modelName": model.String,
 	}
+	var ct time.Time
 	if createTime.Valid {
+		ct = createTime.Time
 		out["analyzedAt"] = formatBeijing(createTime.Time)
 	}
+	stale, ageMin := marketSentimentStale(ct, ref, backfill)
+	out["stale"] = stale
+	out["ageMin"] = ageMin
 	return out, nil
 }
 
@@ -381,11 +429,19 @@ ORDER BY as_of ASC`
 		for rows.Next() {
 			var sym string
 			var score sql.NullFloat64
-			if rows.Scan(&sym, &score) == nil && score.Valid {
+			if err := rows.Scan(&sym, &score); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if score.Valid {
 				out[sym] = score.Float64 // last as_of wins
 			}
 		}
-		rows.Close()
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
 	}
 	return out, nil
 }
@@ -430,7 +486,9 @@ func cleanSymbolMatchTerms(symbol, name string) []string {
 }
 
 // loadSymbolNewsBundle loads per-symbol 72h sentiment, surge events, and top-5 matching sentiment_news titles.
-func (s *Service) loadSymbolNewsBundle(ctx context.Context, marketName, symbol, name string) map[string]interface{} {
+// asOf 为补跑交易日（见 isPickBackfill）时按 asOf 截断：algo_symbol_sentiment.as_of 与 algo_news_event.day ∈ [asOf-3天, asOf]，
+// sentiment_news 取 [asOf-2天, asOf+1天)；asOf 为空或非补跑保持 CURDATE()/UTC_TIMESTAMP() 实时语义；非法 asOf fail-closed 返回空 bundle。
+func (s *Service) loadSymbolNewsBundle(ctx context.Context, marketName, symbol, name, asOf string) map[string]interface{} {
 	symbol = strings.ToUpper(strings.TrimSpace(symbol))
 	marketName = strings.ToUpper(strings.TrimSpace(marketName))
 	out := map[string]interface{}{
@@ -443,6 +501,19 @@ func (s *Service) loadSymbolNewsBundle(ctx context.Context, marketName, symbol, 
 	if s == nil || s.db == nil || symbol == "" {
 		return out
 	}
+	asOfDay, backfill, err := pickBackfillAsOf(marketName, asOf)
+	if err != nil {
+		return out
+	}
+	sentCond, eventCond := "as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)", "day >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)"
+	newsCond := "COALESCE(pub_time, create_time) >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 72 HOUR)"
+	var winArgs, newsArgs []any
+	if backfill {
+		sentCond, eventCond = "as_of >= ? AND as_of <= ?", "day >= ? AND day <= ?"
+		newsCond = "COALESCE(pub_time, create_time) >= ? AND COALESCE(pub_time, create_time) < ?"
+		winArgs = []any{asOfDay.AddDate(0, 0, -3).Format(pickAsOfLayout), asOfDay.Format(pickAsOfLayout)}
+		newsArgs = []any{asOfDay.AddDate(0, 0, -2).Format(pickAsOfLayout), asOfDay.AddDate(0, 0, 1).Format(pickAsOfLayout)}
+	}
 	resolvedName := strings.TrimSpace(name)
 	if resolvedName == "" {
 		resolvedName = s.resolveInstrumentName(symbol, marketName)
@@ -454,17 +525,17 @@ func (s *Service) loadSymbolNewsBundle(ctx context.Context, marketName, symbol, 
 		}
 	}
 
-	var asOf sql.NullString
+	var sentAsOf sql.NullString
 	var score sql.NullFloat64
 	var sentCount sql.NullInt64
 	var lastTitle sql.NullString
 	if err := s.db.QueryRowContext(ctx, `
 SELECT DATE_FORMAT(as_of,'%Y-%m-%d'), score, news_count, IFNULL(last_title,'')
 FROM algo_symbol_sentiment
-WHERE symbol=? AND market=? AND as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
-ORDER BY as_of DESC LIMIT 1`, symbol, marketName).Scan(&asOf, &score, &sentCount, &lastTitle); err == nil {
-		if asOf.Valid && asOf.String != "" {
-			out["asOf"] = asOf.String
+WHERE symbol=? AND market=? AND `+sentCond+`
+ORDER BY as_of DESC LIMIT 1`, append([]any{symbol, marketName}, winArgs...)...).Scan(&sentAsOf, &score, &sentCount, &lastTitle); err == nil {
+		if sentAsOf.Valid && sentAsOf.String != "" {
+			out["asOf"] = sentAsOf.String
 		}
 		if score.Valid {
 			out["score"] = score.Float64
@@ -481,8 +552,8 @@ ORDER BY as_of DESC LIMIT 1`, symbol, marketName).Scan(&asOf, &score, &sentCount
 	if eRows, err := s.db.QueryContext(ctx, `
 SELECT DATE_FORMAT(day,'%Y-%m-%d'), news_count, ratio, IFNULL(sample_title,'')
 FROM algo_news_event
-WHERE symbol=? AND market=? AND day >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
-ORDER BY day DESC LIMIT 2`, symbol, marketName); err == nil {
+WHERE symbol=? AND market=? AND `+eventCond+`
+ORDER BY day DESC LIMIT 2`, append([]any{symbol, marketName}, winArgs...)...); err == nil {
 		for eRows.Next() {
 			var day string
 			var cnt sql.NullInt64
@@ -505,7 +576,8 @@ ORDER BY day DESC LIMIT 2`, symbol, marketName); err == nil {
 	news := []map[string]interface{}{}
 	if len(terms) > 0 {
 		likes := make([]string, 0, len(terms))
-		args := make([]interface{}, 0, len(terms)*2)
+		args := make([]interface{}, 0, len(terms)*2+len(newsArgs))
+		args = append(args, newsArgs...)
 		for _, kw := range terms {
 			pat := "%" + escapeLikePattern(kw) + "%"
 			likes = append(likes, "(title LIKE ? OR content LIKE ?)")
@@ -514,7 +586,7 @@ ORDER BY day DESC LIMIT 2`, symbol, marketName); err == nil {
 		q := `SELECT title, IFNULL(source,''), DATE_FORMAT(COALESCE(pub_time, create_time), '%Y-%m-%d %H:%i')
 FROM sentiment_news
 WHERE COALESCE(skip_analysis,0)=0
-  AND COALESCE(pub_time, create_time) >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 72 HOUR)
+  AND ` + newsCond + `
   AND (` + strings.Join(likes, " OR ") + `)
 ORDER BY COALESCE(pub_time, create_time) DESC LIMIT 5`
 		if nRows, err := s.db.QueryContext(ctx, q, args...); err == nil {
@@ -568,10 +640,32 @@ func formatSymbolNewsReview(bundle map[string]interface{}) string {
 	return llm.TruncateRunes(strings.Join(parts, "；"), 300)
 }
 
-func (s *Service) loadSymbolNewsEventRatios(ctx context.Context, mkt string, symbols []string) map[string]float64 {
+// loadSymbolNewsEventRatios 取各 symbol 近期资讯突增倍数 MAX(ratio)。补跑（见 isPickBackfill）时 day ∈ [asOf-1天, asOf]；
+// asOf 为空或非补跑保持 day >= CURDATE()-1 的实时语义；非法 asOf fail-closed 返回空 map。
+// algo_news_event.day 为 DATE 列，直接与 YYYY-MM-DD 参数比较，列上不包函数。
+func (s *Service) loadSymbolNewsEventRatios(ctx context.Context, mkt string, symbols []string, asOf string) map[string]float64 {
+	out, _ := s.loadSymbolNewsEventRatiosWithErr(ctx, mkt, symbols, asOf)
+	return out
+}
+
+func isMissingPickTableErr(err error) bool {
+	return isMissingTableErr(err) || (err != nil && strings.Contains(strings.ToLower(err.Error()), "no such table"))
+}
+
+func (s *Service) loadSymbolNewsEventRatiosWithErr(ctx context.Context, mkt string, symbols []string, asOf string) (map[string]float64, error) {
 	out := map[string]float64{}
 	if s == nil || s.db == nil || len(symbols) == 0 {
-		return out
+		return out, nil
+	}
+	asOfDay, backfill, err := pickBackfillAsOf(mkt, asOf)
+	if err != nil {
+		return out, nil
+	}
+	dayCond := "day >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)"
+	var dayArgs []any
+	if backfill {
+		dayCond = "day >= ? AND day <= ?"
+		dayArgs = []any{asOfDay.AddDate(0, 0, -1).Format(pickAsOfLayout), asOfDay.Format(pickAsOfLayout)}
 	}
 	const chunk = 200
 	for i := 0; i < len(symbols); i += chunk {
@@ -581,29 +675,38 @@ func (s *Service) loadSymbolNewsEventRatios(ctx context.Context, mkt string, sym
 		}
 		part := symbols[i:j]
 		ph := make([]string, len(part))
-		args := make([]any, 0, len(part)+1)
+		args := make([]any, 0, len(part)+1+len(dayArgs))
 		args = append(args, mkt)
+		args = append(args, dayArgs...)
 		for k, sym := range part {
 			ph[k] = "?"
 			args = append(args, sym)
 		}
 		q := `SELECT symbol, MAX(ratio) FROM algo_news_event
-WHERE market=? AND day >= DATE_SUB(CURDATE(), INTERVAL 1 DAY) AND symbol IN (` + strings.Join(ph, ",") + `)
+WHERE market=? AND ` + dayCond + ` AND symbol IN (` + strings.Join(ph, ",") + `)
 GROUP BY symbol`
 		rows, err := s.db.QueryContext(ctx, q, args...)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		for rows.Next() {
 			var sym string
 			var ratio sql.NullFloat64
-			if rows.Scan(&sym, &ratio) == nil && ratio.Valid && ratio.Float64 > out[sym] {
+			if err := rows.Scan(&sym, &ratio); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if ratio.Valid && ratio.Float64 > out[sym] {
 				out[sym] = ratio.Float64
 			}
 		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
 		_ = rows.Close()
 	}
-	return out
+	return out, nil
 }
 
 func isNegativeSentimentBlocked(score *float64, eventRatio float64) (bool, string) {

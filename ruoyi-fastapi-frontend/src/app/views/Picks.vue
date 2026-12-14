@@ -17,11 +17,20 @@
         <span>{{ tradeDate }}</span>
         <router-link v-if="btLine" class="bt" to="/app/signals">{{ btLine }} ›</router-link>
       </div>
-      <EmptyState v-if="error && !items.length" :message="error || '加载失败'" retry @retry="load" />
+      <div v-if="droppedItems.length" class="a-picks__dropped">较上期调出：<span v-for="(item, index) in droppedItems" :key="(item.market || '') + ':' + item.symbol">{{ index ? '、' : '' }}{{ item.name }}（{{ item.symbol }}）{{ item.previous ? ' · ' + item.previous : '' }}</span></div>
+      <div v-if="picksErrorPlacement(error, items.length) === 'inline'" class="a-picks__error" role="alert">
+        <span>{{ error }}</span>
+        <button type="button" @click="load">重试</button>
+      </div>
+      <EmptyState v-if="picksErrorPlacement(error, items.length) === 'empty'" :message="error || '加载失败'" retry @retry="load" />
       <EmptyState v-else-if="!loading && !items.length" :message="emptyMsg || '暂无选股单'" retry @retry="load" />
-      <QuoteRow
-        v-for="row in items"
-        :key="row.symbol + (row.market || '')"
+      <div v-for="row in items" :key="row.symbol + (row.market || '')">
+        <div v-if="row.tracking.entryBadge || row.tracking.resonance || row.guardBadge" class="a-picks__badges">
+          <span v-if="row.tracking.entryBadge" class="a-picks__badge" :class="{ 'is-continued': row.entryStatus === 'continued' }">{{ row.tracking.entryBadge }}</span>
+          <span v-if="row.resonanceBadge" class="a-picks__badge" :title="row.resonanceBadge.tip">{{ row.resonanceBadge.text }} · {{ row.resonanceBadge.tip }}</span>
+          <span v-if="row.guardBadge" class="a-picks__badge is-risk" :title="row.guardBadge.tip">{{ row.guardBadge.text }} · {{ row.guardBadge.tip }}</span>
+        </div>
+        <QuoteRow
         :symbol="row.symbol"
         :name="row.name"
         :market="row.market"
@@ -34,7 +43,8 @@
         :expanded="expanded === row.symbol"
         @click="openSymbol(row)"
         @expand="expanded = expanded === row.symbol ? '' : row.symbol"
-      />
+        />
+      </div>
       <Skeleton v-if="loading && !items.length" :rows="8" />
     </PullRefresh>
   </div>
@@ -49,7 +59,8 @@ import Skeleton from '@/app/components/Skeleton.vue'
 import { unwrapData, unwrapList, num, str } from '@/app/utils/payload'
 import { inferMarket } from '@/app/utils/ticketQty'
 import { sentimentDirection } from '@/app/utils/riskEvents'
-import { normalizePickInsight, normalizeRegimeRuns } from '@/app/utils/researchHelper'
+import { normalizePickInsight, normalizeRegimeRuns, normalizePickTracking, normalizeDroppedPicks, emptyPicksMarketState, picksErrorPlacement } from '@/app/utils/researchHelper'
+import { formatDebateGuardBadge, formatMlResonanceBadge } from '@/utils/pickStreakHelper'
 
 const markets = [
   { key: '', label: '全部' },
@@ -71,6 +82,7 @@ const expanded = ref('')
 
 const backtest = ref([])
 const regimeRuns = ref([])
+const droppedItems = ref([])
 // 选股回测：优先匹配最新新版(v2-m* / v2)次日命中率，按当前市场；样本不足 5 只不展示
 function versionPriority(ver) {
   const s = String(ver || '')
@@ -106,6 +118,8 @@ function marketName(value) { return ({ US: '美股', HK: '港股', CN: 'A股' })
 function switchMarket(next) {
   if (next === market.value) return
   market.value = next
+  const marketRefs = { items, droppedItems, regimeRuns, tradeDate, expanded, emptyMsg, error }
+  for (const [key, value] of Object.entries(emptyPicksMarketState())) marketRefs[key].value = value
   load()
 }
 
@@ -132,6 +146,7 @@ async function load() {
     if (current !== loadSequence) return
     tradeDate.value = str(data.tradeDate)
     regimeRuns.value = normalizeRegimeRuns(data.runs)
+    droppedItems.value = normalizeDroppedPicks(data.droppedItems, market.value)
     const list = Array.isArray(data.items) ? data.items : []
     items.value = list.map((row) => {
       const parts = []
@@ -146,6 +161,7 @@ async function load() {
       if (row.stance) full.push(row.stance)
       if (summary) full.push(summary)
       const insight = normalizePickInsight(row)
+      const tracking = normalizePickTracking(row)
       const insightTags = []
       if (insight.targetWeight != null) insightTags.push('目标仓位 ' + (insight.targetWeight * 100).toFixed(1) + '%')
       if (insight.verdict) insightTags.push('辩论裁决 ' + insight.verdict)
@@ -156,6 +172,9 @@ async function load() {
       if (insight.risk) full.push('Risk：' + insight.risk)
       return {
         ...row,
+        tracking,
+        guardBadge: formatDebateGuardBadge(row),
+        resonanceBadge: formatMlResonanceBadge(row),
         market: row.market || inferMarket(row.symbol, 'US'),
         last: num(row.last ?? row.price),
         changePct: num(row.changePct),
@@ -203,4 +222,11 @@ watch(() => route.meta?.tab, (tab) => {
 .a-picks__ranking { margin-left: auto; color: var(--m-brand); text-decoration: none; font-size: 13px; font-weight: 700; }
 .a-picks__regime { margin: 8px 12px; padding: 10px 12px; background: #fff; border: 1px solid #ececef; border-radius: 12px; }
 .a-picks__regime-row { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; padding: 3px 0; }
+.a-picks__dropped { margin: 8px 12px; padding: 8px 10px; border-radius: 10px; background: #fff7e8; color: #8a5b14; font-size: 12px; line-height: 1.5; }
+.a-picks__error { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 8px 12px; padding: 10px 12px; border-radius: 10px; background: #fff0f0; color: #b42318; font-size: 13px; }
+.a-picks__error button { border: 0; background: transparent; color: #b42318; font: inherit; font-weight: 700; }
+.a-picks__badges { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 16px 0; background: #fff; }
+.a-picks__badge { padding: 2px 6px; border-radius: 4px; background: #e7f7ef; color: #19724c; font-size: 11px; }
+.a-picks__badge.is-continued { background: #fff7e8; color: #8a5b14; }
+.a-picks__badge.is-risk { background: #fff0f0; color: #b42318; }
 </style>

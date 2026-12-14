@@ -526,7 +526,7 @@ func (s *Service) digestOne(ctx context.Context, market, symbol, sess, reason st
 	}
 	extra := s.digestExtra(ctx, market, symbol)
 	row["extraContext"] = extra
-	symbolNews := s.loadSymbolNewsBundle(ctx, market, symbol, name)
+	symbolNews := s.loadSymbolNewsBundle(ctx, market, symbol, name, "")
 	row["symbolNews"] = symbolNews
 	row["newsReview"] = formatSymbolNewsReview(symbolNews)
 	models, err := s.digestModels(ctx)

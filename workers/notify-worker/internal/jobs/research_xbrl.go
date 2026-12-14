@@ -23,6 +23,7 @@ type XBRLFinancialPeriod struct {
 	Market            string
 	PeriodEnd         string // YYYY-MM-DD
 	PeriodType        string // quarterly | annual
+	FiledDate         string // 最晚实际申报日期 YYYY-MM-DD
 	FiscalYear        int
 	FiscalPeriod      string // Q1 | Q2 | Q3 | FY | H1
 	Revenue           *float64
@@ -228,6 +229,11 @@ func parseCompanyFactsPeriods(sym, filingURL string, raw []byte) ([]XBRLFinancia
 			setMeta(v)
 			p.EPSActual = optF64(v.Val)
 		}
+		for _, series := range []map[string]xbrlFactPoint{revMap, niMap, opMap, gpMap, ocfMap, capexMap, assetsMap, liabMap, eqMap, epsMap} {
+			if pt, ok := series[key]; ok && len(pt.Filed) >= 10 && pt.Filed[:10] > p.FiledDate {
+				p.FiledDate = pt.Filed[:10]
+			}
+		}
 		periods = append(periods, p)
 	}
 
@@ -360,8 +366,7 @@ func UpsertCompanyFinancials(ctx context.Context, db *sql.DB, periods []XBRLFina
 	if db == nil || len(periods) == 0 {
 		return nil
 	}
-	for _, p := range periods {
-		_, err := db.ExecContext(ctx, `
+	const legacyQuery = `
 INSERT INTO research_company_financials
 (symbol, market, period_end, period_type, fiscal_year, fiscal_period,
  revenue, revenue_yoy, net_income, net_income_yoy, operating_income,
@@ -389,13 +394,29 @@ ON DUPLICATE KEY UPDATE
  eps_surprise_pct=VALUES(eps_surprise_pct),
  filing_url=IF(VALUES(filing_url)<>'', VALUES(filing_url), research_company_financials.filing_url),
  raw_json=VALUES(raw_json),
- update_time=UTC_TIMESTAMP()`,
+ update_time=UTC_TIMESTAMP()`
+	query := strings.Replace(legacyQuery, "period_type, fiscal_year", "period_type, filed_date, fiscal_year", 1)
+	query = strings.Replace(query, "VALUES (?,?,?,?,", "VALUES (?,?,?,?,?,", 1)
+	query = strings.Replace(query, "ON DUPLICATE KEY UPDATE", "ON DUPLICATE KEY UPDATE\n filed_date=IF(VALUES(filed_date) IS NOT NULL, VALUES(filed_date), research_company_financials.filed_date),", 1)
+	for _, p := range periods {
+		args := []any{
 			p.Symbol, p.Market, p.PeriodEnd, p.PeriodType, p.FiscalYear, p.FiscalPeriod,
 			p.Revenue, p.RevenueYoY, p.NetIncome, p.NetIncomeYoY, p.OperatingIncome,
 			p.GrossMargin, p.OperatingMargin, p.OperatingCashFlow, p.FreeCashFlow,
 			p.TotalAssets, p.TotalLiabilities, p.TotalEquity,
 			p.EPSActual, p.EPSEstimate, p.EPSSurprisePct, p.Source, p.FilingURL, p.RawJSON,
-		)
+		}
+		var filedDate any
+		if p.FiledDate != "" {
+			filedDate = p.FiledDate
+		}
+		filedArgs := append([]any{}, args[:4]...)
+		filedArgs = append(filedArgs, filedDate)
+		filedArgs = append(filedArgs, args[4:]...)
+		_, err := db.ExecContext(ctx, query, filedArgs...)
+		if err != nil && strings.Contains(strings.ToLower(err.Error()), "unknown column 'filed_date'") {
+			_, err = db.ExecContext(ctx, legacyQuery, args...)
+		}
 		if err != nil {
 			return err
 		}

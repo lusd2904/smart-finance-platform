@@ -1,9 +1,5 @@
 package jobs
 
-// 2026-11-01 选股评级按分位数分层：入选列表里按 pickScore 排序，
-// 前 10%（且 pickScore >= buyTh）→ 买入/偏多，后 20% → 观望/中性，其余 → 关注/偏多。
-// 弱市允许 0 只买入；「回避」（SELL 信号或 AI 判断偏空）与 AI 明确的「观望」保持不变。SFP_PICK_TIERING=0 关闭。
-
 import (
 	"math"
 	"os"
@@ -14,6 +10,7 @@ import (
 )
 
 func applyPickTiering(picked []map[string]interface{}, buyTh float64) {
+	// Backward-compatible legacy entry point retained for existing callers/tests.
 	if strings.TrimSpace(os.Getenv("SFP_PICK_TIERING")) == "0" || len(picked) == 0 {
 		return
 	}
@@ -21,30 +18,28 @@ func applyPickTiering(picked []map[string]interface{}, buyTh float64) {
 		buyTh = market.BuyScoreThreshold
 	}
 	watchTh := math.Min(market.WatchScoreThreshold, buyTh)
-	var idx []int
+	idx := []int{}
 	for i, row := range picked {
-		if boolFrom(row["sentimentBlocked"], false) {
+		if stringFrom(row["source"]) == "ai" && stringFrom(row["stance"]) == "偏空" {
 			continue
 		}
-		rec := stringFrom(row["recommendation"])
-		if rec == "回避" {
+		if boolFrom(row["sentimentBlocked"], false) || debateDowngraded(row) || stringFrom(row["recommendation"]) == "回避" {
 			continue
 		}
-		// Never overwrite explicit AI "观望" (or high-score "观望") into "买入"/"关注"
-		if rec == "观望" && (stringFrom(row["source"]) == "ai" || floatFrom(row["pickScore"]) >= buyTh) {
+		if stringFrom(row["recommendation"]) == "观望" && (stringFrom(row["source"]) == "ai" || floatFrom(row["pickScore"]) >= buyTh) {
 			continue
 		}
 		idx = append(idx, i)
 	}
+	sort.SliceStable(idx, func(a, b int) bool {
+		return floatFrom(picked[idx[a]]["pickScore"]) > floatFrom(picked[idx[b]]["pickScore"])
+	})
 	n := len(idx)
 	if n == 0 {
 		return
 	}
-	sort.SliceStable(idx, func(a, b int) bool {
-		return floatFrom(picked[idx[a]]["pickScore"]) > floatFrom(picked[idx[b]]["pickScore"])
-	})
-	top := int(math.Max(1, math.Round(float64(n)*0.10)))
-	bottom := int(math.Round(float64(n) * 0.20))
+	top := int(math.Max(1, math.Round(float64(n)*.10)))
+	bottom := int(math.Round(float64(n) * .20))
 	for rank, i := range idx {
 		row := picked[i]
 		score := floatFrom(row["pickScore"])
@@ -56,10 +51,77 @@ func applyPickTiering(picked []map[string]interface{}, buyTh float64) {
 			reco, stance = "观望", "中性"
 		}
 		row["recommendation"], row["stance"] = reco, stance
+		op := stringFrom(row["operationAdvice"])
+		if op == "" || op == "买入" || op == "关注" || op == "观望" {
+			row["operationAdvice"] = reco
+		}
+	}
+}
+
+func applyPickTieringWithRegime(picked []map[string]interface{}, buyTh float64, regime string) {
+	if strings.TrimSpace(os.Getenv("SFP_PICK_TIERING")) == "0" || len(picked) == 0 {
+		return
+	}
+	if buyTh <= 0 {
+		buyTh = market.BuyScoreThreshold
+	}
+	watchTh := math.Min(market.WatchScoreThreshold, buyTh)
+	var idx []int
+	for i, row := range picked {
+		if stringFrom(row["source"]) == "ai" && stringFrom(row["stance"]) == "偏空" {
+			continue
+		}
+		if boolFrom(row["sentimentBlocked"], false) || debateDowngraded(row) || stringFrom(row["recommendation"]) == "回避" {
+			continue
+		}
+		if stringFrom(row["recommendation"]) == "观望" && stringFrom(row["source"]) == "ai" {
+			continue
+		}
+		idx = append(idx, i)
+	}
+	sort.SliceStable(idx, func(a, b int) bool {
+		return floatFrom(picked[idx[a]]["pickScore"]) > floatFrom(picked[idx[b]]["pickScore"])
+	})
+	n := len(idx)
+	if n == 0 {
+		return
+	}
+	limit := 1
+	switch strings.ToLower(strings.TrimSpace(regime)) {
+	case "bull":
+		limit = min(4, int(math.Ceil(float64(n)*0.40)))
+	case "high_vol":
+		limit = 1
+		buyTh += 10
+	case "bear":
+		limit = 1
+		buyTh += 5
+	default:
+		limit = min(2, int(math.Ceil(float64(n)*0.25)))
+	}
+	buys := 0
+	topScore := floatFrom(picked[idx[0]]["pickScore"])
+	bottom := int(math.Ceil(float64(n) * 0.20))
+	for rank, i := range idx {
+		row := picked[i]
+		score := floatFrom(row["pickScore"])
+		reco, stance := "关注", "偏多"
+		if score < watchTh || (rank >= n-bottom && topScore-score >= 12 && score < buyTh) {
+			reco, stance = "观望", "中性"
+		} else if score >= buyTh && buys < limit {
+			reco, stance = "买入", "偏多"
+			buys++
+		}
+		row["recommendation"], row["stance"] = reco, stance
 		if op := stringFrom(row["operationAdvice"]); op == "" || op == "买入" || op == "关注" || op == "观望" {
 			row["operationAdvice"] = reco
 		}
 	}
+}
+
+func debateDowngraded(row map[string]interface{}) bool {
+	m, _ := row["metrics"].(map[string]interface{})
+	return m != nil && boolFrom(m["debateDowngraded"], false)
 }
 
 func floatFrom(v interface{}) float64 {

@@ -155,19 +155,37 @@ func (s *Service) EvaluateRisk(ctx context.Context, userID int) (*EvaluateRiskRe
 	if len(enabled) == 0 {
 		return &EvaluateRiskResult{}, nil
 	}
+	needsAccount := false
+	for _, rule := range enabled {
+		switch normalizeRiskRuleType(rule.RuleType) {
+		case "max_position", "concentration", "daily_loss", "drawdown", "sentiment_guard":
+			needsAccount = true
+		}
+	}
 
 	var account tradeexec.Account
 	var positions []tradeexec.Position
 	var quotes []tradeexec.Quote
 	fx := tradeexec.NewFxRates()
-	if s.Broker != nil {
-		if creds, cerr := s.Repo.LoadCreds(ctx, userID, s.CredentialKey, s.JWTSecret, s.AppEnv); cerr == nil && creds.Configured() {
-			if acc, aerr := s.Broker.AccountBalance(ctx, creds); aerr == nil {
-				account = acc
+	if needsAccount {
+		if s.Broker == nil {
+			return nil, fmt.Errorf("风控扫描失败：券商服务不可用，无法读取账户和持仓")
+		}
+		creds, cerr := s.Repo.LoadCreds(ctx, userID, s.CredentialKey, s.JWTSecret, s.AppEnv)
+		if cerr != nil {
+			return nil, fmt.Errorf("风控扫描失败：读取当前用户券商凭据失败：%w", cerr)
+		}
+		if creds.Configured() {
+			acc, aerr := s.Broker.AccountBalance(ctx, creds)
+			if aerr != nil {
+				return nil, fmt.Errorf("风控扫描失败：读取券商账户失败：%w", aerr)
 			}
-			if pos, perr := s.Broker.Positions(ctx, creds); perr == nil {
-				positions = pos
+			account = acc
+			pos, perr := s.Broker.Positions(ctx, creds)
+			if perr != nil {
+				return nil, fmt.Errorf("风控扫描失败：读取券商持仓失败：%w", perr)
 			}
+			positions = pos
 			quotes, fx = s.fetchPositionQuotesAndFx(ctx, creds, positions)
 		}
 	}
@@ -179,7 +197,13 @@ func (s *Service) EvaluateRisk(ctx context.Context, userID int) (*EvaluateRiskRe
 		}
 	}
 
-	signals, _ := s.Repo.ListRecentStrategySignals(ctx, userID, 30)
+	var signals []StrategySignal
+	if hasRuleType(enabled, "factor") {
+		signals, err = s.Repo.ListRecentStrategySignals(ctx, userID, 30)
+		if err != nil {
+			return nil, fmt.Errorf("风控扫描失败：读取当前用户策略信号失败：%w", err)
+		}
+	}
 	var riskTargets []Target
 	if len(positions) > 0 && (hasRuleType(enabled, "concentration") || hasRuleType(enabled, "sentiment_guard")) {
 		riskTargets = make([]Target, 0, len(positions))
@@ -197,7 +221,10 @@ func (s *Service) EvaluateRisk(ctx context.Context, userID int) (*EvaluateRiskRe
 	}
 	var symSentMap map[string]SymbolSentimentInfo
 	if hasRuleType(enabled, "sentiment_guard") && len(riskTargets) > 0 && s.Repo != nil {
-		symSentMap = s.Repo.LoadSymbolSentimentSignals(ctx, riskTargets)
+		symSentMap, err = s.Repo.LoadSymbolSentimentSignalsWithErr(ctx, riskTargets)
+		if err != nil {
+			return nil, fmt.Errorf("风控扫描失败：读取持仓舆情信号失败：%w", err)
+		}
 	}
 	hits := evaluateRiskRulesWithContext(enabled, account, positions, quotes, fx, portDrawdown, signals, industryMap, symSentMap)
 	created := 0

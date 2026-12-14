@@ -196,12 +196,25 @@
           </div>
         </div>
       </template>
+      <div v-if="droppedRows.length" class="dropped-strip mb16">
+        <button class="dropped-toggle" type="button" @click="droppedOpen = !droppedOpen">
+          较上期调出（{{ droppedRows.length }}只） <span>{{ droppedOpen ? '收起' : '展开' }}</span>
+        </button>
+        <div v-if="droppedOpen" class="dropped-items">
+          <span v-for="row in droppedRows" :key="row.market + row.symbol" class="dropped-item">
+            {{ marketLabel(row.market) }} {{ row.displayName }}（{{ row.symbol }}） · {{ row.displayPrevious || '--' }}
+          </span>
+        </div>
+      </div>
       <div v-if="isPhone" class="m-card-list pick-mlist" v-loading="loading">
         <div v-for="row in items" :key="(row.market || '') + row.symbol + (row.versionLabel || '')" class="m-card pk-card">
           <div class="pk-top" @click="openDetail(row)">
             <span class="pk-rank mono">{{ row.rankNo }}</span>
             <div class="pk-name">
               <b>{{ row.name || row.symbol }}</b>
+              <el-tag v-if="entryBadge(row)" size="small" :type="entryBadge(row).type" effect="plain">{{ entryBadge(row).text }}</el-tag>
+              <el-tooltip v-if="resonanceBadge(row)" :content="resonanceBadge(row).tip"><el-tag size="small" type="success" effect="plain">{{ resonanceBadge(row).text }}</el-tag></el-tooltip>
+              <el-tooltip v-if="debateGuardBadge(row)" :content="debateGuardBadge(row).tip"><el-tag size="small" type="danger" effect="plain">{{ debateGuardBadge(row).text }}</el-tag></el-tooltip>
               <span class="sub"><span class="mono">{{ row.symbol }}</span> · {{ marketLabel(row.market) }}<template v-if="!market && row.versionLabel"> · {{ row.versionLabel }}</template></span>
             </div>
             <div class="pk-quote">
@@ -234,7 +247,14 @@
         <el-table-column prop="symbol" label="代码" width="120">
           <template #default="{ row }"><span class="mono">{{ row.symbol }}</span></template>
         </el-table-column>
-        <el-table-column prop="name" label="名称" min-width="110" show-overflow-tooltip />
+        <el-table-column label="名称 / 连选" min-width="220">
+          <template #default="{ row }">
+            <span>{{ row.name || row.symbol }}</span>
+            <el-tag v-if="entryBadge(row)" size="small" :type="entryBadge(row).type" effect="plain" class="pick-badge">{{ entryBadge(row).text }}</el-tag>
+            <el-tooltip v-if="resonanceBadge(row)" :content="resonanceBadge(row).tip" placement="top"><el-tag size="small" :type="resonanceBadge(row).type" effect="plain" class="pick-badge">{{ resonanceBadge(row).text }}</el-tag></el-tooltip>
+            <el-tooltip v-if="debateGuardBadge(row)" :content="debateGuardBadge(row).tip" placement="top"><el-tag size="small" :type="debateGuardBadge(row).type" effect="plain" class="pick-badge">{{ debateGuardBadge(row).text }}</el-tag></el-tooltip>
+          </template>
+        </el-table-column>
         <el-table-column label="最新价" width="100" align="right">
           <template #default="{ row }"><span class="mono">{{ fmtNum(row.price) }}</span></template>
         </el-table-column>
@@ -391,6 +411,7 @@ import {
 } from '@/api/market'
 import ShapWaterfallChart from '@/components/ShapWaterfallChart/index.vue'
 import { useIsPhone } from '@/composables/useIsPhone'
+import { formatEntryBadge, formatMlResonanceBadge, formatDebateGuardBadge, groupDroppedItems } from '@/utils/pickStreakHelper'
 
 const router = useRouter()
 const isPhone = useIsPhone()
@@ -408,12 +429,17 @@ const runLoading = ref(false)
 const EMPTY_MOOD = { sessions: {}, sentiment: {}, indices: [], headlines: [], openMarkets: [], hint: '' }
 const mood = ref({ sessions: {}, sentiment: {}, indices: [], headlines: [], openMarkets: [], hint: '' })
 const latest = ref({ items: [], message: '', empty: true })
+const droppedOpen = ref(false)
 const adding = ref('')
 const detailOpen = ref(false)
 const detail = ref(null)
 const detailTitle = computed(() => (detail.value ? `${detail.value.name || ''} ${detail.value.symbol || ''}` : '研判'))
 
 const items = computed(() => latest.value.items || [])
+const droppedRows = computed(() => groupDroppedItems(latest.value.droppedItems, market.value))
+const entryBadge = formatEntryBadge
+const resonanceBadge = formatMlResonanceBadge
+const debateGuardBadge = formatDebateGuardBadge
 const regimeRuns = computed(() => (latest.value.runs || []).filter(r => r && r.regime))
 const headlines = computed(() => (mood.value.headlines || []).slice(0, 6))
 const emptyText = computed(() => {
@@ -779,6 +805,14 @@ async function loadMlAndAb() {
 
 onMounted(() => { loadAll(); loadBacktest(); loadLearner(); loadMlAndAb() })
 </script>
+
+<style scoped>
+.dropped-strip { padding: 8px 12px; border: 1px solid var(--el-color-warning-light-5); border-radius: 6px; background: var(--el-color-warning-light-9); }
+.dropped-toggle { width: 100%; border: 0; padding: 0; background: transparent; color: var(--el-color-warning-dark-2); text-align: left; cursor: pointer; }
+.dropped-toggle span { float: right; }
+.dropped-items { display: flex; flex-wrap: wrap; gap: 6px 16px; padding-top: 8px; font-size: 12px; }
+.pick-badge { margin-left: 4px; vertical-align: middle; }
+</style>
 
 <style scoped lang="scss">
 @use "@/assets/styles/mobile-mixins.scss" as m;

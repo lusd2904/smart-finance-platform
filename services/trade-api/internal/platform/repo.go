@@ -823,13 +823,20 @@ WHERE UPPER(symbol) IN (`+ph+`)
 
 // LoadSymbolSentimentSignals loads 3-day algo_symbol_sentiment and 2-day algo_news_event for held positions.
 func (r *Repo) LoadSymbolSentimentSignals(ctx context.Context, targets []Target) map[string]SymbolSentimentInfo {
+	out, _ := r.LoadSymbolSentimentSignalsWithErr(ctx, targets)
+	return out
+}
+
+// LoadSymbolSentimentSignalsWithErr reports database failures while tolerating optional tables
+// that have not been created in older deployments.
+func (r *Repo) LoadSymbolSentimentSignalsWithErr(ctx context.Context, targets []Target) (map[string]SymbolSentimentInfo, error) {
 	out := map[string]SymbolSentimentInfo{}
 	if r == nil || r.DB == nil || len(targets) == 0 {
-		return out
+		return out, nil
 	}
 	syms := uniqueUpperCodes(targets)
 	if len(syms) == 0 {
-		return out
+		return out, nil
 	}
 	ph := strings.Repeat("?,", len(syms))
 	ph = ph[:len(ph)-1]
@@ -841,58 +848,83 @@ func (r *Repo) LoadSymbolSentimentSignals(ctx context.Context, targets []Target)
 		args = append(args, s)
 	}
 
-	if rows, err := r.DB.QueryContext(ctx, `
+	rows, err := r.DB.QueryContext(ctx, `
 SELECT UPPER(symbol), UPPER(IFNULL(market,'')), score, IFNULL(news_count,0), IFNULL(last_title,'')
 FROM algo_symbol_sentiment
 WHERE as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
   AND (UPPER(symbol) IN (`+ph+`) OR UPPER(SUBSTRING_INDEX(symbol,'.',1)) IN (`+ph+`))
-ORDER BY as_of DESC`, args...); err == nil {
+ORDER BY as_of DESC`, args...)
+	if err != nil && !isMissingOptionalSentimentTable(err) {
+		return nil, err
+	}
+	if err == nil {
 		for rows.Next() {
 			var sym, mkt, title string
 			var score float64
 			var cnt int
-			if rows.Scan(&sym, &mkt, &score, &cnt, &title) == nil {
-				code, parsedMkt := tradeexec.ParseSymbolMarket(sym, mkt)
-				key := strings.ToUpper(code) + "|" + strings.ToUpper(parsedMkt)
-				cur := out[key]
-				if !cur.HasScore {
-					cur.HasScore = true
-					cur.Score = score
-					cur.NewsCount = cnt
-					cur.LastTitle = strings.TrimSpace(title)
-					out[key] = cur
-				}
+			if scanErr := rows.Scan(&sym, &mkt, &score, &cnt, &title); scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
 			}
+			code, parsedMkt := tradeexec.ParseSymbolMarket(sym, mkt)
+			key := strings.ToUpper(code) + "|" + strings.ToUpper(parsedMkt)
+			cur := out[key]
+			if !cur.HasScore {
+				cur.HasScore = true
+				cur.Score = score
+				cur.NewsCount = cnt
+				cur.LastTitle = strings.TrimSpace(title)
+				out[key] = cur
+			}
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = rows.Close()
+			return nil, rowsErr
 		}
 		_ = rows.Close()
 	}
 
-	if rows, err := r.DB.QueryContext(ctx, `
+	rows, err = r.DB.QueryContext(ctx, `
 SELECT UPPER(symbol), UPPER(IFNULL(market,'')), ratio, IFNULL(news_count,0), IFNULL(sample_title,'')
 FROM algo_news_event
 WHERE day >= DATE_SUB(CURDATE(), INTERVAL 2 DAY)
   AND (UPPER(symbol) IN (`+ph+`) OR UPPER(SUBSTRING_INDEX(symbol,'.',1)) IN (`+ph+`))
-ORDER BY day DESC, ratio DESC`, args...); err == nil {
+ORDER BY day DESC, ratio DESC`, args...)
+	if err != nil && !isMissingOptionalSentimentTable(err) {
+		return nil, err
+	}
+	if err == nil {
 		for rows.Next() {
 			var sym, mkt, title string
 			var ratio float64
 			var cnt int
-			if rows.Scan(&sym, &mkt, &ratio, &cnt, &title) == nil {
-				code, parsedMkt := tradeexec.ParseSymbolMarket(sym, mkt)
-				key := strings.ToUpper(code) + "|" + strings.ToUpper(parsedMkt)
-				cur := out[key]
-				if !cur.HasEvent {
-					cur.HasEvent = true
-					cur.EventRatio = ratio
-					cur.EventCount = cnt
-					cur.EventTitle = strings.TrimSpace(title)
-					out[key] = cur
-				}
+			if scanErr := rows.Scan(&sym, &mkt, &ratio, &cnt, &title); scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
 			}
+			code, parsedMkt := tradeexec.ParseSymbolMarket(sym, mkt)
+			key := strings.ToUpper(code) + "|" + strings.ToUpper(parsedMkt)
+			cur := out[key]
+			if !cur.HasEvent {
+				cur.HasEvent = true
+				cur.EventRatio = ratio
+				cur.EventCount = cnt
+				cur.EventTitle = strings.TrimSpace(title)
+				out[key] = cur
+			}
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = rows.Close()
+			return nil, rowsErr
 		}
 		_ = rows.Close()
 	}
-	return out
+	return out, nil
+}
+
+func isMissingOptionalSentimentTable(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "1146") || strings.Contains(msg, "doesn't exist") || strings.Contains(msg, "no such table")
 }
 
 func (r *Repo) CheckSentimentGuard(ctx context.Context, userID int, symbol, market string) (bool, string) {

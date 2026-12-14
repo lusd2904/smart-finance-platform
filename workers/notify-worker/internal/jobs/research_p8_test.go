@@ -15,9 +15,13 @@ import (
 )
 
 type researchP8Connector struct {
-	financialUpserts int
-	lastSymbol       string
-	lastMarket       string
+	financialUpserts   int
+	lastSymbol         string
+	lastMarket         string
+	financialQueries   []string
+	financialArgs      [][]driver.NamedValue
+	oldFinancialSchema bool
+	financialErr       error
 }
 
 func (c *researchP8Connector) Connect(context.Context) (driver.Conn, error) {
@@ -60,6 +64,14 @@ func (c *researchP8Conn) QueryContext(_ context.Context, _ string, _ []driver.Na
 func (c *researchP8Conn) ExecContext(_ context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	if strings.Contains(q, "INSERT INTO research_company_financials") {
 		c.c.financialUpserts++
+		c.c.financialQueries = append(c.c.financialQueries, q)
+		c.c.financialArgs = append(c.c.financialArgs, append([]driver.NamedValue(nil), args...))
+		if c.c.oldFinancialSchema && strings.Contains(q, "filed_date") {
+			return nil, errors.New("Unknown column 'filed_date' in 'field list'")
+		}
+		if c.c.financialErr != nil {
+			return nil, c.c.financialErr
+		}
 		if len(args) >= 2 {
 			if s, ok := args[0].Value.(string); ok {
 				c.c.lastSymbol = s
@@ -87,6 +99,7 @@ func TestFetchAndSyncUSCompanyFactsXBRL(t *testing.T) {
 						"USD": []map[string]interface{}{
 							{"start": "2025-07-01", "end": "2025-09-30", "val": 80000000000.0, "form": "10-Q", "fy": 2025, "fp": "Q3", "filed": "2025-11-01"},
 							{"start": "2026-07-01", "end": "2026-09-30", "val": 96000000000.0, "form": "10-Q", "fy": 2026, "fp": "Q3", "filed": "2026-11-01"},
+							{"start": "2026-07-01", "end": "2026-09-30", "val": 97000000000.0, "form": "10-Q", "fy": 2026, "fp": "Q3", "filed": "2026-11-20T00:00:00"},
 						},
 					},
 				},
@@ -173,11 +186,17 @@ func TestFetchAndSyncUSCompanyFactsXBRL(t *testing.T) {
 		t.Fatalf("expected 2 XBRL periods & 2 DB upserts, got periods=%d upserts=%d", len(periods), conn.financialUpserts)
 	}
 	latest := periods[0]
-	if latest.PeriodEnd != "2026-09-30" || latest.RevenueYoY == nil || math.Abs(*latest.RevenueYoY-20.0) > 0.1 {
-		t.Fatalf("expected 2026-09-30 YoY=20.0%%, got %+v", latest)
+	if latest.FiledDate != "2026-11-20" {
+		t.Fatalf("expected amended filed date 2026-11-20, got %q", latest.FiledDate)
 	}
-	if latest.GrossMargin == nil || math.Abs(*latest.GrossMargin-45.0) > 0.1 {
-		t.Fatalf("expected GrossMargin=45.0%%, got %+v", latest.GrossMargin)
+	if !strings.Contains(conn.financialQueries[0], "filed_date") || conn.financialArgs[0][4].Value != "2026-11-20" {
+		t.Fatalf("filed date not persisted: query=%s args=%v", conn.financialQueries[0], conn.financialArgs[0])
+	}
+	if latest.PeriodEnd != "2026-09-30" || latest.RevenueYoY == nil || math.Abs(*latest.RevenueYoY-21.25) > 0.1 {
+		t.Fatalf("expected amended 2026-09-30 YoY=21.25%%, got %+v", latest)
+	}
+	if latest.GrossMargin == nil || math.Abs(*latest.GrossMargin-44.5361) > 0.1 {
+		t.Fatalf("expected amended GrossMargin=44.5361%%, got %+v", latest.GrossMargin)
 	}
 	if latest.FreeCashFlow == nil || math.Abs(*latest.FreeCashFlow-27000000000.0) > 1.0 {
 		t.Fatalf("expected FCF=27B, got %+v", latest.FreeCashFlow)
@@ -187,6 +206,84 @@ func TestFetchAndSyncUSCompanyFactsXBRL(t *testing.T) {
 	}
 	if len(evs) == 0 || !strings.Contains(evs[0].Summary, "FCF=") {
 		t.Fatalf("expected XBRL evidence summary containing FCF, got %+v", evs)
+	}
+}
+
+func TestUpsertCompanyFinancialsFallsBackForLegacySchema(t *testing.T) {
+	conn := &researchP8Connector{oldFinancialSchema: true}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+	err := UpsertCompanyFinancials(context.Background(), db, []XBRLFinancialPeriod{{Symbol: "AAPL", Market: "US", PeriodEnd: "2026-09-30", PeriodType: "quarterly", FiledDate: "2026-11-20"}})
+	if err != nil {
+		t.Fatalf("legacy fallback failed: %v", err)
+	}
+	if len(conn.financialQueries) != 2 || !strings.Contains(conn.financialQueries[0], "filed_date") || strings.Contains(conn.financialQueries[1], "filed_date") {
+		t.Fatalf("expected filed-date attempt followed by legacy SQL, got %v", conn.financialQueries)
+	}
+}
+
+func TestUpsertCompanyFinancialsFiledDateNullAndQueryContract(t *testing.T) {
+	conn := &researchP8Connector{}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+	err := UpsertCompanyFinancials(context.Background(), db, []XBRLFinancialPeriod{
+		{Symbol: "AAPL", Market: "US", PeriodEnd: "2026-09-30", PeriodType: "quarterly", FiscalYear: 2026},
+		{Symbol: "AAPL", Market: "US", PeriodEnd: "2026-06-30", PeriodType: "quarterly", FiledDate: "2026-08-01", FiscalYear: 2026},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conn.financialQueries) != 2 || conn.financialArgs[0][4].Value != nil || conn.financialArgs[1][4].Value != "2026-08-01" {
+		t.Fatalf("empty date must bind NULL, supplied date must bind at index 4: %v", conn.financialArgs)
+	}
+	for i, q := range conn.financialQueries {
+		if strings.Count(q, "?") != len(conn.financialArgs[i]) || len(conn.financialArgs[i]) != 25 {
+			t.Fatalf("placeholder/argument mismatch: %s / %v", q, conn.financialArgs[i])
+		}
+		update := strings.SplitN(q, "ON DUPLICATE KEY UPDATE", 2)[1]
+		if strings.Contains(update, "create_time=") || !strings.Contains(update, "filed_date=IF(VALUES(filed_date) IS NOT NULL, VALUES(filed_date), research_company_financials.filed_date)") {
+			t.Fatalf("update must retain original create_time and preserve a known filed date: %s", update)
+		}
+		if conn.financialArgs[i][5].Value != int64(2026) {
+			t.Fatalf("fiscal year shifted incorrectly: %v", conn.financialArgs[i])
+		}
+	}
+}
+
+func TestUpsertCompanyFinancialsDoesNotFallbackOnOtherDBErrors(t *testing.T) {
+	for _, failure := range []error{errors.New("connection lost"), errors.New("Unknown column 'fiscal_year' in 'field list'")} {
+		conn := &researchP8Connector{financialErr: failure}
+		db := sql.OpenDB(conn)
+		err := UpsertCompanyFinancials(context.Background(), db, []XBRLFinancialPeriod{{Symbol: "AAPL"}})
+		_ = db.Close()
+		if !errors.Is(err, failure) || len(conn.financialQueries) != 1 {
+			t.Fatalf("unrelated DB errors must propagate without fallback: err=%v queries=%v", err, conn.financialQueries)
+		}
+	}
+}
+
+func TestXBRLFiledDateUsesLatestOfAllMatchedSeries(t *testing.T) {
+	tags := []string{"Revenues", "NetIncomeLoss", "OperatingIncomeLoss", "GrossProfit", "NetCashProvidedByUsedInOperatingActivities", "PaymentsToAcquirePropertyPlantAndEquipment", "Assets", "Liabilities", "StockholdersEquity", "EarningsPerShareDiluted"}
+	for _, latestTag := range tags {
+		t.Run(latestTag, func(t *testing.T) {
+			gaap := map[string]interface{}{}
+			for _, tag := range tags {
+				unit := "USD"
+				if tag == "EarningsPerShareDiluted" {
+					unit = "USD/shares"
+				}
+				filed := "2026-11-01"
+				if tag == latestTag {
+					filed = "2026-12-01T12:00:00Z"
+				}
+				gaap[tag] = map[string]interface{}{"units": map[string]interface{}{unit: []xbrlFactPoint{{End: "2026-09-30", Form: "10-Q", Val: 10, Filed: filed}}}}
+			}
+			raw, _ := json.Marshal(map[string]interface{}{"facts": map[string]interface{}{"us-gaap": gaap}})
+			periods, err := parseCompanyFactsPeriods("AAPL", "", raw)
+			if err != nil || len(periods) != 1 || periods[0].FiledDate != "2026-12-01" {
+				t.Fatalf("latest %s filing not reflected: periods=%+v err=%v", latestTag, periods, err)
+			}
+		})
 	}
 }
 

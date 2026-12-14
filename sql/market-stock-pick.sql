@@ -4,19 +4,27 @@
 CREATE TABLE IF NOT EXISTS market_stock_pick (
   pick_id BIGINT NOT NULL AUTO_INCREMENT COMMENT '选股单ID',
   trade_date VARCHAR(10) NOT NULL COMMENT '交易日',
-  status VARCHAR(16) NOT NULL DEFAULT 'ok' COMMENT 'running/ok/partial/empty/error',
+  market VARCHAR(10) NOT NULL DEFAULT 'ALL',
+  session_type VARCHAR(16) NOT NULL DEFAULT 'close',
+  slot VARCHAR(16) NOT NULL DEFAULT '',
+  status VARCHAR(16) NOT NULL DEFAULT 'ok' COMMENT 'running/ok/partial/empty/failed',
   trigger_source VARCHAR(16) NULL DEFAULT 'manual',
   scanned_count INT NULL DEFAULT 0,
   picked_count INT NULL DEFAULT 0,
   ai_count INT NULL DEFAULT 0,
+  ai_calls INT NULL DEFAULT 0,
+  duration_ms BIGINT NULL,
   model_name VARCHAR(100) NULL,
   open_markets VARCHAR(32) NULL,
   context_json TEXT NULL,
   message VARCHAR(500) NULL,
+  run_time DATETIME NULL,
   create_time DATETIME NULL,
   update_time DATETIME NULL,
   PRIMARY KEY (pick_id),
-  UNIQUE KEY uk_market_stock_pick_date (trade_date)
+  -- 2026-12-10: run 业务唯一键（全新库直接建好；存量库由 fix-20261210-stock-pick-run-unique.sql 迁移）。
+  -- 迁移器按文件名排序，fix-* 先于本文件执行，所以全新库必须在这里建好，不能依赖 fix 文件。
+  UNIQUE KEY uk_msp_date_mkt_sess_slot (trade_date, market, session_type, slot)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='全市场智能选股单';
 
 CREATE TABLE IF NOT EXISTS market_stock_pick_item (
@@ -43,6 +51,10 @@ CREATE TABLE IF NOT EXISTS market_stock_pick_item (
   source VARCHAR(16) NULL DEFAULT 'rule',
   factor_json TEXT NULL,
   create_time DATETIME NULL,
+  -- 2026-12-10: 原由 fix-20261206-p6-ml-ranker-calibration.sql 补列；该 fix 在全新库上先于本文件执行会被跳过，故在建表时直接带上。
+  rule_recommendation VARCHAR(16) NULL COMMENT 'AI覆写前的纯规则推荐等级',
+  rule_stance VARCHAR(16) NULL COMMENT 'AI覆写前的纯规则立场',
+  ai_degraded TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否因A/B负增益自动降级AI为仅解释模式',
   PRIMARY KEY (item_id),
   UNIQUE KEY uk_market_stock_pick_item (pick_id, symbol, market)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='全市场智能选股条目';

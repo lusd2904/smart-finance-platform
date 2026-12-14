@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { normalizePickInsight, normalizeRegimeRuns, normalizeResearchDetail } from './researchHelper.js'
+import { normalizePickInsight, normalizeRegimeRuns, normalizeResearchDetail, normalizePickTracking, normalizeDroppedPicks, emptyPicksMarketState, picksErrorPlacement } from './researchHelper.js'
 
 test('normalizes regime runs and single pick portfolio/debate insight', () => {
   assert.deepEqual(normalizeRegimeRuns([{ market: 'US', regime: 'bear', regimeExposureMultiplier: 0.5 }])[0], {
@@ -36,4 +36,26 @@ test('normalizes backend citedSources and keyPoints for three debate roles', () 
   assert.deepEqual(debate.bull.citations, ['src1'])
   assert.deepEqual(debate.risk.keyPoints, ['利润增长'])
   assert.equal(normalizePickInsight({ debate: { bull: role } }).bull, '现金流改善；利润增长')
+})
+
+test('normalizes streak, resonance, and previous dropped picks', () => {
+  assert.deepEqual(normalizePickTracking({ entryStatus: 'new', ml: { mlResonance: true } }), { entryBadge: '新入选', resonance: true, resonanceText: '5D+10D共振' })
+  assert.equal(normalizePickTracking({ consecutiveDays: 4 }).entryBadge, '连选4天')
+  assert.deepEqual(normalizeDroppedPicks([{ symbol: 'ABC', market: 'US', prevRecommendation: '关注', prevPickScore: 76 }], 'US'), [
+    { symbol: 'ABC', name: 'ABC', market: 'US', previous: '关注 · 分 76' }
+  ])
+})
+
+test('switching market clears every previous-market field with fresh containers', () => {
+  const a = emptyPicksMarketState()
+  assert.deepEqual(a, { items: [], droppedItems: [], regimeRuns: [], tradeDate: '', expanded: '', emptyMsg: '', error: '' })
+  a.items.push({ symbol: 'OLD' })
+  assert.deepEqual(emptyPicksMarketState().items, [])
+})
+
+test('picks errors are always visible: inline above a list, empty state otherwise', () => {
+  assert.equal(picksErrorPlacement('', 0), 'none')
+  assert.equal(picksErrorPlacement('', 5), 'none')
+  assert.equal(picksErrorPlacement('加载失败', 0), 'empty')
+  assert.equal(picksErrorPlacement('加载失败', 3), 'inline')
 })

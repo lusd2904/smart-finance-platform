@@ -46,7 +46,7 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 			"symbol":  symbol, "market": marketName, "name": name, "klineCount": len(bars),
 		}, nil
 	}
-	symbolNews := s.loadSymbolNewsBundle(ctx, marketName, symbol, name)
+	symbolNews := s.loadSymbolNewsBundle(ctx, marketName, symbol, name, "")
 	row["symbolNews"] = symbolNews
 	row["newsReview"] = formatSymbolNewsReview(symbolNews)
 	aiAvailable := false
