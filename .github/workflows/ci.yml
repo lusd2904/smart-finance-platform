@@ -61,6 +61,20 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@latest
           "$(go env GOPATH)/bin/govulncheck" ./...
 
+  # 仓库治理静态门禁：校验架构不变量、jobspec/worker 对齐、SQL/Compose/Nginx 契约与文档健康。
+  repo-guard:
+    name: Repo architecture & docs guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Run repo_guard unit tests & checks
+        run: |
+          python3 -m unittest scripts/test_repo_guard.py -v
+          python3 scripts/repo_guard.py
+
   # FIX 2026-11-22 (E1a): 密钥泄露扫描（配合仓库根目录 .gitleaksignore）。
   secret-scan:
     name: Secret scan (gitleaks)
