@@ -90,7 +90,7 @@ type perfTestQuery func(string, []driver.NamedValue) (driver.Rows, error)
 type perfTestConnector struct{ query perfTestQuery }
 
 func (c perfTestConnector) Connect(context.Context) (driver.Conn, error) {
-	return perfTestConn{query: c.query}, nil
+	return perfTestConn(c), nil
 }
 func (c perfTestConnector) Driver() driver.Driver { return perfTestDriver{} }
 
