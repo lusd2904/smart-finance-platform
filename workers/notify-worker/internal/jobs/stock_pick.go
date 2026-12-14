@@ -29,6 +29,7 @@ var marketTZName = map[string]string{"CN": "Asia/Shanghai", "HK": "Asia/Hong_Kon
 const (
 	pickSnapshotTop     = 50
 	pickAIConcurrency   = 2
+	pickNewsConcurrency = 4
 	pickIntradayMaxLag  = 30 * time.Minute
 	pickLocalTimeWindow = 25 * time.Minute
 )
@@ -586,7 +587,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 	mlCovered := 0
 	neutralizedAny := false
 	scored := []map[string]interface{}{}
-	filteredOut := map[string]int{"lowLiquidity": 0, "limitUp": 0}
+	filteredOut := map[string]int{"lowLiquidity": 0, "missingLiquidity": 0, "limitUp": 0}
 	for i, prep := range prepared {
 		cand := prep.cand
 		snap := prep.snap
@@ -673,8 +674,8 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 			liquidityAvg20 = turnoverSum / float64(turnoverN)
 		}
 		liquidityThreshold := map[string]float64{"US": 2000000, "HK": 5000000, "CN": 30000000}[mkt]
-		if liquidityAvg20 > 0 && liquidityAvg20 < liquidityThreshold {
-			filteredOut["lowLiquidity"]++
+		if reason := classifyLiquidity(liquidityAvg20, turnoverN, liquidityThreshold); reason != "" {
+			filteredOut[reason]++
 			continue
 		}
 		if mkt == "CN" && (chg >= 9.6 || (price > 0 && chg >= 9.5 && len(bars) > 0 && strings.HasPrefix(bars[len(bars)-1].Date, spec.TradeDate) && bars[len(bars)-1].High > 0 && bars[len(bars)-1].High == bars[len(bars)-1].Low)) {
@@ -753,9 +754,9 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		"corrPenalized":    portfolioRes.CorrPenalizedCnt,
 		"selectedCount":    len(picked),
 	}
-	for _, row := range picked {
-		row["symbolNews"] = s.loadSymbolNewsBundle(ctx, mkt, stringFrom(row["symbol"]), stringFrom(row["name"]), spec.TradeDate)
-	}
+	loadPickedSymbolNews(ctx, picked, func(ctx context.Context, symbol, name string) map[string]interface{} {
+		return s.loadSymbolNewsBundle(ctx, mkt, symbol, name, spec.TradeDate)
+	})
 	contextData := s.buildAnalyzerContext(mood)
 	aiCount, aiCalls := 0, 0
 	modelName, aiError := "", ""
@@ -825,6 +826,54 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		"status": status, "scanned": scanned, "picked": len(picked), "aiCount": aiCount, "aiCalls": aiCalls,
 		"durationMs": durMs, "modelName": modelName, "message": message,
 	}, nil
+}
+
+// classifyLiquidity 返回过滤计数的 key；阈值为 0 时不启用过滤。
+func classifyLiquidity(avg float64, n int, threshold float64) string {
+	if threshold <= 0 {
+		return ""
+	}
+	if n <= 0 || avg <= 0 {
+		return "missingLiquidity"
+	}
+	if avg < threshold {
+		return "lowLiquidity"
+	}
+	return ""
+}
+
+// loadPickedSymbolNews 只并发写各自的结果槽位，等待完成后顺序回填 row。
+func loadPickedSymbolNews(ctx context.Context, picked []map[string]interface{}, load func(context.Context, string, string) map[string]interface{}) {
+	results := make([]map[string]interface{}, len(picked))
+	for i := range results {
+		results[i] = emptySymbolNewsBundle()
+	}
+	sem := make(chan struct{}, pickNewsConcurrency)
+	var wg sync.WaitGroup
+loadLoop:
+	for i, row := range picked {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			break loadLoop
+		case sem <- struct{}{}:
+		}
+		symbol, name := stringFrom(row["symbol"]), stringFrom(row["name"])
+		wg.Add(1)
+		go func(i int, symbol, name string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if ctx.Err() == nil {
+				results[i] = load(ctx, symbol, name)
+			}
+		}(i, symbol, name)
+	}
+	wg.Wait()
+	for i, row := range picked {
+		row["symbolNews"] = results[i]
+	}
 }
 
 func derefOrNil(v *float64) interface{} {

@@ -491,13 +491,7 @@ func cleanSymbolMatchTerms(symbol, name string) []string {
 func (s *Service) loadSymbolNewsBundle(ctx context.Context, marketName, symbol, name, asOf string) map[string]interface{} {
 	symbol = strings.ToUpper(strings.TrimSpace(symbol))
 	marketName = strings.ToUpper(strings.TrimSpace(marketName))
-	out := map[string]interface{}{
-		"score":     nil,
-		"newsCount": 0,
-		"lastTitle": "",
-		"events":    []map[string]interface{}{},
-		"news":      []map[string]interface{}{},
-	}
+	out := emptySymbolNewsBundle()
 	if s == nil || s.db == nil || symbol == "" {
 		return out
 	}
@@ -605,6 +599,16 @@ ORDER BY COALESCE(pub_time, create_time) DESC LIMIT 5`
 	}
 	out["news"] = news
 	return out
+}
+
+func emptySymbolNewsBundle() map[string]interface{} {
+	return map[string]interface{}{
+		"score":     nil,
+		"newsCount": 0,
+		"lastTitle": "",
+		"events":    []map[string]interface{}{},
+		"news":      []map[string]interface{}{},
+	}
 }
 
 func formatSymbolNewsReview(bundle map[string]interface{}) string {
