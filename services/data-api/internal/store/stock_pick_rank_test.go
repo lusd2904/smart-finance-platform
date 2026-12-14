@@ -2,8 +2,11 @@ package store
 
 import (
 	"database/sql"
+	"fmt"
 	"math"
+	"reflect"
 	"testing"
+	"time"
 )
 
 func TestBuildStockPickRanking_MergeAndCount(t *testing.T) {
@@ -138,6 +141,87 @@ func TestBuildStockPickRanking_MergeAndCount(t *testing.T) {
 	for i, row := range unmerged {
 		if row["pickCount"] != 1 {
 			t.Fatalf("expected unmerged row[%d] pickCount=1, got %v", i, row["pickCount"])
+		}
+	}
+}
+
+func TestStockPickRankingHistory(t *testing.T) {
+	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	items := []perfItem{}
+	bars := map[string][]perfBar{}
+	for i := 34; i >= 0; i-- {
+		date := start.AddDate(0, 0, i).Format("2006-01-02")
+		items = append(items, perfItem{PickID: int64(i + 1), TradeDate: date, Symbol: "TEST", Mkt: "US", Score: sql.NullFloat64{Valid: true, Float64: float64(i)}, Rec: sql.NullString{Valid: true, String: fmt.Sprintf("推荐%d", i)}, Stance: sql.NullString{Valid: true, String: "看多"}})
+	}
+	for i := 0; i < 35; i++ {
+		date := start.AddDate(0, 0, i).Format("2006-01-02")
+		bars["TEST"] = append(bars["TEST"], perfBar{d: date, c: 100 + float64(i)})
+		bars["^GSPC"] = append(bars["^GSPC"], perfBar{d: date, c: 100})
+	}
+	// 同日重复不增加推荐次数，也不挤占历史条数。
+	items = append(items, items[0], items[34])
+	rows, sum := buildStockPickRanking(items, bars, true)
+	if len(rows) != 1 || rows[0]["pickCount"] != 35 || sum["totalPicks"] != 35 {
+		t.Fatalf("推荐次数错误：%+v，%+v", rows, sum)
+	}
+	history, ok := rows[0]["pickHistory"].([]map[string]interface{})
+	if !ok || len(history) != 30 {
+		t.Fatalf("历史应保留30条：%+v", rows[0]["pickHistory"])
+	}
+	for i, h := range history {
+		item := items[i]
+		expected := perfCompute(item, bars).row
+		if len(h) != 8 {
+			t.Fatalf("历史字段数错误：%+v", h)
+		}
+		for _, key := range []string{"tradeDate", "recommendation", "stance", "pickScore", "baseClose", "returnPct", "excessPct", "flag"} {
+			if !reflect.DeepEqual(h[key], expected[key]) {
+				t.Fatalf("第%d条历史字段%s错误：%v，预期%v", i, key, h[key], expected[key])
+			}
+		}
+		if i > 0 && history[i-1]["tradeDate"].(string) <= h["tradeDate"].(string) {
+			t.Fatal("历史未按交易日严格降序")
+		}
+	}
+	if rows[0]["firstTradeDate"] != "2026-10-01" || history[29]["tradeDate"] != "2026-10-06" {
+		t.Fatalf("历史截断影响了首次推荐日期：%+v", rows[0])
+	}
+	unmerged, _ := buildStockPickRanking(items, bars, false)
+	for _, row := range unmerged {
+		history, ok := row["pickHistory"].([]map[string]interface{})
+		if !ok || len(history) != 1 || history[0]["tradeDate"] != row["tradeDate"] || history[0]["returnPct"] != row["returnPct"] {
+			t.Fatalf("未合并模式历史错误：%+v", row)
+		}
+	}
+}
+
+func TestStockPickRankingHistoryFlagsAndMarkets(t *testing.T) {
+	items := []perfItem{
+		{PickID: 1, TradeDate: "2026-11-01", Symbol: "TEST", Mkt: "HK"},
+		{PickID: 2, TradeDate: "2026-11-02", Symbol: "TEST", Mkt: "HK"},
+		{PickID: 2, TradeDate: "2026-11-02", Symbol: "TEST", Mkt: "US"},
+		{PickID: 3, TradeDate: "2026-11-02", Symbol: "EMPTY", Mkt: "CN"},
+	}
+	bars := map[string][]perfBar{"TEST": {{d: "2026-11-01", c: 100}, {d: "2026-11-02", c: 50}, {d: "2026-11-03", c: 55}}}
+	rows, _ := buildStockPickRanking(items, bars, true)
+	if len(rows) != 3 {
+		t.Fatalf("跨市场标的不应合并：%+v", rows)
+	}
+	for _, row := range rows {
+		history := row["pickHistory"].([]map[string]interface{})
+		switch row["market"] {
+		case "HK":
+			if len(history) != 2 || history[0]["flag"] != "" || history[0]["returnPct"] != 10.0 || history[1]["flag"] != "疑似除权" || history[1]["returnPct"] != nil {
+				t.Fatalf("历史应逐次计算异常标记：%+v", history)
+			}
+		case "US":
+			if len(history) != 1 {
+				t.Fatalf("美股历史错误：%+v", history)
+			}
+		case "CN":
+			if len(history) != 1 || history[0]["flag"] != "无行情" || history[0]["baseClose"] != nil {
+				t.Fatalf("缺失行情历史错误：%+v", history)
+			}
 		}
 	}
 }

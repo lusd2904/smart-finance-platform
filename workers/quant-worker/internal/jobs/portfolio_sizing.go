@@ -352,10 +352,9 @@ func ApplyPortfolioRiskOverlay(
 		GrossExposure:     expMult,
 	})
 
-	deployable := math.Max(0, availableCash)
-	if grossRoom := math.Max(0, refEquity*tradeexec.MaxGrossExposurePct*expMult-totalMV); grossRoom < deployable {
-		deployable = grossRoom
-	}
+	cashScaled := math.Max(0, availableCash) * expMult
+	grossRoom := math.Max(0, refEquity*tradeexec.MaxGrossExposurePct*expMult-totalMV)
+	deployable := math.Min(cashScaled, grossRoom)
 
 	allocBySym := map[string]factor.PortfolioAllocation{}
 	for _, al := range pRes.Allocations {
@@ -381,7 +380,7 @@ func ApplyPortfolioRiskOverlay(
 		if pRes.GrossExposure > 0 {
 			share = al.TargetWeight / pRes.GrossExposure
 		}
-		targetUSD := deployable * share * expMult
+		targetUSD := deployable * share
 		ind := indByKey[mkt+":"+strings.ToUpper(sym)]
 		if ind != "" {
 			roomInd := math.Max(0, indCapUSD-indHeldMV[ind])

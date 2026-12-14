@@ -44,6 +44,38 @@
         <p v-if="c.accountRule" class="rr__p"><b>账户规则</b>{{ c.accountRule }}</p>
       </section>
 
+      <section v-if="financials.length" class="rr__card">
+        <div class="rr__h">结构化财务与 EPS 预期差</div>
+        <div v-for="item in financials" :key="item.periodEnd + item.fiscalPeriod" class="rr__financial">
+          <b>{{ item.periodEnd || item.fiscalPeriod || '财务指标' }}</b>
+          <span>营收(亿) {{ fmtYi(item.revenue) }}</span>
+          <span>营收 YoY {{ pctPoints(item.revenueYoy) }}</span>
+          <span>净利(亿) {{ fmtYi(item.netIncome) }}</span>
+          <span>毛利率 {{ pctPoints(item.grossMargin) }}</span>
+          <span>FCF(亿) {{ fmtYi(item.freeCashFlow) }}</span>
+          <span>EPS {{ fmt(item.epsActual) }}</span>
+          <span :class="tone(item.epsSurprisePct)">预期差 {{ pctPoints(item.epsSurprisePct) }}</span>
+          <small>{{ item.source || '' }}</small>
+        </div>
+      </section>
+
+      <section v-if="hasDebate" class="rr__card">
+        <div class="rr__debate-head">
+          <div class="rr__h">Bull / Bear / Risk 辩论</div>
+          <span class="tag">{{ debate.verdict || '--' }} · {{ debate.confidence ?? '--' }}分</span>
+        </div>
+        <div class="rr__badges">
+          <span class="tag" :class="debate.citationValid ? 'is-buy' : 'is-hold'">{{ debate.citationValid ? '引用已核验' : '引用待核验' }}</span>
+          <span class="tag" :class="debate.numberCheckPassed ? 'is-buy' : 'is-hold'">{{ debate.numberCheckPassed ? '数字已核验' : '数字待核验' }}</span>
+        </div>
+        <p v-for="side in debateSides" :key="side.label" class="rr__debate"><b>{{ side.label }}</b>{{ side.item.thesis || '--' }}
+          <span v-for="point in side.item.keyPoints" :key="point" class="rr__cite">{{ point }}</span>
+          <span v-if="side.item.citations.length" class="rr__cite">引用：{{ side.item.citations.map(citationText).join(' · ') }}</span>
+          <span v-if="side.item.keyNumbers.length" class="rr__cite">数字：{{ side.item.keyNumbers.map(numberText).join(' · ') }}</span>
+        </p>
+        <p v-for="warning in debate.hallucinationWarnings" :key="warning" class="rr__warning">{{ warning }}</p>
+      </section>
+
       <section v-for="(rp, i) in reports" :key="i" class="rr__card rr__md">
         <MarkdownRender :content="rp.contentMd || ''" :is-dark="false" />
       </section>
@@ -71,6 +103,7 @@ import 'markstream-vue/index.css'
 import { getResearchDetail } from '@/api/market/research'
 import { getAlgoSymbolSentiment, getAlgoRatingChanges } from '@/api/market'
 import { unwrapList } from '@/app/utils/payload'
+import { normalizeResearchDetail } from '@/app/utils/researchHelper'
 
 const route = useRoute()
 const router = useRouter()
@@ -83,6 +116,20 @@ const batch = computed(() => (data.value && data.value.batch) || {})
 const reports = computed(() => (data.value && data.value.reports) || [])
 const report = computed(() => reports.value[0])
 const history = computed(() => (data.value && data.value.history) || [])
+const researchMarket = computed(() => {
+  const indexCode = String(batch.value.indexCode || route.query.indexCode || '')
+  return indexCode === 'HK_CORE' ? 'HK' : indexCode === 'CN_CORE' ? 'CN' : (route.query.market || c.value.market || 'US')
+})
+const currencyLabel = computed(() => ({ HK: 'HKD', CN: 'CNY', US: 'USD' })[researchMarket.value] || '')
+const normalizedResearch = computed(() => normalizeResearchDetail(data.value || {}))
+const financials = computed(() => normalizedResearch.value.financials)
+const debate = computed(() => normalizedResearch.value.debate)
+const hasDebate = computed(() => Boolean(data.value && data.value.debate))
+const debateSides = computed(() => [
+  { label: '看多 (Bull)：', item: debate.value.bull },
+  { label: '看空 (Bear)：', item: debate.value.bear },
+  { label: '风控 (Risk)：', item: debate.value.risk }
+].filter((side) => side.item))
 
 const dims = [
   { k: '财务', f: 'scoreFinancial' }, { k: '成长', f: 'scoreGrowth' }, { k: '护城河', f: 'scoreMoat' },
@@ -98,6 +145,10 @@ function pct(v) {
   const n = Number(v) * 100
   return (n > 0 ? '+' : '') + n.toFixed(1) + '%'
 }
+function citationText(item) { return typeof item === 'string' ? item : item?.title || item?.source || item?.url || JSON.stringify(item) }
+function numberText(item) { return typeof item === 'string' ? item : [item?.name, item?.value, item?.unit].filter(Boolean).join(' ') || JSON.stringify(item) }
+function pctPoints(value) { return value == null ? '--' : (Number(value) > 0 ? '+' : '') + Number(value).toFixed(1) + '%' }
+function fmtYi(value) { return value == null ? '--' : fmt(Number(value) / 1e8) }
 function tone(v) {
   if (v == null || Number(v) === 0 || Number.isNaN(Number(v))) return ''
   return Number(v) > 0 ? 'up' : 'down'
@@ -109,13 +160,13 @@ function ratingClass(r) {
 const metrics = computed(() => {
   const x = c.value
   return [
-    { k: '现价', v: fmt(x.price) },
-    { k: '目标价', v: fmt(x.targetPrice) },
+    { k: '现价(' + currencyLabel.value + ')', v: fmt(x.price) },
+    { k: '目标价(' + currencyLabel.value + ')', v: fmt(x.targetPrice) },
     { k: '目标空间', v: pct(x.targetUpside), raw: x.targetUpside, tone: true },
     { k: '距52周高', v: pct(x.off52wHigh), raw: x.off52wHigh, tone: true },
     { k: '1年涨跌', v: pct(x.chg1y), raw: x.chg1y, tone: true },
     { k: '5年涨跌', v: pct(x.chg5y), raw: x.chg5y, tone: true },
-    { k: '市值(十亿$)', v: fmt(x.marketCapB, 1) },
+    { k: '市值(十亿)', v: fmt(x.marketCapB, 1) },
     { k: '营收增速', v: pct(x.revGrowth), raw: x.revGrowth, tone: true },
     { k: 'EPS增速', v: pct(x.epsGrowth), raw: x.epsGrowth, tone: true },
     { k: '营业利润率', v: pct(x.opMargin) },
@@ -168,7 +219,7 @@ function back() {
   else router.replace('/app/research')
 }
 function goSymbol() {
-  router.push({ path: '/app/symbol/' + encodeURIComponent(symbol.value), query: { market: 'US' } })
+  router.push({ path: '/app/symbol/' + encodeURIComponent(symbol.value), query: { market: researchMarket.value } })
 }
 
 watch(() => [route.params.symbol, route.query.batchId], () => {
@@ -211,6 +262,15 @@ watch(() => [route.params.symbol, route.query.batchId], () => {
 .rr__p { margin: 0 0 10px; font-size: 15px; line-height: 1.7; }
 .rr__p:last-child { margin-bottom: 0; }
 .rr__p b { display: block; font-size: 13px; color: #6b7280; margin-bottom: 2px; }
+.rr__financial { display: flex; flex-wrap: wrap; gap: 7px 10px; padding: 9px 0; border-top: 1px solid #f3f4f6; font-size: 12px; }
+.rr__financial b { width: 100%; font-size: 13px; }
+.rr__financial small { color: #8b8d98; }
+.rr__debate-head, .rr__badges { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; }
+.rr__badges { justify-content: flex-start; margin: 8px 0; }
+.rr__debate { margin: 8px 0; font-size: 13px; line-height: 1.55; }
+.rr__debate b { display: block; color: #6b7280; }
+.rr__cite { display: block; margin-top: 4px; color: #6b7280; font-size: 11px; overflow-wrap: anywhere; }
+.rr__warning { margin: 6px 0; color: #b45309; font-size: 12px; }
 .rr__h { font-weight: 700; margin-bottom: 8px; }
 .rr__hist { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; font-size: 13px; border-top: 1px solid #f3f4f6; }
 .tag { flex: none; display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #f3f4f6; color: #374151; }

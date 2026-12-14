@@ -31,6 +31,12 @@ export const appRoutes = [
         meta: { title: '选股', tab: 'picks', mobile: true, app: true }
       },
       {
+        path: 'ranking',
+        name: 'AppRanking',
+        component: () => import('@/app/views/Ranking.vue'),
+        meta: { title: '推荐排行', hideTab: true, mobile: true, app: true }
+      },
+      {
         path: 'research',
         name: 'AppResearch',
         component: () => import('@/app/views/Research.vue'),

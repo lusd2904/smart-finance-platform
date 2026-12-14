@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -106,9 +107,103 @@ func executeUserDailyListOpen(ctx context.Context, repo *Repo, broker tradeexec.
 		}
 	}
 	state := loadUserDailyRiskState(ctx, repo, broker, creds, uid)
+	portfolioTargets := map[int64]float64{}
+	portfolioSkips := map[int64]string{}
+	portfolioExposure := map[int64]float64{}
+	if state.loaded && itemHalt == "" {
+		byMarket := map[string][]DailyItem{}
+		for _, it := range userItems {
+			if (it.Status != "queued" && it.Status != "listed") || !tradeexec.IsTradingDay(it.Market, now) ||
+				!tradeexec.IsAutoTradeMarket(it.Market, it.Symbol) {
+				continue
+			}
+			// ListQueuedItems SQL 仅读取 side 列（Signal 常为空），优先取 Side 并兼容 Signal。
+			side := strings.ToUpper(strings.TrimSpace(it.Side))
+			if side == "" {
+				side = strings.ToUpper(strings.TrimSpace(it.Signal))
+			}
+			if side != "" && side != "BUY" {
+				continue
+			}
+			if tradeexec.ShouldSkipDuplicateBuy(it.Symbol, state.todayBought) ||
+				tradeexec.ShouldSkipHeldBuy(tradeexec.MatchPosition(state.positions, it.Symbol, it.Market)) {
+				continue
+			}
+			if blocked, _ := repo.CheckSentimentGuard(ctx, uid, it.Symbol, it.Market); blocked {
+				continue
+			}
+			mkt := strings.ToUpper(strings.TrimSpace(it.Market))
+			if mkt == "" {
+				mkt = "US"
+			}
+			byMarket[mkt] = append(byMarket[mkt], it)
+		}
+		marketKeys := make([]string, 0, len(byMarket))
+		for market := range byMarket {
+			marketKeys = append(marketKeys, market)
+		}
+		sort.Strings(marketKeys)
+		for _, market := range marketKeys {
+			candidates := byMarket[market]
+			inputs := make([]map[string]interface{}, 0, len(candidates))
+			for _, it := range candidates {
+				inputs = append(inputs, map[string]interface{}{
+					"symbol": strings.ToUpper(strings.TrimSpace(it.Symbol)),
+					"market": market, "signal": "BUY", "score": float64(it.Score), "confidence": it.Confidence,
+				})
+			}
+			result := ApplyPortfolioRiskOverlay(ctx, repo, inputs, state.positions, state.netAssets, state.availableCash, state.totalMV, state.fx, len(candidates))
+			if !result.Applied {
+				continue
+			}
+			kept := map[string]float64{}
+			for _, candidate := range result.FilteredCands {
+				key := strings.ToUpper(strings.TrimSpace(fmt.Sprint(candidate["symbol"])))
+				if target, ok := candidate["portfolioTargetUSD"].(float64); ok && target > 0 {
+					kept[key] = target
+				}
+			}
+			for _, skipped := range result.Skipped {
+				key := strings.ToUpper(strings.TrimSpace(skipped["symbol"]))
+				for _, it := range candidates {
+					if strings.ToUpper(strings.TrimSpace(it.Symbol)) == key {
+						portfolioSkips[it.ItemID] = skipped["reason"]
+					}
+				}
+			}
+			for _, it := range candidates {
+				portfolioExposure[it.ItemID] = result.ExposureMultiplier
+				key := strings.ToUpper(strings.TrimSpace(it.Symbol))
+				if target, ok := kept[key]; ok {
+					portfolioTargets[it.ItemID] = target
+				} else if _, skipped := portfolioSkips[it.ItemID]; !skipped {
+					portfolioSkips[it.ItemID] = "组合风险预算截断：该标的未进入保留名单"
+				}
+			}
+		}
+	}
 	var outcomes []map[string]interface{}
 	for _, it := range userItems {
-		outcomes = append(outcomes, placeOrQueueWithRisk(ctx, repo, broker, creds, it, true, itemHalt, now, state))
+		if reason, skip := portfolioSkips[it.ItemID]; skip {
+			claimed, claimErr := repo.ClaimDailyItem(ctx, it.ItemID)
+			if claimErr != nil || !claimed {
+				message := "每日清单项目抢占失败，未修改项目状态"
+				if claimErr != nil {
+					message += ": " + claimErr.Error()
+				}
+				outcomes = append(outcomes, map[string]interface{}{"itemId": it.ItemID, "ok": false, "message": message})
+				continue
+			}
+			it.Status = "skipped"
+			it.Error = truncate(reason, 500)
+			if err := repo.UpdateDailyItem(ctx, it); err != nil {
+				outcomes = append(outcomes, map[string]interface{}{"itemId": it.ItemID, "ok": false, "message": "组合风控已拦截，状态写回失败: " + err.Error()})
+				continue
+			}
+			outcomes = append(outcomes, map[string]interface{}{"itemId": it.ItemID, "ok": false, "message": it.Error})
+			continue
+		}
+		outcomes = append(outcomes, placeOrQueueWithPortfolioRisk(ctx, repo, broker, creds, it, true, itemHalt, now, state, portfolioTargets[it.ItemID], portfolioExposure[it.ItemID]))
 	}
 	return outcomes
 }
@@ -158,6 +253,10 @@ func placeOrQueue(ctx context.Context, repo *Repo, broker tradeexec.Broker, cred
 }
 
 func placeOrQueueWithRisk(ctx context.Context, repo *Repo, broker tradeexec.Broker, creds tradeexec.Creds, row DailyItem, forceSubmit bool, haltMsg string, now time.Time, state *dailyListRiskState) map[string]interface{} {
+	return placeOrQueueWithPortfolioRisk(ctx, repo, broker, creds, row, forceSubmit, haltMsg, now, state, 0, 1)
+}
+
+func placeOrQueueWithPortfolioRisk(ctx context.Context, repo *Repo, broker tradeexec.Broker, creds tradeexec.Creds, row DailyItem, forceSubmit bool, haltMsg string, now time.Time, state *dailyListRiskState, portfolioTargetUSD, exposureMultiplier float64) map[string]interface{} {
 	if (row.Status == "submitted" || row.Status == "filled") && row.OrderID != "" {
 		return map[string]interface{}{"itemId": row.ItemID, "ok": true, "idempotent": true, "message": "当日已下单", "orderId": row.OrderID}
 	}
@@ -252,7 +351,14 @@ func placeOrQueueWithRisk(ctx context.Context, repo *Repo, broker tradeexec.Brok
 	room := tradeexec.SymbolBuyRoom(state.netAssets, state.settings.MaxSymbolPositionPct, existing)
 	remainingDaily := math.Max(0, maxDaily-state.todayNotional)
 	grossRoom := tradeexec.RemainingGrossRoom(state.netAssets, state.totalMV, tradeexec.MaxGrossExposurePct)
+	if exposureMultiplier > 0 && exposureMultiplier < 1 {
+		regimeGross := math.Max(0, state.netAssets*tradeexec.MaxGrossExposurePct*exposureMultiplier-state.totalMV)
+		grossRoom = math.Min(grossRoom, regimeGross)
+	}
 	maxBudget := math.Min(remainingDaily, math.Min(room, math.Min(grossRoom, state.availableCash)))
+	if portfolioTargetUSD > 0 {
+		maxBudget = math.Min(maxBudget, portfolioTargetUSD)
+	}
 	notionalUSD := state.fx.OrderNotionalUSD(float64(qty), refPrice, row.Market)
 	if notionalUSD > maxBudget {
 		qty = tradeexec.BuyQuantityWithLot(maxBudget, refPrice, row.Market, lot, state.fx)

@@ -3,17 +3,20 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 // 选股推荐后表现（只读）：推荐日收盘 → 最新收盘的涨跌，以及同期市场指数的超额。
 // 价格来自 market_price_history_daily（uniq(symbol,trade_date) 索引范围读）。
-// 美股为前复权；港股/A股未复权 → 路径上出现单日 >+70%/<-40% 视为疑似除权，单列标注且不计入统计。
+// 全市场按总复权因子动态前复权，已原地前复权的行情跳过；异常跳变仍单列标注且不计入统计。
 
 var pickBench = map[string][2]string{"US": {"^GSPC", "标普500"}, "HK": {"HSI", "恒生指数"}, "CN": {"000001.SH", "上证指数"}}
 
@@ -28,8 +31,9 @@ var (
 )
 
 type perfBar struct {
-	d string
-	c float64
+	d        string
+	c        float64
+	adjusted bool
 }
 
 // 最新一版：每个 (trade_date, market) 取 run_time 最新的那一版。
@@ -72,6 +76,10 @@ func (d *DB) perfRuns(ctx context.Context, markets []string, tradeDate string, p
 				break
 			}
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
 		rows.Close()
 	}
 	return out, nil
@@ -86,25 +94,151 @@ type perfItem struct {
 	Rec, Stance       sql.NullString
 }
 
-func (d *DB) perfItems(ctx context.Context, runs []pickRun) ([]perfItem, error) {
+// 旧版整单可能映射多个市场，仅对版本编号去重，保留各个 run 的市场。
+func perfPickIDs(runs []pickRun) []int64 {
+	ids := make([]int64, 0, len(runs))
+	seen := map[int64]bool{}
+	for _, r := range runs {
+		if !seen[r.PickID] {
+			seen[r.PickID] = true
+			ids = append(ids, r.PickID)
+		}
+	}
+	return ids
+}
+
+func perfItemsForRuns(runs []pickRun, items []perfItem) []perfItem {
+	grouped := make(map[string][]perfItem)
+	for _, it := range items {
+		k := runKey(it.PickID, it.Mkt)
+		grouped[k] = append(grouped[k], it)
+	}
 	out := []perfItem{}
 	for _, r := range runs {
-		rows, err := d.sql.QueryContext(ctx, `SELECT symbol, IFNULL(name,''), rank_no, price, pick_score, recommendation, stance
-FROM market_stock_pick_item WHERE pick_id = ? AND market = ? ORDER BY rank_no`, r.PickID, r.Market)
+		for _, it := range grouped[runKey(r.PickID, r.Market)] {
+			it.TradeDate, it.Mkt = r.TradeDate, r.Market
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func (d *DB) perfItems(ctx context.Context, runs []pickRun) ([]perfItem, error) {
+	ids := perfPickIDs(runs)
+	items := []perfItem{}
+	for i := 0; i < len(ids); i += 100 {
+		end := i + 100
+		if end > len(ids) {
+			end = len(ids)
+		}
+		args := make([]interface{}, 0, end-i)
+		for _, id := range ids[i:end] {
+			args = append(args, id)
+		}
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
+		rows, err := d.sql.QueryContext(ctx, `SELECT pick_id, market, symbol, IFNULL(name,''), rank_no, price, pick_score, recommendation, stance
+FROM market_stock_pick_item WHERE pick_id IN (`+ph+`) ORDER BY pick_id, market, rank_no`, args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			it := perfItem{PickID: r.PickID, TradeDate: r.TradeDate, Mkt: r.Market}
-			if err := rows.Scan(&it.Symbol, &it.Name, &it.Rank, &it.PickPrice, &it.Score, &it.Rec, &it.Stance); err != nil {
+			var it perfItem
+			if err := rows.Scan(&it.PickID, &it.Mkt, &it.Symbol, &it.Name, &it.Rank, &it.PickPrice, &it.Score, &it.Rec, &it.Stance); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			out = append(out, it)
+			items = append(items, it)
 		}
+		err = rows.Err()
 		rows.Close()
+		if err != nil {
+			return nil, err
+		}
 	}
-	return out, nil
+	return perfItemsForRuns(runs, items), nil
+}
+
+// 因子按市场及标的批量读取，同时补入窗口前最近的锚点；仅缺表允许静默降级。
+func (d *DB) perfFactors(ctx context.Context, market string, symbols []string, from string) (map[string]map[string]float64, error) {
+	out := map[string]map[string]float64{}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(symbols)), ",")
+	args := []interface{}{market}
+	for _, s := range symbols {
+		args = append(args, s)
+	}
+	args = append(args, from)
+	args = append(args, args...)
+	rows, err := d.sql.QueryContext(ctx, `SELECT symbol, trade_date, total_adj_factor FROM market_adj_factor
+WHERE market=? AND symbol IN (`+ph+`) AND trade_date>=?
+UNION ALL
+SELECT symbol, trade_date, total_adj_factor FROM (
+ SELECT symbol, trade_date, total_adj_factor,
+ ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
+ FROM market_adj_factor WHERE market=? AND symbol IN (`+ph+`) AND trade_date<?
+) anchors WHERE rn=1`, args...)
+	if err != nil {
+		var mysqlErr *mysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1146 {
+			return out, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var symbol, date string
+		var factor sql.NullFloat64
+		if err := rows.Scan(&symbol, &date, &factor); err != nil {
+			return nil, err
+		}
+		if factor.Valid && validPerfFactor(factor.Float64) {
+			if out[symbol] == nil {
+				out[symbol] = map[string]float64{}
+			}
+			out[symbol][date] = factor.Float64
+		}
+	}
+	return out, rows.Err()
+}
+
+func validPerfFactor(v float64) bool { return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+// 与日线读取保持一致：稀疏因子向前填充，首因子之前保持原价，已复权行情逐根跳过。
+func perfApplyFactors(bars []perfBar, factors map[string]float64) []perfBar {
+	dates := make([]string, 0, len(factors))
+	for date, f := range factors {
+		if validPerfFactor(f) {
+			dates = append(dates, date)
+		}
+	}
+	if len(bars) == 0 || len(dates) == 0 {
+		return bars
+	}
+	sort.Strings(dates)
+	lookup := func(date string) (float64, bool) {
+		i := sort.Search(len(dates), func(i int) bool { return dates[i] > date }) - 1
+		if i < 0 {
+			return 0, false
+		}
+		return factors[dates[i]], true
+	}
+	latest, ok := lookup(bars[len(bars)-1].d)
+	if !ok {
+		return bars
+	}
+	out := append([]perfBar(nil), bars...)
+	for i, bar := range bars {
+		if bar.adjusted {
+			continue
+		}
+		if f, ok := lookup(bar.d); ok {
+			ratio := f / latest
+			price := bar.c * ratio
+			if validPerfFactor(ratio) && validPerfFactor(price) {
+				out[i].c = price
+			}
+		}
+	}
+	return out
 }
 
 func (d *DB) perfBars(ctx context.Context, symbols []string, from string) (map[string][]perfBar, error) {
@@ -121,25 +255,53 @@ func (d *DB) perfBars(ctx context.Context, symbols []string, from string) (map[s
 			args = append(args, s)
 		}
 		args = append(args, from)
-		rows, err := d.sql.QueryContext(ctx, `SELECT symbol, trade_date, close_price FROM market_price_history_daily
+		rows, err := d.sql.QueryContext(ctx, `SELECT symbol, market, trade_date, close_price, IFNULL(source,'') FROM market_price_history_daily
 WHERE symbol IN (`+ph+`) AND trade_date >= ? AND close_price > 0`, args...)
 		if err != nil {
 			return nil, err
 		}
+		byMarket := map[string]map[string]bool{}
 		for rows.Next() {
-			var s, dt string
-			var c float64
-			if err := rows.Scan(&s, &dt, &c); err != nil {
+			var symbol, market, source string
+			var bar perfBar
+			if err := rows.Scan(&symbol, &market, &bar.d, &bar.c, &source); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			res[s] = append(res[s], perfBar{dt, c})
+			bar.adjusted = strings.Contains(strings.ToLower(source), "|qfq")
+			res[symbol] = append(res[symbol], bar)
+			market = strings.ToUpper(strings.TrimSpace(market))
+			if !bar.adjusted && market != "" {
+				if byMarket[market] == nil {
+					byMarket[market] = map[string]bool{}
+				}
+				byMarket[market][symbol] = true
+			}
 		}
+		err = rows.Err()
 		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		for market, syms := range byMarket {
+			batch := make([]string, 0, len(syms))
+			for symbol := range syms {
+				batch = append(batch, symbol)
+			}
+			sort.Strings(batch)
+			factors, err := d.perfFactors(ctx, market, batch, from)
+			if err != nil {
+				return nil, err
+			}
+			for _, symbol := range batch {
+				bars := res[symbol]
+				sort.Slice(bars, func(i, j int) bool { return bars[i].d < bars[j].d })
+				res[symbol] = perfApplyFactors(bars, factors[symbol])
+			}
+		}
 	}
-	for s := range res {
-		b := res[s]
-		sort.Slice(b, func(i, j int) bool { return b[i].d < b[j].d })
+	for _, bars := range res {
+		sort.Slice(bars, func(i, j int) bool { return bars[i].d < bars[j].d })
 	}
 	return res, nil
 }
@@ -386,7 +548,7 @@ func (d *DB) StockPickPerformance(ctx context.Context, market, tradeDate string,
 	data := map[string]interface{}{
 		"market": market, "tradeDate": selDate, "requestedDate": td, "dates": dates,
 		"runs": runsOut, "benchmarks": benchOut, "items": list, "summary": so, "history": hl,
-		"note": "收益=推荐日收盘→最新收盘；超额=同期减去该市场指数（美股标普500/港股恒指/A股上证）。美股前复权；港股/A股未复权，疑似除权的标的单独标注、不计入统计。",
+		"note": "收益=推荐日收盘→最新收盘；超额=同期减去该市场指数（美股标普500/港股恒指/A股上证）。全市场按有效因子动态前复权，已前复权行情不重复处理；缺少因子时使用原价，疑似除权的标的单独标注、不计入统计。",
 	}
 	perfMu.Lock()
 	if len(perfCache) > 200 {

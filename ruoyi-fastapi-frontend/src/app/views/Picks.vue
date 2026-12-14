@@ -1,11 +1,18 @@
 <template>
   <div class="m-page">
     <header class="a-top">
+        <router-link class="a-picks__ranking" to="/app/ranking">推荐排行 ›</router-link>
         <div class="m-chip-row">
           <button v-for="m in markets" :key="m.key" type="button" class="m-chip" :class="{ 'is-on': market === m.key }" @click="switchMarket(m.key)">{{ m.label }}</button>
         </div>
     </header>
     <PullRefresh :refreshing="refreshing" @refresh="refresh">
+      <div v-if="regimeRuns.length" class="a-picks__regime">
+        <div v-for="run in regimeRuns" :key="run.market" class="a-picks__regime-row">
+          <span>{{ marketName(run.market) }} · {{ run.regimeLabel }}</span>
+          <b>仓位上限 {{ run.exposureMultiplier == null ? '--' : Math.round(run.exposureMultiplier * 100) + '%' }}</b>
+        </div>
+      </div>
       <div v-if="tradeDate || btLine" class="m-date">
         <span>{{ tradeDate }}</span>
         <router-link v-if="btLine" class="bt" to="/app/signals">{{ btLine }} ›</router-link>
@@ -42,6 +49,7 @@ import Skeleton from '@/app/components/Skeleton.vue'
 import { unwrapData, unwrapList, num, str } from '@/app/utils/payload'
 import { inferMarket } from '@/app/utils/ticketQty'
 import { sentimentDirection } from '@/app/utils/riskEvents'
+import { normalizePickInsight, normalizeRegimeRuns } from '@/app/utils/researchHelper'
 
 const markets = [
   { key: '', label: '全部' },
@@ -62,6 +70,7 @@ const refreshing = ref(false)
 const expanded = ref('')
 
 const backtest = ref([])
+const regimeRuns = ref([])
 // 选股回测：优先匹配最新新版(v2-m* / v2)次日命中率，按当前市场；样本不足 5 只不展示
 function versionPriority(ver) {
   const s = String(ver || '')
@@ -92,6 +101,7 @@ async function loadBacktest() {
 function recTone(rec) {
   return sentimentDirection(rec)
 }
+function marketName(value) { return ({ US: '美股', HK: '港股', CN: 'A股' })[value] || value || '全部' }
 
 function switchMarket(next) {
   if (next === market.value) return
@@ -111,13 +121,17 @@ function formatScore(v) {
   return n <= 1 ? String(Math.round(n * 100)) : n.toFixed(0)
 }
 
+let loadSequence = 0
 async function load() {
+  const current = ++loadSequence
   loading.value = true
   error.value = ''
   try {
     const res = await getStockPickLatest({ market: market.value || undefined })
     const data = unwrapData(res)
+    if (current !== loadSequence) return
     tradeDate.value = str(data.tradeDate)
+    regimeRuns.value = normalizeRegimeRuns(data.runs)
     const list = Array.isArray(data.items) ? data.items : []
     items.value = list.map((row) => {
       const parts = []
@@ -131,6 +145,15 @@ async function load() {
       if (score) full.push(score)
       if (row.stance) full.push(row.stance)
       if (summary) full.push(summary)
+      const insight = normalizePickInsight(row)
+      const insightTags = []
+      if (insight.targetWeight != null) insightTags.push('目标仓位 ' + (insight.targetWeight * 100).toFixed(1) + '%')
+      if (insight.verdict) insightTags.push('辩论裁决 ' + insight.verdict)
+      if (insightTags.length) parts.push(insightTags.join(' · '))
+      if (insightTags.length) full.push(insightTags.join(' · '))
+      if (insight.bull) full.push('Bull：' + insight.bull)
+      if (insight.bear) full.push('Bear：' + insight.bear)
+      if (insight.risk) full.push('Risk：' + insight.risk)
       return {
         ...row,
         market: row.market || inferMarket(row.symbol, 'US'),
@@ -144,10 +167,13 @@ async function load() {
       emptyMsg.value = str(data.message) || '暂无选股单'
     }
   } catch (e) {
+    if (current !== loadSequence) return
     error.value = (e && e.message) || '加载失败，请重试'
   } finally {
-    loading.value = false
-    refreshing.value = false
+    if (current === loadSequence) {
+      loading.value = false
+      refreshing.value = false
+    }
   }
 }
 
@@ -174,4 +200,7 @@ watch(() => route.meta?.tab, (tab) => {
   color: var(--m-brand);
   text-decoration: none;
 }
+.a-picks__ranking { margin-left: auto; color: var(--m-brand); text-decoration: none; font-size: 13px; font-weight: 700; }
+.a-picks__regime { margin: 8px 12px; padding: 10px 12px; background: #fff; border: 1px solid #ececef; border-radius: 12px; }
+.a-picks__regime-row { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; padding: 3px 0; }
 </style>

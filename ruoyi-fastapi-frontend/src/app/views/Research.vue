@@ -4,6 +4,8 @@
         <div class="m-underline-tabs">
           <button type="button" :class="{ 'is-on': indexCode === 'SP500' }" @click="switchIndex('SP500')">标普500</button>
           <button type="button" :class="{ 'is-on': indexCode === 'NDX100_EX_SP' }" @click="switchIndex('NDX100_EX_SP')">纳指非标普</button>
+          <button type="button" :class="{ 'is-on': indexCode === 'HK_CORE' }" @click="switchIndex('HK_CORE')">港股核心</button>
+          <button type="button" :class="{ 'is-on': indexCode === 'CN_CORE' }" @click="switchIndex('CN_CORE')">A股核心</button>
         </div>
     </header>
     <PullRefresh :refreshing="refreshing" @refresh="refresh">
@@ -59,7 +61,7 @@
         </div>
         <div class="a-rcard__metrics">
           <div>
-            <div class="k">现价</div>
+            <div class="k">现价（{{ currencyLabel }}）</div>
             <div class="v m-num">{{ fmtNum(row.price) }}</div>
           </div>
           <div>
@@ -100,7 +102,9 @@ const RATING_ORDER = ['建议买入', '逢低关注', '持有观望', '不建议
 
 const router = useRouter()
 const route = useRoute()
-const indexCode = ref('SP500')
+const INDEX_CODES = ['SP500', 'NDX100_EX_SP', 'HK_CORE', 'CN_CORE']
+const initialIndexCode = String(route.query.indexCode || route.query.index || '').toUpperCase()
+const indexCode = ref(INDEX_CODES.includes(initialIndexCode) ? initialIndexCode : 'SP500')
 const batchId = ref(null)
 const batch = ref(null)
 const ratings = ref([])
@@ -111,6 +115,7 @@ const loading = ref(false)
 const loadingMore = ref(false)
 const refreshing = ref(false)
 const error = ref('')
+const currencyLabel = computed(() => indexCode.value === 'HK_CORE' ? 'HKD' : indexCode.value === 'CN_CORE' ? 'CNY' : 'USD')
 
 
 const ratingChips = computed(() => {
@@ -156,6 +161,7 @@ function toggleRating(r) {
 async function switchIndex(next) {
   if (indexCode.value === next) return
   indexCode.value = next
+  router.replace({ path: '/app/research', query: { ...route.query, indexCode: next } })
   batchId.value = null
   query.rating = ''
   query.keyword = ''
@@ -233,7 +239,8 @@ let savedScroll = 0
 function openDetail(row) {
   savedScroll = window.scrollY || document.documentElement.scrollTop || 0
   try { sessionStorage.setItem('app-research-scroll', String(savedScroll)) } catch { /* ignore */ }
-  const q = row.batchId ? { batchId: row.batchId } : {}
+  const market = indexCode.value === 'HK_CORE' ? 'HK' : indexCode.value === 'CN_CORE' ? 'CN' : 'US'
+  const q = { market, indexCode: indexCode.value, ...(row.batchId ? { batchId: row.batchId } : {}) }
   router.push({ path: '/app/research/' + encodeURIComponent(row.symbol), query: q })
 }
 
@@ -249,6 +256,14 @@ watch(() => route.path, async (p) => {
 onMounted(async () => {
   await loadBatches()
   await reloadAll()
+})
+watch(() => route.query.indexCode || route.query.index, (value) => {
+  const next = String(value || '').toUpperCase()
+  if (INDEX_CODES.includes(next) && next !== indexCode.value) {
+    indexCode.value = next
+    batchId.value = null
+    loadBatches().then(reloadAll)
+  }
 })
 watch(() => route.meta?.tab, (tab) => {
   if (tab === 'research' && !rows.value.length) reloadAll()

@@ -133,3 +133,27 @@ func TestApplyPortfolioRiskOverlayRegimeCorrIndCapAndRiskParity(t *testing.T) {
 		t.Fatalf("expected Risk Parity to grant larger USD target to LOW_ENG than TOP_TECH, got LOW_ENG=%.2f TOP_TECH=%.2f", tLow, tHigh)
 	}
 }
+
+func TestPortfolioRiskBearTargetUsesSingleExposureScale(t *testing.T) {
+	rets := make([]float64, 45)
+	for i := range rets {
+		rets[i] = -0.008 - float64(i%2)*0.004
+	}
+	mock := &portfolioOverlayMock{
+		industries: map[string]string{},
+		barsBySym: map[string][]factor.Bar{
+			"^GSPC": mkBarsFromRets(rets),
+			"AAA":   mkBarsFromRets(rets),
+		},
+	}
+	res := ApplyPortfolioRiskOverlay(context.Background(), &Repo{mock: mock},
+		[]map[string]interface{}{{"symbol": "AAA", "market": "US", "signal": "BUY", "confidence": 90}},
+		nil, 100000, 50000, 0, tradeexec.NewFxRates(), 1)
+	if !res.Applied || math.Abs(res.ExposureMultiplier-0.45) > 1e-6 {
+		t.Fatalf("expected bear multiplier 0.45, got applied=%v multiplier=%.4f", res.Applied, res.ExposureMultiplier)
+	}
+	target := res.FilteredCands[0]["portfolioTargetUSD"].(float64)
+	if math.Abs(target-22500) > 0.01 {
+		t.Fatalf("expected $22500 after one exposure scale, got $%.2f", target)
+	}
+}

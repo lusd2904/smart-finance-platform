@@ -15,6 +15,13 @@
           <el-radio-button :label="90">近 90 天</el-radio-button>
           <el-radio-button :label="0">全部</el-radio-button>
         </el-radio-group>
+        <el-input v-model="keyword" clearable placeholder="代码 / 名称" style="width: 180px" />
+        <el-select v-model="remarkFilter" clearable placeholder="全部备注" style="width: 130px">
+          <el-option label="全部" value="" />
+          <el-option label="买入" value="buy" />
+          <el-option label="关注" value="watch" />
+        </el-select>
+        <el-button @click="exportCsv">导出 CSV</el-button>
         <el-button icon="Refresh" :loading="loading" @click="load">刷新</el-button>
       </div>
       <div v-if="sum" class="rk-sum">
@@ -27,7 +34,7 @@
       </div>
     </el-card>
     <el-card shadow="never">
-      <el-table :data="rows" v-loading="loading" size="small" border :default-sort="{ prop: 'returnPct', order: 'descending' }" @row-click="(r) => router.push({ path: '/market/symbol', query: { symbol: r.symbol, market: r.market } })">
+      <el-table :data="filteredRows" v-loading="loading" size="small" border :default-sort="{ prop: 'returnPct', order: 'descending' }" @row-click="openQuote">
         <el-table-column prop="rank" label="排名" width="70" align="right" sortable :sort-method="byNum('rank')" />
         <el-table-column label="代码/名称" min-width="170">
           <template #default="{ row }"><span class="mono">{{ row.symbol }}</span> {{ row.name }} <el-tag size="small" effect="plain">{{ mk(row.market) }}</el-tag></template>
@@ -40,8 +47,7 @@
         </el-table-column>
         <el-table-column prop="pickCount" label="推荐次数" width="100" align="right" sortable :sort-method="byNum('pickCount')">
           <template #default="{ row }">
-            <el-tag v-if="(row.pickCount || 1) > 1" size="small" type="info" effect="plain" class="mono">{{ row.pickCount }} 次</el-tag>
-            <span v-else class="mono rk-muted">1 次</span>
+            <el-tag size="small" type="info" effect="plain" class="mono rk-history" @click.stop="showHistory(row)">{{ row.pickCount || 1 }} 次</el-tag>
           </template>
         </el-table-column>
         <el-table-column prop="baseClose" label="首次推荐收盘" width="120" align="right" sortable :sort-method="byNum('baseClose')">
@@ -63,11 +69,24 @@
       </el-table>
       <div v-if="note" class="rk-muted rk-note">{{ note }}</div>
     </el-card>
+    <el-drawer v-model="historyOpen" :title="historyRow ? (historyRow.name || historyRow.symbol) + ' 推荐轨迹' : '推荐轨迹'" size="min(680px, 92vw)">
+      <el-button type="primary" plain class="rk-drawer-link" @click="openQuote(historyRow)">查看个股行情</el-button>
+      <p v-if="historyRow && !historyRow.pickHistory?.length" class="rk-muted">暂无逐次明细，展示首次推荐表现。首次 {{ historyRow.firstTradeDate || historyRow.tradeDate || '--' }} · 最近 {{ historyRow.lastTradeDate || '--' }}</p>
+      <el-table :data="historyItems" size="small" border>
+        <el-table-column prop="tradeDate" label="推荐日期" width="120" />
+        <el-table-column prop="recommendation" label="评级" min-width="100" />
+        <el-table-column label="当时收盘" width="105" align="right"><template #default="{ row }">{{ fmt(row.baseClose) }}</template></el-table-column>
+        <el-table-column label="至今涨跌幅" width="110" align="right"><template #default="{ row }"><span :class="cls(row.returnPct)">{{ pct(row.returnPct) }}</span></template></el-table-column>
+        <el-table-column label="超额收益" width="100" align="right"><template #default="{ row }"><span :class="cls(row.excessPct)">{{ pct(row.excessPct) }}</span></template></el-table-column>
+      </el-table>
+      <template #footer><el-button type="primary" @click="openQuote(historyRow)">查看个股行情</el-button></template>
+    </el-drawer>
   </div>
 </template>
 
 <script setup name="MarketPickRanking">
 import { getStockPickRanking } from '@/api/market'
+import { buildRankingCsv, filterRankingRows, normalizePickHistory } from '@/utils/rankingHelper'
 
 const router = useRouter()
 const market = ref('')
@@ -76,6 +95,12 @@ const rows = ref([])
 const sum = ref(null)
 const note = ref('')
 const loading = ref(false)
+const keyword = ref('')
+const remarkFilter = ref('')
+const historyOpen = ref(false)
+const historyRow = ref(null)
+const historyItems = ref([])
+const filteredRows = computed(() => filterRankingRows(rows.value, keyword.value, remarkFilter.value))
 
 const MK = { CN: 'A股', HK: '港股', US: '美股' }
 function mk(m) { return MK[m] || m }
@@ -96,6 +121,24 @@ function byNum(k) {
     if (y == null) return 1
     return x - y
   }
+}
+function openQuote(row) {
+  if (!row) return
+  router.push({ path: '/market/symbol', query: { symbol: row.symbol, market: row.market } })
+}
+function showHistory(row) {
+  historyRow.value = row
+  historyItems.value = normalizePickHistory(row)
+  historyOpen.value = true
+}
+function exportCsv() {
+  const blob = new Blob([buildRankingCsv(filteredRows.value)], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = 'recommendation-ranking-' + (days.value || 'all') + 'd.csv'
+  anchor.click()
+  URL.revokeObjectURL(url)
 }
 let seq = 0
 async function load() {
@@ -125,6 +168,8 @@ onMounted(load)
 .rk-d { font-size: 11px; color: #909399; }
 .rk-muted { color: #909399; font-size: 12px; }
 .rk-note { margin-top: 8px; }
+.rk-history { cursor: pointer; }
+.rk-drawer-link { margin-bottom: 12px; }
 .rk-up { color: #f56c6c; }
 .rk-down { color: #2ba471; }
 .mono { font-family: ui-monospace, Menlo, Consolas, monospace; }

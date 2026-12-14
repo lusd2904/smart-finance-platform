@@ -81,7 +81,7 @@ func (d *DB) StockPickRanking(ctx context.Context, market string, days int, firs
 	data := map[string]interface{}{
 		"market": market, "days": days, "since": cutoff, "firstOnly": firstOnly, "merged": firstOnly, "runs": len(runs),
 		"items": list, "summary": so, "benchmarks": bench,
-		"note": "同一标的在区间内已合并，按首次推荐日收盘→最新收盘计算收益；超额=同期减同市场指数（标普500/恒指/上证）。美股前复权；港股/A股未复权，疑似除权或无行情的标的单独标注、不参与排名与统计。",
+		"note": "合并模式按区间内首次推荐日收盘→最新收盘计算收益，逐次模式按各次推荐日计算；超额=同期减同市场指数（标普500/恒指/上证）。全市场按有效因子动态前复权，已前复权行情不重复处理；缺少因子时使用原价，疑似除权或无行情的标的单独标注、不参与排名与统计。",
 	}
 	perfMu.Lock()
 	if len(perfCache) > 200 {
@@ -98,6 +98,7 @@ type rankedPickItem struct {
 	lastTradeDate  string
 	pickCount      int
 	datesSeen      map[string]bool
+	history        []perfItem
 }
 
 func aggregateRankingItems(items []perfItem, merge bool) ([]rankedPickItem, int) {
@@ -109,6 +110,7 @@ func aggregateRankingItems(items []perfItem, merge bool) ([]rankedPickItem, int)
 				firstTradeDate: it.TradeDate,
 				lastTradeDate:  it.TradeDate,
 				pickCount:      1,
+				history:        []perfItem{it},
 			})
 		}
 		return out, len(items)
@@ -143,6 +145,7 @@ func aggregateRankingItems(items []perfItem, merge bool) ([]rankedPickItem, int)
 				firstTradeDate: it.TradeDate,
 				lastTradeDate:  it.TradeDate,
 				pickCount:      1,
+				history:        []perfItem{it},
 				datesSeen:      map[string]bool{it.TradeDate: true},
 			})
 			continue
@@ -151,6 +154,7 @@ func aggregateRankingItems(items []perfItem, merge bool) ([]rankedPickItem, int)
 		if !cur.datesSeen[it.TradeDate] {
 			cur.datesSeen[it.TradeDate] = true
 			cur.pickCount++
+			cur.history = append(cur.history, it)
 		}
 		if it.TradeDate >= cur.lastTradeDate {
 			cur.lastTradeDate = it.TradeDate
@@ -190,6 +194,16 @@ func buildStockPickRanking(items []perfItem, bars map[string][]perfBar, merge bo
 		c.row["firstTradeDate"] = rp.firstTradeDate
 		c.row["lastTradeDate"] = rp.lastTradeDate
 		c.row["pickCount"] = rp.pickCount
+		history := make([]map[string]interface{}, 0, 30)
+		for i := len(rp.history) - 1; i >= 0 && len(history) < 30; i-- {
+			h := perfCompute(rp.history[i], bars).row
+			history = append(history, map[string]interface{}{
+				"tradeDate": h["tradeDate"], "recommendation": h["recommendation"],
+				"stance": h["stance"], "pickScore": h["pickScore"], "baseClose": h["baseClose"],
+				"returnPct": h["returnPct"], "excessPct": h["excessPct"], "flag": h["flag"],
+			})
+		}
+		c.row["pickHistory"] = history
 		x := rr{
 			row:       c.row,
 			pickCount: rp.pickCount,
