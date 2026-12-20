@@ -473,27 +473,43 @@ type OpenSymbol struct {
 
 // OpenSymbols: latest-day per-symbol sentiment (PK symbol,as_of). If syms empty, top N by news_count for market.
 func (s *Store) OpenSymbols(ctx context.Context, syms []string, market string, limit int) ([]OpenSymbol, string, error) {
+	market = strings.ToUpper(strings.TrimSpace(market))
 	var asOf sql.NullString
-	if err := s.db.QueryRowContext(ctx, `SELECT DATE_FORMAT(MAX(as_of),'%Y-%m-%d') FROM algo_symbol_sentiment`).Scan(&asOf); err != nil {
-		return nil, "", err
-	}
-	if !asOf.Valid {
-		return []OpenSymbol{}, "", nil
-	}
 	var q string
-	args := []interface{}{asOf.String}
+	var args []interface{}
 	if len(syms) > 0 {
 		ph := strings.TrimSuffix(strings.Repeat("?,", len(syms)), ",")
-		q = `SELECT symbol, COALESCE(market,''), COALESCE(name,''), score, COALESCE(news_count,0), COALESCE(last_title,''), DATE_FORMAT(as_of,'%Y-%m-%d'), update_time
-FROM algo_symbol_sentiment WHERE as_of=? AND symbol IN (` + ph + `)`
-		for _, x := range syms {
-			args = append(args, x)
+		q = `SELECT s.symbol, COALESCE(s.market,''), COALESCE(s.name,''), s.score, COALESCE(s.news_count,0), COALESCE(s.last_title,''), DATE_FORMAT(s.as_of,'%Y-%m-%d'), s.update_time
+FROM algo_symbol_sentiment s JOIN (SELECT market,symbol,MAX(as_of) max_as_of FROM algo_symbol_sentiment WHERE (?='' OR UPPER(market)=?) AND symbol IN (` + ph + `) GROUP BY market,symbol) x ON x.market=s.market AND x.symbol=s.symbol AND x.max_as_of=s.as_of
+WHERE (?='' OR UPPER(s.market)=?) ORDER BY s.news_count DESC LIMIT ?`
+		args = append(args, market, market)
+		for _, sym := range syms {
+			args = append(args, sym)
 		}
-	} else {
-		q = `SELECT symbol, COALESCE(market,''), COALESCE(name,''), score, COALESCE(news_count,0), COALESCE(last_title,''), DATE_FORMAT(as_of,'%Y-%m-%d'), update_time
-FROM algo_symbol_sentiment WHERE as_of=? AND (?='' OR market=?) ORDER BY news_count DESC LIMIT ?`
 		args = append(args, market, market, limit)
+		if err := s.db.QueryRowContext(ctx, `SELECT DATE_FORMAT(MAX(as_of),'%Y-%m-%d') FROM algo_symbol_sentiment WHERE (?='' OR UPPER(market)=?)`, market, market).Scan(&asOf); err != nil {
+			return nil, "", err
+		}
+	} else if market != "" {
+		if err := s.db.QueryRowContext(ctx, `SELECT DATE_FORMAT(MAX(as_of),'%Y-%m-%d') FROM algo_symbol_sentiment WHERE UPPER(market)=?`, market).Scan(&asOf); err != nil {
+			return nil, "", err
+		}
+		if !asOf.Valid {
+			return []OpenSymbol{}, "", nil
+		}
+		q = `SELECT symbol,COALESCE(market,''),COALESCE(name,''),score,COALESCE(news_count,0),COALESCE(last_title,''),DATE_FORMAT(as_of,'%Y-%m-%d'),update_time FROM algo_symbol_sentiment WHERE UPPER(market)=? AND as_of=? ORDER BY news_count DESC LIMIT ?`
+		args = []interface{}{market, asOf.String, limit}
+	} else {
+		if err := s.db.QueryRowContext(ctx, `SELECT DATE_FORMAT(MAX(as_of),'%Y-%m-%d') FROM algo_symbol_sentiment`).Scan(&asOf); err != nil {
+			return nil, "", err
+		}
+		q = `SELECT s.symbol,COALESCE(s.market,''),COALESCE(s.name,''),s.score,COALESCE(s.news_count,0),COALESCE(s.last_title,''),DATE_FORMAT(s.as_of,'%Y-%m-%d'),s.update_time FROM algo_symbol_sentiment s JOIN (SELECT market,MAX(as_of) max_as_of FROM algo_symbol_sentiment GROUP BY market) x ON x.market=s.market AND x.max_as_of=s.as_of ORDER BY s.news_count DESC LIMIT ?`
+		args = []interface{}{limit}
 	}
+	if limit <= 0 {
+		limit = 100
+	}
+
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, asOf.String, err

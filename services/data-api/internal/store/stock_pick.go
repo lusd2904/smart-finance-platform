@@ -457,27 +457,45 @@ func containsStr(list []string, v string) bool {
 }
 
 func (d *DB) stockPickItems(ctx context.Context, pickID int64, market string) ([]map[string]interface{}, error) {
-	rows, err := d.sql.QueryContext(ctx, `
+	const baseQuery = `
 SELECT symbol, market, name, rank_no, price, change_pct, factor_score, pick_score, recommendation, stance,
        confidence, summary, indicator_review, sentiment_review, operation_advice, risk_warning, tags_json, source,
        IFNULL(factor_json,'{}'), IFNULL(rule_recommendation,''), IFNULL(rule_stance,''), IFNULL(ai_degraded,0)
-FROM market_stock_pick_item WHERE pick_id = ? AND market = ? ORDER BY rank_no`, pickID, market)
+FROM market_stock_pick_item WHERE pick_id = ? AND market = ? ORDER BY rank_no`
+	query := strings.Replace(baseQuery, "IFNULL(ai_degraded,0)", "IFNULL(ai_degraded,0), IFNULL(pre_debate_recommendation,''), IFNULL(debate_verdict,''), IFNULL(debate_downgraded,0)", 1)
+	rows, err := d.sql.QueryContext(ctx, query, pickID, market)
+	extended := true
+	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "unknown column") || strings.Contains(err.Error(), "1054")) {
+		extended = false
+		rows, err = d.sql.QueryContext(ctx, baseQuery, pickID, market)
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	extended = extended && len(columns) == 25
 	items := []map[string]interface{}{}
 	for rows.Next() {
+		var preDebate, verdict sql.NullString
+		var downgraded sql.NullInt64
 		var symbolVal, marketVal string
 		var name, recommendation, stance, summary, indicatorReview, sentimentReview, operationAdvice, riskWarning, tagsJSON, source sql.NullString
 		var factorJSON, ruleReco, ruleStance sql.NullString
 		var rankNo int
 		var price, changePct, factorScore, pickScore sql.NullFloat64
 		var confidence, aiDegraded sql.NullInt64
-		if err := rows.Scan(&symbolVal, &marketVal, &name, &rankNo, &price, &changePct, &factorScore, &pickScore,
+		scanArgs := []interface{}{&symbolVal, &marketVal, &name, &rankNo, &price, &changePct, &factorScore, &pickScore,
 			&recommendation, &stance, &confidence, &summary, &indicatorReview, &sentimentReview,
 			&operationAdvice, &riskWarning, &tagsJSON, &source,
-			&factorJSON, &ruleReco, &ruleStance, &aiDegraded); err != nil {
+			&factorJSON, &ruleReco, &ruleStance, &aiDegraded}
+		if extended {
+			scanArgs = append(scanArgs, &preDebate, &verdict, &downgraded)
+		}
+		if err := rows.Scan(scanArgs...); err != nil {
 			return nil, err
 		}
 		var conf interface{}
@@ -499,6 +517,15 @@ FROM market_stock_pick_item WHERE pick_id = ? AND market = ? ORDER BY rank_no`, 
 			"source": nullStr(source), "aiPick": source.String == "ai",
 			"ruleRecommendation": nullStr(ruleReco), "ruleStance": nullStr(ruleStance),
 			"aiDegraded": aiDegraded.Int64 != 0,
+		}
+		if preDebate.String != "" {
+			item["preDebateRecommendation"] = preDebate.String
+		}
+		if verdict.String != "" {
+			item["debateVerdict"] = verdict.String
+		}
+		if extended {
+			item["debateDowngraded"] = downgraded.Int64 != 0
 		}
 		if tagsJSON.Valid && tagsJSON.String != "" {
 			var tags []interface{}
@@ -529,7 +556,7 @@ func attachPickFactorMetadata(item map[string]interface{}, raw string) {
 		item["ml"] = mlMeta
 	}
 	portMeta := map[string]interface{}{}
-	for _, k := range []string{"targetWeight", "vol20", "maxCorr", "corrPenalized", "corrWith", "regime", "regimeLabel", "liquidityAvg20"} {
+	for _, k := range []string{"targetWeight", "vol20", "maxCorr", "corrPenalized", "corrWith", "regime", "regimeLabel", "liquidityAvg20", "retained", "turnoverRate", "retainedCount", "downsideVol20", "cvar95"} {
 		if v, ok := fObj[k]; ok {
 			portMeta[k] = v
 		}

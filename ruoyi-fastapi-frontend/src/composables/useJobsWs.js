@@ -24,6 +24,7 @@ export function bindJobsSocket({ onData, onUp, onDown, intervalSec = 5 } = {}) {
   let attempt = 0
 
   function sendAuth() {
+    // 浏览器同源握手自动携带 HttpOnly Admin-Token Cookie；保留非浏览器/测试注入 token 兼容
     const token = getToken()
     if (token && ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'auth', token }))

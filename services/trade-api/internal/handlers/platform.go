@@ -101,7 +101,8 @@ func (s *Server) BacktestRun(w http.ResponseWriter, r *http.Request) {
 	if profile == "" {
 		profile = s.Platform.ResolveProfile(r.Context(), uid, "")
 	}
-	data, err := s.Platform.RunBacktest(r.Context(), uid, strOr(body["symbol"], "AAPL"), strOr(body["market"], "US"), days, profile)
+	weightMode := strOr(body["weightMode"], "active")
+	data, err := s.Platform.RunBacktestWithMode(r.Context(), uid, strOr(body["symbol"], "AAPL"), strOr(body["market"], "US"), days, profile, weightMode)
 	if err != nil {
 		writeSafeErr(w, err)
 		return

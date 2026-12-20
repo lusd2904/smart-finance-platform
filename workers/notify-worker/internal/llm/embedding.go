@@ -17,9 +17,347 @@ import (
 )
 
 var (
+	securitySymbolRe   = regexp.MustCompile(`(?:\$([A-Za-z]{1,5})\b|\b([A-Za-z]{1,5})\.(US)\b|\b([0-9]{4,5})\.(HK)\b|\b([0-9]{6})\.(SH|SZ|BJ)\b|\b(US|HK|CN):([A-Za-z0-9]{1,6})\b)`)
 	leadingSourceTagRe = regexp.MustCompile(`^(?:\[[^\]]{1,48}\]|【[^】]{1,48}】)\s*`)
 	asciiWordRe        = regexp.MustCompile(`[a-z0-9]{2,16}`)
 )
+
+var bilingualEntityAliases = []struct {
+	aliases []string
+	anchor  string
+}{
+	{[]string{"英伟达", "NVIDIA"}, "US:NVDA"}, {[]string{"苹果", "APPLE"}, "US:AAPL"},
+	{[]string{"特斯拉", "TESLA"}, "US:TSLA"}, {[]string{"微软", "MICROSOFT"}, "US:MSFT"},
+	{[]string{"腾讯", "TENCENT"}, "HK:0700"}, {[]string{"阿里巴巴", "阿里", "ALIBABA", "BABA", "9988"}, "DUAL:BABA_9988"},
+	{[]string{"台积电", "TSMC"}, "US:TSM"}, {[]string{"宁德时代", "CATL"}, "CN:300750"},
+	{[]string{"比亚迪", "BYD"}, "DUAL:BYD"}, {[]string{"茅台", "MOUTAI"}, "CN:600519"},
+	{[]string{"美团", "MEITUAN"}, "HK:3690"},
+}
+
+// DirectoryInstrument describes one security from the live market directory.
+type DirectoryInstrument struct {
+	Market string
+	Symbol string
+	Name   string
+}
+
+// EntityAnchorDirectory is immutable after construction and safe for concurrent reads.
+type EntityAnchorDirectory struct {
+	aliases map[string][]string
+}
+
+var directoryGenericAliases = map[string]struct{}{
+	"集团": {}, "控股": {}, "股份": {}, "科技": {}, "中国": {}, "国际": {},
+	"公司": {}, "有限": {}, "有限公司": {}, "股份有限公司": {},
+	"BANK": {}, "HOLDING": {}, "HOLDINGS": {}, "GROUP": {}, "TECH": {},
+	"CHINA": {}, "INTERNATIONAL": {}, "TECHNOLOGY": {}, "TECHNOLOGIES": {},
+	"INC.": {}, "INCORPORATED": {}, "CORP.": {}, "CORPORATION": {},
+	"LTD.": {}, "LIMITED": {}, "CO.": {}, "PLC": {},
+}
+
+func normalizeDirectoryMarket(market string) string {
+	m := strings.ToUpper(strings.TrimSpace(market))
+	switch m {
+	case "SH", "SZ", "BJ":
+		return "CN"
+	case "CN", "US", "HK":
+		return m
+	default:
+		return ""
+	}
+}
+
+func directoryNameAliases(name string) []string {
+	name = strings.TrimSpace(name)
+	seen := map[string]struct{}{}
+	add := func(v string) {
+		v = strings.ToUpper(strings.TrimSpace(v))
+		if v == "" {
+			return
+		}
+		if _, bad := directoryGenericAliases[v]; bad {
+			return
+		}
+		han, letters := 0, 0
+		for _, r := range v {
+			if unicode.Is(unicode.Han, r) {
+				han++
+			}
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				letters++
+			}
+		}
+		if letters < 2 || (han > 0 && han < 2) || (isASCIIName(v) && letters < 4) {
+			return
+		}
+		seen[v] = struct{}{}
+	}
+	add(name)
+	stripped := strings.ToUpper(name)
+	for {
+		previous := stripped
+		for _, suffix := range []string{"股份有限公司", "有限公司", "控股", "集团", "股份", "科技", "-SW", "-W", "-B", "INC.", "INCORPORATED", "CORP.", "CORPORATION", "LTD.", "LIMITED", "CO.", "PLC", "BANK", "HOLDINGS", "HOLDING", "GROUP", "TECHNOLOGY", "TECHNOLOGIES", "TECH"} {
+			if !strings.HasSuffix(stripped, suffix) {
+				continue
+			}
+			cut := len(stripped) - len(suffix)
+			// English legal suffixes are separate words, never a tail inside a name.
+			if isASCIIName(suffix) && suffix[0] != '-' && cut > 0 && isASCIIAlnum(stripped[cut-1]) {
+				continue
+			}
+			stripped = strings.TrimRight(strings.TrimSpace(stripped[:cut]), ",，. ")
+			add(stripped)
+			break
+		}
+		if previous == stripped {
+			break
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for v := range seen {
+		out = append(out, v)
+	}
+	return out
+}
+
+func isASCIIName(s string) bool {
+	for _, r := range s {
+		if r > unicode.MaxASCII {
+			return false
+		}
+	}
+	return true
+}
+
+func NewEntityAnchorDirectory(insts []DirectoryInstrument) *EntityAnchorDirectory {
+	d := &EntityAnchorDirectory{aliases: map[string][]string{}}
+	for _, inst := range insts {
+		m := normalizeDirectoryMarket(inst.Market)
+		if m == "" {
+			continue
+		}
+		sym := CanonicalizeSymbol(inst.Symbol, m)
+		if sym == "" {
+			continue
+		}
+		anchor := m + ":" + sym
+		for _, alias := range directoryNameAliases(inst.Name) {
+			d.aliases[alias] = append(d.aliases[alias], anchor)
+		}
+	}
+	for key, values := range d.aliases {
+		seen := map[string]struct{}{}
+		uniq := values[:0]
+		for _, v := range values {
+			if _, ok := seen[v]; !ok {
+				seen[v] = struct{}{}
+				uniq = append(uniq, v)
+			}
+		}
+		sort.Strings(uniq)
+		d.aliases[key] = uniq
+	}
+	return d
+}
+
+func ExtractEntityAnchorsWithDir(text string, dir *EntityAnchorDirectory) []string {
+	anchors := map[string]struct{}{}
+	for _, a := range extractEntityAnchorsBase(text) {
+		anchors[a] = struct{}{}
+	}
+	if dir != nil {
+		upper := strings.ToUpper(text)
+		for alias, values := range dir.aliases {
+			if containsDirectoryAlias(upper, alias) {
+				for _, v := range values {
+					anchors[v] = struct{}{}
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(anchors))
+	for a := range anchors {
+		out = append(out, a)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func containsDirectoryAlias(upper, alias string) bool {
+	if !isASCIIName(alias) {
+		return strings.Contains(upper, alias)
+	}
+	for start := 0; start < len(upper); {
+		idx := strings.Index(upper[start:], alias)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(alias)
+		leftOK := pos == 0 || (!isASCIIAlnum(upper[pos-1]) && upper[pos-1] != '_')
+		rightOK := end == len(upper) || (!isASCIIAlnum(upper[end]) && upper[end] != '_')
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
+}
+
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func containsAlias(upper, aliasUpper string) bool {
+	if aliasUpper == "" {
+		return false
+	}
+	asciiOnly := true
+	for i := 0; i < len(aliasUpper); i++ {
+		if aliasUpper[i] > 127 {
+			asciiOnly = false
+			break
+		}
+	}
+	if !asciiOnly {
+		return strings.Contains(upper, aliasUpper)
+	}
+	for start := 0; start < len(upper); {
+		idx := strings.Index(upper[start:], aliasUpper)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(aliasUpper)
+		leftOK := pos == 0 || !isASCIIAlnum(upper[pos-1])
+		rightOK := end == len(upper) || !isASCIIAlnum(upper[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
+}
+
+// ExtractEntityAnchors returns normalized security identifiers and bilingual aliases.
+func ExtractEntityAnchors(text string) []string {
+	return ExtractEntityAnchorsWithDir(text, nil)
+}
+
+func extractEntityAnchorsBase(text string) []string {
+	upper := strings.ToUpper(text)
+	anchors := map[string]struct{}{}
+	for _, match := range securitySymbolRe.FindAllStringSubmatch(upper, -1) {
+		switch {
+		case match[1] != "":
+			anchors["US:"+match[1]] = struct{}{}
+		case match[2] != "" && match[3] == "US":
+			anchors["US:"+match[2]] = struct{}{}
+		case match[4] != "" && match[5] == "HK":
+			code := match[4]
+			if len(code) == 5 && code[0] == '0' {
+				code = code[1:]
+			}
+			anchors["HK:"+code] = struct{}{}
+		case match[6] != "" && match[7] != "":
+			anchors["CN:"+match[6]] = struct{}{}
+		case match[8] != "" && match[9] != "":
+			code := match[9]
+			if match[8] == "HK" && len(code) == 5 && code[0] == '0' {
+				code = code[1:]
+			}
+			anchors[match[8]+":"+code] = struct{}{}
+		}
+	}
+	for _, entry := range bilingualEntityAliases {
+		for _, alias := range entry.aliases {
+			if containsAlias(upper, strings.ToUpper(alias)) {
+				anchors[entry.anchor] = struct{}{}
+				break
+			}
+		}
+	}
+	out := make([]string, 0, len(anchors))
+	for anchor := range anchors {
+		out = append(out, anchor)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ExtractEventTopicTags maps common English and Chinese event language to shared labels.
+func ExtractEventTopicTags(text string) []string {
+	s := strings.ToLower(text)
+	terms := map[string][]string{
+		"earnings_beat": {"beat", "beats", "超预期", "业绩优于", "盈利超"}, "earnings_miss": {"miss", "misses", "低于预期", "不及预期", "业绩下滑", "盈利预警"},
+		"guidance":         {"guidance", "outlook", "forecast", "指引", "展望", "预期上调", "上调指引", "下调指引"},
+		"regulatory_probe": {"probe", "investigation", "antitrust", "regulatory", "立案调查", "反垄断", "监管调查", "调查"},
+		"litigation":       {"lawsuit", "litigation", "sued", "诉讼", "起诉", "被告"}, "buyback": {"buyback", "repurchase", "回购"},
+		"ma": {"merger", "acquisition", "takeover", "并购", "收购", "合并"}, "delisting_risk": {"delist", "delisting", "退市", "摘牌"},
+		"supply_chain":   {"supply chain", "supplier", "shortage", "供应链", "供应商", "缺货", "断供"},
+		"product_launch": {"launch", "unveils", "release", "发布", "推出"}, "dividend": {"dividend", "distribution", "分红", "派息"},
+		"shareholder_reduce": {"stake sale", "sell shares", "shareholder reduction", "减持", "出售股份"},
+		"insider_trade":      {"insider buying", "insider selling", "form 4", "増持", "增持", "减持", "高管持股"},
+		"rating_change":      {"upgrade", "downgrade", "price target", "上调评级", "下调评级", "上调目标价", "下调目标价", "首次覆盖"},
+		"capital_raise":      {"secondary offering", "private placement", "convertible", "定向增发", "定增", "配股", "可转债", "增发"},
+		"management_change":  {"resign", "step down", "appointed", "ceo transition", "辞职", "卸任", "换帅", "任命", "新任ceo", "新任董事长"},
+		"clinical_approval":  {"fda approval", "phase 3", "clinical trial", "获批", "临床试验", "新药", "突破性疗法"},
+		"contract_order":     {"contract win", "major order", "awarded contract", "中标", "重大合同", "中选", "战略合作协议", "定点通知"},
+	}
+	var out []string
+	for tag, needles := range terms {
+		for _, needle := range needles {
+			if strings.Contains(s, strings.ToLower(needle)) {
+				out = append(out, tag)
+				break
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// CrossLingualClusterScore scores same-entity, same-topic news within a 24-hour window.
+func CrossLingualClusterScore(anchorsA, topicsA, anchorsB, topicsB []string, timeGapHours float64) float64 {
+	if timeGapHours < 0 {
+		timeGapHours = -timeGapHours
+	}
+	if timeGapHours > 24 {
+		return 0
+	}
+	sharedAnchors, sharedTopics := 0, 0
+	for _, a := range anchorsA {
+		for _, b := range anchorsB {
+			if a == b {
+				sharedAnchors++
+				break
+			}
+		}
+	}
+	for _, a := range topicsA {
+		for _, b := range topicsB {
+			if a == b {
+				sharedTopics++
+				break
+			}
+		}
+	}
+	if sharedAnchors == 0 || sharedTopics == 0 {
+		return 0
+	}
+	score := 0.82
+	if sharedAnchors >= 2 {
+		score += 0.08
+	}
+	if sharedTopics >= 2 {
+		score += 0.04
+	}
+	score -= timeGapHours * 0.0017
+	if score > 0.96 {
+		score = 0.96
+	}
+	return score
+}
 
 // Embed requests OpenAI-compatible dense embeddings for texts.
 func (c *Client) Embed(ctx context.Context, baseURL, apiKey, model string, texts []string) ([][]float32, error) {

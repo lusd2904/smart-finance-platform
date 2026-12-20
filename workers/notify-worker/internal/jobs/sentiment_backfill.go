@@ -14,6 +14,7 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"os"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
+	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/store"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/timeutil"
 )
 
@@ -82,18 +84,23 @@ func (s *Service) analyzeSentimentNews(ctx context.Context, candidates []aiModel
 }
 
 type backfillNews struct {
-	ID      int64
-	Source  string
-	Title   string
-	Content string
-	Pub     time.Time
+	ID            int64
+	Source        string
+	Title         string
+	Content       string
+	URL           string
+	PubAt         time.Time
+	CreateAt      time.Time
+	EffectiveTime time.Time
+	TimeSource    string
 }
 
 type backfillBatch struct {
-	IDs   []int64
-	News  []llm.NewsItem
-	MinAt time.Time
-	MaxAt time.Time
+	IDs         []int64
+	News        []llm.NewsItem
+	ClusterRows []unanalyzedNews
+	MinAt       time.Time
+	MaxAt       time.Time
 }
 
 type sentimentBackfill struct {
@@ -104,9 +111,13 @@ type sentimentBackfill struct {
 	batchSize  int
 	span       time.Duration
 
-	mu       sync.Mutex
-	inflight map[int64]bool
-	fails    map[int64]int
+	mu           sync.Mutex
+	inflight     map[int64]bool
+	fails        map[int64]int
+	listModelsFn func(context.Context) ([]aiModelRow, error)
+	analyzeFn    func(context.Context, []aiModelRow, []llm.NewsItem) (llm.AnalyzeResponse, string)
+	persistFn    func(context.Context, []int64, string, llm.AnalyzeResponse, time.Time, string) (int64, error)
+	clusterFn    func(context.Context, []unanalyzedNews, []aiModelRow) (clusterRunStats, error)
 
 	pauseUntil atomic.Int64
 	doneBatch  atomic.Int64
@@ -206,21 +217,60 @@ func (b *sentimentBackfill) release(ids []int64) {
 // plan reads the newest pending rows outside the live window and cuts them into batches.
 func (b *sentimentBackfill) plan(ctx context.Context) ([]backfillBatch, error) {
 	rows, err := b.s.db.QueryContext(ctx, `
-SELECT news_id, source, title, COALESCE(content,''), pub_time
+SELECT news_id, source, title, COALESCE(content,''), COALESCE(url,''), pub_time, create_time
 FROM sentiment_news
-WHERE skip_analysis = 0 AND analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? DAY)
-  AND NOT (create_time >= DATE_SUB(NOW(), INTERVAL 40 MINUTE) AND pub_time >= DATE_SUB(NOW(), INTERVAL ? HOUR))
-ORDER BY pub_time DESC LIMIT ?`, b.maxAgeDays, liveMaxPubAgeHours, b.batchSize*b.conc*3)
+WHERE skip_analysis = 0 AND analyzed = '0'
+  AND (
+    (create_time >= DATE_SUB(NOW(), INTERVAL ? DAY) AND (
+      create_time < DATE_SUB(NOW(), INTERVAL 30 MINUTE)
+      OR (pub_time IS NOT NULL AND pub_time < DATE_SUB(NOW(), INTERVAL ? HOUR))
+    ))
+    OR (pub_time IS NULL AND create_time IS NULL)
+  )
+ORDER BY COALESCE(pub_time, create_time) DESC LIMIT ?`, b.maxAgeDays, liveMaxPubAgeHours, b.batchSize*b.conc*3)
 	if err != nil {
 		return nil, err
 	}
 	var list []backfillNews
 	for rows.Next() {
 		var n backfillNews
-		if err := rows.Scan(&n.ID, &n.Source, &n.Title, &n.Content, &n.Pub); err != nil {
-			rows.Close()
-			return nil, err
+		var pub, created sql.NullTime
+		columns, colsErr := rows.Columns()
+		if colsErr != nil {
+			_ = rows.Close()
+			return nil, colsErr
 		}
+		var scanErr error
+		if len(columns) == 7 {
+			scanErr = rows.Scan(&n.ID, &n.Source, &n.Title, &n.Content, &n.URL, &pub, &created)
+		} else {
+			// Keep compatibility with existing six-column database test doubles.
+			scanErr = rows.Scan(&n.ID, &n.Source, &n.Title, &n.Content, &pub, &created)
+		}
+		if scanErr != nil {
+			if n.ID != 0 {
+				if qerr := b.s.quarantineMissingTimeNews(ctx, n.ID); qerr != nil {
+					b.logger.Warn("quarantine malformed sentiment time failed", "newsID", n.ID, "err", qerr)
+				}
+			}
+			continue
+		}
+		effective, source, ok := resolveNewsEffectiveTime(pub, created)
+		if !ok {
+			if qerr := b.s.quarantineMissingTimeNews(ctx, n.ID); qerr != nil {
+				b.logger.Warn("quarantine sentiment news without effective time failed", "newsID", n.ID, "err", qerr)
+			}
+			continue
+		}
+		n.EffectiveTime, n.TimeSource = effective, source
+		n.PubAt = effective
+		if pub.Valid {
+			n.PubAt = pub.Time.UTC()
+		}
+		if created.Valid {
+			n.CreateAt = created.Time.UTC()
+		}
+		b.logger.Debug("sentiment backfill time resolved", "newsID", n.ID, "timeSource", n.TimeSource, "effectiveTime", n.EffectiveTime)
 		list = append(list, n)
 	}
 	rows.Close()
@@ -243,21 +293,26 @@ ORDER BY pub_time DESC LIMIT ?`, b.maxAgeDays, liveMaxPubAgeHours, b.batchSize*b
 		if b.inflight[n.ID] || b.fails[n.ID] >= 3 {
 			continue
 		}
-		if cur != nil && (len(cur.News) >= b.batchSize || cur.MaxAt.Sub(n.Pub) > b.span) {
+		if cur != nil && (len(cur.News) >= b.batchSize || cur.MaxAt.Sub(n.EffectiveTime) > b.span) {
 			flush()
 		}
 		if cur == nil {
-			cur = &backfillBatch{MaxAt: n.Pub, MinAt: n.Pub}
+			cur = &backfillBatch{MaxAt: n.EffectiveTime, MinAt: n.EffectiveTime}
 		}
 		b.inflight[n.ID] = true
 		cur.IDs = append(cur.IDs, n.ID)
-		cur.MinAt = n.Pub
+		cur.MinAt = n.EffectiveTime
 		if key := newsDedupKey(n.Title); key != "" {
 			if dedup.SeenOrAdd(n.Title) {
 				continue // 批内重复/近重复标题：只记 ID，不重复发给模型
 			}
 		}
-		cur.News = append(cur.News, llm.NewsItem{Source: n.Source, Title: n.Title, Content: llm.TruncateRunes(n.Content, 800), PubTime: formatBeijing(n.Pub)})
+		cur.News = append(cur.News, llm.NewsItem{Source: n.Source, Title: n.Title, Content: llm.TruncateRunes(n.Content, 800), PubTime: formatBeijing(n.EffectiveTime)})
+		cur.ClusterRows = append(cur.ClusterRows, unanalyzedNews{
+			NewsID: n.ID, Source: n.Source, Title: n.Title, Content: llm.TruncateRunes(n.Content, 800),
+			URL: n.URL, PubAt: n.PubAt, EffectiveTime: n.EffectiveTime, TimeSource: n.TimeSource,
+			CreateAt: n.CreateAt, PubTime: formatBeijing(n.EffectiveTime),
+		})
 	}
 	flush()
 	// the last batch is usually partial because of the LIMIT; keep it only when it is the only one
@@ -273,14 +328,22 @@ ORDER BY pub_time DESC LIMIT ?`, b.maxAgeDays, liveMaxPubAgeHours, b.batchSize*b
 
 func (b *sentimentBackfill) run(ctx context.Context, bt backfillBatch) {
 	defer b.release(bt.IDs)
-	candidates, err := b.s.listSentimentModels(ctx)
+	listModels := b.s.listSentimentModels
+	if b.listModelsFn != nil {
+		listModels = b.listModelsFn
+	}
+	candidates, err := listModels(ctx)
 	if err != nil || len(candidates) == 0 {
 		b.pauseUntil.Store(time.Now().Add(5 * time.Minute).UnixNano())
 		return
 	}
 	start := time.Now()
 	tctx, cancel := context.WithTimeout(ctx, 8*time.Minute)
-	res, model := b.s.analyzeSentimentNews(tctx, candidates, bt.News)
+	analyze := b.s.analyzeSentimentNews
+	if b.analyzeFn != nil {
+		analyze = b.analyzeFn
+	}
+	res, model := analyze(tctx, candidates, bt.News)
 	cancel()
 	dur := time.Since(start)
 	if !res.OK {
@@ -299,7 +362,11 @@ func (b *sentimentBackfill) run(ctx context.Context, bt backfillBatch) {
 	}
 	bj := func(t time.Time) string { return t.In(timeutil.Shanghai).Format("01-02 15:04") }
 	title := fmt.Sprintf("补分析 %s~%s", bj(bt.MinAt), bj(bt.MaxAt))
-	id, err := b.s.persistAnalysis(ctx, bt.IDs, model, res, bt.MaxAt, title)
+	persist := b.s.persistAnalysis
+	if b.persistFn != nil {
+		persist = b.persistFn
+	}
+	id, err := persist(ctx, bt.IDs, model, res, bt.MaxAt, title)
 	if err != nil {
 		b.logger.Warn("sentiment backfill persist failed", "err", err)
 		return
@@ -307,7 +374,27 @@ func (b *sentimentBackfill) run(ctx context.Context, bt backfillBatch) {
 	b.doneBatch.Add(1)
 	b.doneNews.Add(int64(len(bt.IDs)))
 	b.totalMs.Add(dur.Milliseconds())
-	b.logger.Info("sentiment backfill batch done", "analysisId", id, "news", len(bt.IDs), "sent", len(bt.News), "model", model, "ms", dur.Milliseconds(), "range", title)
+	clusterStats := clusterRunStats{}
+	clusterCtx, clusterCancel := context.WithTimeout(ctx, 2*time.Minute)
+	cluster := b.s.ClusterAndAnalyzeEvents
+	if b.clusterFn != nil {
+		cluster = b.clusterFn
+	}
+	clusterStats, clusterErr := cluster(clusterCtx, bt.ClusterRows, candidates)
+	clusterCancel()
+	if clusterErr != nil {
+		b.logger.Warn("sentiment backfill cluster failed after persistence", "analysisId", id, "err", clusterErr)
+	} else if clusterStats.HighRiskCount > 0 {
+		alertCtx, alertCancel := context.WithTimeout(ctx, 5*time.Second)
+		if pushed, alertErr := store.PushHighRiskEventAlerts(alertCtx, b.s.db, b.s.rdb); alertErr != nil {
+			b.logger.Warn("sentiment backfill high-risk alert push failed", "err", alertErr)
+		} else if pushed > 0 {
+			b.logger.Info("sentiment backfill high-risk alerts pushed", "count", pushed)
+		}
+		alertCancel()
+	}
+	b.logger.Info("sentiment backfill batch done", "analysisId", id, "news", len(bt.IDs), "sent", len(bt.News), "model", model, "ms", dur.Milliseconds(), "range", title,
+		"clustersNew", clusterStats.NewClusters, "clustersHit", clusterStats.MatchedClusters, "absaImpacts", clusterStats.ImpactsWritten, "highRiskCount", clusterStats.HighRiskCount)
 }
 
 func (b *sentimentBackfill) statsLoop(ctx context.Context) {

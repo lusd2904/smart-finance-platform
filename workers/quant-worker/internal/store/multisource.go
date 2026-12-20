@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
 	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/factorqc"
@@ -17,6 +18,16 @@ type researchRatingRow struct {
 	Quality    float64
 	Upside     float64
 	MarketCapB float64
+}
+
+type datedResearchRating struct {
+	EffDate string
+	Rating  researchRatingRow
+}
+
+type sectorHeatRow struct {
+	ChangePct float64
+	HeatScore float64
 }
 
 type sentSnapshotRow struct {
@@ -196,6 +207,143 @@ ORDER BY id DESC`, args...)
 	return out
 }
 
+func researchRatingFromScores(total, valuation, growth, financial, moat, upside, marketCapB float64) researchRatingRow {
+	var quality float64
+	if financial > 0 && moat > 0 {
+		quality = (financial + moat) / 2.0
+	} else if financial > 0 {
+		quality = financial
+	} else {
+		quality = moat
+	}
+	return researchRatingRow{TotalScore: total, Valuation: valuation, Growth: growth, Quality: quality, Upside: upside, MarketCapB: marketCapB}
+}
+
+// loadResearchFundamentalHistory keeps versioned ratings market-scoped. The
+// legacy current-rating table has no market key, so it is only safe for US.
+func loadResearchFundamentalHistory(ctx context.Context, db *sql.DB, market string, symbols []string) map[string][]datedResearchRating {
+	out := map[string][]datedResearchRating{}
+	if db == nil || len(symbols) == 0 {
+		return out
+	}
+	mkt := strings.ToUpper(strings.TrimSpace(market))
+	args := make([]any, 0, len(symbols)+1)
+	args = append(args, mkt)
+	for _, sym := range symbols {
+		args = append(args, sym)
+	}
+	versionQuery := `
+SELECT symbol, DATE_FORMAT(create_time, '%Y-%m-%d'), total_score,
+       IFNULL(score_valuation, 0), IFNULL(score_growth, 0),
+       IFNULL(score_financial, 0), IFNULL(score_moat, 0)
+FROM research_company_rating_version
+WHERE market = ? AND symbol IN (` + inPlaceholders(len(symbols)) + `)
+  AND total_score IS NOT NULL
+ORDER BY create_time ASC, id ASC`
+	rows, err := db.QueryContext(ctx, versionQuery, args...)
+	if err != nil && strings.EqualFold(mkt, "US") && isMissingMarketColumn(err) {
+		legacyArgs := make([]any, 0, len(symbols))
+		for _, sym := range symbols {
+			legacyArgs = append(legacyArgs, sym)
+		}
+		rows, err = db.QueryContext(ctx, `
+SELECT symbol, DATE_FORMAT(create_time, '%Y-%m-%d'), total_score,
+       IFNULL(score_valuation, 0), IFNULL(score_growth, 0),
+       IFNULL(score_financial, 0), IFNULL(score_moat, 0)
+FROM research_company_rating_version
+WHERE symbol IN (`+inPlaceholders(len(symbols))+`) AND total_score IS NOT NULL
+ORDER BY create_time ASC, id ASC`, legacyArgs...)
+	}
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var sym string
+			var effDate sql.NullString
+			var total, valuation, growth, financial, moat float64
+			if rows.Scan(&sym, &effDate, &total, &valuation, &growth, &financial, &moat) != nil || !effDate.Valid || strings.TrimSpace(effDate.String) == "" {
+				continue
+			}
+			out[sym] = append(out[sym], datedResearchRating{
+				EffDate: effDate.String,
+				Rating:  researchRatingFromScores(total, valuation, growth, financial, moat, 0, 0),
+			})
+		}
+	}
+
+	if !strings.EqualFold(mkt, "US") {
+		return out
+	}
+	versionSymbols := make(map[string]bool, len(out))
+	for sym := range out {
+		versionSymbols[sym] = true
+	}
+	legacyArgs := make([]any, 0, len(symbols))
+	for _, sym := range symbols {
+		legacyArgs = append(legacyArgs, sym)
+	}
+	legacyRows, legacyErr := db.QueryContext(ctx, `
+SELECT symbol, COALESCE(DATE_FORMAT(analyzed_at, '%Y-%m-%d'), DATE_FORMAT(create_time, '%Y-%m-%d')),
+       total_score, IFNULL(score_valuation, 0), IFNULL(score_growth, 0),
+       IFNULL(score_financial, 0), IFNULL(score_moat, 0), IFNULL(target_upside, 0), IFNULL(market_cap_b, 0)
+FROM research_company_rating
+WHERE symbol IN (`+inPlaceholders(len(symbols))+`) AND total_score IS NOT NULL
+ORDER BY symbol ASC, COALESCE(analyzed_at, create_time) ASC, id ASC`, legacyArgs...)
+	if legacyErr == nil {
+		defer legacyRows.Close()
+		for legacyRows.Next() {
+			var sym string
+			var effDate sql.NullString
+			var total, valuation, growth, financial, moat, upside, marketCapB float64
+			if legacyRows.Scan(&sym, &effDate, &total, &valuation, &growth, &financial, &moat, &upside, &marketCapB) != nil || !effDate.Valid || strings.TrimSpace(effDate.String) == "" {
+				continue
+			}
+			if !versionSymbols[sym] {
+				out[sym] = append(out[sym], datedResearchRating{
+					EffDate: effDate.String,
+					Rating:  researchRatingFromScores(total, valuation, growth, financial, moat, upside, marketCapB),
+				})
+			}
+		}
+	}
+	return out
+}
+
+func isMissingMarketColumn(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unknown column") && strings.Contains(msg, "market")
+}
+
+func loadSectorHeatHistory(ctx context.Context, db *sql.DB, market string, dates []string) map[string]map[string]sectorHeatRow {
+	out := map[string]map[string]sectorHeatRow{}
+	if db == nil || len(dates) == 0 {
+		return out
+	}
+	rows, err := db.QueryContext(ctx, `
+SELECT trade_date, IFNULL(industry, ''), AVG(IFNULL(change_pct, 0)), AVG(IFNULL(heat_score, 0))
+FROM market_heat_snapshot
+WHERE market = ? AND trade_date >= ? AND trade_date <= ?
+GROUP BY trade_date, industry`, strings.ToUpper(strings.TrimSpace(market)), dates[0], dates[len(dates)-1])
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var date, industry string
+		var value sectorHeatRow
+		if rows.Scan(&date, &industry, &value.ChangePct, &value.HeatScore) != nil {
+			continue
+		}
+		if out[date] == nil {
+			out[date] = map[string]sectorHeatRow{}
+		}
+		out[date][strings.TrimSpace(industry)] = value
+	}
+	return out
+}
+
 func loadLatestSentimentInputs(ctx context.Context, db *sql.DB, market string, symbols []string) map[string]sentSnapshotRow {
 	out := map[string]sentSnapshotRow{}
 	if db == nil || len(symbols) == 0 {
@@ -360,6 +508,18 @@ func nanMatrix(rows, cols int) [][]float64 {
 	return out
 }
 
+func sentimentIsFresh(asOf, tradeDate string) bool {
+	last, err := time.Parse("2006-01-02", asOf)
+	if err != nil {
+		return false
+	}
+	current, err := time.Parse("2006-01-02", tradeDate)
+	if err != nil || current.Before(last) {
+		return false
+	}
+	return current.Sub(last) <= 7*24*time.Hour
+}
+
 func enrichQCPanel(ctx context.Context, db *sql.DB, market string, p *factorqc.Panel) {
 	if db == nil || p == nil || len(p.Symbols) == 0 || len(p.Dates) == 0 {
 		return
@@ -368,14 +528,45 @@ func enrichQCPanel(ctx context.Context, db *sql.DB, market string, p *factorqc.P
 	inds := loadSymbolIndustries(ctx, db, market, p.Symbols)
 	snap := loadSnapshotMeta(ctx, db, market, p.Symbols)
 	research := loadResearchFundamentals(ctx, db, p.Symbols)
+	fundamentalHistory := loadResearchFundamentalHistory(ctx, db, market, p.Symbols)
 	sentSeries := loadSentimentSeriesForQC(ctx, db, market, p.Symbols)
 	anomSeries := loadHeatAnomalySeries(ctx, db, market, p.Symbols)
+	sectorHistory := loadSectorHeatHistory(ctx, db, market, p.Dates)
 
 	p.Industry = make([]string, nS)
 	p.MarketCap = make([]float64, nS)
 	fundM := nanMatrix(nD, nS)
 	sentM := nanMatrix(nD, nS)
 	flowM := nanMatrix(nD, nS)
+	for j, sym := range p.Symbols {
+		ind := inds[sym]
+		if ind == "" {
+			ind = snap.Industries[sym]
+		}
+		p.Industry[j] = ind
+	}
+	type sectorChangeAccumulator struct {
+		sum   float64
+		count int
+	}
+	panelSectorChanges := make(map[string]map[string]sectorChangeAccumulator, nD)
+	for _, dt := range p.Dates {
+		for j, sym := range p.Symbols {
+			ar, ok := anomSeries[sym][dt]
+			ind := p.Industry[j]
+			if !ok || ind == "" {
+				continue
+			}
+			if panelSectorChanges[dt] == nil {
+				panelSectorChanges[dt] = map[string]sectorChangeAccumulator{}
+			}
+			acc := panelSectorChanges[dt][ind]
+			acc.sum += ar.ChangePct
+			acc.count++
+			panelSectorChanges[dt][ind] = acc
+		}
+	}
+	isUS := strings.EqualFold(strings.TrimSpace(market), "US")
 
 	for j, sym := range p.Symbols {
 		ind := inds[sym]
@@ -396,33 +587,39 @@ func enrichQCPanel(ctx context.Context, db *sql.DB, market string, p *factorqc.P
 		}
 
 		// Point-in-time causal fundamental & sentiment / flow alignment per date row.
-		rr, hasRes := research[sym]
-		var fundVal *float64
-		if hasRes {
-			fundVal, _, _ = quantfactor.ComputeMultiSourceFamilies(quantfactor.MultiSourceInputs{
-				HasFundamental: true,
-				RatingScore:    rr.TotalScore,
-				ValuationScore: rr.Valuation,
-				GrowthScore:    rr.Growth,
-				QualityScore:   rr.Quality,
-				TargetUpside:   rr.Upside,
-			})
-		}
+		fHist := fundamentalHistory[sym]
+		fCursor := 0
+		var currentFundamental *researchRatingRow
 		sHist := sentSeries[sym]
 		sCursor := 0
 		var lastSent *sentSnapshotRow
 		aByDate := anomSeries[sym]
 
 		for i, dt := range p.Dates {
-			if fundVal != nil {
-				fundM[i][j] = *fundVal
+			for fCursor < len(fHist) && fHist[fCursor].EffDate <= dt {
+				cur := fHist[fCursor].Rating
+				currentFundamental = &cur
+				fCursor++
 			}
-			for sCursor < len(sHist) && sHist[sCursor].AsOf <= dt {
+			if currentFundamental != nil {
+				fundVal, _, _ := quantfactor.ComputeMultiSourceFamilies(quantfactor.MultiSourceInputs{
+					HasFundamental: true,
+					RatingScore:    currentFundamental.TotalScore,
+					ValuationScore: currentFundamental.Valuation,
+					GrowthScore:    currentFundamental.Growth,
+					QualityScore:   currentFundamental.Quality,
+					TargetUpside:   currentFundamental.Upside,
+				})
+				if fundVal != nil {
+					fundM[i][j] = *fundVal
+				}
+			}
+			for sCursor < len(sHist) && (sHist[sCursor].AsOf < dt || (isUS && sHist[sCursor].AsOf == dt)) {
 				cur := sHist[sCursor]
 				lastSent = &cur
 				sCursor++
 			}
-			if lastSent != nil {
+			if lastSent != nil && sentimentIsFresh(lastSent.AsOf, dt) {
 				_, sv, _ := quantfactor.ComputeMultiSourceFamilies(quantfactor.MultiSourceInputs{
 					HasSentiment:    true,
 					SentimentScore:  lastSent.Score,
@@ -438,15 +635,19 @@ func enrichQCPanel(ctx context.Context, db *sql.DB, market string, p *factorqc.P
 			}
 			if ar, ok := aByDate[dt]; ok {
 				secChg := ar.ChangePct
+				secHeat := 50.0
 				if ind != "" {
-					if sc, okSec := snap.SectorAvgChg[ind]; okSec {
-						secChg = sc
+					if historical, okHistorical := sectorHistory[dt][ind]; okHistorical {
+						secChg = historical.ChangePct
+						secHeat = historical.HeatScore
+					} else if fallback, okFallback := panelSectorChanges[dt][ind]; okFallback && fallback.count > 0 {
+						secChg = fallback.sum / float64(fallback.count)
 					}
 				}
 				_, _, fv := quantfactor.ComputeMultiSourceFamilies(quantfactor.MultiSourceInputs{
 					HasSectorFlow:   true,
 					SectorChangePct: secChg,
-					SectorHeatScore: snap.SectorAvgHt[ind],
+					SectorHeatScore: secHeat,
 					AnomalyScore:    ar.Score,
 					TurnoverZ:       ar.TurnoverZ,
 				})

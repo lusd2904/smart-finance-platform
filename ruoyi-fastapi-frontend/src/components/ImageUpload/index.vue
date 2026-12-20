@@ -15,6 +15,7 @@
       :before-remove="handleDelete"
       :show-file-list="true"
       :headers="headers"
+      :with-credentials="true"
       :file-list="fileList"
       :on-preview="handlePictureCardPreview"
       :class="{ hide: fileList.length >= limit }"
@@ -48,7 +49,7 @@
 </template>
 
 <script setup>
-import { getToken } from "@/utils/auth";
+import { getCsrfHeaders } from "@/utils/auth";
 import { isExternal } from "@/utils/validate";
 import Sortable from 'sortablejs';
 
@@ -107,7 +108,7 @@ const dialogImageUrl = ref("");
 const dialogVisible = ref(false);
 const baseUrl = import.meta.env.VITE_APP_BASE_API;
 const uploadImgUrl = ref(import.meta.env.VITE_APP_BASE_API + props.action); // 上传的图片服务器地址
-const headers = computed(() => ({ Authorization: "Bearer " + getToken() }));
+const headers = computed(() => getCsrfHeaders());
 const fileList = ref([]);
 const showTip = computed(
   () => props.isShowTip && (props.fileType || props.fileSize)

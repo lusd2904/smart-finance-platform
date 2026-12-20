@@ -24,6 +24,21 @@ func TestNewsDedupKey(t *testing.T) {
 	}
 }
 
+func TestNewsDedupKeyStripsWireShellsAndTrackingURLs(t *testing.T) {
+	plain := "美联储宣布维持基准利率不变并称通胀继续回落"
+	wrapped := "[Reuters]【快讯】【财联社10月2日电】" + plain + " （来源：财联社）"
+	if got, want := newsDedupKey(wrapped), newsDedupKey(plain); got == "" || got != want {
+		t.Fatalf("wire shell normalization failed: got %q want %q", got, want)
+	}
+	if got := newsDedupKey(plain + " (完)"); got != newsDedupKey(plain) {
+		t.Fatalf("completion suffix was not stripped: %q", got)
+	}
+	trackedURL := "https://example.com/news/?utm_source=wire&spm=feed&from=app#top"
+	if got, want := normalizeTitleURLs(trackedURL), normalizeTitleURLs("https://example.com/news/"); got != want {
+		t.Fatalf("tracking URL normalization failed: got %q want %q", got, want)
+	}
+}
+
 func TestTitleDeduperNearDuplicateAndShortTitles(t *testing.T) {
 	d := newTitleDeduper()
 	t1 := "【财联社】美联储宣布维持基准利率在当前水平不变符合市场预期"

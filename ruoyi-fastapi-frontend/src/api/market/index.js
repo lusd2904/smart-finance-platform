@@ -403,3 +403,10 @@ export const getAlgoLearnerRuns = (q) => algoGet('learner/runs', q)
 export const getAlgoMlPredictions = (q) => algoGet('ml-predictions', q)
 export const getAlgoMlEval = (q) => algoGet('ml-eval', q)
 export const getAlgoAiAb = (q) => algoGet('ai-ab', q)
+export const getAlgoDebateAb = (q) => algoGet('debate-ab', q)
+export const getAlgoEventCalibration = (q) => algoGet('event-calibration', q)
+export const getAlgoEntityGraph = (q) => algoGet('entity-graph', q)
+export const getAlgoEntityGraphCandidates = (q) => algoGet('entity-graph/candidates', q)
+export function reviewAlgoEntityGraphCandidate(data) {
+  return request({ url: '/market/algo/entity-graph/candidates/review', method: 'post', data, timeout: 15000, silent: true })
+}

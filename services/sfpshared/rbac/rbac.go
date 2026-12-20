@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,7 +21,15 @@ var ErrUserLoadFailed = errors.New("用户信息加载失败，请稍后重试")
 // ErrUserInvalid indicates the user does not exist or is disabled/deleted, or cache is missing without DB fallback.
 var ErrUserInvalid = errors.New("用户token已失效，请重新登录")
 
+// ErrCSRFInvalid indicates a cookie-authenticated mutating request failed double-submit CSRF validation.
+var ErrCSRFInvalid = errors.New("CSRF校验失败，请刷新页面后重试")
+
 const (
+	SessionCookieName = "Admin-Token"
+	CSRFCookieName    = "XSRF-TOKEN"
+	CSRFHeaderName    = "X-CSRF-Token"
+	AltCSRFHeaderName = "X-XSRF-TOKEN"
+
 	currentUserKeyPrefix = "current_user:"
 	rbacPermsKeyPrefix   = "rbac_perms:"
 	currentUserEpochKey  = "current_user_epoch"
@@ -219,6 +228,72 @@ func ParseBearer(header string) (string, error) {
 		return "", errors.New("用户token不合法")
 	}
 	return strings.TrimSpace(parts[1]), nil
+}
+
+// ExtractRequestToken prefers Authorization Bearer headers and falls back to the HttpOnly session cookie.
+// When an Authorization header is explicitly present, malformed headers fail closed without falling back to cookies.
+func ExtractRequestToken(r *http.Request) (token string, fromCookie bool, err error) {
+	if r == nil {
+		return "", false, errors.New("用户未登录，请先完成登录")
+	}
+	if authHeader := strings.TrimSpace(r.Header.Get("Authorization")); authHeader != "" {
+		tok, perr := ParseBearer(authHeader)
+		if perr != nil {
+			return "", false, perr
+		}
+		return tok, false, nil
+	}
+	if c, cerr := r.Cookie(SessionCookieName); cerr == nil && strings.TrimSpace(c.Value) != "" {
+		return strings.TrimSpace(c.Value), true, nil
+	}
+	return "", false, errors.New("用户未登录，请先完成登录")
+}
+
+// IsMutatingMethod reports whether an HTTP method modifies state and requires CSRF verification for cookie auth.
+func IsMutatingMethod(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateCookieCSRF enforces double-submit CSRF protection for cookie-authenticated mutating requests.
+func ValidateCookieCSRF(r *http.Request) error {
+	if r == nil {
+		return ErrCSRFInvalid
+	}
+	if !IsMutatingMethod(r.Method) {
+		return nil
+	}
+	cookie, err := r.Cookie(CSRFCookieName)
+	if err != nil {
+		return ErrCSRFInvalid
+	}
+	cookieVal := strings.TrimSpace(cookie.Value)
+	headerVal := strings.TrimSpace(r.Header.Get(CSRFHeaderName))
+	if headerVal == "" {
+		headerVal = strings.TrimSpace(r.Header.Get(AltCSRFHeaderName))
+	}
+	if !ConstantTimeTokenEqual(cookieVal, headerVal) {
+		return ErrCSRFInvalid
+	}
+	return nil
+}
+
+// BearerHeaderForRequest returns the explicit Authorization header or synthesizes a Bearer header from the session cookie.
+func BearerHeaderForRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if authHeader := strings.TrimSpace(r.Header.Get("Authorization")); authHeader != "" {
+		return authHeader
+	}
+	if c, err := r.Cookie(SessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		return "Bearer " + strings.TrimSpace(c.Value)
+	}
+	return ""
 }
 
 // HasPerm checks whether perms satisfies at least one required permission (or wildcard "*:*:*").

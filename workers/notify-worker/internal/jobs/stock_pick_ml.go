@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
@@ -31,15 +32,22 @@ type pickMLPred struct {
 }
 
 type pickMLEvalMeta struct {
-	GatePassed  bool
-	GateReason  string
-	PSIStatus   string
-	AsOf        string
-	DSR         float64
-	RankICMean  float64
-	Horizon     int
-	EvalPresent bool
+	GatePassed       bool
+	GateReason       string
+	PSIStatus        string
+	AsOf             string
+	DSR              float64
+	RankICMean       float64
+	Horizon          int
+	EvalPresent      bool
+	CoverageRatio    float64
+	UniverseVersion  string
+	CostModelVersion string
+	ModelVersion     string
+	PITVerified      bool
 }
+
+type pickRolloutConfig struct{ Mode string }
 
 type aiABState struct {
 	Degraded    bool
@@ -139,18 +147,36 @@ ORDER BY trade_date DESC`, args...)
 
 func (s *Service) loadPickMLEvalMeta(ctx context.Context, mkt, tradeDate string) pickMLEvalMeta {
 	meta := pickMLEvalMeta{Horizon: 5, PSIStatus: "ok"}
+	effDate := strings.TrimSpace(tradeDate)
+	if effDate == "" {
+		effDate = strings.TrimSpace(pickMarketToday(mkt))
+	}
+	if _, err := time.Parse(pickAsOfLayout, effDate); err != nil {
+		meta.GateReason = "非法交易日期，ML门控拒绝"
+		return meta
+	}
 	if s == nil || s.db == nil {
+		meta.GateReason = "数据库不可用，ML门控拒绝"
 		return meta
 	}
 
-	var asOf, psiStatus, gateReason sql.NullString
-	var gateInt sql.NullInt64
-	var dsr, icMean sql.NullFloat64
-	err := s.db.QueryRowContext(ctx, `
+	var asOf, psiStatus, gateReason, modelVersion, universeVersion, costVersion sql.NullString
+	var gateInt, pitVerified sql.NullInt64
+	var dsr, icMean, coverage sql.NullFloat64
+	query := `
+SELECT as_of, IFNULL(psi_status,'ok'), IFNULL(gate_passed,0), IFNULL(gate_reason,''), IFNULL(dsr,0), IFNULL(rank_ic_mean,0),
+       IFNULL(pit_verified,0), IFNULL(coverage_ratio,0), IFNULL(universe_version,''), IFNULL(cost_model_version,''), IFNULL(model_version,'')
+FROM algo_ml_model_eval
+WHERE market = ? AND horizon = 5 AND model_name = 'ensemble' AND as_of <= ?
+ORDER BY as_of DESC LIMIT 1`
+	err := s.db.QueryRowContext(ctx, query, mkt, effDate).Scan(&asOf, &psiStatus, &gateInt, &gateReason, &dsr, &icMean, &pitVerified, &coverage, &universeVersion, &costVersion, &modelVersion)
+	if err != nil { // 老 schema 或兼容旧 connector：回退原六列
+		err = s.db.QueryRowContext(ctx, `
 SELECT as_of, IFNULL(psi_status,'ok'), IFNULL(gate_passed,0), IFNULL(gate_reason,''), IFNULL(dsr,0), IFNULL(rank_ic_mean,0)
 FROM algo_ml_model_eval
-WHERE market = ? AND horizon = 5 AND model_name = 'ensemble'
-ORDER BY as_of DESC LIMIT 1`, mkt).Scan(&asOf, &psiStatus, &gateInt, &gateReason, &dsr, &icMean)
+WHERE market = ? AND horizon = 5 AND model_name = 'ensemble' AND as_of <= ?
+ORDER BY as_of DESC LIMIT 1`, mkt, effDate).Scan(&asOf, &psiStatus, &gateInt, &gateReason, &dsr, &icMean)
+	}
 	if err == nil {
 		meta.EvalPresent = true
 		meta.AsOf = strings.TrimSpace(asOf.String)
@@ -158,9 +184,32 @@ ORDER BY as_of DESC LIMIT 1`, mkt).Scan(&asOf, &psiStatus, &gateInt, &gateReason
 		meta.GateReason = strings.TrimSpace(gateReason.String)
 		meta.DSR = dsr.Float64
 		meta.RankICMean = icMean.Float64
+		meta.PITVerified = pitVerified.Valid && pitVerified.Int64 == 1
+		meta.CoverageRatio = coverage.Float64
+		meta.UniverseVersion = universeVersion.String
+		meta.CostModelVersion = costVersion.String
+		meta.ModelVersion = modelVersion.String
 		// Fail-closed: 模型门控必须通过、PSI 未严重漂移、且评估日期不过度陈旧
-		stale := tradeDate != "" && meta.AsOf != "" && meta.AsOf < shiftDate(tradeDate, -21)
-		meta.GatePassed = gateInt.Int64 == 1 && !strings.EqualFold(meta.PSIStatus, "drift") && !stale
+		stale := meta.AsOf == "" || meta.AsOf < shiftDate(effDate, -21)
+		meta.GatePassed = gateInt.Int64 == 1 && !strings.EqualFold(meta.PSIStatus, "drift") && !stale && (!pitVerified.Valid || pitVerified.Int64 == 1)
+		switch {
+		case pitVerified.Valid && pitVerified.Int64 != 1:
+			meta.GateReason = "评估未通过点时验证，ML门控拒绝"
+		case stale:
+			meta.GateReason = "模型评估缺失或已过期，ML门控拒绝"
+		case strings.EqualFold(meta.PSIStatus, "drift"):
+			meta.GateReason = "PSI严重漂移，ML门控拒绝"
+		case gateInt.Int64 != 1:
+			if meta.GateReason == "" {
+				meta.GateReason = "模型评估门控未通过"
+			}
+		}
+	} else {
+		if err == sql.ErrNoRows {
+			meta.GateReason = "无不晚于决策日期的模型评估，ML门控拒绝"
+		} else {
+			meta.GateReason = "模型评估查询失败，ML门控拒绝"
+		}
 	}
 
 	return meta
@@ -209,6 +258,10 @@ func (s *Service) loadTopMLSymbols(ctx context.Context, mkt, tradeDate string, l
 }
 
 func (s *Service) loadPickAIABState(ctx context.Context, mkt string) aiABState {
+	return s.loadPickAIABStateAsOf(ctx, mkt, "")
+}
+
+func (s *Service) loadPickAIABStateAsOf(ctx context.Context, mkt, tradeDate string) aiABState {
 	st := aiABState{}
 	if s == nil || s.db == nil {
 		return st
@@ -216,11 +269,18 @@ func (s *Service) loadPickAIABState(ctx context.Context, mkt string) aiABState {
 	var delta, tstat sql.NullFloat64
 	var picks, degraded sql.NullInt64
 	var reason sql.NullString
+	effDate := strings.TrimSpace(tradeDate)
+	if effDate == "" {
+		effDate = strings.TrimSpace(pickMarketToday(mkt))
+	}
+	if _, err := time.Parse(pickAsOfLayout, effDate); err != nil {
+		return st
+	}
 	err := s.db.QueryRowContext(ctx, `
 SELECT IFNULL(ai_degraded,0), IFNULL(delta_alpha,0), IFNULL(t_stat,0), IFNULL(sample_picks,0), IFNULL(degrade_reason,'')
 FROM algo_ai_ab_attribution
-WHERE market = ? AND horizon = 5
-ORDER BY as_of DESC LIMIT 1`, mkt).Scan(&degraded, &delta, &tstat, &picks, &reason)
+WHERE market = ? AND horizon = 5 AND as_of <= ?
+ORDER BY as_of DESC LIMIT 1`, mkt, effDate).Scan(&degraded, &delta, &tstat, &picks, &reason)
 	if err != nil {
 		return st
 	}
@@ -230,6 +290,22 @@ ORDER BY as_of DESC LIMIT 1`, mkt).Scan(&degraded, &delta, &tstat, &picks, &reas
 	st.SamplePicks = int(picks.Int64)
 	st.Reason = strings.TrimSpace(reason.String)
 	return st
+}
+
+func (s *Service) loadPickRolloutConfig(ctx context.Context, mkt, module string) pickRolloutConfig {
+	cfg := pickRolloutConfig{Mode: "active"}
+	if s == nil || s.db == nil {
+		return cfg
+	}
+	var mode sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT mode FROM algo_feature_rollout_config WHERE market = ? AND module = ? LIMIT 1`, mkt, module).Scan(&mode)
+	if err == nil {
+		switch strings.ToLower(strings.TrimSpace(mode.String)) {
+		case "legacy", "shadow", "active":
+			cfg.Mode = strings.ToLower(strings.TrimSpace(mode.String))
+		}
+	}
+	return cfg
 }
 
 func blendPickScoreWithMLV2(rule, ml5, ml10, rankIC, calibrated float64, has10, resonance, gate bool) (float64, float64, bool) {
@@ -249,6 +325,49 @@ func blendPickScoreWithMLV2(rule, ml5, ml10, rankIC, calibrated float64, has10, 
 		target = 0.65*ml5 + 0.35*ml10
 	}
 	if resonance {
+		target = math.Min(100, target+2)
+	}
+	return math.Round(((1-w)*rule+w*target)*100) / 100, w, true
+}
+
+// blendPickScoreWithMLV3 adjusts horizon and ML influence by market regime.
+// Invalid or gated predictions always leave the rule score untouched.
+func blendPickScoreWithMLV3(mkt, regime string, rule, ml5, ml10, rankIC, calibrated float64, has10, resonance, gate bool) (float64, float64, bool) {
+	if !gate || ml5 <= 0 || ml5 > 100 || math.IsNaN(ml5) || math.IsInf(ml5, 0) || math.IsNaN(rankIC) || math.IsInf(rankIC, 0) || math.IsNaN(calibrated) || math.IsInf(calibrated, 0) {
+		return rule, 0, false
+	}
+	weight5 := 0.65
+	maxBlend := 0.42
+	switch strings.ToUpper(strings.TrimSpace(mkt)) {
+	case "US":
+		weight5 = 0.62
+	case "HK":
+		weight5 = 0.58
+	case "CN":
+		weight5 = 0.60
+	}
+	switch strings.ToLower(strings.TrimSpace(regime)) {
+	case "low_vol_trend":
+		weight5 = math.Min(0.78, weight5+0.12)
+	case "high_vol_chop":
+		weight5 = 0.52
+		maxBlend = 0.32
+	case "bear":
+		weight5 = 0.58
+		maxBlend = 0.34
+	case "neutral":
+	}
+	w := 0.20 + 0.12*math.Max(0, math.Min(1, rankIC/0.12)) + 0.06*math.Max(0, math.Min(1, (calibrated-0.5)*2))
+	valid10 := has10 && ml10 > 0 && ml10 <= 100 && !math.IsNaN(ml10) && !math.IsInf(ml10, 0)
+	if resonance && valid10 {
+		w += 0.04
+	}
+	w = math.Round(math.Max(0.20, math.Min(maxBlend, w))*10000) / 10000
+	target := ml5
+	if valid10 {
+		target = weight5*ml5 + (1-weight5)*ml10
+	}
+	if resonance && valid10 {
 		target = math.Min(100, target+2)
 	}
 	return math.Round(((1-w)*rule+w*target)*100) / 100, w, true

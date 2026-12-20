@@ -460,7 +460,8 @@
         ref="uploadRef"
         :limit="1"
         accept=".xlsx, .xls"
-        :headers="upload.headers"
+        :headers="uploadHeaders"
+        :with-credentials="true"
         :action="upload.url + '?updateSupport=' + upload.updateSupport"
         :disabled="upload.isUploading"
         :on-progress="handleFileUploadProgress"
@@ -501,7 +502,7 @@
 </template>
 
 <script setup name="User">
-import { getToken } from "@/utils/auth";
+import { getCsrfHeaders } from "@/utils/auth";
 import useAppStore from "@/store/modules/app";
 import { createPasswordValidator, checkPasswordPolicy } from "@/utils/passwordPolicy";
 import {
@@ -551,11 +552,10 @@ const upload = reactive({
   isUploading: false,
   // 是否更新已经存在的用户数据
   updateSupport: 0,
-  // 设置上传的请求头部
-  headers: { Authorization: "Bearer " + getToken() },
   // 上传的地址
   url: import.meta.env.VITE_APP_BASE_API + "/system/user/importData",
 });
+const uploadHeaders = computed(() => getCsrfHeaders());
 // 列显隐信息
 
 const columns = ref({

@@ -24,6 +24,12 @@
                 <el-option label="积极" value="aggressive" />
               </el-select>
             </el-form-item>
+            <el-form-item label="因子权重">
+              <el-select v-model="form.weightMode" style="width: 135px">
+                <el-option label="当前激活权重" value="active" />
+                <el-option label="静态基准权重" value="static" />
+              </el-select>
+            </el-form-item>
             <el-form-item>
               <el-button type="primary" :loading="running" @click="run">运行回测</el-button>
               <el-button @click="refreshList">刷新历史</el-button>
@@ -31,6 +37,14 @@
           </el-form>
         </el-card>
 
+        <el-alert
+          v-if="current.inSampleWarning"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="mb16"
+          :title="current.inSampleWarning"
+        />
         <el-row :gutter="16">
           <el-col :span="14">
             <el-card shadow="never">
@@ -243,7 +257,7 @@ import { applyChartTheme } from '@/utils/echartsTheme'
 const { proxy } = getCurrentInstance()
 const activeTab = ref('single')
 
-const form = ref({ symbol: 'AAPL', market: 'US', days: 120, strategyProfile: 'balanced' })
+const form = ref({ symbol: 'AAPL', market: 'US', days: 120, strategyProfile: 'balanced', weightMode: 'active' })
 const running = ref(false)
 const list = ref([])
 const current = ref({})

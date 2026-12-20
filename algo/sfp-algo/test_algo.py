@@ -1078,3 +1078,75 @@ class TestAdjustmentAnchorAndSources(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSentimentCompositeMarketKeys(unittest.TestCase):
+    def test_market_symbol_canonicalization_is_market_scoped_and_rejects_ambiguous_market(self):
+        matcher = algo.EntityMatcher(
+            ticker_map={"XYZ": ("XYZ", "US", "US XYZ")},
+            code_map={"XYZ": ("XYZ", "HK", "HK XYZ")},
+        )
+        self.assertIsNone(algo._canonicalize_market_symbol("XYZ", "", matcher))
+        self.assertEqual(algo._canonicalize_market_symbol("XYZ", "US", matcher), ("US", "XYZ"))
+        self.assertEqual(algo._canonicalize_market_symbol("00700", "HK"), ("HK", "00700.HK"))
+        self.assertEqual(algo._canonicalize_market_symbol("600519", "CN"), ("CN", "600519.SH"))
+        self.assertIsNone(algo._canonicalize_market_symbol("600519.SH", "HK"))
+
+    def test_absa_uses_composite_keys_filters_revoked_and_requires_directory_match(self):
+        now = dt.datetime(2026, 12, 6, 8)
+        matcher = algo.EntityMatcher(
+            ticker_map={"DUP": ("DUP", "US", "US duplicate")},
+            code_map={"DUP": ("DUP", "HK", "HK duplicate"), "NVDA": ("NVDA", "US", "Nvidia")},
+        )
+        seen = []
+
+        def handler(sql, args, many):
+            if sql.startswith("SHOW COLUMNS FROM `sentiment_entity_impact`"):
+                return [(c,) for c in ("symbol", "market", "role", "event_type", "sentiment", "revoked")]
+            if "FROM sentiment_entity_impact" in sql:
+                seen.append(sql)
+                return [
+                    ("DUP", "US", "direct", "earnings", 1.0, None, None, None, "US", now),
+                    ("DUP", "HK", "direct", "earnings", -1.0, None, None, None, "HK", now),
+                    ("DUP", "", "direct", "earnings", 1.0, None, None, None, "ambiguous", now),
+                ]
+            return []
+
+        got = algo._load_absa_impacts(MockConn(handler), now, matcher, {"default": 1.0})
+        self.assertIn("AND COALESCE(revoked, 0) = 0", seen[0])
+        self.assertEqual(set(got), {("US", "DUP"), ("HK", "DUP")})
+
+    def test_graph_propagation_canonicalizes_codes_without_cross_market_collision(self):
+        edges = [
+            ("00700", "HK", "00941.HK", "HK", 0.5),
+            ("00700", "US", "00941.HK", "HK", 0.9),
+            ("600519.SH", "CN", "000858", "CN", 0.25),
+        ]
+
+        def handler(sql, args, many):
+            if sql.startswith("SHOW COLUMNS FROM `symbol_entity_graph`"):
+                return [(c,) for c in ("src_symbol", "src_market", "dst_symbol", "dst_market", "weight")]
+            if "FROM symbol_entity_graph" in sql:
+                return edges
+            return []
+
+        got = algo._propagate_entity_graph(MockConn(handler), {
+            ("HK", "00700.HK"): {"absa_score": 20.0},
+            ("CN", "600519.SH"): {"absa_score": -40.0},
+        })
+        self.assertEqual(got, {("HK", "00941.HK"): {"market": "HK", "val": 10.0}, ("CN", "000858.SZ"): {"market": "CN", "val": -10.0}})
+
+    def test_event_weight_config_scales_by_market_and_event(self):
+        cfg = {"default": 0.7, "markets": {"HK": {"event_types": {"earnings": 0.25, "rumor": 0.0}}}}
+        self.assertEqual(algo._sentiment_event_weight(cfg, "HK", "earnings"), 0.25)
+        self.assertEqual(algo._sentiment_event_weight(cfg, "HK", "rumor"), 0.0)
+        self.assertEqual(algo._sentiment_event_weight(cfg, "US", "earnings"), 0.7)
+
+        def handler(sql, args, many):
+            if sql.startswith("SHOW COLUMNS FROM `algo_feature_rollout_config`"):
+                return [("module",), ("config_json",)]
+            if "module='sentiment_weights'" in sql:
+                return [(json.dumps(cfg),)]
+            return []
+
+        self.assertEqual(algo._load_sentiment_event_weights(MockConn(handler)), cfg)

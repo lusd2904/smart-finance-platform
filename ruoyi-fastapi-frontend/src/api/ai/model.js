@@ -10,10 +10,11 @@ export function listModel(query) {
 }
 
 // 查询所有AI模型列表
-export function listModelAll() {
+export function listModelAll(params) {
   return request({
     url: "/ai/model/all",
     method: "get",
+    params,
   });
 }
 

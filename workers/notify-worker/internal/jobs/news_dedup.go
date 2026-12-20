@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
@@ -14,9 +15,15 @@ var wireHeaderPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`^(?:快讯|独家|重磅|要闻|速递|快评|导读)[：:，,、|丨\s]+`),
 }
 
+var wireTrailerPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\s*(?:（来源[:：].*?）|\(来源[:：].*?\)|（完）|\(完\))\s*$`),
+}
+
+var titleURLPattern = regexp.MustCompile(`https?://[^\s<>]+`)
+
 // stripTitleHeaders strips multi-layer 【...】 / [...] prefixes and common Chinese wire headers.
 func stripTitleHeaders(title string) string {
-	t := strings.TrimSpace(title)
+	t := normalizeTitleURLs(strings.TrimSpace(title))
 	for iter := 0; iter < 6 && t != ""; iter++ {
 		before := t
 		// Strip leading 【...】 or [...]
@@ -34,11 +41,40 @@ func stripTitleHeaders(title string) string {
 		for _, re := range wireHeaderPatterns {
 			t = strings.TrimSpace(re.ReplaceAllString(t, ""))
 		}
+		for _, re := range wireTrailerPatterns {
+			t = strings.TrimSpace(re.ReplaceAllString(t, ""))
+		}
 		if t == before {
 			break
 		}
 	}
 	return t
+}
+
+func normalizeTitleURLs(title string) string {
+	return titleURLPattern.ReplaceAllStringFunc(title, func(raw string) string {
+		trailing := ""
+		for len(raw) > 0 && strings.ContainsRune(".,，。；;!！?？)）]】", rune(raw[len(raw)-1])) {
+			trailing = raw[len(raw)-1:] + trailing
+			raw = raw[:len(raw)-1]
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return raw + trailing
+		}
+		query := u.Query()
+		for key := range query {
+			lower := strings.ToLower(key)
+			if strings.HasPrefix(lower, "utm_") || lower == "spm" || lower == "from" || lower == "hmsr" {
+				query.Del(key)
+			}
+		}
+		u.RawQuery = query.Encode()
+		u.ForceQuery = false
+		u.Fragment = ""
+		u.Path = strings.TrimRight(u.Path, "/")
+		return u.String() + trailing
+	})
 }
 
 func normalizeTitleRunes(title string, maxRunes int) []rune {

@@ -42,6 +42,7 @@ type stockPickP6Connector struct {
 	psiStatus      string
 	aiDegraded     int64
 	degradeReason  string
+	rolloutMode    string
 	provideAIModel bool
 	insertedItems  []p6InsertedItem
 	runContextJSON string
@@ -62,6 +63,11 @@ func (c *stockPickP6Conn) Begin() (driver.Tx, error)           { return &stockPi
 
 func (c *stockPickP6Conn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	switch {
+	case strings.Contains(q, "FROM algo_feature_rollout_config"):
+		if c.c.rolloutMode == "" {
+			return &stockPickP5Rows{cols: []string{"mode"}}, nil
+		}
+		return &stockPickP5Rows{cols: []string{"mode"}, rows: [][]driver.Value{{c.c.rolloutMode}}}, nil
 	case strings.Contains(q, "FROM algo_ml_model_eval"):
 		psi := c.c.psiStatus
 		if psi == "" {
@@ -100,6 +106,39 @@ func (c *stockPickP6Conn) QueryContext(ctx context.Context, q string, args []dri
 	default:
 		baseConn := &stockPickP5Conn{c: &c.c.base}
 		return baseConn.QueryContext(ctx, q, args)
+	}
+}
+
+func TestRunStockPickP6RolloutShadowAndLegacy(t *testing.T) {
+	for _, mode := range []string{"shadow", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			pickModelMu.Lock()
+			pickModelCache = map[string]pickModelEntry{}
+			pickModelMu.Unlock()
+			conn := &stockPickP6Connector{gatePassed: 1, psiStatus: "ok", rolloutMode: mode}
+			db := sql.OpenDB(conn)
+			defer db.Close()
+			svc := &Service{db: db, cfg: mwcfg.Config{}, influx: influx.NewReaderWithStore(buildP5MemKlines())}
+			_, err := svc.RunStockPick(context.Background(), map[string]interface{}{"market": "US", "session": "close", "tradeDate": "2026-12-05", "useAi": false})
+			if err != nil {
+				t.Fatalf("RunStockPick failed: %v", err)
+			}
+			if len(conn.insertedItems) == 0 {
+				t.Fatal("expected rows")
+			}
+			for _, it := range conn.insertedItems {
+				if mode == "shadow" {
+					if it.Metrics["shadowMlPickScore"] == nil || it.Metrics["shadowMlDelta"] == nil {
+						t.Fatalf("shadow metrics missing: %+v", it.Metrics)
+					}
+					if it.Metrics["mlUsed"] != false || math.Abs(it.PickScore-floatFrom(it.Metrics["rulePickScore"])) > 0.02 {
+						t.Fatalf("shadow changed visible score: %+v", it.Metrics)
+					}
+				} else if it.Metrics["mlUsed"] != false || math.Abs(it.PickScore-floatFrom(it.Metrics["rulePickScore"])) > 0.02 {
+					t.Fatalf("legacy should disable ML blending: %+v", it.Metrics)
+				}
+			}
+		})
 	}
 }
 

@@ -31,10 +31,18 @@ func looksLikeFernetToken(v string) bool {
 	return strings.HasPrefix(s, "gAAAAA") || strings.HasPrefix(s, "v1:") || strings.HasPrefix(s, "v2:")
 }
 
+// rejectLegacyPlaintext allows operators to fail closed on non-Fernet plaintext
+// credentials once legacy database migration is verified complete.
+func rejectLegacyPlaintext() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("CREDENTIAL_REJECT_LEGACY_PLAINTEXT")))
+	return v == "1" || v == "true"
+}
+
 // DecryptOrRaw matches Python decrypt_or_raw: Fernet(SHA256(key)) then plaintext fallback.
 // FIX 2026-11-22 (S7a): 形如 Fernet 密文却解密失败（密钥错配 / 轮换）时返回空串并告警，
 // 绝不再把密文当作 access_token / app_secret 发给券商；非密文的历史明文仍兼容放行，但会计数告警，
 // 需通过 scripts/fix-20261122-encrypt-legacy-credentials.md 中的迁移步骤统一加密。
+// 设置 CREDENTIAL_REJECT_LEGACY_PLAINTEXT=1/true 后对遗留明文也一律拒绝并返回空串（fail-closed）。
 func DecryptOrRaw(value, credentialKey, jwtSecret, appEnv string) string {
 	if value == "" {
 		return ""
@@ -46,6 +54,12 @@ func DecryptOrRaw(value, credentialKey, jwtSecret, appEnv string) string {
 	if looksLikeFernetToken(value) {
 		if n := credDecryptFailures.Add(1); n <= 20 || n%100 == 0 {
 			log.Printf("tradeexec: credential decrypt failed (count=%d): %v", n, err)
+		}
+		return ""
+	}
+	if rejectLegacyPlaintext() {
+		if n := credLegacyPlaintexts.Add(1); n <= 20 || n%100 == 0 {
+			log.Printf("tradeexec: legacy plaintext credential rejected by CREDENTIAL_REJECT_LEGACY_PLAINTEXT (count=%d)", n)
 		}
 		return ""
 	}

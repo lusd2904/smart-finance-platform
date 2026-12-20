@@ -175,7 +175,21 @@
             >
               <el-option v-for="opt in clusterEventOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
             </el-select>
+            <el-select
+              v-model="clusterMarket"
+              size="small"
+              aria-label="市场筛选"
+              placeholder="全部市场"
+              style="width: 112px"
+              @change="getEventClustersData"
+            >
+              <el-option label="全部市场" value="" />
+              <el-option label="美股" value="US" />
+              <el-option label="港股" value="HK" />
+              <el-option label="A股" value="CN" />
+            </el-select>
             <el-switch v-model="clusterHighRiskOnly" size="small" active-text="仅高危风控" @change="getEventClustersData" />
+            <el-button size="small" plain @click="openEntityGraphReview">图谱候选审核（{{ pendingNum }}）</el-button>
           </div>
         </div>
       </template>
@@ -192,9 +206,17 @@
                 class="cluster-link"
               >{{ row.repTitle }}</a>
               <span v-else>{{ row.repTitle }}</span>
+              <el-tooltip v-if="row.multiSourceSummary" :content="row.multiSourceSummary" placement="top" effect="light">
+                <el-tag size="small" type="info" effect="plain" class="summary-tag">多源聚合摘要</el-tag>
+              </el-tooltip>
             </div>
             <div class="cluster-meta">
               {{ row.repSource || '综合信源' }} · {{ row.newsCount || 1 }}篇/{{ row.sourceCount || 1 }}源
+            </div>
+            <div v-if="Array.isArray(row.entityAnchors) && row.entityAnchors.length" class="cluster-anchors">
+              <el-tag v-for="(anchor, idx) in row.entityAnchors.slice(0, 4)" :key="idx" size="small" effect="plain">
+                {{ entityAnchorLabel(anchor) }}
+              </el-tag>
             </div>
           </template>
         </el-table-column>
@@ -231,6 +253,37 @@
       </el-table>
       <el-empty v-if="!eventClusters.length && !clusterLoading" description="暂无48小时语义事件簇（请等待舆情聚类任务完成）" :image-size="60" />
     </el-card>
+
+    <el-drawer v-model="entityGraphReviewVisible" title="产业链图谱候选审核" :size="isPhone ? '92%' : '760px'" destroy-on-close>
+      <el-table :data="entityGraphCandidates" size="small" v-loading="entityGraphCandidatesLoading" row-key="id">
+        <el-table-column label="候选关系" min-width="210">
+          <template #default="{ row }">
+            <div class="candidate-edge">
+              <span>{{ candidateSymbol(row, 'src') }}</span>
+              <span aria-hidden="true">&rarr;</span>
+              <el-tag size="small" effect="plain">{{ relationTypeLabel(row.relationType ?? row.relation_type) }}</el-tag>
+              <span>{{ candidateSymbol(row, 'dst') }}</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="共现次数" width="90" align="right">
+          <template #default="{ row }">{{ candidateMetric(row, 'cooccurrenceCount', 'cooccurrence_count') }}</template>
+        </el-table-column>
+        <el-table-column label="收益残差相关性" width="128" align="right">
+          <template #default="{ row }">{{ candidateMetric(row, 'returnCorr', 'return_corr', 3) }}</template>
+        </el-table-column>
+        <el-table-column label="建议权重" width="100" align="right">
+          <template #default="{ row }">{{ candidateMetric(row, 'suggestedWeight', 'suggested_weight', 3) }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="150" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" :loading="candidateReviewingId === row.id" :disabled="candidateReviewingId != null || !row.id" @click="reviewEntityGraphCandidate(row, 'approve')">批准入图</el-button>
+            <el-button link type="danger" :loading="candidateReviewingId === row.id" :disabled="candidateReviewingId != null || !row.id" @click="reviewEntityGraphCandidate(row, 'reject')">驳回</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <el-empty v-if="!entityGraphCandidates.length && !entityGraphCandidatesLoading" description="暂无待审核图谱候选" :image-size="80" />
+    </el-drawer>
 
     <!-- 近期美股研究评级变动 -->
     <el-card v-if="ratingChanges.length" shadow="never" class="panel-card" style="margin-top: 16px">
@@ -272,7 +325,7 @@
 import { applyChartTheme } from '@/utils/echartsTheme';
 import { useEChart } from '@/composables/useEChart';
 import { getStats, getTrend, listAnalysis, collectNews, runAnalysis } from '@/api/sentiment';
-import { getAlgoSentimentCorr, getAlgoRatingChanges, getAlgoEventClusters } from '@/api/market';
+import { getAlgoSentimentCorr, getAlgoRatingChanges, getAlgoEventClusters, getAlgoEntityGraphCandidates, reviewAlgoEntityGraphCandidate } from '@/api/market';
 import { formatBeijingTime, formatBeijingTimeShort } from '@/utils/beijingTime';
 import { useIsPhone } from '@/composables/useIsPhone';
 
@@ -298,6 +351,12 @@ const eventClusters = ref([]);
 const clusterLoading = ref(false);
 const clusterHighRiskOnly = ref(false);
 const clusterEventType = ref('');
+const clusterMarket = ref('');
+const entityGraphReviewVisible = ref(false);
+const entityGraphCandidates = ref([]);
+const entityGraphCandidatesLoading = ref(false);
+const candidateReviewingId = ref(null);
+const pendingNum = ref(0);
 const clusterEventOptions = [
   { value: 'earnings', label: '财报业绩' },
   { value: 'guidance', label: '业绩指引' },
@@ -540,11 +599,79 @@ function safeClusterUrl(raw) {
   return /^https?:\/\//i.test(raw.trim()) ? raw.trim() : '';
 }
 
+function entityAnchorLabel(anchor) {
+  if (typeof anchor === 'string') return anchor;
+  if (!anchor || typeof anchor !== 'object') return '';
+  return anchor.label || anchor.name || [anchor.market, anchor.symbol].filter(Boolean).join(':') || anchor.entity || '';
+}
+
+function candidateSymbol(row, side) {
+  const market = row?.[`${side}Market`] ?? row?.[`${side}_market`] ?? '';
+  const symbol = row?.[`${side}Symbol`] ?? row?.[`${side}_symbol`] ?? '';
+  return `${market || '--'}:${symbol || '--'}`;
+}
+
+function relationTypeLabel(value) {
+  return { upstream: '上游', downstream: '下游', competitor: '竞争' }[value] || value || '--';
+}
+
+function candidateMetric(row, camelKey, snakeKey, digits) {
+  const value = row?.[camelKey] ?? row?.[snakeKey];
+  if (value == null || value === '') return '--';
+  return digits == null || Number.isNaN(Number(value)) ? value : Number(value).toFixed(digits);
+}
+
+async function loadEntityGraphCandidates() {
+  if (entityGraphCandidatesLoading.value) return;
+  entityGraphCandidatesLoading.value = true;
+  try {
+    const res = await getAlgoEntityGraphCandidates({ status: 'pending', limit: 50 });
+    const payload = res?.data;
+    const rows = Array.isArray(payload)
+      ? payload
+      : (payload?.rows || payload?.items || payload?.candidates || payload?.records || res?.rows || []);
+    entityGraphCandidates.value = Array.isArray(rows) ? rows : [];
+    const count = payload?.pendingNum ?? payload?.pending_num ?? payload?.total ?? res?.pendingNum ?? res?.total;
+    pendingNum.value = count == null ? entityGraphCandidates.value.length : Number(count) || 0;
+  } catch {
+    entityGraphCandidates.value = [];
+    pendingNum.value = 0;
+  } finally {
+    entityGraphCandidatesLoading.value = false;
+  }
+}
+
+function openEntityGraphReview() {
+  entityGraphReviewVisible.value = true;
+  loadEntityGraphCandidates();
+}
+
+async function reviewEntityGraphCandidate(row, action) {
+  if (!row?.id || candidateReviewingId.value != null) return;
+  candidateReviewingId.value = row.id;
+  try {
+    await reviewAlgoEntityGraphCandidate({ id: row.id, action });
+    proxy.$modal.msgSuccess(action === 'approve' ? '已批准入图' : '已驳回候选');
+    await loadEntityGraphCandidates();
+  } catch (err) {
+    const status = err?.response?.status ?? err?.status;
+    if (status === 404 || String(err?.message || '').includes('404')) {
+      entityGraphCandidates.value = [];
+      pendingNum.value = 0;
+    } else {
+      proxy.$modal.msgError(err?.message || '审核失败，请稍后重试');
+    }
+  } finally {
+    candidateReviewingId.value = null;
+  }
+}
+
 async function getEventClustersData() {
   clusterLoading.value = true;
   try {
     const params = { limit: 20 };
     if (clusterEventType.value) params.eventType = clusterEventType.value;
+    if (clusterMarket.value) params.market = clusterMarket.value;
     if (clusterHighRiskOnly.value) params.highRiskOnly = 1;
     const res = await getAlgoEventClusters(params);
     eventClusters.value = Array.isArray(res?.data) ? res.data : [];
@@ -567,6 +694,7 @@ function refreshAll() {
   getTrendData();
   getSentimentCorrData();
   getEventClustersData();
+  loadEntityGraphCandidates();
   getRatingChangesData();
   indexStripRef.value && indexStripRef.value.loadQuotes();
 }
@@ -773,6 +901,19 @@ onBeforeUnmount(() => {
     margin-top: 2px;
     font-size: 12px;
     color: #909399;
+  }
+  .cluster-anchors {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 5px;
+  }
+  .summary-tag { margin-left: 6px; vertical-align: middle; }
+  .candidate-edge {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
   }
   .impact-list {
     display: flex;

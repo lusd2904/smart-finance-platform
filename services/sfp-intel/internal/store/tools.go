@@ -102,20 +102,8 @@ func (s *Store) ToolSymbolNewsEvents(ctx context.Context, symbol, market string,
 
 	// 1) 个股最新情绪分
 	for _, cand := range cands {
-		var asOf, lastTitle sql.NullString
-		var score sql.NullFloat64
-		var cnt sql.NullInt64
-		if err := s.db.QueryRowContext(ctx, `
-SELECT DATE_FORMAT(as_of,'%Y-%m-%d'), score, news_count, IFNULL(last_title,'')
-FROM algo_symbol_sentiment
-WHERE symbol=? AND market=? AND as_of >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)
-ORDER BY as_of DESC LIMIT 1`, cand, normMkt).Scan(&asOf, &score, &cnt, &lastTitle); err == nil && score.Valid {
-			out["sentiment"] = map[string]interface{}{
-				"asOf":      asOf.String,
-				"score":     score.Float64,
-				"newsCount": cnt.Int64,
-				"lastTitle": strings.TrimSpace(lastTitle.String),
-			}
+		if v := querySymbolSentiment(ctx, s.db, cand, normMkt, 7); v != nil {
+			out["sentiment"] = v
 			break
 		}
 	}
@@ -126,8 +114,8 @@ ORDER BY as_of DESC LIMIT 1`, cand, normMkt).Scan(&asOf, &score, &cnt, &lastTitl
 		rows, err := s.db.QueryContext(ctx, `
 SELECT DATE_FORMAT(day,'%Y-%m-%d'), IFNULL(news_count,0), IFNULL(ratio,0), IFNULL(sample_title,'')
 FROM algo_news_event
-WHERE symbol=? AND day >= DATE_SUB(CURDATE(), INTERVAL 14 DAY)
-ORDER BY day DESC LIMIT ?`, cand, limit)
+WHERE symbol=? AND (? = '' OR market=?) AND day >= DATE_SUB(CURDATE(), INTERVAL 14 DAY)
+ORDER BY day DESC LIMIT ?`, cand, normMkt, normMkt, limit)
 		if err != nil {
 			continue
 		}
@@ -151,6 +139,28 @@ ORDER BY day DESC LIMIT ?`, cand, limit)
 		}
 	}
 	out["newsEvents"] = events
+	out["entityImpacts"] = []map[string]interface{}{}
+	for _, cand := range cands {
+		rows, err := s.db.QueryContext(ctx, `SELECT event_type,IFNULL(summary,''),IFNULL(sentiment,0),IFNULL(surprise,0),event_time,IFNULL(high_risk,0) FROM sentiment_entity_impact WHERE symbol=? AND (?='' OR UPPER(IFNULL(market,'')) IN ('',?)) AND COALESCE(revoked,0)=0 AND event_time>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL 72 HOUR) ORDER BY high_risk DESC,event_time DESC LIMIT 3`, cand, normMkt, normMkt)
+		if err != nil {
+			continue
+		}
+		impacts := []map[string]interface{}{}
+		for rows.Next() {
+			var typ, summary string
+			var sent, surp float64
+			var ts sql.NullTime
+			var high int
+			if rows.Scan(&typ, &summary, &sent, &surp, &ts, &high) == nil {
+				impacts = append(impacts, map[string]interface{}{"eventType": typ, "summary": summary, "sentiment": sent, "surprise": surp, "eventTime": ts.Time, "highRisk": high == 1})
+			}
+		}
+		_ = rows.Close()
+		if len(impacts) > 0 {
+			out["entityImpacts"] = impacts
+			break
+		}
+	}
 
 	// 3) 近期相关新闻标题
 	terms := cleanContextMatchTerms(cands[0], resolvedName)

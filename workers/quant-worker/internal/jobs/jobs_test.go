@@ -974,3 +974,141 @@ func TestRepoCheckSentimentGuardHighRiskFastCircuit(t *testing.T) {
 		t.Fatalf("expected immediate high-risk circuit breaker block, got blocked=%v reason=%q", blocked, reason)
 	}
 }
+
+type quantPhase3GuardConn struct {
+	fn      func(query string, args []driver.Value) (driver.Rows, error)
+	queries []string
+	args    [][]driver.Value
+}
+
+func (c *quantPhase3GuardConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *quantPhase3GuardConn) Driver() driver.Driver                        { return nil }
+func (c *quantPhase3GuardConn) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
+func (c *quantPhase3GuardConn) Close() error                                 { return nil }
+func (c *quantPhase3GuardConn) Begin() (driver.Tx, error)                    { return nil, errors.New("unused") }
+func (c *quantPhase3GuardConn) QueryContext(_ context.Context, query string, named []driver.NamedValue) (driver.Rows, error) {
+	args := make([]driver.Value, len(named))
+	for i, nv := range named {
+		args[i] = nv.Value
+	}
+	c.queries = append(c.queries, query)
+	c.args = append(c.args, args)
+	if c.fn != nil {
+		return c.fn(query, args)
+	}
+	return &quantHRGuardRows{}, nil
+}
+
+func TestCheckSentimentGuardPhase3RevokedMarketAndLegacyFallback(t *testing.T) {
+	t.Run("revoked_excluded_and_market_isolated", func(t *testing.T) {
+		conn := &quantPhase3GuardConn{
+			fn: func(query string, args []driver.Value) (driver.Rows, error) {
+				switch {
+				case strings.Contains(query, "FROM plat_risk_rule"):
+					return &quantHRGuardRows{
+						cols: []string{"rule_name", "symbol", "threshold"},
+						vals: [][]driver.Value{{"舆情熔断", "", 50.0}},
+					}, nil
+				case strings.Contains(query, "FROM sentiment_entity_impact"):
+					if !strings.Contains(query, "COALESCE(revoked, 0) = 0") || !strings.Contains(query, "UPPER(IFNULL(market,''))") {
+						t.Fatalf("expected revoked and market filter in query: %s", query)
+					}
+					if len(args) < 3 || args[0] != "HK" || args[1] != "HK" {
+						t.Fatalf("expected HK market args first, got %#v", args)
+					}
+					return &quantHRGuardRows{cols: []string{"event_type", "summary", "sentiment", "surprise"}}, nil
+				case strings.Contains(query, "FROM algo_symbol_sentiment"):
+					if !strings.Contains(query, "UPPER(IFNULL(market,''))") || len(args) < 3 || args[0] != "HK" {
+						t.Fatalf("expected HK market filter in sentiment query: %s args=%#v", query, args)
+					}
+					return &quantHRGuardRows{cols: []string{"score", "news_count", "last_title"}}, nil
+				default:
+					return &quantHRGuardRows{}, nil
+				}
+			},
+		}
+		db := sql.OpenDB(conn)
+		defer db.Close()
+		blocked, reason := (&Repo{DB: db}).CheckSentimentGuard(context.Background(), 2, "0700.HK", "HK")
+		if blocked || reason != "" {
+			t.Fatalf("expected no block when revoked/other-market rows filtered out, got blocked=%v reason=%q", blocked, reason)
+		}
+	})
+
+	t.Run("legacy_fallback_missing_revoked_and_market", func(t *testing.T) {
+		impactCalls := 0
+		wantCandLen := len(riskSymbolCandidates("0700.HK", "HK"))
+		conn := &quantPhase3GuardConn{
+			fn: func(query string, args []driver.Value) (driver.Rows, error) {
+				if strings.Contains(query, "FROM plat_risk_rule") {
+					return &quantHRGuardRows{
+						cols: []string{"rule_name", "symbol", "threshold"},
+						vals: [][]driver.Value{{"舆情熔断", "", 50.0}},
+					}, nil
+				}
+				if strings.Contains(query, "FROM sentiment_entity_impact") {
+					impactCalls++
+					switch impactCalls {
+					case 1:
+						return nil, errors.New("Error 1054 (42S22): Unknown column 'revoked' in 'where clause'")
+					case 2:
+						return nil, errors.New("Error 1054 (42S22): Unknown column 'market' in 'where clause'")
+					default:
+						if len(args) != wantCandLen {
+							t.Fatalf("expected %d symbol candidate args after stripping market/revoked, got %d (%#v)", wantCandLen, len(args), args)
+						}
+						return &quantHRGuardRows{
+							cols: []string{"event_type", "summary", "sentiment", "surprise"},
+							vals: [][]driver.Value{{"regulatory_probe", "兼容旧库高危事件", -0.88, -1.6}},
+						}, nil
+					}
+				}
+				return &quantHRGuardRows{}, nil
+			},
+		}
+		db := sql.OpenDB(conn)
+		defer db.Close()
+		blocked, reason := (&Repo{DB: db}).CheckSentimentGuard(context.Background(), 2, "0700.HK", "HK")
+		if !blocked || !strings.Contains(reason, "regulatory_probe") || impactCalls != 3 {
+			t.Fatalf("expected legacy 2-step fallback block (calls=%d), got blocked=%v reason=%q", impactCalls, blocked, reason)
+		}
+	})
+
+	t.Run("sentiment_score_market_fallback_blocks", func(t *testing.T) {
+		sentCalls := 0
+		wantCandLen := len(riskSymbolCandidates("AAPL", "US"))
+		conn := &quantPhase3GuardConn{
+			fn: func(query string, args []driver.Value) (driver.Rows, error) {
+				switch {
+				case strings.Contains(query, "FROM plat_risk_rule"):
+					return &quantHRGuardRows{
+						cols: []string{"rule_name", "symbol", "threshold"},
+						vals: [][]driver.Value{{"负面风控", "", 40.0}},
+					}, nil
+				case strings.Contains(query, "FROM sentiment_entity_impact"):
+					return &quantHRGuardRows{cols: []string{"event_type", "summary", "sentiment", "surprise"}}, nil
+				case strings.Contains(query, "FROM algo_symbol_sentiment"):
+					sentCalls++
+					if sentCalls == 1 {
+						return nil, errors.New("Error 1054 (42S22): Unknown column 'market' in 'where clause'")
+					}
+					if len(args) != wantCandLen {
+						t.Fatalf("expected %d candidate args after stripping market, got %d", wantCandLen, len(args))
+					}
+					return &quantHRGuardRows{
+						cols: []string{"score", "news_count", "last_title"},
+						vals: [][]driver.Value{{-58.5, int64(6), "指引下调"}},
+					}, nil
+				default:
+					return &quantHRGuardRows{}, nil
+				}
+			},
+		}
+		db := sql.OpenDB(conn)
+		defer db.Close()
+		blocked, reason := (&Repo{DB: db}).CheckSentimentGuard(context.Background(), 3, "AAPL", "US")
+		if !blocked || !strings.Contains(reason, "负面舆情熔断") || sentCalls != 2 {
+			t.Fatalf("expected sentiment market fallback block (calls=%d), got blocked=%v reason=%q", sentCalls, blocked, reason)
+		}
+	})
+}

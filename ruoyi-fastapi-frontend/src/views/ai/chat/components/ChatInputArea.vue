@@ -66,7 +66,7 @@
 
 <script setup name="AiChatInputArea">
 import { Picture } from '@element-plus/icons-vue'
-import { getToken } from '@/utils/auth'
+import { getCsrfHeaders } from '@/utils/auth'
 import { getImageUrl } from '../utils'
 
 const props = defineProps({
@@ -117,8 +117,9 @@ async function handleImageInputChange(event) {
       form.append('file', file)
       const resp = await fetch(import.meta.env.VITE_APP_BASE_API + '/common/upload', {
         method: 'POST',
+        credentials: 'include',
         headers: {
-          Authorization: 'Bearer ' + getToken()
+          ...getCsrfHeaders()
         },
         body: form
       })

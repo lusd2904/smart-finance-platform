@@ -1,7 +1,7 @@
 import router from '@/router'
 import { ElMessageBox } from 'element-plus'
 import { login, logout, getInfo } from '@/api/login'
-import { getToken, setToken, removeToken } from '@/utils/auth'
+import { hasSession, clearClientSession } from '@/utils/auth'
 import { isHttp, isEmpty } from "@/utils/validate"
 import { isMobileLocation } from '@/app/guard'
 import usePermissionStore from '@/store/modules/permission'
@@ -13,7 +13,7 @@ const useUserStore = defineStore(
   'user',
   {
     state: () => ({
-      token: getToken(),
+      authenticated: hasSession(),
       id: '',
       name: '',
       nickName: '',
@@ -29,10 +29,8 @@ const useUserStore = defineStore(
         const code = userInfo.code
         const uuid = userInfo.uuid
         return new Promise((resolve, reject) => {
-          login(username, password, code, uuid).then(res => {
-            const token = res.token || res.access_token
-            setToken(token)
-            this.token = token
+          login(username, password, code, uuid).then(() => {
+            this.authenticated = true
             resolve()
           }).catch(error => {
             reject(error)
@@ -80,20 +78,18 @@ const useUserStore = defineStore(
       // 退出系统
       async logOut() {
         try {
-          if (this.token) {
-            await logout(this.token)
-          }
+          await logout()
         } catch {
           /* 服务端会话清理失败时仍必须清除本地登录态 */
         } finally {
-          this.token = ''
+          this.authenticated = false
           this.id = ''
           this.name = ''
           this.nickName = ''
           this.avatar = ''
           this.roles = []
           this.permissions = []
-          removeToken()
+          clearClientSession()
           usePermissionStore().setRoutes([])
           usePermissionStore().setSidebarRouters([])
           usePermissionStore().setDefaultRoutes([])

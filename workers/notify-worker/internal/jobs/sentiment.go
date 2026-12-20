@@ -24,14 +24,24 @@ const (
 	maxNewsSafetyCap     = 200
 )
 
+const liveEffectiveTimeSQL = `((pub_time IS NOT NULL AND pub_time >= DATE_SUB(NOW(), INTERVAL ? HOUR))
+  OR (pub_time IS NULL AND create_time IS NOT NULL AND create_time >= DATE_SUB(NOW(), INTERVAL ? HOUR)))`
+
+const missingTimeArchiveSQL = `INSERT IGNORE INTO sentiment_news_dropped (news_id, source, title, content, url, pub_time, uniq_hash, create_time, drop_reason, drop_time)
+SELECT news_id, source, title, content, url, pub_time, uniq_hash, create_time, 'missing_time', NOW()
+FROM sentiment_news WHERE news_id = ?`
+
 type unanalyzedNews struct {
-	NewsID  int64
-	Source  string
-	Title   string
-	Content string
-	URL     string
-	PubTime string
-	PubAt   time.Time
+	NewsID        int64
+	Source        string
+	Title         string
+	Content       string
+	URL           string
+	PubTime       string
+	PubAt         time.Time
+	EffectiveTime time.Time
+	TimeSource    string
+	CreateAt      time.Time
 }
 
 type aiModelRow struct {
@@ -112,7 +122,7 @@ func (s *Service) countPendingSentimentNews(ctx context.Context, windowMinutes i
 	err := s.db.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM sentiment_news
 WHERE skip_analysis = 0 AND analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
-  AND pub_time >= DATE_SUB(NOW(), INTERVAL ? HOUR)`, windowMinutes, liveMaxPubAgeHours).Scan(&count)
+		AND `+liveEffectiveTimeSQL, windowMinutes, liveMaxPubAgeHours, liveMaxPubAgeHours).Scan(&count)
 	return count, err
 }
 
@@ -250,6 +260,9 @@ func (s *Service) RunSentimentAnalyze(ctx context.Context) (map[string]interface
 		return nil, err
 	}
 	if len(newsRows) == 0 {
+		if _, cerr := s.ClusterAndAnalyzeEvents(ctx, nil, candidates); cerr != nil {
+			slog.Warn("cluster and analyze pending events failed", "err", cerr)
+		}
 		return map[string]interface{}{
 			"analyzed": 0, "analysisId": nil,
 			"message": fmt.Sprintf("最近 %d 分钟内暂无待分析的舆情资讯", analyzeWindowMinutes),
@@ -372,11 +385,11 @@ SELECT max_news_per_round FROM sentiment_ai_config ORDER BY config_id LIMIT 1`).
 
 func (s *Service) listUnanalyzedNews(ctx context.Context, limit int, windowMinutes int) ([]unanalyzedNews, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT news_id, source, title, COALESCE(content, ''), COALESCE(url, ''), pub_time
+SELECT news_id, source, title, COALESCE(content, ''), COALESCE(url, ''), pub_time, create_time
 FROM sentiment_news
 WHERE skip_analysis = 0 AND analyzed = '0' AND create_time >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
-  AND pub_time >= DATE_SUB(NOW(), INTERVAL ? HOUR)
-ORDER BY pub_time DESC LIMIT ?`, windowMinutes, liveMaxPubAgeHours, limit)
+  AND `+liveEffectiveTimeSQL+`
+ORDER BY COALESCE(pub_time, create_time) DESC LIMIT ?`, windowMinutes, liveMaxPubAgeHours, liveMaxPubAgeHours, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -384,22 +397,72 @@ ORDER BY pub_time DESC LIMIT ?`, windowMinutes, liveMaxPubAgeHours, limit)
 	out := make([]unanalyzedNews, 0, limit)
 	for rows.Next() {
 		var row unanalyzedNews
-		var pub sql.NullTime
+		var pub, created sql.NullTime
 		var content, link string
-		if err := rows.Scan(&row.NewsID, &row.Source, &row.Title, &content, &link, &pub); err != nil {
-			return nil, err
+		if err := rows.Scan(&row.NewsID, &row.Source, &row.Title, &content, &link, &pub, &created); err != nil {
+			if row.NewsID != 0 {
+				_ = s.quarantineMissingTimeNews(ctx, row.NewsID)
+			}
+			continue
 		}
 		row.Content = llm.TruncateRunes(content, 800)
 		row.URL = strings.TrimSpace(link)
-		if pub.Valid {
-			row.PubTime = formatBeijing(pub.Time)
-			row.PubAt = pub.Time.UTC()
-		} else {
-			row.PubAt = time.Now().UTC()
+		effective, source, ok := resolveNewsEffectiveTime(pub, created)
+		if !ok {
+			if err := s.quarantineMissingTimeNews(ctx, row.NewsID); err != nil {
+				slog.Warn("quarantine sentiment news without effective time failed", "newsID", row.NewsID, "err", err)
+			}
+			continue
 		}
+		row.EffectiveTime, row.PubAt, row.TimeSource = effective, effective, source
+		if created.Valid {
+			row.CreateAt = created.Time.UTC()
+		}
+		row.PubTime = formatBeijing(effective)
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+func resolveNewsEffectiveTime(pub, created sql.NullTime) (time.Time, string, bool) {
+	if pub.Valid && !pub.Time.IsZero() {
+		return pub.Time.UTC(), "pub_time", true
+	}
+	if created.Valid && !created.Time.IsZero() {
+		return created.Time.UTC(), "create_time", true
+	}
+	return time.Time{}, "missing", false
+}
+
+func (s *Service) quarantineMissingTimeNews(ctx context.Context, newsID int64) error {
+	if s == nil || s.db == nil || newsID == 0 {
+		return nil
+	}
+	_, archiveErr := s.db.ExecContext(ctx, missingTimeArchiveSQL, newsID)
+	query := `UPDATE sentiment_news SET skip_analysis = 1 WHERE news_id = ?`
+	var optional []string
+	for _, col := range []string{"quarantine_reason", "time_source"} {
+		var exists int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sentiment_news' AND COLUMN_NAME = ?`, col).Scan(&exists); err == nil && exists > 0 {
+			optional = append(optional, col)
+		}
+	}
+	if len(optional) > 0 {
+		query = `UPDATE sentiment_news SET skip_analysis = 1`
+		for _, col := range optional {
+			if col == "quarantine_reason" {
+				query += `, quarantine_reason = 'missing_time'`
+			} else {
+				query += `, time_source = 'missing'`
+			}
+		}
+		query += ` WHERE news_id = ?`
+	}
+	_, updateErr := s.db.ExecContext(ctx, query, newsID)
+	if archiveErr != nil {
+		return archiveErr
+	}
+	return updateErr
 }
 
 func (s *Service) syncSymbolContentToSentimentNews(ctx context.Context) (int, error) {
@@ -407,7 +470,7 @@ func (s *Service) syncSymbolContentToSentimentNews(ctx context.Context) (int, er
 		return 0, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT symbol, source_item_id, title, COALESCE(summary, ''), COALESCE(source_link, ''), COALESCE(published_at, fetched_at)
+SELECT symbol, source_item_id, title, COALESCE(summary, ''), COALESCE(source_link, ''), published_at, fetched_at
 FROM symbol_content_cache
 WHERE content_type IN ('news', 'announcement')
   AND fetched_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
@@ -422,8 +485,8 @@ ORDER BY fetched_at DESC LIMIT 80`)
 	var items []newscollect.Item
 	for rows.Next() {
 		var sym, itemID, title, summary, link string
-		var pub sql.NullTime
-		if rows.Scan(&sym, &itemID, &title, &summary, &link, &pub) != nil {
+		var published, fetched sql.NullTime
+		if rows.Scan(&sym, &itemID, &title, &summary, &link, &published, &fetched) != nil {
 			continue
 		}
 		symU := strings.ToUpper(strings.TrimSpace(sym))
@@ -439,9 +502,10 @@ ORDER BY fetched_at DESC LIMIT 80`)
 		if key == "" {
 			key = symU + ":" + cleanTitle
 		}
-		pubT := time.Now().UTC()
-		if pub.Valid {
-			pubT = pub.Time
+		pubT, _, ok := resolveNewsEffectiveTime(published, fetched)
+		if !ok {
+			slog.Warn("skip symbol content without effective time", "symbol", sym, "itemID", itemID)
+			continue
 		}
 		items = append(items, newscollect.Item{
 			Source:   "longbridge",

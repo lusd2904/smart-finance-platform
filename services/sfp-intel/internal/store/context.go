@@ -31,6 +31,38 @@ func normalizeContextMarket(market string) string {
 	}
 }
 
+func querySymbolSentiment(ctx context.Context, db *sql.DB, symbol, market string, days int) map[string]interface{} {
+	base := `SELECT DATE_FORMAT(as_of,'%Y-%m-%d'),score,IFNULL(news_count,0),IFNULL(last_title,'') FROM algo_symbol_sentiment WHERE symbol=? AND market=? AND as_of>=DATE_SUB(CURDATE(),INTERVAL ? DAY) ORDER BY as_of DESC LIMIT 1`
+	ext := `SELECT DATE_FORMAT(as_of,'%Y-%m-%d'),score,IFNULL(news_count,0),IFNULL(last_title,''),absa_score,absa_surprise,absa_novelty,propagated_score,divergence,IFNULL(dominant_event,''),high_risk_count FROM algo_symbol_sentiment WHERE symbol=? AND market=? AND as_of>=DATE_SUB(CURDATE(),INTERVAL ? DAY) ORDER BY as_of DESC LIMIT 1`
+	var asof, title, dominant sql.NullString
+	var score sql.NullFloat64
+	var count, high sql.NullInt64
+	var vals [5]sql.NullFloat64
+	err := db.QueryRowContext(ctx, ext, symbol, market, days).Scan(&asof, &score, &count, &title, &vals[0], &vals[1], &vals[2], &vals[3], &vals[4], &dominant, &high)
+	if err != nil {
+		m := strings.ToLower(err.Error())
+		if strings.Contains(m, "1054") || strings.Contains(m, "unknown column") {
+			err = db.QueryRowContext(ctx, base, symbol, market, days).Scan(&asof, &score, &count, &title)
+		}
+	}
+	if err != nil || !score.Valid {
+		return nil
+	}
+	out := map[string]interface{}{"asOf": asof.String, "score": score.Float64, "newsCount": count.Int64, "lastTitle": strings.TrimSpace(title.String)}
+	for i, k := range []string{"absaScore", "absaSurprise", "absaNovelty", "propagatedScore", "divergence"} {
+		if vals[i].Valid {
+			out[k] = vals[i].Float64
+		}
+	}
+	if dominant.Valid && dominant.String != "" {
+		out["dominantEvent"] = dominant.String
+	}
+	if high.Valid {
+		out["highRiskCount"] = high.Int64
+	}
+	return out
+}
+
 func contextSymbolCandidates(symbol, market string) []string {
 	sym := strings.ToUpper(strings.TrimSpace(symbol))
 	if sym == "" {
@@ -306,20 +338,8 @@ ORDER BY snapshot_id DESC LIMIT 1`, cand, normMkt).Scan(&asOf, &scoreTotal, &ris
 	}
 
 	for _, cand := range candidates {
-		var asOf, lastTitle sql.NullString
-		var score sql.NullFloat64
-		var cnt sql.NullInt64
-		if err := s.db.QueryRowContext(ctx, `
-SELECT DATE_FORMAT(as_of,'%Y-%m-%d'), score, news_count, IFNULL(last_title,'')
-FROM algo_symbol_sentiment
-WHERE symbol=? AND market=? AND as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
-ORDER BY as_of DESC LIMIT 1`, cand, normMkt).Scan(&asOf, &score, &cnt, &lastTitle); err == nil && score.Valid {
-			out["symbolSentiment"] = map[string]interface{}{
-				"asOf":      asOf.String,
-				"score":     score.Float64,
-				"newsCount": cnt.Int64,
-				"lastTitle": strings.TrimSpace(lastTitle.String),
-			}
+		if v := querySymbolSentiment(ctx, s.db, cand, normMkt, 3); v != nil {
+			out["symbolSentiment"] = v
 			break
 		}
 	}

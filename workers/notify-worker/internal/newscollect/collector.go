@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -47,8 +49,10 @@ var Supported = map[string]bool{
 }
 
 type Client struct {
-	HTTP    *http.Client
-	Rewrite func(canonical string) string
+	HTTP          *http.Client
+	Rewrite       func(canonical string) string
+	fetchSourceFn func(context.Context, string) ([]Item, error)
+	retryWait     func(context.Context, time.Duration) error
 }
 
 func NewClient() *Client {
@@ -84,41 +88,66 @@ func Collect(ctx context.Context, client *Client, sources []string) ([]Item, []S
 		client = NewClient()
 	}
 	sources = SplitSources(strings.Join(sources, ","))
-	fetchedTHS := false
+	type fetchSlot struct {
+		index int
+		name  string
+	}
+	type resultSlot struct {
+		report SourceResult
+		items  []Item
+	}
+	slots := make([]resultSlot, len(sources))
+	queue := make([]fetchSlot, 0, len(sources))
+	hasTHS := false
+	for i, name := range sources {
+		slots[i].report.Source = name
+		switch {
+		case name == "x_monitor":
+			slots[i].report.Skipped = "ingest-only"
+		case name == "cls" && hasTHS:
+			slots[i].report.Skipped = "alias-of-ths"
+		case !Supported[name]:
+			slog.Warn("sentiment collect unknown source", "source", name)
+			slots[i].report.Skipped = "unknown"
+		default:
+			if name == "ths" || name == "cls" {
+				hasTHS = true
+			}
+			queue = append(queue, fetchSlot{index: i, name: name})
+		}
+	}
+	semaphore := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for _, slot := range queue {
+		semaphore <- struct{}{}
+		wg.Add(1)
+		go func(slot fetchSlot) {
+			defer wg.Done()
+			defer func() { <-semaphore }()
+			items, err := client.fetchSource(ctx, slot.name)
+			if err != nil {
+				slog.Warn("sentiment collect source failed", "source", slot.name, "err", err)
+				slots[slot.index].report.Error = err.Error()
+				return
+			}
+			slots[slot.index].items = items
+			slots[slot.index].report.Fetched = len(items)
+		}(slot)
+	}
+	wg.Wait()
 	all := make([]Item, 0, 128)
 	reports := make([]SourceResult, 0, len(sources))
-	for _, name := range sources {
-		switch name {
-		case "x_monitor":
-			reports = append(reports, SourceResult{Source: name, Skipped: "ingest-only"})
-			continue
-		case "cls":
-			if fetchedTHS {
-				reports = append(reports, SourceResult{Source: name, Skipped: "alias-of-ths"})
-				continue
-			}
-		}
-		if !Supported[name] {
-			slog.Warn("sentiment collect unknown source", "source", name)
-			reports = append(reports, SourceResult{Source: name, Skipped: "unknown"})
-			continue
-		}
-		items, err := client.fetchSource(ctx, name)
-		if name == "ths" || name == "cls" {
-			fetchedTHS = true
-		}
-		if err != nil {
-			slog.Warn("sentiment collect source failed", "source", name, "err", err)
-			reports = append(reports, SourceResult{Source: name, Error: err.Error()})
-			continue
-		}
-		reports = append(reports, SourceResult{Source: name, Fetched: len(items)})
-		all = append(all, items...)
+	for _, slot := range slots {
+		reports = append(reports, slot.report)
+		all = append(all, slot.items...)
 	}
 	return dedupItems(all), reports
 }
 
 func (c *Client) fetchSource(ctx context.Context, name string) ([]Item, error) {
+	if c.fetchSourceFn != nil {
+		return c.fetchSourceFn(ctx, name)
+	}
 	switch name {
 	case "eastmoney":
 		return c.fetchEastmoney(ctx)
@@ -239,22 +268,155 @@ func (c *Client) get(ctx context.Context, canonical, referer string) ([]byte, er
 	return c.do(req)
 }
 
+func isRetryableNewsStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func newsRetryDelay(resp *http.Response, attempt int, base time.Duration) time.Duration {
+	const maxDelay = 5 * time.Second
+	if resp != nil {
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+				d := time.Duration(secs) * time.Second
+				if d > maxDelay {
+					return maxDelay
+				}
+				return d
+			}
+		}
+	}
+	d := base << attempt
+	jitter := time.Duration(rand.Int63n(int64(base / 2)))
+	if d+jitter > maxDelay {
+		return maxDelay
+	}
+	return d + jitter
+}
+
+func waitNewsRetry(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (c *Client) do(req *http.Request) ([]byte, error) {
-	resp, err := c.http().Do(req)
-	if err != nil {
-		return nil, err
+	canRetry := req != nil && (req.Method == http.MethodGet || req.Method == http.MethodHead) && req.Body == nil
+	maxAttempts := 1
+	if canRetry {
+		maxAttempts = 3
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
-	if err != nil {
-		return nil, err
+	waitFn := c.retryWait
+	if waitFn == nil {
+		waitFn = waitNewsRetry
 	}
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("http %d", resp.StatusCode)
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		attemptReq := req
+		if attempt > 0 {
+			attemptReq = req.Clone(req.Context())
+		}
+		resp, err := c.http().Do(attemptReq)
+		if err != nil {
+			lastErr = err
+			if attempt+1 < maxAttempts && req.Context().Err() == nil {
+				if werr := waitFn(req.Context(), newsRetryDelay(nil, attempt, 250*time.Millisecond)); werr != nil {
+					return nil, werr
+				}
+				continue
+			}
+			return nil, lastErr
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			if attempt+1 < maxAttempts && req.Context().Err() == nil {
+				if werr := waitFn(req.Context(), newsRetryDelay(nil, attempt, 250*time.Millisecond)); werr != nil {
+					return nil, werr
+				}
+				continue
+			}
+			return nil, lastErr
+		}
+		if status >= 300 {
+			lastErr = fmt.Errorf("http %d", status)
+			if isRetryableNewsStatus(status) && attempt+1 < maxAttempts && req.Context().Err() == nil {
+				if werr := waitFn(req.Context(), newsRetryDelay(resp, attempt, 250*time.Millisecond)); werr != nil {
+					return nil, werr
+				}
+				continue
+			}
+			return nil, lastErr
+		}
+		return body, nil
 	}
-	return body, nil
+	return nil, lastErr
 }
 
 func dedupItems(items []Item) []Item {
-	return FilterFresh(items, nil)
+	fresh := FilterFresh(items, nil)
+	out := make([]Item, 0, len(fresh))
+	seenURLs := make(map[string]bool, len(fresh))
+	for _, item := range fresh {
+		canonical := canonicalNewsURL(item.URL)
+		if canonical != "" && seenURLs[canonical] {
+			continue
+		}
+		if canonical != "" {
+			seenURLs[canonical] = true
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func canonicalNewsURL(raw string) string {
+	current := strings.TrimSpace(raw)
+	for depth := 0; depth < 3 && current != ""; depth++ {
+		u, err := url.Parse(current)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return current
+		}
+		query := u.Query()
+		var wrapped string
+		for _, key := range []string{"url", "target", "redirect", "redirect_url", "share_url", "link", "jump_url"} {
+			values := query[key]
+			if len(values) > 0 && (strings.HasPrefix(values[0], "http://") || strings.HasPrefix(values[0], "https://")) {
+				wrapped = values[0]
+				break
+			}
+		}
+		if wrapped != "" {
+			current = wrapped
+			continue
+		}
+		for key := range query {
+			lower := strings.ToLower(key)
+			if strings.HasPrefix(lower, "utm_") || lower == "spm" || lower == "from" || lower == "ref" || lower == "hmsr" || lower == "fbclid" || lower == "gclid" {
+				query.Del(key)
+			}
+		}
+		u.Scheme = strings.ToLower(u.Scheme)
+		u.Host = strings.ToLower(u.Host)
+		u.Fragment = ""
+		u.RawQuery = query.Encode()
+		u.ForceQuery = false
+		u.Path = strings.TrimRight(u.Path, "/")
+		if u.Path == "" {
+			u.Path = "/"
+		}
+		return u.String()
+	}
+	return current
 }

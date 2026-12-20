@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -341,16 +342,50 @@ func runBullBearRiskDebateWithStatus(ctx context.Context, client *llm.Client, mo
 }
 
 func (s *Service) enrichTopPicksWithDebate(ctx context.Context, mkt string, picked []map[string]interface{}) {
+	s.enrichTopPicksWithDebateAt(ctx, mkt, "", picked)
+}
+
+func (s *Service) enrichTopPicksWithDebateAt(ctx context.Context, mkt, tradeDate string, picked []map[string]interface{}) {
 	if s == nil || len(picked) == 0 {
 		return
 	}
-	models, err := s.listMarketModels(ctx)
-	if err != nil || len(models) == 0 {
-		return
+	asOf := strings.TrimSpace(tradeDate)
+	if asOf == "" {
+		asOf = strings.TrimSpace(stringFrom(picked[0]["tradeDate"]))
+	}
+	if asOf == "" {
+		asOf = pickMarketToday(mkt)
 	}
 	topN := 3
 	if len(picked) < topN {
 		topN = len(picked)
+	}
+	for _, row := range picked {
+		preReco := stringFrom(row["recommendation"])
+		row["preDebateRecommendation"] = preReco
+		m, ok := row["metrics"].(map[string]interface{})
+		if !ok || m == nil {
+			m = map[string]interface{}{}
+			row["metrics"] = m
+		}
+		m["preDebateRecommendation"] = preReco
+	}
+	debateAB := s.loadDebateABState(ctx, mkt, asOf)
+	models, err := s.listMarketModels(ctx)
+	if err != nil || len(models) == 0 {
+		if debateAB.Degraded {
+			for i := 0; i < topN; i++ {
+				if m, ok := picked[i]["metrics"].(map[string]interface{}); ok && m != nil {
+					m["debateDegraded"] = true
+					m["debateDegradeReason"] = debateAB.Reason
+					m["debateDowngraded"] = false
+				}
+				picked[i]["debateDowngraded"] = false
+				picked[i]["debateDegraded"] = true
+				picked[i]["debateDegradeReason"] = debateAB.Reason
+			}
+		}
+		return
 	}
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 3)
@@ -367,6 +402,13 @@ func (s *Service) enrichTopPicksWithDebate(ctx context.Context, mkt string, pick
 				return
 			}
 			evidences := []EvidenceItem{{ID: "src1", Source: "量化多因子", Summary: fmt.Sprintf("选股综合分 %.2f，20日涨幅 %s，RSI14=%.1f，舆情分=%.1f，目标权重=%.1f%%", floatFrom(row["pickScore"]), formatDebateReturn20(floatFrom(m["return20"])), floatFrom(m["rsi14"]), floatFrom(row["sentimentScore"]), floatFrom(m["targetWeight"])*100)}}
+			for _, key := range []string{"fundamentalScore", "absaSentimentScore", "sectorFlowScore"} {
+				if value, ok := m[key]; ok {
+					evidences = append(evidences, EvidenceItem{ID: fmt.Sprintf("src%d", len(evidences)+1), Source: "量化因子分项", Summary: fmt.Sprintf("%s=%.2f", key, floatFrom(value))})
+				}
+			}
+			evidences = append(evidences, s.loadDebateABSAEvidencesAt(ctx, mkt, sym, asOf)...)
+			evidences = append(evidences, s.loadDebateFinancialEvidenceAt(ctx, mkt, sym, asOf)...)
 			if v, ok := m["mlEnsembleScore"]; ok {
 				evidences = append(evidences, EvidenceItem{ID: fmt.Sprintf("src%d", len(evidences)+1), Source: "ML排序模型", Summary: fmt.Sprintf("ML集成评分 %.2f，校准上涨概率 %.1f%%，预测5日超额 %.2f%%", floatFrom(v), floatFrom(m["mlCalibratedProb"])*100, floatFrom(m["mlPredExcess5d"]))})
 			}
@@ -384,6 +426,7 @@ func (s *Service) enrichTopPicksWithDebate(ctx context.Context, mkt string, pick
 					}
 				}
 			}
+			renumberDebateEvidences(evidences)
 			var result DebateResult
 			debateCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 			defer cancel()
@@ -398,11 +441,249 @@ func (s *Service) enrichTopPicksWithDebate(ctx context.Context, mkt string, pick
 				}
 			}
 			m["debate"] = result
-			applyDebateRecommendation(row, m, result)
+			row["debateVerdict"] = result.Verdict
+			m["debateVerdict"] = result.Verdict
+			if debateAB.Degraded {
+				m["debateDegraded"] = true
+				m["debateDegradeReason"] = debateAB.Reason
+				m["debateDowngraded"] = false
+				row["debateDowngraded"] = false
+				row["debateDegraded"] = true
+				row["debateDegradeReason"] = debateAB.Reason
+			} else {
+				m["debateDowngraded"] = false
+				applyDebateRecommendation(row, m, result)
+				downgraded := boolFrom(m["debateDowngraded"], false)
+				row["debateDowngraded"] = downgraded
+				m["debateDowngraded"] = downgraded
+			}
 			row["metrics"] = m
 		}(row)
 	}
 	wg.Wait()
+}
+
+type debateABState struct {
+	Degraded bool
+	Reason   string
+}
+
+func (s *Service) loadDebateABState(ctx context.Context, mkt, asOf string) debateABState {
+	state := debateABState{}
+	if s == nil || s.db == nil {
+		return state
+	}
+	asOf = strings.TrimSpace(asOf)
+	if asOf == "" {
+		asOf = pickMarketToday(mkt)
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var degraded sql.NullInt64
+	var reason sql.NullString
+	err := s.db.QueryRowContext(queryCtx, `SELECT IFNULL(debate_degraded,0), IFNULL(degrade_reason,'')
+FROM algo_debate_ab_attribution WHERE market = ? AND horizon = 5 AND as_of <= ?
+ORDER BY as_of DESC LIMIT 1`, mkt, asOf).Scan(&degraded, &reason)
+	if err == nil {
+		state.Degraded = degraded.Int64 == 1
+		state.Reason = strings.TrimSpace(reason.String)
+	}
+	return state
+}
+
+func debateMissingSchema(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "1146") || strings.Contains(msg, "1054") || strings.Contains(msg, "doesn't exist") || strings.Contains(msg, "unknown column")
+}
+
+func debateUnknownColumn(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.ToLower(err.Error())
+	marker := "unknown column"
+	idx := strings.Index(msg, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(err.Error()[idx+len(marker):])
+	if rest == "" {
+		return ""
+	}
+	quote := rest[0]
+	if quote != '\'' && quote != '`' {
+		return ""
+	}
+	if end := strings.IndexByte(rest[1:], quote); end >= 0 {
+		return strings.TrimSpace(rest[1 : end+1])
+	}
+	return ""
+}
+
+func (s *Service) loadDebateABSAEvidences(ctx context.Context, mkt, sym string) []EvidenceItem {
+	return s.loadDebateABSAEvidencesAt(ctx, mkt, sym, "")
+}
+
+func (s *Service) loadDebateABSAEvidencesAt(ctx context.Context, mkt, sym, asOf string) []EvidenceItem {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	asOf = strings.TrimSpace(asOf)
+	backfill := asOf != "" && isPickBackfill(asOf, pickMarketToday(mkt))
+	query := `SELECT event_type, role, sentiment, surprise, novelty, high_risk, IFNULL(summary,''), event_time
+FROM sentiment_entity_impact WHERE market = ? AND symbol = ? AND event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 72 HOUR) AND COALESCE(revoked,0)=0
+ORDER BY event_time DESC LIMIT 3`
+	args := []interface{}{mkt, sym}
+	if backfill {
+		loc, err := time.LoadLocation(marketTZName[strings.ToUpper(strings.TrimSpace(mkt))])
+		if err != nil {
+			loc = time.UTC
+		}
+		day, err := time.ParseInLocation("2006-01-02", asOf, loc)
+		if err != nil {
+			return nil
+		}
+		endUTC := time.Date(day.Year(), day.Month(), day.Day(), 23, 59, 59, 0, loc).UTC()
+		startUTC := endUTC.Add(-72 * time.Hour)
+		query = `SELECT event_type, role, sentiment, surprise, novelty, high_risk, IFNULL(summary,''), event_time
+FROM sentiment_entity_impact WHERE market = ? AND symbol = ? AND event_time >= ? AND event_time <= ? AND COALESCE(revoked,0)=0
+ORDER BY event_time DESC LIMIT 3`
+		args = []interface{}{mkt, sym, startUTC, endUTC}
+	}
+	rows, err := s.db.QueryContext(queryCtx, query, args...)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "1054") {
+		query = strings.Replace(query, " AND COALESCE(revoked,0)=0", "", 1)
+		rows, err = s.db.QueryContext(queryCtx, query, args...)
+	}
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := make([]EvidenceItem, 0, 3)
+	for rows.Next() {
+		var eventType, role, summary sql.NullString
+		var sentiment, surprise, novelty sql.NullFloat64
+		var highRisk sql.NullInt64
+		var eventTime sql.NullTime
+		if rows.Scan(&eventType, &role, &sentiment, &surprise, &novelty, &highRisk, &summary, &eventTime) != nil {
+			return nil
+		}
+		parts := []string{fmt.Sprintf("事件类型=%s", eventType.String), fmt.Sprintf("角色=%s", role.String)}
+		if sentiment.Valid {
+			parts = append(parts, fmt.Sprintf("情绪=%.2f", sentiment.Float64))
+		}
+		if surprise.Valid {
+			parts = append(parts, fmt.Sprintf("惊喜度=%.2f", surprise.Float64))
+		}
+		if novelty.Valid {
+			parts = append(parts, fmt.Sprintf("新颖度=%.2f", novelty.Float64))
+		}
+		parts = append(parts, fmt.Sprintf("高危=%t", highRisk.Int64 == 1))
+		if eventTime.Valid {
+			parts = append(parts, "事件时间="+eventTime.Time.Format(time.RFC3339))
+		}
+		if strings.TrimSpace(summary.String) != "" {
+			parts = append(parts, "摘要="+strings.TrimSpace(summary.String))
+		}
+		out = append(out, EvidenceItem{ID: fmt.Sprintf("src%d", len(out)+1), Source: "ABSA结构化事件", Summary: fmt.Sprintf("事件%d：%s", len(out)+1, strings.Join(parts, "，"))})
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	return out
+}
+
+func (s *Service) loadDebateFinancialEvidence(ctx context.Context, mkt, sym string) []EvidenceItem {
+	return s.loadDebateFinancialEvidenceAt(ctx, mkt, sym, "")
+}
+
+func (s *Service) loadDebateFinancialEvidenceAt(ctx context.Context, mkt, sym, asOf string) []EvidenceItem {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	columns := []string{"filed_date", "period_end", "revenue_yoy", "net_income_yoy", "gross_margin", "operating_margin", "eps_surprise_pct"}
+	asOf = strings.TrimSpace(asOf)
+	backfill := false
+	if asOf != "" {
+		if _, err := time.Parse("2006-01-02", asOf); err == nil {
+			backfill = isPickBackfill(asOf, pickMarketToday(mkt))
+		}
+	}
+	var rows *sql.Rows
+	var err error
+	for attempts := 0; attempts < 8; attempts++ {
+		order := "period_end DESC"
+		if columns[0] == "filed_date" {
+			order = "filed_date DESC, period_end DESC"
+		}
+		where := "market = ? AND symbol = ?"
+		args := []interface{}{mkt, sym}
+		if backfill {
+			if columns[0] == "filed_date" {
+				where += " AND ((filed_date IS NOT NULL AND filed_date <= ?) OR (filed_date IS NULL AND period_end <= DATE_SUB(?, INTERVAL 45 DAY)))"
+				args = append(args, asOf, asOf)
+			} else {
+				where += " AND period_end <= DATE_SUB(?, INTERVAL 45 DAY)"
+				args = append(args, asOf)
+			}
+		}
+		query := `SELECT ` + strings.Join(columns, ", ") + ` FROM research_company_financials WHERE ` + where + ` ORDER BY ` + order + ` LIMIT 1`
+		rows, err = s.db.QueryContext(queryCtx, query, args...)
+		if err == nil {
+			break
+		}
+		if !debateMissingSchema(err) {
+			return nil
+		}
+		missing := debateUnknownColumn(err)
+		removed := false
+		for i, column := range columns {
+			if column == missing && column != "period_end" && len(columns) > 1 {
+				columns = append(columns[:i], columns[i+1:]...)
+				removed = true
+				break
+			}
+		}
+		if !removed {
+			return nil
+		}
+	}
+	if err != nil || rows == nil {
+		return nil
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil
+	}
+	values := make([]sql.NullString, len(columns))
+	ptrs := make([]interface{}, len(columns))
+	for i := range values {
+		ptrs[i] = &values[i]
+	}
+	if rows.Scan(ptrs...) != nil {
+		return nil
+	}
+	fields := make(map[string]string, len(columns))
+	for i, column := range columns {
+		fields[column] = values[i].String
+	}
+	parts := make([]string, 0, len(fields))
+	for _, column := range []string{"period_end", "revenue_yoy", "net_income_yoy", "gross_margin", "operating_margin", "eps_surprise_pct"} {
+		if value := strings.TrimSpace(fields[column]); value != "" {
+			parts = append(parts, column+"="+value)
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return []EvidenceItem{{ID: "src1", Source: "财报与XBRL指标", Summary: strings.Join(parts, "，")}}
 }
 
 func applyDebateRecommendation(row, metrics map[string]interface{}, result DebateResult) {
@@ -433,6 +714,13 @@ func applyDebateRecommendation(row, metrics map[string]interface{}, result Debat
 	}
 	metrics["debateDowngraded"] = true
 	metrics["debateRiskNote"] = note
+}
+
+func renumberDebateEvidences(evidences []EvidenceItem) []EvidenceItem {
+	for i := range evidences {
+		evidences[i].ID = fmt.Sprintf("src%d", i+1)
+	}
+	return evidences
 }
 
 func formatDebateReturn20(returnPct float64) string { return fmt.Sprintf("%.2f%%", returnPct) }

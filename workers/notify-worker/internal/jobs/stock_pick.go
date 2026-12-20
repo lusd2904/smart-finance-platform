@@ -14,6 +14,7 @@ import (
 
 	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
+	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
 
@@ -51,6 +52,78 @@ type heatMeta struct {
 	Final     bool
 	HeatScore *float64
 	Summary   map[string]interface{}
+}
+
+func recallChannelsFor(symbol string, groups ...[]market.Candidate) []string {
+	names := []string{"heat", "featured", "ml", "fundamental", "absaCatalyst"}
+	out := []string{}
+	for i, g := range groups {
+		for _, c := range g {
+			if c.Symbol == symbol {
+				out = append(out, names[i])
+				break
+			}
+		}
+	}
+	return out
+}
+
+func appendUniqueTag(tags []string, tag string) []string {
+	for _, existing := range tags {
+		if existing == tag {
+			return tags
+		}
+	}
+	return append(tags, tag)
+}
+
+func capTargetWeight(metrics map[string]interface{}, cap float64) {
+	current := floatFrom(metrics["maxTargetWeightCap"])
+	if current <= 0 || current > cap {
+		metrics["maxTargetWeightCap"] = cap
+	}
+}
+
+func applyPickRiskCaps(scored []map[string]interface{}, earnings map[string]string, mkt string) int {
+	count := 0
+	liquidityThreshold := map[string]float64{"US": 8_000_000, "HK": 15_000_000, "CN": 30_000_000}[mkt]
+	for _, row := range scored {
+		metrics, _ := row["metrics"].(map[string]interface{})
+		if metrics == nil {
+			metrics = map[string]interface{}{}
+		}
+		symbol := stringFrom(row["symbol"])
+		date, hasEarnings := earnings[strings.ToUpper(symbol)]
+		if !hasEarnings {
+			date, hasEarnings = earnings[pickSymbolKey(mkt, symbol)]
+		}
+		if hasEarnings {
+			row["upcomingEarningsRisk"] = true
+			metrics["upcomingEarningsDate"] = date
+			capTargetWeight(metrics, 0.12)
+			tags, _ := row["tags"].([]string)
+			tags = appendUniqueTag(tags, "财报临近控仓")
+			row["tags"] = tags
+			row["indicatorReview"] = strings.Join(tags, "、")
+			note := "未来2日内临近财报披露，已自动收紧单票仓位上限"
+			warning := strings.TrimSpace(stringFrom(row["riskWarning"]))
+			if warning == "" || warning == "无" {
+				row["riskWarning"] = note
+			} else if !strings.Contains(warning, note) {
+				row["riskWarning"] = warning + "；" + note
+			}
+			count++
+		}
+		liquidity := floatFrom(metrics["liquidityAvg20"])
+		if liquidityThreshold > 0 && liquidity > 0 && liquidity < liquidityThreshold {
+			capTargetWeight(metrics, 0.10)
+			if floatFrom(metrics["maxTargetWeightCap"]) == 0.10 {
+				metrics["liquidityCapped"] = true
+			}
+		}
+		row["metrics"] = metrics
+	}
+	return count
 }
 
 func marketNow(mkt string) time.Time {
@@ -384,7 +457,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		}
 	}()
 
-	// 候选：当日快照成交额前列 + 重点池
+	// 候选：热度、重点池、ML、基本面和 ABSA 催化多通道召回。
 	featured := featuredForMarket(mkt)
 	featSyms := []string{}
 	for _, c := range featured {
@@ -400,12 +473,17 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 			return nil, err
 		}
 	}
+	rollout := s.loadPickRolloutConfig(ctx, mkt, "stock_pick_ml")
 	mlEvalMeta := s.loadPickMLEvalMeta(ctx, mkt, spec.TradeDate)
 	var mlPool []market.Candidate
-	if mlEvalMeta.GatePassed {
+	if mlEvalMeta.GatePassed && rollout.Mode == "active" {
 		mlPool = s.loadTopMLSymbols(ctx, mkt, spec.TradeDate, 30)
 	}
-	candidates := market.MergeCandidates(top, append(featured, mlPool...), 110)
+	fundPool := s.loadFundamentalRecallSymbols(ctx, mkt, spec.TradeDate, 20)
+	catalystPool := s.loadABSACatalystRecallSymbols(ctx, mkt, spec.TradeDate, 20)
+	candidates := market.MergeCandidates(top, append(append(append(featured, mlPool...), fundPool...), catalystPool...), 140)
+	channelCounts := map[string]int{"heat": len(top), "featured": len(featured), "ml": len(mlPool), "fundamental": len(fundPool), "absaCatalyst": len(catalystPool)}
+	extra["recallChannels"] = channelCounts
 	mlPoolSet := map[string]bool{}
 	for _, c := range mlPool {
 		mlPoolSet[c.Symbol] = true
@@ -414,6 +492,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 	for _, c := range candidates {
 		symbols = append(symbols, c.Symbol)
 	}
+	highRiskBlocks := s.loadHighRiskEventBlocks(ctx, mkt, symbols, spec.TradeDate)
 	klineMap, err := s.loadKlines(ctx, mkt, symbols)
 	if err != nil {
 		return nil, err
@@ -467,7 +546,16 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 	heatAnomMap := s.loadPickHeatAnomalies(ctx, mkt, symbols, spec.TradeDate)
 	secAvgChg, secAvgHeat := computeSectorSnapAverages(snaps)
 	mlPredMap, mlEvalMeta := s.loadPickMLPredictions(ctx, mkt, spec.TradeDate, symbols)
-	abState := s.loadPickAIABState(ctx, mkt)
+	abState := s.loadPickAIABStateAsOf(ctx, mkt, spec.TradeDate)
+	if mlEvalMeta.ModelVersion == "" {
+		for _, pred := range mlPredMap {
+			if pred.ModelVersion != "" {
+				mlEvalMeta.ModelVersion = pred.ModelVersion
+				break
+			}
+		}
+	}
+	extra["mlModelVersion"] = mlEvalMeta.ModelVersion
 
 	extra["scoringRule"] = pm.ScoringRule
 	extra["scoringMode"] = scoringMode
@@ -486,6 +574,12 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 	extra["mlGatePassed"] = mlEvalMeta.GatePassed
 	extra["mlPsiStatus"] = mlEvalMeta.PSIStatus
 	extra["mlGateReason"] = mlEvalMeta.GateReason
+	extra["mlEvalAsOf"] = mlEvalMeta.AsOf
+	extra["mlDegradeReason"] = mlEvalMeta.GateReason
+	extra["mlRolloutMode"] = rollout.Mode
+	extra["mlModelVersion"] = mlEvalMeta.ModelVersion
+	extra["mlUniverseVersion"] = mlEvalMeta.UniverseVersion
+	extra["mlCostModelVersion"] = mlEvalMeta.CostModelVersion
 	extra["aiDegraded"] = abState.Degraded
 	extra["aiDeltaAlpha"] = abState.DeltaAlpha
 	if abState.Reason != "" {
@@ -587,7 +681,9 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 	mlCovered := 0
 	neutralizedAny := false
 	scored := []map[string]interface{}{}
-	filteredOut := map[string]int{"lowLiquidity": 0, "missingLiquidity": 0, "limitUp": 0}
+	filteredOut := map[string]int{"lowLiquidity": 0, "missingLiquidity": 0, "limitUp": 0, "highRiskEvent": 0}
+	mlShadowSummary := map[string]interface{}{"count": 0, "avgDelta": 0.0, "maxAbsDelta": 0.0}
+	mlShadowDeltaSum, mlShadowCount := 0.0, 0
 	for i, prep := range prepared {
 		cand := prep.cand
 		snap := prep.snap
@@ -612,9 +708,13 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		mlPred, hasML := mlPredMap[cand.Symbol]
 		mlUsed := false
 		mlBlendWeight := 0.0
-		if hasML && scoringMode != factor.ModeLegacy {
+		if hasML && scoringMode != factor.ModeLegacy && rollout.Mode == "active" {
 			mlCovered++
-			pickScore, mlBlendWeight, mlUsed = blendPickScoreWithMLV2(rulePickScore, mlPred.EnsembleScore, mlPred.EnsembleScore10d, mlEvalMeta.RankICMean, mlPred.CalibratedProb, mlPred.Has10d, mlPred.Resonance, mlEvalMeta.GatePassed)
+			pickScore, mlBlendWeight, mlUsed = blendPickScoreWithMLV3(mkt, string(regime.Regime), rulePickScore, mlPred.EnsembleScore, mlPred.EnsembleScore10d, mlEvalMeta.RankICMean, mlPred.CalibratedProb, mlPred.Has10d, mlPred.Resonance, mlEvalMeta.GatePassed)
+		}
+		shadowPickScore := rulePickScore
+		if hasML && scoringMode != factor.ModeLegacy && rollout.Mode == "shadow" && mlEvalMeta.GatePassed {
+			shadowPickScore, _, _ = blendPickScoreWithMLV3(mkt, string(regime.Regime), rulePickScore, mlPred.EnsembleScore, mlPred.EnsembleScore10d, mlEvalMeta.RankICMean, mlPred.CalibratedProb, mlPred.Has10d, mlPred.Resonance, true)
 		}
 		reco, stance := market.RecoFromSignalThreshold(decision.Signal, pickScore, buyTh)
 		if pm.ScoringRule == "legacy" && scoringMode == factor.ModeLegacy {
@@ -635,6 +735,12 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		}
 		sentBlocked, sentBlockReason := isNegativeSentimentBlocked(rawSentPtr, symEventRatio[cand.Symbol])
 		riskWarning := "无"
+		highRiskEvent, highRiskBlocked := highRiskBlocks[pickSymbolKey(mkt, cand.Symbol)]
+		if highRiskBlocked {
+			sentBlocked = true
+			sentBlockReason = "高危事件：" + highRiskEvent.EventType + " " + highRiskEvent.Summary
+			filteredOut["highRiskEvent"]++
+		}
 		if sentBlocked {
 			decision.Signal = "SELL"
 			reco, stance = "回避", "偏空"
@@ -689,7 +795,22 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 			"mlFromPool":  mlPoolSet[cand.Symbol],
 			"scoringMode": csOut.Score.ScoringMode, "neutralized": csOut.Score.Neutralized,
 			"legacyFactorScore": csOut.RawTotal, "rulePickScore": rulePickScore, "mlUsed": mlUsed, "mlBlendWeight": mlBlendWeight,
-			"aiDegraded": abState.Degraded,
+			"aiDegraded":    abState.Degraded,
+			"recallChannel": recallChannelsFor(cand.Symbol, top, featured, mlPool, fundPool, catalystPool),
+		}
+		if highRiskBlocked {
+			metricsObj["highRiskEventBlocked"] = true
+			metricsObj["highRiskEventReason"] = sentBlockReason
+		}
+		if rollout.Mode == "shadow" && hasML && mlEvalMeta.GatePassed {
+			delta := shadowPickScore - rulePickScore
+			metricsObj["shadowMlPickScore"] = shadowPickScore
+			metricsObj["shadowMlDelta"] = delta
+			mlShadowDeltaSum += delta
+			mlShadowCount++
+			if math.Abs(delta) > floatFrom(mlShadowSummary["maxAbsDelta"]) {
+				mlShadowSummary["maxAbsDelta"] = math.Abs(delta)
+			}
 		}
 		if hasML {
 			if mlPred.Has10d {
@@ -746,13 +867,35 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 	extra["neutralized"] = neutralizedAny
 	extra["multiSourceCoverage"] = multiCovered
 	extra["mlCovered"] = mlCovered
-	picked, portfolioRes := selectPortfolioPicks(scored, klineMap, spec.TradeDate, market.PicksPerMarket, exposure, regime)
+	if mlShadowCount > 0 {
+		mlShadowSummary["avgDelta"] = mlShadowDeltaSum / float64(mlShadowCount)
+	}
+	mlShadowSummary["count"] = mlShadowCount
+	extra["mlShadowSummary"] = mlShadowSummary
+	scoredSyms := make([]string, 0, len(scored))
+	for _, row := range scored {
+		scoredSyms = append(scoredSyms, stringFrom(row["symbol"]))
+	}
+	upcomingEarnings := s.loadUpcomingEarningsRiskSymbols(ctx, mkt, scoredSyms, spec.TradeDate)
+	upcomingEarningsCount := applyPickRiskCaps(scored, upcomingEarnings, mkt)
+	extra["upcomingEarningsCount"] = upcomingEarningsCount
+	priorHoldings := s.loadPreviousPickHoldings(ctx, mkt, spec.TradeDate)
+	picked, portfolioRes := selectPortfolioPicksWithPrior(scored, klineMap, spec.TradeDate, market.PicksPerMarket, exposure, regime, priorHoldings)
+	retainedSymbols := []string{}
+	for _, alloc := range portfolioRes.Allocations {
+		if alloc.Retained {
+			retainedSymbols = append(retainedSymbols, alloc.Symbol)
+		}
+	}
 	extra["portfolio"] = map[string]interface{}{
 		"grossExposure":    portfolioRes.GrossExposure,
 		"avgPairwiseCorr":  portfolioRes.AvgPairwiseCorr,
 		"maxIndustryShare": portfolioRes.MaxIndustryShare,
 		"corrPenalized":    portfolioRes.CorrPenalizedCnt,
 		"selectedCount":    len(picked),
+		"turnoverRate":     portfolioRes.TurnoverRate, "retainedCount": portfolioRes.RetainedCount,
+		"avgCvar95": portfolioRes.AvgCVaR95,
+		"retained":  retainedSymbols,
 	}
 	loadPickedSymbolNews(ctx, picked, func(ctx context.Context, symbol, name string) map[string]interface{} {
 		return s.loadSymbolNewsBundle(ctx, mkt, symbol, name, spec.TradeDate)
@@ -787,7 +930,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 	}
 	applyPickTieringWithRegime(picked, effectiveBuyTh, tierRegime)
 	if spec.UseAI && !abState.Degraded && len(picked) > 0 {
-		s.enrichTopPicksWithDebate(ctx, mkt, picked)
+		s.enrichTopPicksWithDebateAt(ctx, mkt, spec.TradeDate, picked)
 	}
 	rescalePickWeights(picked, exposure)
 	if err := s.replaceStockPickItems(ctx, pickID, picked); err != nil {
@@ -1074,9 +1217,11 @@ func (s *Service) replaceStockPickItems(ctx context.Context, pickID int64, picke
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `DELETE FROM market_stock_pick_item WHERE pick_id = ?`, pickID); err != nil {
+	if _, err = tx.ExecContext(ctx, "DELETE FROM market_stock_pick_item WHERE pick_id = ?", pickID); err != nil {
 		return err
 	}
+	queryNew := "INSERT INTO market_stock_pick_item (pick_id,rank_no,symbol,name,market,price,change_pct,factor_score,pick_score,`signal`,recommendation,stance,confidence,summary,indicator_review,sentiment_review,operation_advice,risk_warning,tags_json,source,factor_json,create_time,rule_recommendation,rule_stance,ai_degraded,pre_debate_recommendation,debate_verdict,debate_downgraded) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+	queryOld := "INSERT INTO market_stock_pick_item (pick_id,rank_no,symbol,name,market,price,change_pct,factor_score,pick_score,`signal`,recommendation,stance,confidence,summary,indicator_review,sentiment_review,operation_advice,risk_warning,tags_json,source,factor_json,create_time,rule_recommendation,rule_stance,ai_degraded) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 	for _, row := range picked {
 		tagsJSON, _ := json.Marshal(row["tags"])
 		factorJSON, _ := json.Marshal(row["metrics"])
@@ -1084,20 +1229,32 @@ func (s *Service) replaceStockPickItems(ctx context.Context, pickID int64, picke
 		if boolFrom(row["aiDegraded"], false) {
 			aiDegradedInt = 1
 		}
-		_, err = tx.ExecContext(ctx, `
-INSERT INTO market_stock_pick_item (
-  pick_id, rank_no, symbol, name, market, price, change_pct, factor_score, pick_score,
-  `+"`signal`"+`, recommendation, stance, confidence, summary, indicator_review, sentiment_review,
-  operation_advice, risk_warning, tags_json, source, factor_json, create_time,
-  rule_recommendation, rule_stance, ai_degraded
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			pickID, intFrom(row["rankNo"]), row["symbol"], row["name"], row["market"],
-			row["price"], row["changePct"], row["factorScore"], row["pickScore"],
-			row["signal"], row["recommendation"], row["stance"], row["confidence"],
-			row["summary"], row["indicatorReview"], row["sentimentReview"],
-			row["operationAdvice"], row["riskWarning"], string(tagsJSON), row["source"], string(factorJSON), nowBeijing(),
-			row["ruleRecommendation"], row["ruleStance"], aiDegradedInt,
-		)
+		metrics, _ := row["metrics"].(map[string]interface{})
+		preReco := row["preDebateRecommendation"]
+		if preReco == nil {
+			preReco = metrics["preDebateRecommendation"]
+		}
+		verdict := row["debateVerdict"]
+		if verdict == nil {
+			verdict = metrics["debateVerdict"]
+		}
+		downgraded := row["debateDowngraded"]
+		if downgraded == nil {
+			downgraded = metrics["debateDowngraded"]
+		}
+		args := []interface{}{pickID, intFrom(row["rankNo"]), row["symbol"], row["name"], row["market"], row["price"], row["changePct"], row["factorScore"], row["pickScore"], row["signal"], row["recommendation"], row["stance"], row["confidence"], row["summary"], row["indicatorReview"], row["sentimentReview"], row["operationAdvice"], row["riskWarning"], string(tagsJSON), row["source"], string(factorJSON), nowBeijing(), row["ruleRecommendation"], row["ruleStance"], aiDegradedInt}
+		var preRecoVal interface{}
+		if s := llm.TruncateRunes(strings.TrimSpace(stringFrom(preReco)), 16); s != "" {
+			preRecoVal = s
+		}
+		var verdictVal interface{}
+		if s := llm.TruncateRunes(strings.TrimSpace(stringFrom(verdict)), 32); s != "" {
+			verdictVal = s
+		}
+		_, err = tx.ExecContext(ctx, queryNew, append(args, preRecoVal, verdictVal, boolToTinyInt(boolFrom(downgraded, false)))...)
+		if isMissingColumnErr(err) {
+			_, err = tx.ExecContext(ctx, queryOld, args...)
+		}
 		if err != nil {
 			return err
 		}

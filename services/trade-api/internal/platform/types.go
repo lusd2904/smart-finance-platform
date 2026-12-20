@@ -22,6 +22,9 @@ type BacktestRunResult struct {
 	Calmar          float64                `json:"calmar"`
 	Turnover        float64                `json:"turnover"`
 	SampleWarning   string                 `json:"sampleWarning,omitempty"`
+	WeightMode      string                 `json:"weightMode,omitempty"`
+	WeightSource    string                 `json:"weightSource,omitempty"`
+	InSampleWarning string                 `json:"inSampleWarning,omitempty"`
 	Equity          []backtest.EquityPoint `json:"equity,omitempty"`
 	Message         string                 `json:"message"`
 	OK              bool                   `json:"ok"`

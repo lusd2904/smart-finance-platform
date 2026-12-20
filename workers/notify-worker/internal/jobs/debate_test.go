@@ -5,14 +5,228 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 )
+
+func TestDebateStructuredEvidenceIncludesABSAAndFinancialMetrics(t *testing.T) {
+	var sawABSAFilter, sawMarketFinancial bool
+	conn := &p12Connector{query: func(q string, args []driver.NamedValue) (driver.Rows, error, bool) {
+		switch {
+		case strings.Contains(q, "FROM sentiment_entity_impact"):
+			sawABSAFilter = strings.Contains(q, "COALESCE(revoked,0)=0") && len(args) == 2 && args[0].Value == "US" && args[1].Value == "AAPL"
+			return &stockPickP5Rows{cols: []string{"event_type", "role", "sentiment", "surprise", "novelty", "high_risk", "summary", "event_time"}, rows: [][]driver.Value{{"earnings", "company", 0.8, 12.5, 0.7, int64(0), "营收超预期", nil}}}, nil, true
+		case strings.Contains(q, "FROM research_company_financials"):
+			sawMarketFinancial = strings.Contains(q, "market = ?") && strings.Contains(q, "ORDER BY filed_date DESC, period_end DESC") && len(args) == 2 && args[0].Value == "US" && args[1].Value == "AAPL"
+			return &stockPickP5Rows{cols: []string{"filed_date", "period_end", "revenue_yoy", "net_income_yoy", "gross_margin", "operating_margin", "eps_surprise_pct"}, rows: [][]driver.Value{{"2026-11-01", "2026-09-30", 12.5, 8.2, 42.3, 18.4, 6.1}}}, nil, true
+		}
+		return nil, nil, false
+	}}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+	svc := &Service{db: db}
+	evidences := renumberDebateEvidences(append(svc.loadDebateABSAEvidences(context.Background(), "US", "AAPL"), svc.loadDebateFinancialEvidence(context.Background(), "US", "AAPL")...))
+	if !sawABSAFilter || !sawMarketFinancial || len(evidences) != 2 {
+		t.Fatalf("expected market scoped ABSA and financial evidence, filters=%v/%v evidence=%+v", sawABSAFilter, sawMarketFinancial, evidences)
+	}
+	if evidences[0].Source != "ABSA结构化事件" || !strings.Contains(evidences[0].Summary, "惊喜度=12.50") || !strings.Contains(evidences[0].Summary, "营收超预期") {
+		t.Fatalf("ABSA fields were not assembled: %+v", evidences[0])
+	}
+	if evidences[1].Source != "财报与XBRL指标" || !strings.Contains(evidences[1].Summary, "revenue_yoy=12.5") || !strings.Contains(evidences[1].Summary, "gross_margin=42.3") {
+		t.Fatalf("financial metrics were not assembled: %+v", evidences[1])
+	}
+	citOK, numOK, warnings := ValidateDebateCitationsAndNumbers(evidences, "结构化事件惊喜度 12.5 [src1]，营收同比 12.5、毛利率 42.3 [src2]", []string{"src1", "src2"})
+	if !citOK || !numOK || len(warnings) != 0 {
+		t.Fatalf("structured values should validate: citations=%v numbers=%v warnings=%v", citOK, numOK, warnings)
+	}
+}
+
+func TestEnrichTopPicksDebatePointInTimeBackfillGuards(t *testing.T) {
+	oldToday := pickMarketToday
+	pickMarketToday = func(string) string { return "2026-12-17" }
+	t.Cleanup(func() { pickMarketToday = oldToday })
+	wantEnd := time.Date(2026, time.December, 11, 4, 59, 59, 0, time.UTC)
+	for _, legacy := range []bool{false, true} {
+		name := "current schema"
+		if legacy {
+			name = "legacy schema"
+		}
+		t.Run(name, func(t *testing.T) {
+			var abQueries, absaQueries, financialQueries int
+			conn := &p12Connector{query: func(q string, args []driver.NamedValue) (driver.Rows, error, bool) {
+				switch {
+				case strings.Contains(q, "FROM algo_debate_ab_attribution"):
+					abQueries++
+					if !strings.Contains(q, "as_of <= ?") || len(args) != 2 || args[0].Value != "US" || args[1].Value != "2026-12-10" {
+						t.Errorf("AB attribution must use decision date: query=%s args=%v", q, args)
+					}
+					return &stockPickP5Rows{cols: []string{"debate_degraded", "degrade_reason"}, rows: [][]driver.Value{{int64(0), ""}}}, nil, true
+				case strings.Contains(q, "FROM ai_models"):
+					return &stockPickP5Rows{cols: []string{"model_id", "base_url", "api_key", "model_code", "temperature", "scope"}, rows: [][]driver.Value{{int64(1), "offline", "k", "mock", .2, "market"}}}, nil, true
+				case strings.Contains(q, "FROM sentiment_entity_impact"):
+					absaQueries++
+					if !strings.Contains(q, "event_time >= ? AND event_time <= ?") || strings.Contains(q, "UTC_TIMESTAMP()") || len(args) != 4 {
+						t.Errorf("ABSA must retain bounded history window: query=%s args=%v", q, args)
+					} else {
+						start, startOK := args[2].Value.(time.Time)
+						end, endOK := args[3].Value.(time.Time)
+						if args[0].Value != "US" || args[1].Value != "AAPL" || !startOK || !endOK || !start.Equal(wantEnd.Add(-72*time.Hour)) || !end.Equal(wantEnd) || end.Location() != time.UTC {
+							t.Errorf("ABSA window must end at US local decision-day end in UTC: args=%v", args)
+						}
+					}
+					if legacy && absaQueries == 1 {
+						if !strings.Contains(q, "COALESCE(revoked,0)=0") {
+							t.Errorf("first ABSA query must exclude revoked events: %s", q)
+						}
+						return nil, errors.New("Error 1054: Unknown column 'revoked' in 'where clause'"), true
+					}
+					if strings.Contains(q, "COALESCE(revoked,0)=0") == legacy {
+						t.Errorf("unexpected revoked filter after schema fallback: %s", q)
+					}
+					return &stockPickP5Rows{cols: []string{"event_type", "role", "sentiment", "surprise", "novelty", "high_risk", "summary", "event_time"}, rows: [][]driver.Value{{"earnings", "company", .8, 12.5, .7, int64(0), "营收超预期", wantEnd.Add(-time.Hour)}}}, nil, true
+				case strings.Contains(q, "FROM research_company_financials"):
+					financialQueries++
+					if !legacy || financialQueries == 1 {
+						guard := "AND ((filed_date IS NOT NULL AND filed_date <= ?) OR (filed_date IS NULL AND period_end <= DATE_SUB(?, INTERVAL 45 DAY)))"
+						if !strings.Contains(q, guard) || len(args) != 4 || args[0].Value != "US" || args[1].Value != "AAPL" || args[2].Value != "2026-12-10" || args[3].Value != "2026-12-10" {
+							t.Errorf("financial query must enforce filing date and 45-day fallback: query=%s args=%v", q, args)
+						}
+						if legacy {
+							return nil, errors.New("Error 1054: Unknown column 'filed_date' in 'field list'"), true
+						}
+						return &stockPickP5Rows{cols: []string{"filed_date", "period_end", "revenue_yoy", "net_income_yoy", "gross_margin", "operating_margin", "eps_surprise_pct"}, rows: [][]driver.Value{{"2026-11-01", "2026-09-30", 12.5, 8.2, 42.3, 18.4, 6.1}}}, nil, true
+					}
+					if strings.Contains(q, "filed_date") || !strings.Contains(q, "AND period_end <= DATE_SUB(?, INTERVAL 45 DAY)") || len(args) != 3 || args[0].Value != "US" || args[1].Value != "AAPL" || args[2].Value != "2026-12-10" {
+						t.Errorf("legacy financial query must retain 45-day cutoff: query=%s args=%v", q, args)
+					}
+					return &stockPickP5Rows{cols: []string{"period_end", "revenue_yoy", "net_income_yoy", "gross_margin", "operating_margin", "eps_surprise_pct"}, rows: [][]driver.Value{{"2026-09-30", 12.5, 8.2, 42.3, 18.4, 6.1}}}, nil, true
+				}
+				return nil, nil, false
+			}}
+			db := sql.OpenDB(conn)
+			defer db.Close()
+			row := map[string]interface{}{"symbol": "AAPL", "tradeDate": "2026-12-17", "recommendation": "买入", "metrics": map[string]interface{}{}}
+			(&Service{db: db}).enrichTopPicksWithDebateAt(context.Background(), "US", "2026-12-10", []map[string]interface{}{row})
+			wantQueries := 1
+			if legacy {
+				wantQueries = 2
+			}
+			if abQueries != 1 || absaQueries != wantQueries || financialQueries != wantQueries {
+				t.Fatalf("unexpected evidence query counts: AB=%d ABSA=%d financial=%d", abQueries, absaQueries, financialQueries)
+			}
+			result, ok := row["metrics"].(map[string]interface{})["debate"].(DebateResult)
+			if !ok || result.EvidenceCount != 3 {
+				t.Fatalf("point-in-time evidence must reach debate: %+v", row)
+			}
+		})
+	}
+}
+
+func TestEnrichTopPicksDebateResolvesDecisionDate(t *testing.T) {
+	oldToday := pickMarketToday
+	pickMarketToday = func(string) string { return "2026-12-17" }
+	t.Cleanup(func() { pickMarketToday = oldToday })
+	for _, tc := range []struct {
+		name, explicit, rowDate, want string
+		useWrapper                    bool
+	}{
+		{"explicit overrides row", " 2026-12-10 ", "2026-12-11", "2026-12-10", false},
+		{"row fallback", " ", " 2026-12-11 ", "2026-12-11", false},
+		{"today fallback", "", " ", "2026-12-17", false},
+		{"wrapper uses row", "", "2026-12-10", "2026-12-10", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sawAB bool
+			conn := &p12Connector{query: func(q string, args []driver.NamedValue) (driver.Rows, error, bool) {
+				if strings.Contains(q, "FROM algo_debate_ab_attribution") {
+					sawAB = true
+					if len(args) != 2 || args[1].Value != tc.want {
+						t.Errorf("decision date args=%v want=%s", args, tc.want)
+					}
+					return &stockPickP5Rows{cols: []string{"debate_degraded", "degrade_reason"}}, nil, true
+				}
+				if strings.Contains(q, "FROM ai_models") {
+					return &stockPickP5Rows{cols: []string{"model_id", "base_url", "api_key", "model_code", "temperature", "scope"}}, nil, true
+				}
+				return nil, nil, false
+			}}
+			db := sql.OpenDB(conn)
+			defer db.Close()
+			svc := &Service{db: db}
+			picked := []map[string]interface{}{{"symbol": "AAPL", "tradeDate": tc.rowDate}}
+			if tc.useWrapper {
+				svc.enrichTopPicksWithDebate(context.Background(), "US", picked)
+			} else {
+				svc.enrichTopPicksWithDebateAt(context.Background(), "US", tc.explicit, picked)
+			}
+			if !sawAB {
+				t.Fatal("expected AB attribution query")
+			}
+		})
+	}
+}
+
+func debateEnrichmentDB(t *testing.T, srvURL string, degraded bool) *sql.DB {
+	t.Helper()
+	conn := &p12Connector{query: func(q string, _ []driver.NamedValue) (driver.Rows, error, bool) {
+		switch {
+		case strings.Contains(q, "FROM algo_debate_ab_attribution"):
+			flag := int64(0)
+			if degraded {
+				flag = 1
+			}
+			return &stockPickP5Rows{cols: []string{"debate_degraded", "degrade_reason"}, rows: [][]driver.Value{{flag, "负向净Alpha"}}}, nil, true
+		case strings.Contains(q, "FROM ai_models"):
+			return &stockPickP5Rows{cols: []string{"model_id", "base_url", "api_key", "model_code", "temperature", "scope"}, rows: [][]driver.Value{{int64(1), srvURL, "k", "mock", .2, "market"}}}, nil, true
+		case strings.Contains(q, "FROM sentiment_entity_impact"), strings.Contains(q, "FROM research_company_financials"):
+			return nil, errors.New("Error 1146: table doesn't exist"), true
+		}
+		return nil, nil, false
+	}}
+	return sql.OpenDB(conn)
+}
+
+func TestEnrichTopPicksDebateRespectsABDegradedGate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		content := `{"stance":"回避","thesis":"短期风险偏高 [src1]","citedSources":["src1"],"confidence":85}`
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"choices": []map[string]interface{}{{"message": map[string]string{"content": content}}}})
+	}))
+	defer srv.Close()
+	db := debateEnrichmentDB(t, srv.URL, true)
+	defer db.Close()
+	row := map[string]interface{}{"symbol": "AAPL", "recommendation": "买入", "stance": "偏多", "operationAdvice": "分批买入", "metrics": map[string]interface{}{}}
+	(&Service{db: db, llm: llm.NewClientWithHTTP(srv.Client())}).enrichTopPicksWithDebate(context.Background(), "US", []map[string]interface{}{row})
+	metrics := row["metrics"].(map[string]interface{})
+	if row["recommendation"] != "买入" || row["stance"] != "偏多" || row["operationAdvice"] != "分批买入" || row["preDebateRecommendation"] != "买入" || metrics["preDebateRecommendation"] != "买入" || metrics["debateDegraded"] != true || metrics["debateDegradeReason"] != "负向净Alpha" {
+		t.Fatalf("degraded debate must preserve recommendation and record gate: row=%v metrics=%v", row, metrics)
+	}
+	if _, ok := metrics["debate"].(DebateResult); !ok || row["debateVerdict"] != "回避" || row["debateDowngraded"] != false {
+		t.Fatalf("degraded debate analysis should remain visible without downgrade: row=%v", row)
+	}
+}
+
+func TestEnrichTopPicksDebateRecordsNormalDowngrade(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		content := `{"stance":"回避","thesis":"短期风险偏高 [src1]","citedSources":["src1"],"confidence":85}`
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"choices": []map[string]interface{}{{"message": map[string]string{"content": content}}}})
+	}))
+	defer srv.Close()
+	db := debateEnrichmentDB(t, srv.URL, false)
+	defer db.Close()
+	row := map[string]interface{}{"symbol": "AAPL", "recommendation": "买入", "metrics": map[string]interface{}{}}
+	(&Service{db: db, llm: llm.NewClientWithHTTP(srv.Client())}).enrichTopPicksWithDebate(context.Background(), "US", []map[string]interface{}{row})
+	metrics := row["metrics"].(map[string]interface{})
+	if row["recommendation"] != "观望" || row["preDebateRecommendation"] != "买入" || metrics["preDebateRecommendation"] != "买入" || row["debateVerdict"] != "回避" || row["debateDowngraded"] != true || metrics["debateDowngraded"] != true {
+		t.Fatalf("expected recorded normal downgrade: row=%v metrics=%v", row, metrics)
+	}
+}
 
 func TestValidateDebateCitationsAndNumbers(t *testing.T) {
 	evs := []EvidenceItem{

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -603,18 +604,41 @@ ORDER BY change_time DESC LIMIT 20`)
 
 // HighRiskEventAlertItem represents a newly detected severe negative corporate event impact.
 type HighRiskEventAlertItem struct {
-	ImpactID     int64
-	ClusterID    int64
-	Symbol       string
-	Market       string
-	EventType    string
-	Sentiment    float64
-	Surprise     float64
-	RepTitle     string
-	RepSource    string
-	RepURL       string
-	Summary      string
-	WatchlistHit bool
+	ImpactID        int64
+	ClusterID       int64
+	AnalysisVersion int
+	Symbol          string
+	Market          string
+	EventType       string
+	Sentiment       float64
+	Surprise        float64
+	RepTitle        string
+	RepSource       string
+	RepURL          string
+	Summary         string
+	WatchlistHit    bool
+}
+
+func isUnknownColumnErr(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "1054") || strings.Contains(strings.ToLower(err.Error()), "unknown column"))
+}
+
+func canonicalAlertSymbol(symbol, market string) string {
+	s := strings.ToUpper(strings.TrimSpace(symbol))
+	switch strings.ToUpper(strings.TrimSpace(market)) {
+	case "HK":
+		s = strings.TrimSuffix(s, ".HK")
+		if n, err := strconv.Atoi(s); err == nil {
+			s = fmt.Sprintf("%04d", n)
+		}
+	case "CN":
+		for _, suffix := range []string{".SH", ".SZ", ".BJ"} {
+			s = strings.TrimSuffix(s, suffix)
+		}
+	case "US":
+		s = strings.TrimSuffix(s, ".US")
+	}
+	return s
 }
 
 func buildHighRiskEventCard(items []HighRiskEventAlertItem) map[string]interface{} {
@@ -678,17 +702,32 @@ func pushHighRiskEventAlertsWithSender(
 	if db == nil {
 		return 0, nil
 	}
-	rows, err := db.QueryContext(ctx, `
+	query := `
+SELECT i.id, i.cluster_id, i.symbol, IFNULL(i.market,''), IFNULL(i.event_type,''),
+       i.sentiment, i.surprise, IFNULL(i.summary,''),
+       IFNULL(c.rep_title,''), IFNULL(c.rep_source,''), IFNULL(c.rep_url,''), IFNULL(i.analysis_version,1)
+FROM sentiment_entity_impact i
+JOIN sentiment_event_cluster c ON c.cluster_id = i.cluster_id
+WHERE i.high_risk = 1
+  AND i.alerted = 0
+  AND i.revoked = 0
+  AND i.event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
+ORDER BY i.event_time DESC, ABS(i.surprise) DESC
+LIMIT 15`
+	rows, err := db.QueryContext(ctx, query)
+	versionColumns := true
+	if isUnknownColumnErr(err) {
+		versionColumns = false
+		rows, err = db.QueryContext(ctx, `
 SELECT i.id, i.cluster_id, i.symbol, IFNULL(i.market,''), IFNULL(i.event_type,''),
        i.sentiment, i.surprise, IFNULL(i.summary,''),
        IFNULL(c.rep_title,''), IFNULL(c.rep_source,''), IFNULL(c.rep_url,'')
 FROM sentiment_entity_impact i
 JOIN sentiment_event_cluster c ON c.cluster_id = i.cluster_id
-WHERE i.high_risk = 1
-  AND i.alerted = 0
+WHERE i.high_risk = 1 AND i.alerted = 0
   AND i.event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
-ORDER BY i.event_time DESC, ABS(i.surprise) DESC
-LIMIT 15`)
+ORDER BY i.event_time DESC, ABS(i.surprise) DESC LIMIT 15`)
+	}
 	if err != nil {
 		if strings.Contains(err.Error(), "1146") {
 			err = nil
@@ -698,11 +737,18 @@ LIMIT 15`)
 	items := []HighRiskEventAlertItem{}
 	for rows.Next() {
 		var it HighRiskEventAlertItem
-		if rows.Scan(
-			&it.ImpactID, &it.ClusterID, &it.Symbol, &it.Market, &it.EventType,
-			&it.Sentiment, &it.Surprise, &it.Summary,
-			&it.RepTitle, &it.RepSource, &it.RepURL,
-		) == nil {
+		var scanErr error
+		if versionColumns {
+			scanErr = rows.Scan(
+				&it.ImpactID, &it.ClusterID, &it.Symbol, &it.Market, &it.EventType,
+				&it.Sentiment, &it.Surprise, &it.Summary,
+				&it.RepTitle, &it.RepSource, &it.RepURL, &it.AnalysisVersion)
+		} else {
+			scanErr = rows.Scan(&it.ImpactID, &it.ClusterID, &it.Symbol, &it.Market, &it.EventType,
+				&it.Sentiment, &it.Surprise, &it.Summary, &it.RepTitle, &it.RepSource, &it.RepURL)
+			it.AnalysisVersion = 1
+		}
+		if scanErr == nil {
 			items = append(items, it)
 		}
 	}
@@ -724,29 +770,34 @@ LIMIT 15`)
 	}
 
 	watched := map[string]bool{}
-	if wRows, wErr := db.QueryContext(ctx, `SELECT DISTINCT UPPER(symbol) FROM market_watchlist WHERE enabled='1'`); wErr == nil {
+	wRows, wErr := db.QueryContext(ctx, `SELECT DISTINCT UPPER(market), UPPER(symbol) FROM market_watchlist WHERE enabled='1'`)
+	if wErr != nil && isUnknownColumnErr(wErr) {
+		wRows, wErr = db.QueryContext(ctx, `SELECT DISTINCT '', UPPER(symbol) FROM market_watchlist WHERE enabled='1'`)
+	}
+	if wErr == nil {
 		for wRows.Next() {
-			var sym string
-			if wRows.Scan(&sym) == nil {
-				watched[strings.TrimSpace(sym)] = true
+			var market, sym string
+			if wRows.Scan(&market, &sym) == nil {
+				market = strings.ToUpper(strings.TrimSpace(market))
+				sym = strings.ToUpper(strings.TrimSpace(sym))
+				watched[market+"|"+sym] = true
+				watched[market+"|"+canonicalAlertSymbol(sym, market)] = true
 			}
 		}
 		_ = wRows.Close()
 	}
 	for idx := range items {
 		symU := strings.ToUpper(strings.TrimSpace(items[idx].Symbol))
-		base := symU
-		if dot := strings.IndexByte(base, '.'); dot > 0 {
-			base = base[:dot]
-		}
-		items[idx].WatchlistHit = watched[symU] || watched[base]
+		mkt := strings.ToUpper(strings.TrimSpace(items[idx].Market))
+		canon := canonicalAlertSymbol(symU, mkt)
+		items[idx].WatchlistHit = watched[mkt+"|"+symU] || watched[mkt+"|"+canon] || watched["|"+symU] || watched["|"+canon]
 	}
 
 	if rdb != nil {
 		filtered := make([]HighRiskEventAlertItem, 0, len(items))
 		now := time.Now()
 		for _, it := range items {
-			dkey := fmt.Sprintf("sfp:notify:hr_event:%d", it.ImpactID)
+			dkey := fmt.Sprintf("sfp:notify:hr_event:%d:v%d", it.ImpactID, max(1, it.AnalysisVersion))
 			if claimAlertDedup(ctx, rdb, dkey, now) {
 				filtered = append(filtered, it)
 			}
@@ -778,10 +829,18 @@ LIMIT 15`)
 		for i, it := range items {
 			args[i] = it.ImpactID
 		}
-		_, _ = db.ExecContext(ctx, "UPDATE sentiment_entity_impact SET alerted = 1 WHERE id IN ("+ph+")", args...)
+		if versionColumns {
+			for _, it := range items {
+				if _, uerr := db.ExecContext(ctx, `UPDATE sentiment_entity_impact SET alerted=1, alert_version=? WHERE id=? AND analysis_version=? AND revoked=0`, it.AnalysisVersion, it.ImpactID, it.AnalysisVersion); isUnknownColumnErr(uerr) {
+					_, _ = db.ExecContext(ctx, `UPDATE sentiment_entity_impact SET alerted=1 WHERE id=?`, it.ImpactID)
+				}
+			}
+		} else {
+			_, _ = db.ExecContext(ctx, "UPDATE sentiment_entity_impact SET alerted = 1 WHERE id IN ("+ph+")", args...)
+		}
 	} else if rdb != nil {
 		for _, it := range items {
-			releaseAlertDedup(ctx, rdb, fmt.Sprintf("sfp:notify:hr_event:%d", it.ImpactID))
+			releaseAlertDedup(ctx, rdb, fmt.Sprintf("sfp:notify:hr_event:%d:v%d", it.ImpactID, max(1, it.AnalysisVersion)))
 		}
 	}
 	return sent, nil

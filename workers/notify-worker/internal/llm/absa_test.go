@@ -96,3 +96,33 @@ func TestAnalyzeEventClusterABSAAndFallback(t *testing.T) {
 		t.Fatal("rumor half-life must be much shorter than earnings_beat PEAD")
 	}
 }
+
+func TestABSAEntityMarketAndCanonicalSymbols(t *testing.T) {
+	if got := inferMarketFromSymbol("NVDA"); got != "" {
+		t.Fatalf("market without suffix must remain unknown, got %q", got)
+	}
+	if got := CanonicalizeSymbol("00700.HK", "HK"); got != "0700" {
+		t.Fatalf("HK leading zeros not normalized: %q", got)
+	}
+	if got := CanonicalizeSymbol("600519.SH", "CN"); got != "600519" {
+		t.Fatalf("CN suffix not normalized: %q", got)
+	}
+	if got := CanonicalizeSymbol("BABA.US", "US"); got != "BABA" {
+		t.Fatalf("US suffix not normalized: %q", got)
+	}
+	out := normalizeABSAResult(&ABSAResult{EntityImpacts: []ABSAEntityImpact{
+		{Symbol: "0700.HK", Market: "HK", Role: "direct"},
+		{Symbol: "0700", Market: "HK", Role: "direct"},
+		{Symbol: "0700", Market: "US", Role: "direct"},
+	}})
+	if len(out.EntityImpacts) != 2 {
+		t.Fatalf("dedup key must include market and canonical symbol: %+v", out.EntityImpacts)
+	}
+}
+
+func TestABSAExplicitInvalidMarketRemainsVisibleForRejection(t *testing.T) {
+	out := normalizeABSAResult(&ABSAResult{EntityImpacts: []ABSAEntityImpact{{Symbol: "NVDA", Market: "HKEX", Role: "direct"}}})
+	if len(out.EntityImpacts) != 1 || out.EntityImpacts[0].Market != "HKEX" {
+		t.Fatalf("invalid explicit market must reach catalog validation for rejection: %+v", out.EntityImpacts)
+	}
+}

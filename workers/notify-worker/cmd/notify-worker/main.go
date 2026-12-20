@@ -86,6 +86,10 @@ func main() {
 		})
 	})
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if !reg.Authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		qCtx, qCancel := context.WithTimeout(r.Context(), 2*time.Second)
 		reg.SetGauge("sfp_notify_queue_depth", float64(consumer.QueueDepth(qCtx)))
 		reg.SetGauge("sfp_job_dead_letters", float64(consumer.DeadLetterDepth(qCtx)))

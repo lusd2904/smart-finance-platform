@@ -2,7 +2,7 @@ import { createApp, defineAsyncComponent } from 'vue'
 
 import Cookies from 'js-cookie'
 
-import { ElLoading, provideGlobalConfig } from 'element-plus'
+import { ElLoading, ElMessage, provideGlobalConfig } from 'element-plus'
 import locale from 'element-plus/es/locale/lang/zh-cn'
 
 // 深色模式变量
@@ -53,6 +53,19 @@ import DictTag from '@/components/DictTag'
 import MarketIndexStrip from '@/components/MarketIndexStrip'
 
 const app = createApp(App)
+
+// F1: 全局未捕获异常兜底（过滤 ResizeObserver 无害噪音，3s 节流提示避免刷屏）
+let lastGlobalErrorAt = 0
+app.config.errorHandler = (err, _instance, info) => {
+  const msg = String(err?.message || err || '')
+  if (msg.includes('ResizeObserver')) return
+  console.error('[GlobalError]', info, err)
+  const now = Date.now()
+  if (now - lastGlobalErrorAt > 3000) {
+    lastGlobalErrorAt = now
+    ElMessage.error('页面发生异常，请刷新或重试')
+  }
+}
 
 // 全局方法挂载
 app.config.globalProperties.useDict = useDict

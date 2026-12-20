@@ -73,6 +73,9 @@ type MultiSourceInputs struct {
 	CSRank          float64
 	Divergence      float64
 	PropagatedScore float64
+	ABSASurprise    float64
+	ABSANovelty     float64
+	HighRiskCount   int
 
 	HasSectorFlow   bool
 	SectorChangePct float64
@@ -235,6 +238,30 @@ func ComputeMultiSourceFamilies(in MultiSourceInputs) (fundamental, sentiment, s
 			clamp(in.CSRank*35.0, -35, 35)*0.16 +
 			prop100*0.45*0.18 +
 			smoothRamp(in.Divergence, -2.5, 2.5, -6, 6)
+		if in.ABSANovelty > 0 || in.ABSASurprise != 0 {
+			direction := 0.0
+			surprise := in.ABSASurprise
+			if !isFinite(surprise) {
+				surprise = 0
+			}
+			if surprise > 0 {
+				direction = 1
+			} else if surprise < 0 {
+				direction = -1
+			} else if s > 0 {
+				direction = 1
+			} else if s < 0 {
+				direction = -1
+			}
+			novelty := in.ABSANovelty
+			if !isFinite(novelty) {
+				novelty = 0
+			}
+			s += direction * 12.0 * clamp(novelty, 0, 1)
+		}
+		if in.HighRiskCount > 0 && s > 35 {
+			s = 35
+		}
 		v := roundN(clamp(s, -50, 50), 2)
 		sentiment = &v
 	}
@@ -501,51 +528,113 @@ func NeutralizeOLS(values []float64, industries []string, logCaps []float64) []f
 		yVec[r] = values[idx]
 	}
 
-	// Solve (X^T X + λI) β = X^T y
-	xtx := make([][]float64, p)
-	xty := make([]float64, p)
-	for i := 0; i < p; i++ {
-		xtx[i] = make([]float64, p)
-	}
-	for r := 0; r < n; r++ {
-		xr := xMat[r]
-		yr := yVec[r]
+	fit := func(weights []float64) ([]float64, bool) {
+		xtx := make([][]float64, p)
+		xty := make([]float64, p)
 		for i := 0; i < p; i++ {
-			if xr[i] == 0 {
-				continue
+			xtx[i] = make([]float64, p)
+		}
+		for r := 0; r < n; r++ {
+			w := 1.0
+			if weights != nil {
+				w = weights[r]
 			}
-			xty[i] += xr[i] * yr
-			for j := i; j < p; j++ {
-				if xr[j] != 0 {
-					xtx[i][j] += xr[i] * xr[j]
+			xr := xMat[r]
+			yr := yVec[r]
+			for i := 0; i < p; i++ {
+				if xr[i] == 0 {
+					continue
+				}
+				xty[i] += w * xr[i] * yr
+				for j := i; j < p; j++ {
+					if xr[j] != 0 {
+						xtx[i][j] += w * xr[i] * xr[j]
+					}
 				}
 			}
 		}
+		for i := 0; i < p; i++ {
+			for j := 0; j < i; j++ {
+				xtx[i][j] = xtx[j][i]
+			}
+			if i > 0 {
+				xtx[i][i] += 1e-6
+			}
+		}
+		return solveLinear(xtx, xty)
 	}
-	for i := 0; i < p; i++ {
-		for j := 0; j < i; j++ {
-			xtx[i][j] = xtx[j][i]
+	residuals := func(beta []float64) []float64 {
+		rs := make([]float64, n)
+		for r := 0; r < n; r++ {
+			pred := 0.0
+			for j := 0; j < p; j++ {
+				pred += xMat[r][j] * beta[j]
+			}
+			rs[r] = yVec[r] - pred
 		}
-		if i > 0 {
-			xtx[i][i] += 1e-6
-		}
+		return rs
 	}
 
-	beta, ok := solveLinear(xtx, xty)
+	beta, ok := fit(nil)
 	if !ok {
 		return centerValid(out, validIdx)
 	}
-	resSum := 0.0
-	for r, idx := range validIdx {
-		pred := 0.0
-		for j := 0; j < p; j++ {
-			pred += xMat[r][j] * beta[j]
+	var finalWeights []float64
+	if n >= 10 && n-p >= 5 {
+		for iter := 0; iter < 2; iter++ {
+			rs := residuals(beta)
+			med := median(append([]float64(nil), rs...))
+			dev := make([]float64, len(rs))
+			maxDev := 0.0
+			for i, r := range rs {
+				d := math.Abs(r - med)
+				dev[i] = d
+				if d > maxDev {
+					maxDev = d
+				}
+			}
+			scale := math.Max(1.4826*median(dev), 1e-6)
+			if scale <= 1.000001e-6 {
+				sd := sampleStd(rs)
+				if sd > 1e-6 {
+					scale = sd
+				} else {
+					break
+				}
+			}
+			if maxDev <= 2.8*scale {
+				break
+			}
+			delta := 1.8 * scale
+			weights := make([]float64, n)
+			for i, r := range rs {
+				d := math.Abs(r - med)
+				weights[i] = 1
+				if d > delta {
+					weights[i] = delta / d
+				}
+			}
+			finalWeights = weights
+			updated, fitOK := fit(weights)
+			if !fitOK {
+				break
+			}
+			beta = updated
 		}
-		resid := yVec[r] - pred
-		out[idx] = resid
-		resSum += resid
 	}
-	meanResid := resSum / float64(n)
+	finalResiduals := residuals(beta)
+	resSum, weightSum := 0.0, 0.0
+	for r, idx := range validIdx {
+		resid := finalResiduals[r]
+		out[idx] = resid
+		w := 1.0
+		if finalWeights != nil {
+			w = finalWeights[r]
+		}
+		resSum += w * resid
+		weightSum += w
+	}
+	meanResid := resSum / weightSum
 	for _, idx := range validIdx {
 		out[idx] -= meanResid
 	}

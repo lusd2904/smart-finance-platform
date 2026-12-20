@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -23,6 +24,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/store"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/transportcrypto"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/rbac"
 )
 
 type Server struct {
@@ -86,7 +88,15 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
 	}
-	response.SuccessFlat(w, "登录成功", map[string]interface{}{"token": token})
+	if err := setSessionCookies(w, r, token, s.sessionCookieMaxAge()); err != nil {
+		response.Error(w, "会话初始化失败")
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Auth-Mode")), "cookie") {
+		response.SuccessFlat(w, "登录成功", map[string]interface{}{"authenticated": true})
+		return
+	}
+	response.SuccessFlat(w, "登录成功", map[string]interface{}{"token": token, "authenticated": true})
 }
 
 func (s *Server) GetInfo(w http.ResponseWriter, r *http.Request) {
@@ -94,6 +104,13 @@ func (s *Server) GetInfo(w http.ResponseWriter, r *http.Request) {
 	if user == nil {
 		response.Unauthorized(w, "用户未登录，请先完成登录")
 		return
+	}
+	if c, err := r.Cookie(rbac.SessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		if xc, xerr := r.Cookie(rbac.CSRFCookieName); xerr != nil || strings.TrimSpace(xc.Value) == "" {
+			if csrfTok, gerr := generateCSRFToken(); gerr == nil {
+				setCSRFCookie(w, r, csrfTok, s.sessionCookieMaxAge())
+			}
+		}
 	}
 	p := user.Payload
 	response.SuccessModel(w, "操作成功", map[string]interface{}{
@@ -128,22 +145,102 @@ func (s *Server) GetRouters(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) Logout(w http.ResponseWriter, r *http.Request) {
-	token, _ := parseBearer(r.Header.Get("Authorization"))
-	_ = s.Auth.Logout(r.Context(), token)
+	tok, fromCookie, _ := rbac.ExtractRequestToken(r)
+	if fromCookie {
+		if err := rbac.ValidateCookieCSRF(r); err != nil {
+			response.Forbidden(w, err.Error())
+			return
+		}
+	}
+	if s.Auth != nil && tok != "" {
+		_ = s.Auth.Logout(r.Context(), tok)
+	}
+	clearSessionCookies(w, r)
 	response.SuccessMsg(w, "退出成功")
 }
 
-func parseBearer(header string) (string, error) {
-	return authParseBearer(header)
+func (s *Server) sessionCookieMaxAge() int {
+	if s != nil && s.Config != nil && s.Config.JWTExpire > 0 {
+		return int(s.Config.JWTExpire.Seconds())
+	}
+	return 8 * 3600
 }
 
-// avoid importing unexported - duplicate minimal parse
-func authParseBearer(header string) (string, error) {
-	h := header
-	if len(h) > 7 && (h[:7] == "Bearer " || h[:7] == "bearer ") {
-		return h[7:], nil
+func isSecureRequest(r *http.Request) bool {
+	if r == nil {
+		return false
 	}
-	return h, nil
+	if r.TLS != nil {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		return true
+	}
+	if strings.Contains(strings.ToLower(r.Header.Get("CF-Visitor")), `"https"`) {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Origin"))), "https://")
+}
+
+func generateCSRFToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func setCSRFCookie(w http.ResponseWriter, r *http.Request, csrfTok string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     rbac.CSRFCookieName,
+		Value:    csrfTok,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: false,
+		Secure:   isSecureRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func setSessionCookies(w http.ResponseWriter, r *http.Request, token string, maxAge int) error {
+	csrfTok, err := generateCSRFToken()
+	if err != nil {
+		return err
+	}
+	secure := isSecureRequest(r)
+	http.SetCookie(w, &http.Cookie{
+		Name:     rbac.SessionCookieName,
+		Value:    token,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+	setCSRFCookie(w, r, csrfTok, maxAge)
+	return nil
+}
+
+func clearSessionCookies(w http.ResponseWriter, r *http.Request) {
+	secure := isSecureRequest(r)
+	http.SetCookie(w, &http.Cookie{
+		Name:     rbac.SessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     rbac.CSRFCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: false,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
 }
 
 func generateUUID() string {

@@ -3,21 +3,30 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
 const (
-	maxJSONBodyBytes  int64 = 1 << 20 // 1 MiB
-	llmRateLimitMax   int64 = 30      // 每用户每分钟最多发起 30 次 LLM 对话/研判请求
-	llmRateWindow           = time.Minute
-	queueRateLimitMax int64 = 20 // 每用户每分钟最多提交 20 次队列任务
+	maxJSONBodyBytes           int64 = 1 << 20 // 1 MiB
+	llmRateLimitMax            int64 = 30      // 每用户每分钟最多发起 30 次 LLM 对话/研判请求
+	llmRateWindow                    = time.Minute
+	queueRateLimitMax          int64 = 20 // 每用户每分钟最多提交 20 次队列任务
+	defaultDailyLLMTokenBudget int64 = 500000
+	dailyLLMTokenTTL                 = 25 * time.Hour
 )
 
 var reSafeSymbol = regexp.MustCompile(`^[A-Za-z0-9._-]{1,20}$`)
@@ -68,6 +77,91 @@ func checkUserLLMRateLimit(ctx context.Context, kv openKV, userID int64) error {
 		return fmt.Errorf("模型调用过于频繁，请稍后再试")
 	}
 	return nil
+}
+
+type incrByTTLKV interface {
+	IncrByWithTTL(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error)
+}
+
+func dailyLLMTokenBudget() int64 {
+	raw := strings.TrimSpace(os.Getenv("LLM_DAILY_TOKEN_BUDGET"))
+	if strings.EqualFold(raw, "unlimited") {
+		return 0
+	}
+	if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+		return n
+	}
+	return defaultDailyLLMTokenBudget
+}
+
+func dailyLLMTokenKey(userID int64, now time.Time) string {
+	return fmt.Sprintf("sfp:intel:llm:tok:%d:%s", userID, now.UTC().Format("2006-01-02"))
+}
+
+func checkUserLLMDailyTokenBudget(ctx context.Context, kv openKV, userID int64) error {
+	if kv == nil || userID <= 0 {
+		return nil
+	}
+	budget := dailyLLMTokenBudget()
+	if budget <= 0 {
+		return nil
+	}
+	used, err := kv.GetInt64(ctx, dailyLLMTokenKey(userID, time.Now()))
+	if err != nil {
+		if !errors.Is(err, redis.Nil) && !strings.Contains(strings.ToLower(err.Error()), "not found") {
+			return fmt.Errorf("AI 额度校验暂不可用，请稍后重试")
+		}
+		used = 0
+	}
+	if used >= budget {
+		return fmt.Errorf("今日 AI Token 额度已达上限，请明日再试")
+	}
+	return nil
+}
+
+func recordUserLLMTokens(ctx context.Context, kv openKV, userID, delta int64) {
+	if kv == nil || userID <= 0 || delta <= 0 {
+		return
+	}
+	key := dailyLLMTokenKey(userID, time.Now())
+	if ikv, ok := kv.(incrByTTLKV); ok {
+		_, _ = ikv.IncrByWithTTL(ctx, key, delta, dailyLLMTokenTTL)
+		return
+	}
+	used, _ := kv.GetInt64(ctx, key)
+	_ = kv.Set(ctx, key, strconv.FormatInt(used+delta, 10), dailyLLMTokenTTL)
+}
+
+func estimateLLMTokens(texts ...string) int64 {
+	totalRunes := 0
+	for _, s := range texts {
+		totalRunes += utf8.RuneCountInString(s)
+	}
+	est := int64(math.Ceil(float64(totalRunes) * 0.7))
+	if est < 16 {
+		return 16
+	}
+	return est
+}
+
+func metricsTotalTokens(metrics map[string]interface{}, fallbackTexts ...string) int64 {
+	if metrics != nil {
+		switch v := metrics["totalTokens"].(type) {
+		case int:
+			if v > 0 {
+				return int64(v)
+			}
+		case int64:
+			if v > 0 {
+				return v
+			}
+		case float64:
+			if v > 0 {
+				return int64(v)
+			}
+		}
+	}
+	return estimateLLMTokens(fallbackTexts...)
 }
 
 func checkQueueSubmitRateLimit(ctx context.Context, kv openKV, action string, userID int64, clientIP string) error {

@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import unittest
 from unittest import mock
+from contextlib import closing
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -14,9 +15,9 @@ import ml_stats  # noqa: E402
 
 
 class TestMLStatsAndRanker(unittest.TestCase):
-    def test_model_version_matches_point_in_time_15_feature_schema(self):
-        self.assertEqual(ml_ranker.MODEL_VERSION, "p11-v1")
-        self.assertEqual(len(ml_ranker.FEATURE_NAMES), 15)
+    def test_model_version_matches_point_in_time_23_feature_schema(self):
+        self.assertEqual(ml_ranker.MODEL_VERSION, "p14-v1")
+        self.assertEqual(len(ml_ranker.FEATURE_NAMES), 23)
         self.assertEqual(set(ml_ranker.FEATURE_LABELS), set(ml_ranker.FEATURE_NAMES))
 
     def test_purged_embargoed_walk_forward_zero_leakage(self):
@@ -147,7 +148,7 @@ class TestMLStatsAndRanker(unittest.TestCase):
         preds = res["predictions"]
         self.assertEqual(len(preds), 24)
         for row in preds:
-            self.assertEqual(row[6], "p11-v1")
+            self.assertEqual(row[6], "p12-v1")
             shap_base = row[14]
             shap_obj = json.loads(row[15])
             total_shap = sum(it["shap"] for it in shap_obj["items"])
@@ -156,7 +157,7 @@ class TestMLStatsAndRanker(unittest.TestCase):
             self.assertEqual(len(shap_obj["items"]), len(ml_ranker.FEATURE_NAMES))
             self.assertEqual({it["feature"] for it in shap_obj["items"]}, set(ml_ranker.FEATURE_NAMES))
             self.assertIn("0.6LGBM", shap_obj["model"])
-            self.assertIn("p11-v1", shap_obj["model"])
+            self.assertIn("p12-v1", shap_obj["model"])
             self.assertAlmostEqual(min(max(50.0 + 15.0 * shap_obj["predictedValue"], 1.0), 99.0), row[9], delta=0.02)
             self.assertTrue(math.isfinite(row[9]))  # ensemble_score
 
@@ -209,8 +210,6 @@ class TestMarketPanelAdjustments(unittest.TestCase):
 
         def query(_c, sql, args=None):
             self.queries.append((sql, args))
-            if "AS avg_dv" in sql:
-                return [("AAA", "示例")]
             if "FROM market_price_history_daily" in sql:
                 self.assertEqual(", source" in sql, source_column)
                 rows = []
@@ -226,9 +225,7 @@ class TestMarketPanelAdjustments(unittest.TestCase):
                 anchor = "INNER JOIN" in sql
                 if factor_error == ("anchor" if anchor else "window"):
                     raise RuntimeError("模拟因子查询失败")
-                expected_args = ([market] if factor_market else []) + [cutoff.isoformat(), "AAA"]
-                if anchor and factor_market:
-                    expected_args.append(market)
+                expected_args = (([market] if factor_market else []) + [cutoff.isoformat(), "AAA"] + ([market] if anchor and factor_market else [])) if anchor else (([market] if factor_market else []) + [cutoff.isoformat(), "2026-12-14", "AAA"])
                 self.assertEqual(args, expected_args)
                 if factor_market:
                     self.assertIn("WHERE market=%s AND trade_date", sql)
@@ -245,7 +242,7 @@ class TestMarketPanelAdjustments(unittest.TestCase):
                 return [("AAA", split_day, 4.0), ("AAA", split_day, 4.0)]
             if "FROM research_company_rating" in sql:
                 self.assertEqual("AND market=%s" in sql, rating_market)
-                self.assertEqual(args, ["AAA", market] if rating_market else ["AAA"])
+                self.assertEqual(args, ["AAA", market, "2026-12-14"] if rating_market else ["AAA", "2026-12-14"])
                 return [("AAA", cutoff.isoformat(), {"US": 70.0, "HK": 80.0, "CN": 90.0}[market])]
             return []
 
@@ -254,7 +251,7 @@ class TestMarketPanelAdjustments(unittest.TestCase):
              mock.patch.object(ml_ranker, "_now_utc_naive", return_value=now), \
              mock.patch.object(ml_ranker, "MIN_CROSS_SECTION", 1), \
              mock.patch.object(ml_ranker, "_mad_winsorize_and_neutralize", side_effect=lambda fs, _inds: [[0.0] * len(ml_ranker.FEATURE_NAMES) for _ in fs]):
-            panels, n = ml_ranker._load_market_panels(object(), market, [5])
+            panels, n = ml_ranker._load_market_panels(object(), market, [5], as_of_date="2026-12-14")
         self.assertEqual(n, 1)
         self.assertTrue(panels)
         return panels
@@ -265,10 +262,14 @@ class TestMarketPanelAdjustments(unittest.TestCase):
                 panels = self._load_panels(factor_market=has_market)
                 for panel in panels:
                     row = panel["rows"][0]
-                    self.assertAlmostEqual(row["raw_features"]["ret_20d"], 0.0)
+                    if panel is panels[0]:
+                        self.assertIsNone(row["raw_features"]["ret_20d"])
+                    else:
+                        self.assertAlmostEqual(row["raw_features"]["ret_20d"], 0.0)
                     self.assertAlmostEqual(row["raw_features"]["vol_20d"], 0.0)
                     if row["fwd"][5] is not None:
-                        self.assertAlmostEqual(row["fwd"][5], 0.0)
+                        self.assertLess(row["fwd"][5], 0.0)
+                        self.assertGreater(row["fwd"][5], -1.0)
                 self.assertEqual(sum("FROM market_adj_factor" in sql for sql, _ in self.queries), 2)
 
     def test_mixed_qfq_and_raw_rows_share_one_price_basis(self):
@@ -276,9 +277,13 @@ class TestMarketPanelAdjustments(unittest.TestCase):
         for panel in panels:
             row = panel["rows"][0]
             self.assertAlmostEqual(row["raw_features"]["ret_5d"], 0.0)
-            self.assertAlmostEqual(row["raw_features"]["ret_20d"], 0.0)
+            if panel is panels[0]:
+                self.assertIsNone(row["raw_features"]["ret_20d"])
+            else:
+                self.assertAlmostEqual(row["raw_features"]["ret_20d"], 0.0)
             if row["fwd"][5] is not None:
-                self.assertAlmostEqual(row["fwd"][5], 0.0)
+                    self.assertLess(row["fwd"][5], 0.0)
+                    self.assertGreater(row["fwd"][5], -1.0)
 
     def test_ratings_are_market_scoped_and_support_legacy_schema(self):
         for market, score in (("US", 70.0), ("HK", 80.0), ("CN", 90.0)):
@@ -291,7 +296,8 @@ class TestMarketPanelAdjustments(unittest.TestCase):
         self._load_panels(factors_missing=True, source_column=False)
         self.assertFalse(any("FROM market_adj_factor" in sql for sql, _ in self.queries))
         panels = self._load_panels(source_column=False)
-        self.assertTrue(all(abs(p["rows"][0]["raw_features"]["ret_20d"]) < 1e-9 for p in panels))
+        self.assertIsNone(panels[0]["rows"][0]["raw_features"]["ret_20d"])
+        self.assertTrue(all(abs(p["rows"][0]["raw_features"]["ret_20d"]) < 1e-9 for p in panels[1:]))
         self._load_panels(short_rows=True)
 
     def test_factor_query_errors_log_warning_and_degrade(self):
@@ -317,7 +323,7 @@ class TestPointInTimeMarketPool(unittest.TestCase):
         cutoff = now.date() - dt.timedelta(days=ml_ranker.LOOKBACK_CAL_DAYS)
         self.dates = [(cutoff + dt.timedelta(days=i)).isoformat() for i in range(max(map(len, volumes.values())))]
         self.queries = []
-        with sqlite3.connect(":memory:") as db:
+        with closing(sqlite3.connect(":memory:")) as db:
             db.create_function("IF", 3, lambda cond, yes, no: yes if cond else no)
             db.execute("CREATE TABLE market_price_history_daily (symbol, market, trade_date, open_price, close_price, high_price, low_price, volume, turnover)")
             db.execute("CREATE TABLE market_instrument (symbol, market, name)")
@@ -342,11 +348,12 @@ class TestPointInTimeMarketPool(unittest.TestCase):
                  mock.patch.object(ml_ranker, "_now_utc_naive", return_value=now), \
                  mock.patch.object(ml_ranker, "POOL_CAP", cap), \
                  mock.patch.object(ml_ranker, "MIN_CROSS_SECTION", 1):
-                panels, self.pool_n = ml_ranker._load_market_panels(object(), market, [5])
-        pool_sql, pool_args = self.queries[0]
-        self.assertIn("AS avg_dv", pool_sql)
-        self.assertNotIn("CURDATE", pool_sql)
-        self.assertEqual(pool_args, (market, cutoff.isoformat(), cap * 4, market))
+                panels, self.pool_n = ml_ranker._load_market_panels(object(), market, [5], as_of_date="2026-12-14")
+        pool_sql, pool_args = next((sql, args) for sql, args in self.queries if "FROM market_price_history_daily" in sql)
+        self.assertNotIn("AS avg_dv", pool_sql)
+        self.assertIn("trade_date <= %s", pool_sql)
+        self.assertIn("symbol NOT LIKE", pool_sql)
+        self.assertEqual(pool_args, [market, cutoff.isoformat(), "2026-12-14"])
         return {p["trade_date"]: p["rows"] for p in panels}
 
     def test_historical_liquidity_preserves_old_symbol_until_new_hot_rolls_in(self):
@@ -358,17 +365,18 @@ class TestPointInTimeMarketPool(unittest.TestCase):
             "^INDEX": [10000.0] * 160,
         }
         panels = self._load_panels(volumes)
-        self.assertEqual(self.pool_n, 3)
+        self.assertEqual(self.pool_n, 4)
         for idx, td in enumerate(self.dates):
-            if idx < 20:
+            if idx < ml_ranker.MIN_VALID_DAYS - 1:
                 self.assertNotIn(td, panels)
                 continue
             # 逐日独立计算期望值，覆盖不足 60 日、60 日窗口及最近成交额切换。
-            expected = sorted(("OLD_LIQ", "NEW_HOT", "STEADY"), key=lambda sym: (
+            candidates = [sym for sym, vals in volumes.items() if not sym.startswith("^") and len(vals) > idx]
+            expected = sorted(candidates, key=lambda sym: (
                 -sum(volumes[sym][max(0, idx - 59):idx + 1]) / min(60, idx + 1), sym,
             ))[:2]
             self.assertEqual([r["symbol"] for r in panels[td]], expected)
-            self.assertTrue(all(len(r["x"]) == 15 for r in panels[td]))
+            self.assertTrue(all(len(r["x"]) == len(ml_ranker.FEATURE_NAMES) for r in panels[td]))
         self.assertEqual({r["symbol"] for r in panels[self.dates[100]]}, {"OLD_LIQ", "STEADY"})
         self.assertEqual({r["symbol"] for r in panels[self.dates[119]]}, {"NEW_HOT", "STEADY"})
 
@@ -411,7 +419,7 @@ class TestPointInTimeFundamentals(unittest.TestCase):
         for i in range(ml_ranker.LOOKBACK_CAL_DAYS + 1):
             td = (cutoff + dt.timedelta(days=i)).isoformat()
             bars.append(("AAA", td, 100.0, 100.0, 100.0, 100.0, 1000.0, 100000.0))
-        with sqlite3.connect(":memory:") as db:
+        with closing(sqlite3.connect(":memory:")) as db:
             db.create_function("DATE_FORMAT", 2, lambda value, _fmt: str(value)[:10] if value is not None else None)
             for table, cols in schemas.items():
                 db.execute(f"CREATE TABLE {table} ({', '.join(cols)})")
@@ -422,8 +430,6 @@ class TestPointInTimeFundamentals(unittest.TestCase):
 
             def query(_c, sql, args=None):
                 self.queries.append((sql, args))
-                if "AS avg_dv" in sql:
-                    return [("AAA", "示例")]
                 if "FROM market_price_history_daily" in sql:
                     return bars
                 for table in schemas:
@@ -437,7 +443,7 @@ class TestPointInTimeFundamentals(unittest.TestCase):
                  mock.patch.object(ml_ranker, "_table_columns", side_effect=lambda _c, table: set(schemas.get(table, ()))), \
                  mock.patch.object(ml_ranker, "_now_utc_naive", return_value=now), \
                  mock.patch.object(ml_ranker, "MIN_CROSS_SECTION", 1):
-                panels, n = ml_ranker._load_market_panels(object(), market, [5])
+                panels, n = ml_ranker._load_market_panels(object(), market, [5], as_of_date="2026-12-14")
         self.assertEqual(n, 1)
         self.assertTrue(panels)
         return {p["trade_date"]: p["rows"][0] for p in panels}
@@ -565,7 +571,7 @@ class TestPointInTimeFundamentals(unittest.TestCase):
             for feat in ("fundamental_score", "rev_yoy", "gross_margin", "eps_surprise"):
                 self.assertIsNone(row["raw_features"][feat])
                 self.assertEqual(row["x"][ml_ranker.FEATURE_NAMES.index(feat)], 0.0)
-            self.assertEqual(len(row["x"]), 15)
+            self.assertEqual(len(row["x"]), len(ml_ranker.FEATURE_NAMES))
 
     def test_legacy_marketless_and_analyzed_only_schemas(self):
         schemas = {

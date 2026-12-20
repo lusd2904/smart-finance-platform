@@ -165,4 +165,31 @@ func TestRequireAuthAndPerms(t *testing.T) {
 	if int(body["code"].(float64)) != 500 {
 		t.Fatalf("expected 500 on R7 DB load failure, got %+v", body)
 	}
+
+	// 5. Cookie auth: GET passes, POST without CSRF returns 403, POST with matching CSRF passes
+	reqCookiePostBad := httptest.NewRequest(http.MethodPost, "/intel", nil)
+	reqCookiePostBad.AddCookie(&http.Cookie{Name: "Admin-Token", Value: tok})
+	recCookiePostBad := httptest.NewRecorder()
+	mw.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("cookie POST without CSRF must be blocked")
+	})).ServeHTTP(recCookiePostBad, reqCookiePostBad)
+	body = map[string]any{}
+	_ = json.Unmarshal(recCookiePostBad.Body.Bytes(), &body)
+	if int(body["code"].(float64)) != 403 {
+		t.Fatalf("expected 403 on missing CSRF, got %+v", body)
+	}
+
+	reqCookiePostOK := httptest.NewRequest(http.MethodPost, "/intel", nil)
+	reqCookiePostOK.AddCookie(&http.Cookie{Name: "Admin-Token", Value: tok})
+	reqCookiePostOK.AddCookie(&http.Cookie{Name: "XSRF-TOKEN", Value: "tok-csrf"})
+	reqCookiePostOK.Header.Set("X-CSRF-Token", "tok-csrf")
+	recCookiePostOK := httptest.NewRecorder()
+	cookieOK := false
+	mw.RequirePerms("intel:read")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookieOK = true
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(recCookiePostOK, reqCookiePostOK)
+	if !cookieOK {
+		t.Fatal("cookie POST with valid CSRF should pass")
+	}
 }

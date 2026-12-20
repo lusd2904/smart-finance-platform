@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -48,6 +49,9 @@ type ABSAResponse struct {
 	Error  string
 	Code   int
 }
+
+// ABSAPromptVersion identifies the entity and event extraction contract.
+const ABSAPromptVersion = "absa-v2"
 
 var validEventTypes = map[string]bool{
 	"earnings_beat":      true,
@@ -275,17 +279,26 @@ func normalizeABSAResult(out *ABSAResult) *ABSAResult {
 		if !validRoles[role] {
 			role = "direct"
 		}
-		key := sym + "|" + role
+		mkt := strings.ToUpper(strings.TrimSpace(imp.Market))
+		if mkt != "US" && mkt != "HK" && mkt != "CN" {
+			// Preserve explicitly invalid markets for fail-closed catalog rejection.
+			if mkt != "" {
+				key := mkt + "|" + sym + "|" + role
+				if !seen[key] {
+					seen[key] = true
+					cleaned = append(cleaned, ABSAEntityImpact{Symbol: sym, Market: mkt, Role: role, Sentiment: clampFloat(imp.Sentiment, -1, 1), Summary: TruncateRunes(strings.TrimSpace(imp.Summary), 200)})
+				}
+				continue
+			}
+			mkt = inferMarketFromSymbol(sym)
+		}
+		key := mkt + "|" + CanonicalizeSymbol(sym, mkt) + "|" + role
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		mkt := strings.ToUpper(strings.TrimSpace(imp.Market))
-		if mkt != "US" && mkt != "HK" && mkt != "CN" {
-			mkt = inferMarketFromSymbol(sym)
-		}
 		cleaned = append(cleaned, ABSAEntityImpact{
-			Symbol:    sym,
+			Symbol:    CanonicalizeSymbol(sym, mkt),
 			Market:    mkt,
 			Role:      role,
 			Sentiment: clampFloat(imp.Sentiment, -1, 1),
@@ -303,8 +316,33 @@ func inferMarketFromSymbol(sym string) string {
 		return "HK"
 	case strings.HasSuffix(s, ".SH") || strings.HasSuffix(s, ".SZ") || strings.HasSuffix(s, ".BJ"):
 		return "CN"
-	default:
+	case strings.HasSuffix(s, ".US"):
 		return "US"
+	default:
+		return ""
+	}
+}
+
+// CanonicalizeSymbol normalizes common exchange suffixes while preserving the market namespace.
+func CanonicalizeSymbol(sym, market string) string {
+	s := strings.ToUpper(strings.TrimSpace(sym))
+	m := strings.ToUpper(strings.TrimSpace(market))
+	switch m {
+	case "HK":
+		s = strings.TrimSuffix(s, ".HK")
+		if n, err := strconv.Atoi(s); err == nil {
+			s = fmt.Sprintf("%04d", n)
+		}
+		return s
+	case "CN":
+		s = strings.TrimSuffix(s, ".SH")
+		s = strings.TrimSuffix(s, ".SZ")
+		s = strings.TrimSuffix(s, ".BJ")
+		return s
+	case "US":
+		return strings.TrimSuffix(s, ".US")
+	default:
+		return s
 	}
 }
 

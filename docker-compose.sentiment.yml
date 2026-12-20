@@ -334,10 +334,6 @@ services:
       INTERNAL_JOBS_URL: http://sfp-backend:9099/internal/jobs/run
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
       CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
-      LONGPORT_APP_KEY: ${LONGPORT_APP_KEY:-}
-      LONGPORT_APP_SECRET: ${LONGPORT_APP_SECRET:-}
-      LONGPORT_ACCESS_TOKEN: ${LONGPORT_ACCESS_TOKEN:-}
-      LONGPORT_REGION: ${LONGPORT_REGION:-cn}
       JOB_VISIBILITY_TIMEOUT_S: "900"
       # R4: 仅对非交易类任务生效；auto_trade_scan / daily_list_open / position_monitor 在代码中强制不重试
       JOB_MAX_RETRIES: "3"

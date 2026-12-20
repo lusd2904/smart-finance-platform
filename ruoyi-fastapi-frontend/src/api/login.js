@@ -13,6 +13,7 @@ export function login(username, password, code, uuid) {
     headers: {
       isToken: false,
       repeatSubmit: false,
+      'X-Auth-Mode': 'cookie',
       'Content-Type': 'application/x-www-form-urlencoded',
       encrypt: false,
       encryptResponse: false

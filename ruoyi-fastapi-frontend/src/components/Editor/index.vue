@@ -8,6 +8,7 @@
       name="file"
       :show-file-list="false"
       :headers="headers"
+      :with-credentials="true"
       class="editor-img-uploader"
       v-if="type == 'url'"
     >
@@ -30,16 +31,14 @@
 import axios from 'axios';
 import { QuillEditor } from "@vueup/vue-quill";
 import "@vueup/vue-quill/dist/vue-quill.snow.css";
-import { getToken } from "@/utils/auth";
+import { getCsrfHeaders } from "@/utils/auth";
 
 const { proxy } = getCurrentInstance();
 defineEmits(['update:modelValue']);
 
 const quillEditorRef = ref();
 const uploadUrl = ref(import.meta.env.VITE_APP_BASE_API + "/common/upload"); // 上传的图片服务器地址
-const headers = computed(() => ({
-  Authorization: "Bearer " + getToken()
-}));
+const headers = computed(() => getCsrfHeaders());
 
 const props = defineProps({
   /* 编辑器的内容 */
@@ -200,7 +199,7 @@ function handlePasteCapture(e) {
 function insertImage(file) {
   const formData = new FormData();
   formData.append("file", file);
-  axios.post(uploadUrl.value, formData, { headers: { "Content-Type": "multipart/form-data", Authorization: headers.value.Authorization } }).then(res => {
+  axios.post(uploadUrl.value, formData, { withCredentials: true, headers: { "Content-Type": "multipart/form-data", ...headers.value } }).then(res => {
     handleUploadSuccess(res.data);
   }).catch(() => {
     handleUploadError();

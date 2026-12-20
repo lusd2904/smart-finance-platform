@@ -36,6 +36,7 @@ export function getQuotesHub(opts) {
         const res = await getMarketIndexQuotes()
         return res.data || {}
       },
+      // 浏览器同源握手自动携带 HttpOnly Admin-Token Cookie；getToken 仅兼容非浏览器/测试环境
       getToken,
       getWsUrl: marketQuotesWsUrl,
     })

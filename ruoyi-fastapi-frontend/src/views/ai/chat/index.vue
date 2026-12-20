@@ -72,7 +72,7 @@ import {
   saveUserChatConfig,
   cancelChatRun
 } from '@/api/ai/chat'
-import { getToken } from '@/utils/auth'
+import { getCsrfHeaders } from '@/utils/auth'
 import useUserStore from '@/store/modules/user'
 import { v4 as uuidv4 } from 'uuid'
 import SessionSidebar from './components/SessionSidebar.vue'
@@ -172,7 +172,7 @@ function handleSaveConfig(payload) {
 }
 
 function getModels() {
-  listModelAll().then((res) => {
+  listModelAll({ scope: 'chat' }).then((res) => {
     modelOptions.value = res.data
     if (modelOptions.value.length > 0) {
       currentModelId.value = modelOptions.value[0].modelId
@@ -269,9 +269,10 @@ async function sendRequest(text, images) {
   try {
     const response = await fetch(import.meta.env.VITE_APP_BASE_API + '/ai/chat/send', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + getToken()
+        ...getCsrfHeaders()
       },
       signal: abortController.value.signal,
       body: JSON.stringify({

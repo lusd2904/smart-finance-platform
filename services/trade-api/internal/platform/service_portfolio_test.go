@@ -215,3 +215,78 @@ func TestExecutionSlippageReportCalculatesImplementationShortfall(t *testing.T) 
 		t.Fatalf("expected avgBps=50.0 across US & HK, got %+v", rep)
 	}
 }
+
+type btModeConnector struct {
+	paramsJSON []byte
+}
+
+func (c *btModeConnector) Connect(context.Context) (driver.Conn, error) {
+	return &btModeConn{c: c}, nil
+}
+func (c *btModeConnector) Driver() driver.Driver { return nil }
+
+type btModeConn struct{ c *btModeConnector }
+
+func (c *btModeConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *btModeConn) Close() error                        { return nil }
+func (c *btModeConn) Begin() (driver.Tx, error)           { return &slipMockTx{}, nil }
+type btModeResult struct{}
+
+func (btModeResult) LastInsertId() (int64, error) { return 9, nil }
+func (btModeResult) RowsAffected() (int64, error) { return 1, nil }
+
+func (c *btModeConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+	return btModeResult{}, nil
+}
+func (c *btModeConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(q, "FROM algo_model_versions") && len(c.c.paramsJSON) > 0 {
+		return &slipMockRows{
+			cols: []string{"params"},
+			rows: [][]driver.Value{{c.c.paramsJSON}},
+		}, nil
+	}
+	return &slipMockRows{}, nil
+}
+
+func TestRunBacktestWithModeStaticAndActive(t *testing.T) {
+	conn := &btModeConnector{
+		paramsJSON: []byte(`{"weights":{"trend":0.45,"momentum":0.15,"volatility":0.10,"mean_reversion":0.05,"volume":0.05,"quality":0.10,"value":0.05,"sentiment":0.05}}`),
+	}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+
+	f := func(v float64) *float64 { return &v }
+	bars := make([]klineread.Bar, 0, 90)
+	base := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 90; i++ {
+		px := 100.0 + float64(i)*0.5
+		bars = append(bars, klineread.Bar{
+			Date:   base.AddDate(0, 0, i).Format("2006-01-02"),
+			Open:   f(px),
+			High:   f(px + 1),
+			Low:    f(px - 1),
+			Close:  f(px + 0.2),
+			Volume: f(1e6),
+		})
+	}
+	svc := &Service{
+		Repo:   &Repo{DB: db},
+		Influx: influx.NewWithSource(&portfolioKlineSource{series: map[string][]klineread.Bar{"US:AAPL": bars}}),
+	}
+
+	activeRes, err := svc.RunBacktestWithMode(context.Background(), 7, "AAPL", "US", 90, "balanced", "active")
+	if err != nil || !activeRes.OK {
+		t.Fatalf("active backtest failed: res=%+v err=%v", activeRes, err)
+	}
+	if activeRes.WeightMode != "active" || activeRes.WeightSource != "active_learned" || activeRes.InSampleWarning == "" {
+		t.Fatalf("expected active_learned with in-sample warning, got mode=%q source=%q warn=%q", activeRes.WeightMode, activeRes.WeightSource, activeRes.InSampleWarning)
+	}
+
+	staticRes, err := svc.RunBacktestWithMode(context.Background(), 7, "AAPL", "US", 90, "balanced", "static")
+	if err != nil || !staticRes.OK {
+		t.Fatalf("static backtest failed: res=%+v err=%v", staticRes, err)
+	}
+	if staticRes.WeightMode != "static" || staticRes.WeightSource != "market_static" || staticRes.InSampleWarning != "" {
+		t.Fatalf("expected market_static without warning, got mode=%q source=%q warn=%q", staticRes.WeightMode, staticRes.WeightSource, staticRes.InSampleWarning)
+	}
+}

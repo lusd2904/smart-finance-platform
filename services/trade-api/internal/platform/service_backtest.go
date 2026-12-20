@@ -16,6 +16,35 @@ import (
 )
 
 func (s *Service) RunBacktest(ctx context.Context, userID int, symbol, market string, days int, profile string) (*BacktestRunResult, error) {
+	return s.RunBacktestWithMode(ctx, userID, symbol, market, days, profile, "active")
+}
+
+func normalizeBacktestWeightMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), "static") {
+		return "static"
+	}
+	return "active"
+}
+
+func weightsDifferFromStatic(active, static map[string]float64) bool {
+	if len(active) == 0 {
+		return false
+	}
+	for k, av := range active {
+		if math.Abs(av-static[k]) > 1e-6 {
+			return true
+		}
+	}
+	for k, sv := range static {
+		if math.Abs(active[k]-sv) > 1e-6 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) RunBacktestWithMode(ctx context.Context, userID int, symbol, market string, days int, profile, weightMode string) (*BacktestRunResult, error) {
+	weightMode = normalizeBacktestWeightMode(weightMode)
 	if userID <= 0 {
 		return &BacktestRunResult{OK: false, Message: "无法识别当前用户", Symbol: symbol}, nil
 	}
@@ -67,12 +96,20 @@ func (s *Service) RunBacktest(ctx context.Context, userID int, symbol, market st
 		})
 	}
 	var customCfg map[string]interface{}
-	var modelWeights map[string]float64
+	staticWeights := quantfactor.MarketWeights(market)
+	modelWeights := staticWeights
+	weightSource := "market_static"
+	inSampleWarning := ""
 	if s.Repo != nil {
 		customCfg = s.Repo.GetStrategyProfileConfig(ctx, userID, profile)
-		modelWeights = quantfactor.LoadActiveModelWeights(ctx, s.Repo.DB, market)
-	} else {
-		modelWeights = quantfactor.MarketWeights(market)
+		if weightMode == "active" {
+			loaded := quantfactor.LoadActiveModelWeights(ctx, s.Repo.DB, market)
+			modelWeights = loaded
+			if weightsDifferFromStatic(loaded, staticWeights) {
+				weightSource = "active_learned"
+				inSampleWarning = "当前回测使用现网已激活的自学习因子权重回放历史区间，包含样本内视角；如需无样本内偏差对照，可切换静态基准权重模式。"
+			}
+		}
 	}
 	evalCfg := quantfactor.MergeEvalConfig(profile, market, modelWeights, customCfg)
 	signals := backtest.FactorSignalsForMarket(klines, profile, market, nil, evalCfg)
@@ -113,9 +150,12 @@ func (s *Service) RunBacktest(ctx context.Context, userID int, symbol, market st
 		ReturnPct: sim.ReturnPct, AnnualReturnPct: sim.AnnualReturnPct,
 		FinalEquity: sim.FinalEquity, MaxDrawdown: sim.MaxDrawdown, WinRate: sim.WinRate,
 		Sharpe: sim.Sharpe, Sortino: sim.Sortino, Calmar: sim.Calmar, Turnover: sim.Turnover,
-		SampleWarning: sim.SampleWarning,
-		Equity:        sim.Equity,
-		Message:       fmt.Sprintf("回测完成（%s）", strategyName), OK: true,
+		SampleWarning:   sim.SampleWarning,
+		WeightMode:      weightMode,
+		WeightSource:    weightSource,
+		InSampleWarning: inSampleWarning,
+		Equity:          sim.Equity,
+		Message:         fmt.Sprintf("回测完成（%s）", strategyName), OK: true,
 	}, nil
 }
 

@@ -38,6 +38,114 @@ def safe_float(val: Any, default: float = 0.0) -> float:
     return f if math.isfinite(f) else default
 
 
+def compute_fold_feature_gates(
+    X_train: Any, y_train: Any, date_groups: Optional[Sequence[Any]] = None, min_std: float = 1e-6
+) -> List[float]:
+    """训练折内按方差与 RankIC 稳定性计算逐特征门控系数。
+
+    输入无效时尽量返回与可识别特征维数相同的全 1 门控，避免诊断逻辑中断训练。
+    """
+    try:
+        if np is None:
+            return []
+        x = np.asarray(X_train, dtype=float)
+        y = np.asarray(y_train, dtype=float).reshape(-1)
+        if x.ndim != 2:
+            return [1.0] * (int(x.shape[1]) if x.ndim > 1 else 0)
+        n_rows, n_features = x.shape
+        gates = [1.0] * n_features
+        if n_rows == 0 or n_features == 0 or y.size != n_rows:
+            return gates
+        groups = None
+        if date_groups is not None:
+            try:
+                if len(date_groups) == n_rows:
+                    groups = np.asarray(date_groups, dtype=object)
+            except Exception:
+                groups = None
+        try:
+            min_std = max(0.0, float(min_std))
+            if not math.isfinite(min_std):
+                min_std = 1e-6
+        except Exception:
+            min_std = 1e-6
+
+        for j in range(n_features):
+            col = x[:, j]
+            valid = np.isfinite(col) & np.isfinite(y)
+            vals = col[np.isfinite(col)]
+            if vals.size < 10:
+                gates[j] = 0.0
+                continue
+            std = float(np.std(vals, ddof=1)) if vals.size > 1 else 0.0
+            if not math.isfinite(std) or std < min_std:
+                gates[j] = 0.0
+                continue
+
+            daily_ics: List[float] = []
+            if groups is not None:
+                unique_groups = []
+                seen = set()
+                for group in groups:
+                    key = str(group)
+                    if key not in seen:
+                        seen.add(key)
+                        unique_groups.append(key)
+                if len(unique_groups) > 1:
+                    for group in unique_groups:
+                        mask = (groups.astype(str) == group) & valid
+                        if int(mask.sum()) < 3:
+                            continue
+                        ic = _rank_ic_finite(col[mask], y[mask])
+                        if ic is not None:
+                            daily_ics.append(ic)
+            if len(daily_ics) >= 10:
+                ics = daily_ics
+            elif groups is None or len(set(map(str, groups))) <= 1:
+                ic = _rank_ic_finite(col[valid], y[valid])
+                ics = [ic] if ic is not None and int(valid.sum()) >= 60 else []
+            else:
+                ics = []
+            if len(ics) >= 10 or (len(ics) == 1 and int(valid.sum()) >= 60):
+                mu = sum(ics) / len(ics)
+                if len(ics) > 1:
+                    sd = math.sqrt(sum((v - mu) ** 2 for v in ics) / (len(ics) - 1))
+                    t_stat = mu / (sd / math.sqrt(len(ics))) if sd > 1e-12 else (99.0 if mu > 0 else -99.0 if mu < 0 else 0.0)
+                else:
+                    # 单一全训练截面按 Spearman rho 的近似 t 分布检验。
+                    n_eff = int(valid.sum())
+                    t_stat = mu * math.sqrt(max(n_eff - 2, 0) / max(1.0 - mu * mu, 1e-12))
+                if mu < -0.03 and t_stat < -1.5:
+                    gates[j] = 0.25
+        return gates
+    except Exception:
+        try:
+            cols = np.asarray(X_train).shape[1] if np is not None and np.asarray(X_train).ndim > 1 else 0
+            return [1.0] * int(cols)
+        except Exception:
+            return []
+
+
+def _rank_ic_finite(x: Any, y: Any) -> Optional[float]:
+    try:
+        xs = [safe_float(v, math.nan) for v in x]
+        ys = [safe_float(v, math.nan) for v in y]
+        pairs = [(a, b) for a, b in zip(xs, ys) if math.isfinite(a) and math.isfinite(b)]
+        if len(pairs) < 3:
+            return None
+        xs, ys = zip(*pairs)
+        if len(set(xs)) < 2 or len(set(ys)) < 2:
+            return None
+        if _scipy_spearmanr is not None:
+            result = _scipy_spearmanr(xs, ys)
+            value = safe_float(getattr(result, "statistic", result[0]), math.nan)
+        else:
+            value = safe_float(_pearson(_avg_ranks(xs), _avg_ranks(ys)), math.nan)
+        return value if math.isfinite(value) else None
+    except Exception:
+        return None
+
+
 def normal_cdf(x: float) -> float:
     """标准正态分布 CDF。"""
     x = safe_float(x, 0.0)
@@ -323,6 +431,22 @@ def cross_sectional_rank_ic(preds: Sequence[float], targets: Sequence[float]) ->
     rx = _avg_ranks(xs)
     ry = _avg_ranks(ys)
     return _pearson(rx, ry)
+
+
+def paired_t_test(differences: Sequence[float]) -> Tuple[Optional[float], Optional[float]]:
+    """Two-sided paired t test for a sequence of paired differences."""
+    vals = [safe_float(v, math.nan) for v in differences]
+    vals = [v for v in vals if math.isfinite(v)]
+    if len(vals) < 2:
+        return None, None
+    mean = sum(vals) / len(vals)
+    variance = sum((v - mean) ** 2 for v in vals) / (len(vals) - 1)
+    se = math.sqrt(max(variance, 0.0) / len(vals))
+    if se <= 1e-12:
+        stat = 0.0 if abs(mean) <= 1e-12 else (99.0 if mean > 0 else -99.0)
+        return stat, (1.0 if stat == 0.0 else 0.0)
+    stat = mean / se
+    return round(stat, 4), round(min(max(2.0 * (1.0 - normal_cdf(abs(stat))), 0.0), 1.0), 6)
 
 
 def _avg_ranks(vals: Sequence[float]) -> List[float]:

@@ -12,6 +12,7 @@
       :on-success="handleUploadSuccess"
       :show-file-list="false"
       :headers="headers"
+      :with-credentials="true"
       class="upload-file-uploader"
       ref="fileUpload"
       v-if="!disabled"
@@ -41,7 +42,7 @@
 </template>
 
 <script setup>
-import { getToken } from "@/utils/auth";
+import { getCsrfHeaders } from "@/utils/auth";
 import Sortable from 'sortablejs';
 
 const props = defineProps({
@@ -97,7 +98,7 @@ const number = ref(0);
 const uploadList = ref([]);
 const baseUrl = import.meta.env.VITE_APP_BASE_API;
 const uploadFileUrl = ref(import.meta.env.VITE_APP_BASE_API + props.action); // 上传文件服务器地址
-const headers = computed(() => ({ Authorization: "Bearer " + getToken() }));
+const headers = computed(() => getCsrfHeaders());
 const fileList = ref([]);
 const showTip = computed(
   () => props.isShowTip && (props.fileType || props.fileSize)

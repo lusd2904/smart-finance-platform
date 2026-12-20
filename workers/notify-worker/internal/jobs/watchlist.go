@@ -184,7 +184,9 @@ func (s *Service) analyzeWatchlistOne(ctx context.Context, symbol, marketName st
 		"ok": true, "analysisId": analysisID, "symbol": symbol, "market": marketName, "name": name,
 		"recommendation": analyzed["recommendation"], "stance": analyzed["stance"], "confidence": analyzed["confidence"],
 		"summary": analyzed["summary"], "pickScore": analyzed["pickScore"], "factorScore": analyzed["factorScore"],
-		"signal": analyzed["signal"], "message": analyzed["message"],
+		"signal": analyzed["signal"], "operationAdvice": analyzed["operationAdvice"],
+		"riskWarning": analyzed["riskWarning"], "tags": analyzed["tags"],
+		"sentimentBlocked": analyzed["sentimentBlocked"], "metrics": analyzed["metrics"], "message": analyzed["message"],
 	}, nil
 }
 

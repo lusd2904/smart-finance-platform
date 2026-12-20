@@ -63,11 +63,11 @@ func TestDatedCorrelationAlignsCommonTradingDates(t *testing.T) {
 	}
 	// Shifted slice ordering/extra dates must not shift the paired observations.
 	b = append([]DatedReturn{{Date: "2025-12-31", Ret: 900}}, b...)
-	corr, ok := datedCorrelation(a, b)
+	corr, _, ok := datedCorrelation(a, b)
 	if !ok || math.Abs(corr-1) > 1e-9 {
 		t.Fatalf("expected date-aligned correlation 1, got %.4f (ok=%v)", corr, ok)
 	}
-	if _, ok := datedCorrelation(a[:14], b); ok {
+	if _, _, ok := datedCorrelation(a[:14], b); ok {
 		t.Fatal("expected insufficient common-date sample to be rejected")
 	}
 }
@@ -80,7 +80,7 @@ func TestDatedCorrelationNormalizesDatesAndDeduplicatesA(t *testing.T) {
 		a = append(a, DatedReturn{Date: "  " + date + "T00:00:00Z ", Ret: float64(i)})
 		b = append(b, DatedReturn{Date: date, Ret: float64(i)})
 	}
-	corr, ok := datedCorrelation(a, b)
+	corr, _, ok := datedCorrelation(a, b)
 	if !ok || math.Abs(corr-1) > 1e-9 {
 		t.Fatalf("trimmed YYYY-MM-DD dates should align, got %.4f (ok=%v)", corr, ok)
 	}
@@ -90,7 +90,7 @@ func TestDatedCorrelationNormalizesDatesAndDeduplicatesA(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		a = append(a, a[0])
 	}
-	if _, ok := datedCorrelation(a, b); ok {
+	if _, _, ok := datedCorrelation(a, b); ok {
 		t.Fatal("duplicate dates in a must not inflate the common-date sample count")
 	}
 }
@@ -127,6 +127,159 @@ func TestConstructPortfolioFallsBackToUndatedReturns(t *testing.T) {
 	}, PortfolioOptions{MaxPicks: 2, CorrThreshold: .75})
 	if len(res.Allocations) != 2 || !res.BySymbol["B"].CorrPenalized || math.Abs(res.AvgPairwiseCorr-1) > .001 {
 		t.Fatalf("empty DatedReturns must retain Returns compatibility: %+v", res)
+	}
+}
+
+func TestConstructPortfolioRebalanceBufferRetainsBoundaryHolding(t *testing.T) {
+	base := PortfolioOptions{MaxPicks: 1, GrossExposure: 1, MinSingleWeight: 0, MaxSingleWeight: 1, RebalanceBuffer: 2}
+	res := ConstructPortfolio([]PortfolioCandidate{
+		{Symbol: " NEW ", Score: 100},
+		{Symbol: " old ", Score: 99},
+	}, PortfolioOptions{
+		MaxPicks: base.MaxPicks, GrossExposure: base.GrossExposure, MinSingleWeight: base.MinSingleWeight, MaxSingleWeight: base.MaxSingleWeight,
+		PriorHoldings: map[string]float64{" old ": 1}, RebalanceBuffer: base.RebalanceBuffer,
+	})
+	if len(res.Allocations) != 1 || res.Allocations[0].Symbol != " old " || !res.Allocations[0].Retained {
+		t.Fatalf("expected prior holding retained, got %+v", res)
+	}
+	if res.RetainedCount != 1 || res.TurnoverRate != 0 {
+		t.Fatalf("expected retained count 1 and zero turnover, got count=%d turnover=%.4f", res.RetainedCount, res.TurnoverRate)
+	}
+}
+
+func TestConstructPortfolioRebalanceBufferAllowsStrongReplacement(t *testing.T) {
+	res := ConstructPortfolio([]PortfolioCandidate{
+		{Symbol: "NEW", Score: 110},
+		{Symbol: "OLD", Score: 100},
+	}, PortfolioOptions{
+		MaxPicks: 1, GrossExposure: 1, MinSingleWeight: 0, MaxSingleWeight: 1,
+		PriorHoldings: map[string]float64{"old": 1}, RebalanceBuffer: 2,
+	})
+	if len(res.Allocations) != 1 || res.Allocations[0].Symbol != "NEW" || res.Allocations[0].Retained {
+		t.Fatalf("expected strong new candidate to replace old holding, got %+v", res)
+	}
+	if res.RetainedCount != 0 || res.TurnoverRate < 0.49 {
+		t.Fatalf("expected full replacement turnover, got count=%d turnover=%.4f", res.RetainedCount, res.TurnoverRate)
+	}
+}
+
+func TestConstructPortfolioPriorHoldingsKeepDiversificationConstraints(t *testing.T) {
+	baseRet := make([]float64, 20)
+	for i := range baseRet {
+		baseRet[i] = math.Sin(float64(i))
+	}
+	res := ConstructPortfolio([]PortfolioCandidate{
+		{Symbol: "OLD", Industry: "Tech", Score: 100, Returns: baseRet},
+		{Symbol: "CLONE", Industry: "Tech", Score: 99, Returns: baseRet},
+		{Symbol: "FIN", Industry: "Finance", Score: 98},
+	}, PortfolioOptions{
+		MaxPicks: 2, CorrThreshold: .75, MaxIndustryCount: 1, GrossExposure: 1,
+		PriorHoldings: map[string]float64{"old": 1}, RebalanceBuffer: 5,
+	})
+	if len(res.Allocations) != 2 || res.BySymbol["CLONE"].Symbol != "" {
+		t.Fatalf("expected correlation/industry constraints to remain active, got %+v", res)
+	}
+	if res.BySymbol["OLD"].Symbol == "" || res.BySymbol["FIN"].Symbol == "" {
+		t.Fatalf("expected retained old and diversified finance holdings, got %+v", res)
+	}
+}
+
+func TestConstructPortfolioNoPriorHoldingsPreservesLegacyBehavior(t *testing.T) {
+	cands := []PortfolioCandidate{{Symbol: "A", Score: 2}, {Symbol: "B", Score: 1}}
+	legacy := ConstructPortfolio(cands, PortfolioOptions{MaxPicks: 1, GrossExposure: 1})
+	zero := ConstructPortfolio(cands, PortfolioOptions{MaxPicks: 1, GrossExposure: 1, RebalanceBuffer: 3, TurnoverPenalty: 4})
+	if len(legacy.Allocations) != len(zero.Allocations) || legacy.Allocations[0].Symbol != zero.Allocations[0].Symbol || zero.TurnoverRate != 0 || zero.RetainedCount != 0 {
+		t.Fatalf("zero prior holdings must preserve legacy behavior: legacy=%+v zero=%+v", legacy, zero)
+	}
+}
+
+func TestConstructPortfolioTailRiskParityPrefersPositiveSkew(t *testing.T) {
+	positiveSkew := make([]float64, 20)
+	leftTail := make([]float64, 20)
+	positiveSkew[0], positiveSkew[1] = -0.01, 0.034
+	leftTail[0], leftTail[1] = -0.034, 0.01
+	res := ConstructPortfolio([]PortfolioCandidate{
+		{Symbol: "POS", Score: 2, Returns: positiveSkew},
+		{Symbol: "LEFT", Score: 1, Returns: leftTail},
+	}, PortfolioOptions{
+		MaxPicks: 2, MinSingleWeight: 0, MaxSingleWeight: 1, MaxIndustryWeight: 1, GrossExposure: 1,
+	})
+	pos, left := res.BySymbol["POS"], res.BySymbol["LEFT"]
+	if pos.DownsideVol >= left.DownsideVol || pos.CVaR95 >= left.CVaR95 {
+		t.Fatalf("expected positive-skew stock to have lower tail risk: pos=%+v left=%+v", pos, left)
+	}
+	if pos.TargetWeight <= left.TargetWeight {
+		t.Fatalf("expected positive-skew stock to receive higher weight: pos=%.4f left=%.4f", pos.TargetWeight, left.TargetWeight)
+	}
+	if res.AvgCVaR95 <= 0 {
+		t.Fatalf("expected positive average CVaR, got %.4f", res.AvgCVaR95)
+	}
+}
+
+func TestCandidateCorrelationSampleAdaptiveShrinkage(t *testing.T) {
+	x, z := make([]float64, 15), make([]float64, 15)
+	for i := range x {
+		angle := 2 * math.Pi * float64(i) / 15
+		x[i] = math.Cos(angle)
+		z[i] = math.Sin(angle)
+	}
+	makeReturns := func(rho float64) []float64 {
+		y := make([]float64, len(x))
+		for i := range y {
+			y[i] = rho*x[i] + math.Sqrt(1-rho*rho)*z[i]
+		}
+		return y
+	}
+	crossA := PortfolioCandidate{Industry: "Tech", Returns: x}
+	crossB := PortfolioCandidate{Industry: "Energy", Returns: makeReturns(0.78)}
+	shrunk, ok := candidateCorrelation(crossA, crossB)
+	if !ok || shrunk >= 0.75 {
+		t.Fatalf("expected cross-industry 0.78 correlation to shrink below threshold, got %.4f (ok=%v)", shrunk, ok)
+	}
+	res := ConstructPortfolio([]PortfolioCandidate{
+		{Symbol: "A", Industry: "Tech", Score: 2, Returns: x},
+		{Symbol: "B", Industry: "Energy", Score: 1, Returns: makeReturns(0.78)},
+	}, PortfolioOptions{MaxPicks: 2, CorrThreshold: .75, MaxIndustryWeight: 1, MinSingleWeight: 0, MaxSingleWeight: 1})
+	if res.BySymbol["B"].CorrPenalized {
+		t.Fatalf("cross-industry shrunk correlation should not be penalized: %+v", res.BySymbol["B"])
+	}
+	peer := PortfolioCandidate{Industry: "Tech", Returns: makeReturns(0.98)}
+	peerCorr, ok := candidateCorrelation(crossA, peer)
+	if !ok || peerCorr <= 0.75 {
+		t.Fatalf("expected same-industry near-synchronous correlation to remain penalized, got %.4f (ok=%v)", peerCorr, ok)
+	}
+	peerRes := ConstructPortfolio([]PortfolioCandidate{
+		{Symbol: "A", Industry: "Tech", Score: 2, Returns: x},
+		{Symbol: "PEER", Industry: "Tech", Score: 1, Returns: makeReturns(0.98)},
+	}, PortfolioOptions{MaxPicks: 2, CorrThreshold: .75, MaxIndustryWeight: 1, MinSingleWeight: 0, MaxSingleWeight: 1})
+	if !peerRes.BySymbol["PEER"].CorrPenalized {
+		t.Fatalf("same-industry near-synchronous candidate should be marked penalized: %+v", peerRes.BySymbol["PEER"])
+	}
+}
+
+func TestConstructPortfolioCandidateMaxWeightCap(t *testing.T) {
+	cands := make([]PortfolioCandidate, 0, 6)
+	for i := 0; i < 6; i++ {
+		maxWeight := 0.0
+		if i == 0 {
+			maxWeight = 0.12
+		}
+		cands = append(cands, PortfolioCandidate{
+			Symbol: string(rune('A' + i)), Industry: string(rune('A' + i)), Score: float64(10 - i), MaxWeight: maxWeight,
+		})
+	}
+	res := ConstructPortfolio(cands, PortfolioOptions{
+		MaxPicks: 6, MinSingleWeight: 0, MaxSingleWeight: 0.40, MaxIndustryWeight: 1, GrossExposure: 1,
+	})
+	if got := res.BySymbol["A"].TargetWeight; got > 0.1200001 {
+		t.Fatalf("candidate MaxWeight must be strict, got %.6f", got)
+	}
+	var total float64
+	for _, alloc := range res.Allocations {
+		total += alloc.TargetWeight
+	}
+	if math.Abs(total-1) > 1e-9 || math.Abs(res.GrossExposure-1) > 1e-9 {
+		t.Fatalf("expected weights to sum exactly to GrossExposure, total=%.10f gross=%.10f", total, res.GrossExposure)
 	}
 }
 

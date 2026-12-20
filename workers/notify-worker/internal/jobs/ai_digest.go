@@ -476,6 +476,9 @@ func (s *Service) digestModels(ctx context.Context) ([]aiModelRow, error) {
 
 func (s *Service) digestExtra(ctx context.Context, market, symbol string) map[string]interface{} {
 	extra := map[string]interface{}{}
+	if events := s.loadDigestEventClusters(ctx, market, symbol, 3); len(events) > 0 {
+		extra["eventClusters"] = events
+	}
 	var trend, label, sig sql.NullString
 	var ma20, ma60, rsi, atr, sup, res, h52, l52, dif, dea, hist, mom sql.NullFloat64
 	if err := s.db.QueryRowContext(ctx, `SELECT trend,trend_label,signals_json,ma20,ma60,rsi14,atr14,support_price,resistance_price,high_52w,low_52w,macd_dif,macd_dea,macd_hist,momentum_pct
@@ -508,6 +511,49 @@ FROM market_symbol_detail_snapshot WHERE market=? AND symbol=?`, market, symbol)
 		}
 	}
 	return extra
+}
+
+func (s *Service) loadDigestEventClusters(ctx context.Context, market, symbol string, limit int) []map[string]interface{} {
+	if s == nil || s.db == nil || limit <= 0 {
+		return []map[string]interface{}{}
+	}
+	queries := []string{
+		`SELECT ei.event_type, ei.role, ei.surprise, ei.high_risk, c.source_count, COALESCE(NULLIF(TRIM(c.multi_source_summary),''), NULLIF(TRIM(ei.summary),''), '') AS summary_text FROM sentiment_entity_impact ei LEFT JOIN sentiment_event_cluster c ON c.cluster_id=ei.cluster_id WHERE ei.market=? AND ei.symbol=? AND ei.event_time>=DATE_SUB(UTC_TIMESTAMP(), INTERVAL 72 HOUR) AND COALESCE(ei.revoked,0)=0 ORDER BY ei.high_risk DESC, ABS(ei.surprise) DESC, c.source_count DESC, ei.event_time DESC LIMIT ?`,
+		`SELECT ei.event_type, ei.role, ei.surprise, ei.high_risk, c.source_count, COALESCE(NULLIF(TRIM(ei.summary),''), '') AS summary_text FROM sentiment_entity_impact ei LEFT JOIN sentiment_event_cluster c ON c.cluster_id=ei.cluster_id WHERE ei.market=? AND ei.symbol=? AND ei.event_time>=DATE_SUB(UTC_TIMESTAMP(), INTERVAL 72 HOUR) AND COALESCE(ei.revoked,0)=0 ORDER BY ei.high_risk DESC, ABS(ei.surprise) DESC, c.source_count DESC, ei.event_time DESC LIMIT ?`,
+		`SELECT ei.event_type, ei.role, ei.surprise, ei.high_risk, 0 AS source_count, COALESCE(NULLIF(TRIM(ei.summary),''), '') AS summary_text FROM sentiment_entity_impact ei WHERE ei.market=? AND ei.symbol=? AND ei.event_time>=DATE_SUB(UTC_TIMESTAMP(), INTERVAL 72 HOUR) AND COALESCE(ei.revoked,0)=0 ORDER BY ei.high_risk DESC, ABS(ei.surprise) DESC, ei.event_time DESC LIMIT ?`,
+		`SELECT ei.event_type, ei.role, ei.surprise, ei.high_risk, 0 AS source_count, COALESCE(NULLIF(TRIM(ei.summary),''), '') AS summary_text FROM sentiment_entity_impact ei WHERE ei.market=? AND ei.symbol=? AND ei.event_time>=DATE_SUB(UTC_TIMESTAMP(), INTERVAL 72 HOUR) ORDER BY ei.high_risk DESC, ABS(ei.surprise) DESC, ei.event_time DESC LIMIT ?`,
+	}
+	for _, query := range queries {
+		rows, err := s.db.QueryContext(ctx, query, market, symbol, limit)
+		if err != nil {
+			if isMissingTableError(err) {
+				if strings.Contains(query, "LEFT JOIN sentiment_event_cluster") {
+					continue
+				}
+				return []map[string]interface{}{}
+			}
+			if isSchemaFallbackError(err) {
+				continue
+			}
+			return []map[string]interface{}{}
+		}
+		out := []map[string]interface{}{}
+		for rows.Next() {
+			var eventType, role, summary sql.NullString
+			var surprise sql.NullFloat64
+			var highRisk, sourceCount sql.NullInt64
+			if rows.Scan(&eventType, &role, &surprise, &highRisk, &sourceCount, &summary) != nil {
+				continue
+			}
+			out = append(out, map[string]interface{}{
+				"eventType": eventType.String, "role": role.String, "surprise": surprise.Float64,
+				"highRisk": highRisk.Int64 != 0, "sourceCount": sourceCount.Int64, "summary": summary.String,
+			})
+		}
+		rows.Close()
+		return out
+	}
+	return []map[string]interface{}{}
 }
 
 func (s *Service) digestOne(ctx context.Context, market, symbol, sess, reason string, mood moodPayload) (map[string]interface{}, int64, string, error) {

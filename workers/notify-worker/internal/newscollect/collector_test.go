@@ -3,6 +3,7 @@ package newscollect
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -224,7 +225,7 @@ func TestCollectHTTPRoundTrip(t *testing.T) {
 	for _, it := range items {
 		bySource[it.Source]++
 	}
-	if bySource["eastmoney"] != 1 || bySource["sina"] != 1 || bySource["ths"] != 1 || bySource["google_news"] != 3 {
+	if bySource["eastmoney"] != 1 || bySource["sina"] != 1 || bySource["ths"] != 1 || bySource["google_news"] != 1 {
 		t.Fatalf("unexpected item counts: %v items=%d", bySource, len(items))
 	}
 	if bySource["x_monitor"] != 0 {
@@ -297,5 +298,107 @@ func TestClsAliasesTHSWithoutDoubleFetch(t *testing.T) {
 	}
 	if reports[1].Skipped != "alias-of-ths" {
 		t.Fatalf("cls skip: %+v", reports)
+	}
+}
+
+func TestCollectBoundedConcurrentOrderedAndCanonicalDedup(t *testing.T) {
+	sources := []string{"eastmoney", "sina", "ths", "cls", "wallstreetcn", "google_news", "jin10", "x_monitor", "not-a-source"}
+	client := &Client{fetchSourceFn: func(ctx context.Context, name string) ([]Item, error) {
+		select {
+		case <-time.After(40 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		itemURL := fmt.Sprintf("https://example.com/news/%s/?utm_source=%s#story", name, name)
+		if name == "sina" {
+			itemURL = "https://example.com/news/eastmoney/?utm_source=sina#story"
+		}
+		return []Item{{Source: name, Title: name, URL: itemURL, UniqHash: name}}, nil
+	}}
+	start := time.Now()
+	items, reports := Collect(context.Background(), client, sources)
+	elapsed := time.Since(start)
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("six fetches should run concurrently, took %v", elapsed)
+	}
+	wantReports := []string{"eastmoney", "sina", "ths", "cls", "wallstreetcn", "google_news", "jin10", "x_monitor", "not-a-source"}
+	if len(reports) != len(wantReports) {
+		t.Fatalf("reports=%+v want %d entries", reports, len(wantReports))
+	}
+	for i, want := range wantReports {
+		if reports[i].Source != want {
+			t.Fatalf("report order at %d: got %q want %q", i, reports[i].Source, want)
+		}
+	}
+	if reports[3].Skipped != "alias-of-ths" || reports[7].Skipped != "ingest-only" || reports[8].Skipped != "unknown" {
+		t.Fatalf("incorrect skip statuses: %+v", reports)
+	}
+	wantItems := []string{"eastmoney", "ths", "wallstreetcn", "google_news", "jin10"}
+	if len(items) != len(wantItems) {
+		t.Fatalf("canonical URL dedup/order: got %+v, want sources %v", items, wantItems)
+	}
+	for i, want := range wantItems {
+		if items[i].Source != want {
+			t.Fatalf("item order at %d: got %q want %q", i, items[i].Source, want)
+		}
+	}
+}
+
+func TestClientDoRetryOn429And502NoRetryOn404AndCancel(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		switch r.URL.Path {
+		case "/flaky":
+			if hits == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			if hits == 2 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("news-ok"))
+		case "/missing":
+			w.WriteHeader(http.StatusNotFound)
+		case "/cancel":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+
+	waits := 0
+	client := &Client{
+		HTTP: srv.Client(),
+		retryWait: func(ctx context.Context, _ time.Duration) error {
+			waits++
+			return ctx.Err()
+		},
+	}
+
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/flaky", nil)
+	body, err := client.do(req)
+	if err != nil || string(body) != "news-ok" || hits != 3 || waits != 2 {
+		t.Fatalf("expected retry recovery, got body=%q err=%v hits=%d waits=%d", string(body), err, hits, waits)
+	}
+
+	hits, waits = 0, 0
+	req404, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/missing", nil)
+	if _, err := client.do(req404); err == nil || hits != 1 || waits != 0 {
+		t.Fatalf("expected 404 not to retry, got err=%v hits=%d waits=%d", err, hits, waits)
+	}
+
+	hits, waits = 0, 0
+	cctx, cancel := context.WithCancel(context.Background())
+	client.retryWait = func(ctx context.Context, _ time.Duration) error {
+		waits++
+		cancel()
+		return ctx.Err()
+	}
+	reqCancel, _ := http.NewRequestWithContext(cctx, http.MethodGet, srv.URL+"/cancel", nil)
+	if _, err := client.do(reqCancel); err == nil || hits != 1 || waits != 1 {
+		t.Fatalf("expected context cancel to abort retries, got err=%v hits=%d waits=%d", err, hits, waits)
 	}
 }

@@ -154,11 +154,104 @@ func (s *Service) collectMarketReviewContext(ctx context.Context, marketName str
 	}
 	newsRows := s.loadFinanceBriefings(ctx, marketName, 8)
 	sentimentRows := s.loadMatchingSentiment(ctx, marketName, 8)
-	return map[string]interface{}{
+	clusters := s.loadMarketHighImpactClusters(ctx, marketName, 5)
+	contextData := map[string]interface{}{
 		"market": marketName, "marketLabel": marketLabels[marketName], "tradeDate": tradeDate,
 		"benchmarks": benchmarks, "upCount": upCount, "downCount": downCount, "flatCount": flatCount,
 		"sampleCount": sampleCount, "news": newsRows, "sentiment": sentimentRows,
-	}, nil
+	}
+	addMarketCoreClustersToReviewContext(contextData, clusters)
+	return contextData, nil
+}
+
+func addMarketCoreClustersToReviewContext(contextData map[string]interface{}, clusters []map[string]interface{}) {
+	if len(clusters) == 0 {
+		return
+	}
+	contextData["marketCoreClusters"] = clusters
+	news, _ := contextData["news"].([]map[string]interface{})
+	coreNews := make([]map[string]interface{}, 0, len(clusters)+len(news))
+	for i, c := range clusters {
+		headline := fmt.Sprintf("【市场核心事件簇（多源聚合）】%d. %s", i+1, stringFrom(c["eventType"]))
+		summary := fmt.Sprintf("%s；惊喜%.2f，情绪%.2f，高风险%v，来源%d，级联%.2f", llm.TruncateRunes(stringFrom(c["summary"]), 100), floatFromMap(c["surprise"]), floatFromMap(c["sentiment"]), c["highRisk"], intFrom(c["sourceCount"]), floatFromMap(c["cascadeVelocity"]))
+		coreNews = append(coreNews, map[string]interface{}{"headline": headline, "summary": summary, "source": "sentiment_event_cluster"})
+	}
+	contextData["news"] = append(coreNews, news...)
+}
+
+func floatFromMap(v interface{}) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case float32:
+		return float64(n)
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	default:
+		return 0
+	}
+}
+
+func isSchemaFallbackError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "1054") || strings.Contains(s, "unknown column")
+}
+
+func isMissingTableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "1146") || strings.Contains(s, "doesn't exist") || strings.Contains(s, "does not exist")
+}
+
+func (s *Service) loadMarketHighImpactClusters(ctx context.Context, market string, limit int) []map[string]interface{} {
+	if s == nil || s.db == nil || limit <= 0 {
+		return []map[string]interface{}{}
+	}
+	queryFor := func(summary, revoked bool) string {
+		summaryExpr := "c.rep_title"
+		if summary {
+			summaryExpr = "IFNULL(NULLIF(TRIM(c.multi_source_summary),''), c.rep_title)"
+		}
+		revokedFilter := ""
+		if revoked {
+			revokedFilter = " AND COALESCE(ei.revoked,0) = 0"
+		}
+		return fmt.Sprintf(`SELECT DISTINCT c.cluster_id, %s AS summary_text, IFNULL(c.event_type,''), IFNULL(c.surprise,0), IFNULL(c.sentiment,0), c.source_count, IFNULL(c.cascade_velocity,0), MAX(ei.high_risk) AS hr FROM sentiment_event_cluster c JOIN sentiment_entity_impact ei ON ei.cluster_id = c.cluster_id WHERE ei.market = ?%s AND c.last_seen_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 48 HOUR) GROUP BY c.cluster_id, summary_text, c.event_type, c.surprise, c.sentiment, c.source_count, c.cascade_velocity ORDER BY hr DESC, ABS(c.surprise) DESC, c.cascade_velocity DESC LIMIT ?`, summaryExpr, revokedFilter)
+	}
+	queries := []string{queryFor(true, true), queryFor(false, true), queryFor(false, false)}
+	for _, query := range queries {
+		rows, err := s.db.QueryContext(ctx, query, market, limit)
+		if err != nil {
+			if isMissingTableError(err) {
+				return []map[string]interface{}{}
+			}
+			if isSchemaFallbackError(err) {
+				continue
+			}
+			return []map[string]interface{}{}
+		}
+		out := []map[string]interface{}{}
+		for rows.Next() {
+			var id int64
+			var summary, eventType sql.NullString
+			var surprise, sentiment, cascade sql.NullFloat64
+			var sourceCount, highRisk sql.NullInt64
+			if rows.Scan(&id, &summary, &eventType, &surprise, &sentiment, &sourceCount, &cascade, &highRisk) != nil {
+				continue
+			}
+			out = append(out, map[string]interface{}{"clusterID": id, "summary": summary.String, "eventType": eventType.String, "surprise": surprise.Float64, "sentiment": sentiment.Float64, "sourceCount": sourceCount.Int64, "cascadeVelocity": cascade.Float64, "highRisk": highRisk.Int64})
+		}
+		rows.Close()
+		return out
+	}
+	return []map[string]interface{}{}
 }
 
 // loadMarketBreadthFromSnapshot aggregates market-wide advance/decline/flat counts from latest market_heat_snapshot.

@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 
@@ -46,6 +47,14 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 			"symbol":  symbol, "market": marketName, "name": name, "klineCount": len(bars),
 		}, nil
 	}
+	absaEvents := s.loadSymbolABSAEvents(ctx, marketName, symbol, 72)
+	mlPrediction := s.loadSymbolMLPrediction(ctx, marketName, symbol)
+	if metrics, ok := row["metrics"].(map[string]interface{}); ok {
+		metrics["absaEvents"] = absaEvents
+		metrics["mlPrediction"] = mlPrediction
+	}
+	row["absaEvents"] = absaEvents
+	row["mlPrediction"] = mlPrediction
 	symbolNews := s.loadSymbolNewsBundle(ctx, marketName, symbol, name, "")
 	row["symbolNews"] = symbolNews
 	row["newsReview"] = formatSymbolNewsReview(symbolNews)
@@ -84,6 +93,7 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 	} else {
 		aiError = "未启用 AI"
 	}
+	s.applyHighRiskEventVeto(row, s.loadSymbolABSAEvents(ctx, marketName, symbol, 24))
 	message := "分析成功"
 	if useAI && !aiOK && stringFrom(row["source"]) != "ai" {
 		message = fmt.Sprintf("分析失败: %s", aiError)
@@ -97,7 +107,9 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 		"operationAdvice": row["operationAdvice"], "riskWarning": row["riskWarning"],
 		"tags": row["tags"], "source": row["source"], "metrics": row["metrics"],
 		"symbolNews": row["symbolNews"],
-		"reason": row["reason"], "klineCount": row["klineCount"], "message": message,
+		"absaEvents": row["absaEvents"], "mlPrediction": row["mlPrediction"],
+		"sentimentBlocked": row["sentimentBlocked"],
+		"reason":           row["reason"], "klineCount": row["klineCount"], "message": message,
 		"aiOk": aiOK,
 	}
 	if useAI && !aiOK {
@@ -107,6 +119,134 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 		out["modelName"] = modelName
 	}
 	return out, nil
+}
+
+func symbolQueryCandidates(symbol, marketName string) []string {
+	raw := strings.ToUpper(strings.TrimSpace(symbol))
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	add(raw)
+	if strings.EqualFold(marketName, "HK") {
+		base := strings.TrimSuffix(raw, ".HK")
+		add(base)
+		digits := strings.TrimLeft(base, "0")
+		if digits == "" {
+			digits = "0"
+		}
+		if len(digits) < 4 {
+			add(strings.Repeat("0", 4-len(digits)) + digits)
+		} else {
+			add(digits)
+		}
+		add(digits)
+	}
+	return out
+}
+
+func (s *Service) loadSymbolABSAEvents(ctx context.Context, marketName, symbol string, hours int) []map[string]interface{} {
+	if s == nil || s.db == nil {
+		return []map[string]interface{}{}
+	}
+	if hours <= 0 {
+		hours = 72
+	}
+	candidates := symbolQueryCandidates(symbol, marketName)
+	ph := make([]string, len(candidates))
+	args := []interface{}{marketName}
+	for i := range candidates {
+		ph[i] = "?"
+		args = append(args, candidates[i])
+	}
+	base := fmt.Sprintf("SELECT symbol, IFNULL(event_type,''), IFNULL(sentiment,0), IFNULL(high_risk,0), IFNULL(summary,''), event_time FROM sentiment_entity_impact WHERE market = ? AND symbol IN (%s) AND event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL %d HOUR) AND COALESCE(revoked,0)=0 ORDER BY high_risk DESC,event_time DESC LIMIT 5", strings.Join(ph, ","), hours)
+	rows, err := s.db.QueryContext(ctx, base, args...)
+	if isMissingColumnErr(err) {
+		fallback := strings.Replace(base, " AND COALESCE(revoked,0)=0", "", 1)
+		rows, err = s.db.QueryContext(ctx, fallback, args...)
+	}
+	if isMissingPickTableErr(err) || err != nil {
+		return []map[string]interface{}{}
+	}
+	defer rows.Close()
+	out := []map[string]interface{}{}
+	for rows.Next() {
+		var sym, typ, summary string
+		var sentiment, highRisk float64
+		var eventTime interface{}
+		if err := rows.Scan(&sym, &typ, &sentiment, &highRisk, &summary, &eventTime); err != nil {
+			continue
+		}
+		out = append(out, map[string]interface{}{"symbol": sym, "eventType": typ, "sentiment": sentiment, "highRisk": highRisk != 0, "summary": summary, "eventTime": eventTime})
+	}
+	return out
+}
+
+func (s *Service) loadSymbolMLPrediction(ctx context.Context, marketName, symbol string) map[string]interface{} {
+	out := map[string]interface{}{}
+	if s == nil || s.db == nil {
+		return out
+	}
+	candidates := symbolQueryCandidates(symbol, marketName)
+	ph := make([]string, len(candidates))
+	args := []interface{}{marketName}
+	for i, candidate := range candidates {
+		ph[i] = "?"
+		args = append(args, candidate)
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT horizon, trade_date, ensemble_score, calibrated_prob, pred_excess_pct FROM algo_ml_prediction WHERE market = ? AND symbol IN ("+strings.Join(ph, ",")+") AND horizon IN (5,10) ORDER BY trade_date DESC", args...)
+	if isMissingColumnErr(err) || isMissingPickTableErr(err) || err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var horizon int
+		var tradeDate string
+		var score, prob, excess sql.NullFloat64
+		if err := rows.Scan(&horizon, &tradeDate, &score, &prob, &excess); err != nil {
+			continue
+		}
+		key := fmt.Sprintf("%dD", horizon)
+		if _, exists := out[key]; exists {
+			continue
+		}
+		out[key] = map[string]interface{}{"tradeDate": tradeDate, "ensembleScore": nullFloat(score), "calibratedProb": nullFloat(prob), "predExcessPct": nullFloat(excess)}
+	}
+	return out
+}
+
+func (s *Service) applyHighRiskEventVeto(row map[string]interface{}, events []map[string]interface{}) {
+	if row == nil {
+		return
+	}
+	recommendation := stringFrom(row["recommendation"])
+	if recommendation != "买入" && recommendation != "关注" {
+		return
+	}
+	for _, ev := range events {
+		if !boolFrom(ev["highRisk"], false) || floatFrom(ev["sentiment"]) >= 0 {
+			continue
+		}
+		row["recommendation"], row["stance"] = "观望", "谨慎"
+		row["operationAdvice"] = "暂缓买入，规避突发高危事件"
+		row["sentimentBlocked"] = true
+		note := "[高危事件否决] 近24h触发" + strings.TrimSpace(stringFrom(ev["summary"]))
+		rw := strings.TrimSpace(stringFrom(row["riskWarning"]))
+		if rw == "" || rw == "无" {
+			row["riskWarning"] = note
+		} else if !strings.Contains(rw, note) {
+			row["riskWarning"] = rw + "；" + note
+		}
+		if tags, ok := row["tags"].([]string); ok && !containsString(tags, "高危事件否决") {
+			row["tags"] = append(tags, "高危事件否决")
+		}
+		return
+	}
 }
 
 func marketApplyAIResult(row map[string]interface{}, parsed map[string]interface{}) {

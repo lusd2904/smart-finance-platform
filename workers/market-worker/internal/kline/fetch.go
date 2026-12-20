@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -82,6 +83,8 @@ type Row struct {
 type Client struct {
 	httpClient *http.Client
 	interval   float64
+	maxRetries int
+	retryWait  func(time.Duration)
 }
 
 func NewClient(sourceInterval float64) *Client {
@@ -474,27 +477,85 @@ func min(a, b int) int {
 	return b
 }
 
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func retryDelay(resp *http.Response, attempt int, base time.Duration) time.Duration {
+	const maxDelay = 5 * time.Second
+	if resp != nil {
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+				d := time.Duration(secs) * time.Second
+				if d > maxDelay {
+					return maxDelay
+				}
+				return d
+			}
+		}
+	}
+	d := base << attempt
+	jitter := time.Duration(rand.Int63n(int64(base / 2)))
+	if d+jitter > maxDelay {
+		return maxDelay
+	}
+	return d + jitter
+}
+
 func (c *Client) get(url string, headers map[string]string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
+	retries := c.maxRetries
+	if retries <= 0 {
+		retries = 2
 	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
+	waitFn := c.retryWait
+	if waitFn == nil {
+		waitFn = time.Sleep
 	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for attempt := 0; attempt <= retries; attempt++ {
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			lastErr = err
+			if attempt < retries {
+				waitFn(retryDelay(nil, attempt, 250*time.Millisecond))
+				continue
+			}
+			return nil, lastErr
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			if attempt < retries {
+				waitFn(retryDelay(nil, attempt, 250*time.Millisecond))
+				continue
+			}
+			return nil, lastErr
+		}
+		if status >= 400 {
+			lastErr = fmt.Errorf("http %d", status)
+			if isRetryableStatus(status) && attempt < retries {
+				waitFn(retryDelay(resp, attempt, 250*time.Millisecond))
+				continue
+			}
+			return nil, lastErr
+		}
+		return body, nil
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("http %d", resp.StatusCode)
-	}
-	return body, nil
+	return nil, lastErr
 }
 
 func defaultHeaders() map[string]string {

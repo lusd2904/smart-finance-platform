@@ -426,6 +426,16 @@ FROM sfp_chat_message WHERE session_id = ? ORDER BY created_at DESC LIMIT ?`, se
 	return tmp, rows.Err()
 }
 
+// IsChatUsableScope restricts user-selectable chat models to empty, global, or chat scopes.
+func IsChatUsableScope(scope string) bool {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "", "global", "chat":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Store) ResolveChatModel(ctx context.Context, modelID int64) (*AiModelDetail, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT model_id, model_code, model_name, provider, model_sort, scope, api_key, base_url,
@@ -438,6 +448,9 @@ FROM ai_models WHERE model_id = ? AND status = '0'`, modelID)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if !IsChatUsableScope(detail.Scope) {
+		return nil, fmt.Errorf("该模型仅限后台场景使用，无法用于对话")
 	}
 	detail.APIKey = crypto.DecryptCredential(detail.APIKeyEnc, s.cfg.CredentialEncryptionKey, s.cfg.JWTSecret)
 	return detail, nil

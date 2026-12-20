@@ -696,7 +696,8 @@ func (r *Repo) LookupInstrumentName(ctx context.Context, symbol, market string) 
 	if r == nil || r.DB == nil {
 		return ""
 	}
-	code, mkt := tradeexec.ParseSymbolMarket(symbol, market)
+	code, mkt := tradeexec.ParseSymbolMarket(symbol, strings.ToUpper(strings.TrimSpace(market)))
+	mkt = strings.ToUpper(strings.TrimSpace(mkt))
 	symU := strings.ToUpper(strings.TrimSpace(symbol))
 	codeU := strings.ToUpper(strings.TrimSpace(code))
 	mktU := strings.ToUpper(strings.TrimSpace(mkt))
@@ -988,28 +989,34 @@ WHERE LOWER(TRIM(rule_type)) IN ('sentiment', 'sentiment_guard', 'negative_senti
 		return false, ""
 	}
 
-	hrCands := []string{symU}
-	if codeU != "" && codeU != symU {
-		hrCands = append(hrCands, codeU)
+	hrCands := sentimentGuardCandidates(symbol, mkt)
+	hrPH := strings.TrimSuffix(strings.Repeat("?,", len(hrCands)), ",")
+	hrArgs := make([]interface{}, 0, len(hrCands)+2)
+	hrArgs = append(hrArgs, mkt, mkt)
+	for _, c := range hrCands {
+		hrArgs = append(hrArgs, c)
 	}
-	if lbU != "" && lbU != symU && lbU != codeU {
-		hrCands = append(hrCands, lbU)
-	}
-	hrPH := strings.Repeat("?,", len(hrCands))
-	hrPH = hrPH[:len(hrPH)-1]
-	hrArgs := make([]interface{}, len(hrCands))
-	for i, c := range hrCands {
-		hrArgs[i] = c
-	}
+
 	var evType, evSummary string
 	var evSent, evSurp float64
-	if hErr := db.QueryRowContext(ctx, `
-SELECT IFNULL(event_type,''), IFNULL(summary,''), IFNULL(sentiment,0), IFNULL(surprise,0)
-FROM sentiment_entity_impact
-WHERE high_risk = 1
-  AND event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
-  AND UPPER(symbol) IN (`+hrPH+`)
-ORDER BY event_time DESC, ABS(surprise) DESC LIMIT 1`, hrArgs...).Scan(&evType, &evSummary, &evSent, &evSurp); hErr == nil {
+	highQ := `SELECT IFNULL(event_type,''), IFNULL(summary,''), IFNULL(sentiment,0), IFNULL(surprise,0) FROM sentiment_entity_impact WHERE high_risk=1 AND COALESCE(revoked,0)=0 AND event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR) AND (? = '' OR UPPER(IFNULL(market,'')) IN ('', ?)) AND UPPER(symbol) IN (` + hrPH + `) ORDER BY event_time DESC, ABS(surprise) DESC LIMIT 1`
+	hErr := db.QueryRowContext(ctx, highQ, hrArgs...).Scan(&evType, &evSummary, &evSent, &evSurp)
+	if isUnknownSentimentColumn(hErr) {
+		msg := strings.ToLower(hErr.Error())
+		if strings.Contains(msg, "revoked") {
+			highQ = strings.Replace(highQ, " AND COALESCE(revoked,0)=0", "", 1)
+		}
+		if strings.Contains(msg, "market") {
+			highQ = strings.Replace(highQ, " AND (? = '' OR UPPER(IFNULL(market,'')) IN ('', ?))", "", 1)
+			hrArgs = hrArgs[2:]
+		}
+		hErr = db.QueryRowContext(ctx, highQ, hrArgs...).Scan(&evType, &evSummary, &evSent, &evSurp)
+		if isUnknownSentimentColumn(hErr) {
+			highQ = `SELECT IFNULL(event_type,''), IFNULL(summary,''), IFNULL(sentiment,0), IFNULL(surprise,0) FROM sentiment_entity_impact WHERE high_risk=1 AND event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR) AND UPPER(symbol) IN (` + hrPH + `) ORDER BY event_time DESC LIMIT 1`
+			hErr = db.QueryRowContext(ctx, highQ, hrArgs[len(hrArgs)-len(hrCands):]...).Scan(&evType, &evSummary, &evSent, &evSurp)
+		}
+	}
+	if hErr == nil {
 		sumRunes := []rune(strings.TrimSpace(evSummary))
 		if len(sumRunes) > 60 {
 			evSummary = string(sumRunes[:60]) + "…"
@@ -1025,12 +1032,13 @@ ORDER BY event_time DESC, ABS(surprise) DESC LIMIT 1`, hrArgs...).Scan(&evType, 
 	var score float64
 	var cnt int
 	var lastTitle string
-	qerr := db.QueryRowContext(ctx, `
-SELECT score, IFNULL(news_count,0), IFNULL(last_title,'')
-FROM algo_symbol_sentiment
-WHERE as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
-  AND (UPPER(symbol) = ? OR UPPER(symbol) = ? OR UPPER(symbol) = ?)
-ORDER BY as_of DESC LIMIT 1`, symU, codeU, lbU).Scan(&score, &cnt, &lastTitle)
+	marketArgs := []interface{}{mkt, mkt, symU, codeU, lbU}
+	q := `SELECT score, IFNULL(news_count,0), IFNULL(last_title,'') FROM algo_symbol_sentiment WHERE as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY) AND (? = '' OR UPPER(IFNULL(market,'')) IN ('', ?)) AND (UPPER(symbol) = ? OR UPPER(symbol) = ? OR UPPER(symbol) = ?) ORDER BY as_of DESC LIMIT 1`
+	qerr := db.QueryRowContext(ctx, q, marketArgs...).Scan(&score, &cnt, &lastTitle)
+	if isUnknownSentimentColumn(qerr) {
+		q = strings.Replace(q, "AND (? = '' OR UPPER(IFNULL(market,'')) IN ('', ?)) ", "", 1)
+		qerr = db.QueryRowContext(ctx, q, symU, codeU, lbU).Scan(&score, &cnt, &lastTitle)
+	}
 	if qerr != nil {
 		return false, ""
 	}
@@ -1044,4 +1052,53 @@ ORDER BY as_of DESC LIMIT 1`, symU, codeU, lbU).Scan(&score, &cnt, &lastTitle)
 		return true, fmt.Sprintf("触发负面舆情熔断(%s)：近72h舆情分 %.1f <= -%.1f（%d条，最新：%s）", minName, score, minThr, cnt, lastTitle)
 	}
 	return false, ""
+}
+
+func sentimentGuardCandidates(symbol, market string) []string {
+	code, _ := tradeexec.ParseSymbolMarket(symbol, market)
+	base := []string{strings.ToUpper(strings.TrimSpace(symbol)), strings.ToUpper(strings.TrimSpace(code)), strings.ToUpper(strings.TrimSpace(tradeexec.ToLongbridgeSymbol(code, market)))}
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(v string) {
+		v = strings.ToUpper(strings.TrimSpace(v))
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	for _, v := range base {
+		add(v)
+	}
+	if market == "HK" {
+		v := strings.TrimSuffix(strings.ToUpper(strings.TrimSpace(code)), ".HK")
+		for i := 0; i < len(v); i++ {
+			if v[i] < '0' || v[i] > '9' {
+				return out
+			}
+		}
+		n := strings.TrimLeft(v, "0")
+		if n == "" {
+			n = "0"
+		}
+		h4 := n
+		for len(h4) < 4 {
+			h4 = "0" + h4
+		}
+		h5 := n
+		for len(h5) < 5 {
+			h5 = "0" + h5
+		}
+		for _, x := range []string{n, h4, h5, h4 + ".HK", h5 + ".HK"} {
+			add(x)
+		}
+	}
+	return out
+}
+
+func isUnknownSentimentColumn(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unknown column") || strings.Contains(msg, "1054")
 }

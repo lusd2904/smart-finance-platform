@@ -58,6 +58,15 @@ func (m *memOpenKV) IncrWithTTL(_ context.Context, key string, _ time.Duration) 
 	return n, nil
 }
 
+func (m *memOpenKV) IncrByWithTTL(_ context.Context, key string, delta int64, _ time.Duration) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n, _ := strconv.ParseInt(m.vals[key], 10, 64)
+	n += delta
+	m.vals[key] = strconv.FormatInt(n, 10)
+	return n, nil
+}
+
 func (m *memOpenKV) Set(_ context.Context, key, val string, _ time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

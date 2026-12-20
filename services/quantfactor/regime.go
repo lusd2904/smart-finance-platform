@@ -10,9 +10,9 @@ import (
 type RegimeType string
 
 const (
-	RegimeLowVolTrend  RegimeType = "low_vol_trend"
-	RegimeHighVolChop  RegimeType = "high_vol_chop"
-	RegimeBear         RegimeType = "bear"
+	RegimeLowVolTrend RegimeType = "low_vol_trend"
+	RegimeHighVolChop RegimeType = "high_vol_chop"
+	RegimeBear        RegimeType = "bear"
 )
 
 // RegimeInput supplies market index closes, breadth, and heat score for regime inference.
@@ -28,6 +28,9 @@ type RegimeState struct {
 	Regime             RegimeType         `json:"regime"`
 	Label              string             `json:"label"`
 	Vol20              float64            `json:"vol20"`
+	Vol5               float64            `json:"vol5,omitempty"`
+	VolTermRatio       float64            `json:"volTermRatio,omitempty"`
+	BreadthDivergence  bool               `json:"breadthDivergence,omitempty"`
 	VolPercentile      float64            `json:"volPercentile"`
 	AboveMA20          bool               `json:"aboveMa20"`
 	AboveMA60          bool               `json:"aboveMa60"`
@@ -186,7 +189,7 @@ func DetectRegime(in RegimeInput) RegimeState {
 			vol20*100, volPct*100)
 	}
 
-	return RegimeState{
+	st := RegimeState{
 		Regime:             regime,
 		Label:              label,
 		Vol20:              roundN(vol20, 4),
@@ -199,6 +202,31 @@ func DetectRegime(in RegimeInput) RegimeState {
 		FactorMultipliers:  mults,
 		Reason:             reason,
 	}
+
+	if len(rets) >= 5 {
+		st.Vol5 = roundN(annualizedVol(rets[len(rets)-5:]), 4)
+	}
+	if len(rets) >= 20 && st.Vol20 > 0 {
+		st.VolTermRatio = roundN(st.Vol5/math.Max(st.Vol20, 0.05), 3)
+	}
+	if st.Regime != RegimeBear && st.VolTermRatio >= 1.60 && st.Vol5 >= 0.26 {
+		st.ExposureMultiplier = math.Max(0.35, roundN(st.ExposureMultiplier*0.85, 2))
+		st.Reason += "；短端波动率快速放大(Vol5/Vol20倒挂)"
+	}
+	if st.AboveMA20 && in.HasBreadth && in.BreadthRatio > 0 && in.BreadthRatio < 0.30 {
+		st.BreadthDivergence = true
+		st.ExposureMultiplier = math.Max(0.35, roundN(st.ExposureMultiplier-0.10, 2))
+		for _, factor := range []string{"volatility", "liquidity"} {
+			multiplier := st.FactorMultipliers[factor]
+			if multiplier <= 0 {
+				multiplier = 1.0
+			}
+			st.FactorMultipliers[factor] = roundN(multiplier*1.10, 2)
+		}
+		st.Reason += "；指数-市场广度顶背离"
+	}
+
+	return st
 }
 
 // ApplyRegimeToWeights scales factor weights by regime multipliers and re-normalizes across all keys.

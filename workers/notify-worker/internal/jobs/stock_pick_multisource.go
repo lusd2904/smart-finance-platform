@@ -3,13 +3,287 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"errors"
+
 	"fmt"
+	"github.com/go-sql-driver/mysql"
 	"math"
 	"strings"
 	"time"
 
 	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
+	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
+
+type pickHighRiskEvent struct{ EventType, Summary string }
+
+func pickSymbolKey(mkt, symbol string) string {
+	s := strings.ToUpper(strings.TrimSpace(symbol))
+	if strings.EqualFold(mkt, "HK") {
+		s = strings.TrimLeft(strings.TrimSuffix(s, ".HK"), "0")
+	}
+	return s
+}
+
+func isPickUnknownColumn(err error) bool {
+	var mysqlErr *mysql.MySQLError
+	return errors.As(err, &mysqlErr) && mysqlErr.Number == 1054 || err != nil && strings.Contains(strings.ToLower(err.Error()), "unknown column")
+}
+
+// loadUpcomingEarningsRiskSymbols returns symbols with scheduled earnings in the
+// inclusive asOf..asOf+2d window. Missing legacy tables/columns degrade to empty.
+func (s *Service) loadUpcomingEarningsRiskSymbols(ctx context.Context, mkt string, symbols []string, asOf string) map[string]string {
+	out := map[string]string{}
+	if s == nil || s.db == nil || len(symbols) == 0 {
+		return out
+	}
+	d, err := time.Parse(pickAsOfLayout, strings.TrimSpace(asOf))
+	if err != nil {
+		return out
+	}
+	vals := make([]string, 0, len(symbols)*3)
+	seen := map[string]bool{}
+	for _, sym := range symbols {
+		raw := strings.TrimSpace(sym)
+		if raw == "" {
+			continue
+		}
+		variants := []string{raw, strings.ToUpper(raw)}
+		if strings.EqualFold(mkt, "HK") {
+			base := strings.TrimSuffix(strings.ToUpper(raw), ".HK")
+			variants = append(variants, strings.TrimLeft(base, "0"), strings.TrimLeft(base, "0")+".HK")
+		}
+		for _, v := range variants {
+			if v != "" && !seen[v] {
+				seen[v] = true
+				vals = append(vals, v)
+			}
+		}
+	}
+	if len(vals) == 0 {
+		return out
+	}
+	query := "SELECT symbol, DATE_FORMAT(expected_date,'%Y-%m-%d') FROM research_earnings_calendar WHERE status = 'scheduled' AND expected_date >= ? AND expected_date <= ? AND UPPER(symbol) IN (" + inPlaceholders(len(vals)) + ")"
+	args := make([]any, 0, 2+len(vals))
+	args = append(args, d.Format(pickAsOfLayout), d.AddDate(0, 0, 2).Format(pickAsOfLayout))
+	for _, v := range vals {
+		args = append(args, v)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		if isMissingPickTableErr(err) || isPickUnknownColumn(err) {
+			return out
+		}
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sym, expected string
+		if rows.Scan(&sym, &expected) != nil {
+			return map[string]string{}
+		}
+		if strings.TrimSpace(sym) == "" || strings.TrimSpace(expected) == "" {
+			continue
+		}
+		out[strings.ToUpper(strings.TrimSpace(sym))] = expected
+		out[pickSymbolKey(mkt, sym)] = expected
+	}
+	if rows.Err() != nil {
+		return map[string]string{}
+	}
+	return out
+}
+
+// Backfills use the requested decision-date bounds; live runs use database UTC time.
+func pickEventDecisionWindow(mkt, asOf string) (string, []any, error) {
+	d, backfill, err := pickBackfillAsOf(mkt, asOf)
+	if err != nil {
+		return "", nil, err
+	}
+	if backfill {
+		return "event_time <= ? AND event_time >= ?", []any{d.Add(24*time.Hour - time.Second), d.AddDate(0, 0, -1)}, nil
+	}
+	return "event_time <= UTC_TIMESTAMP() AND event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)", nil, nil
+}
+
+func (s *Service) loadHighRiskEventBlocks(ctx context.Context, mkt string, symbols []string, asOf string) map[string]pickHighRiskEvent {
+	out := map[string]pickHighRiskEvent{}
+	if len(symbols) == 0 {
+		return out
+	}
+	unavailable := func() map[string]pickHighRiskEvent {
+		for _, sym := range symbols {
+			out[pickSymbolKey(mkt, sym)] = pickHighRiskEvent{"risk_check_unavailable", "高危事件校验不可用，暂不入选"}
+		}
+		return out
+	}
+	if s == nil || s.db == nil {
+		return unavailable()
+	}
+	window, args, err := pickEventDecisionWindow(mkt, asOf)
+	if err != nil {
+		return unavailable()
+	}
+	base := "SELECT symbol, IFNULL(event_type,''), IFNULL(summary,'') FROM sentiment_entity_impact WHERE market = ? AND high_risk = 1 AND " + window
+	args = append([]any{mkt}, args...)
+	rows, err := s.db.QueryContext(ctx, base+" AND COALESCE(revoked, 0) = 0 ORDER BY event_time DESC", args...)
+	if isPickUnknownColumn(err) {
+		rows, err = s.db.QueryContext(ctx, base+" ORDER BY event_time DESC", args...)
+	}
+	if err != nil {
+		if isMissingPickTableErr(err) {
+			return out
+		}
+		return unavailable()
+	}
+	defer rows.Close()
+	keys := map[string]bool{}
+	for _, sym := range symbols {
+		keys[pickSymbolKey(mkt, sym)] = true
+	}
+	for rows.Next() {
+		var sym string
+		var ev pickHighRiskEvent
+		if rows.Scan(&sym, &ev.EventType, &ev.Summary) != nil {
+			return unavailable()
+		}
+		key := pickSymbolKey(mkt, sym)
+		if keys[key] {
+			if _, exists := out[key]; !exists {
+				out[key] = ev
+			}
+		}
+	}
+	if rows.Err() != nil {
+		return unavailable()
+	}
+	return out
+}
+
+func (s *Service) loadFundamentalRecallSymbols(ctx context.Context, mkt, tradeDate string, limit int) []market.Candidate {
+	if s == nil || s.db == nil || limit <= 0 {
+		return nil
+	}
+	if limit > 20 {
+		limit = 20
+	}
+	cutoff := strings.TrimSpace(tradeDate)
+	if cutoff == "" {
+		cutoff = pickMarketToday(mkt)
+	}
+	if _, err := time.Parse(pickAsOfLayout, cutoff); err != nil {
+		return nil
+	}
+	// Filter publication and ingestion times before ranking, then qualify the latest row.
+	rating := "SELECT r.symbol, IFNULL(h.name,'') FROM (SELECT symbol,total_score,target_upside, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY create_time DESC,id DESC) rn FROM research_company_rating WHERE market = ? AND create_time < DATE_ADD(?, INTERVAL 1 DAY) AND (analyzed_at IS NULL OR analyzed_at < DATE_ADD(?, INTERVAL 1 DAY))) r LEFT JOIN market_heat_snapshot h ON h.market = ? AND h.symbol=r.symbol AND h.trade_date=? WHERE r.rn=1 AND (r.total_score>=70 OR r.target_upside>=15) AND UPPER(IFNULL(h.name,'')) NOT LIKE '%ST%' ORDER BY r.total_score DESC,r.symbol LIMIT ?"
+	financial := "SELECT f.symbol, IFNULL(h.name,'') FROM (SELECT symbol,eps_surprise_pct,revenue_yoy,ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY period_end DESC,id DESC) rn FROM research_company_financials WHERE market = ? AND period_end<=? AND filed_date<=? AND create_time < DATE_ADD(?, INTERVAL 1 DAY) AND update_time < DATE_ADD(?, INTERVAL 1 DAY)) f LEFT JOIN market_heat_snapshot h ON h.market = ? AND h.symbol=f.symbol AND h.trade_date=? WHERE f.rn=1 AND (f.eps_surprise_pct>0 OR f.revenue_yoy>=20) AND UPPER(IFNULL(h.name,'')) NOT LIKE '%ST%' ORDER BY IFNULL(f.eps_surprise_pct,0)+IFNULL(f.revenue_yoy,0) DESC,f.symbol LIMIT ?"
+	specs := []struct {
+		query string
+		args  []any
+	}{{rating, []any{mkt, cutoff, cutoff, mkt, cutoff, limit}}, {financial, []any{mkt, cutoff, cutoff, cutoff, cutoff, mkt, cutoff, limit}}}
+	pools := make([][]market.Candidate, len(specs))
+	for i, spec := range specs {
+		rows, err := s.db.QueryContext(ctx, spec.query, spec.args...)
+		if err != nil {
+			continue
+		}
+		valid := true
+		for rows.Next() {
+			var sym, name string
+			if rows.Scan(&sym, &name) != nil {
+				valid = false
+				break
+			}
+			if strings.TrimSpace(sym) == "" || market.IsIndexSymbol(sym, "") || strings.Contains(strings.ToUpper(name), "ST") {
+				continue
+			}
+			if name == "" {
+				name = sym
+			}
+			pools[i] = append(pools[i], market.Candidate{Symbol: sym, Name: name, Market: mkt})
+		}
+		if rows.Err() != nil {
+			valid = false
+		}
+		_ = rows.Close()
+		if !valid {
+			pools[i] = nil
+		}
+	}
+	// Interleave rating and financial surprises so either source can contribute.
+	out := []market.Candidate{}
+	seen := map[string]bool{}
+	for n := 0; n < limit && len(out) < limit; n++ {
+		for _, pool := range pools {
+			if n >= len(pool) {
+				continue
+			}
+			c := pool[n]
+			key := pickSymbolKey(mkt, c.Symbol)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, c)
+			}
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (s *Service) loadABSACatalystRecallSymbols(ctx context.Context, mkt, tradeDate string, limit int) []market.Candidate {
+	if s == nil || s.db == nil || limit <= 0 {
+		return nil
+	}
+	if limit > 20 {
+		limit = 20
+	}
+	window, args, err := pickEventDecisionWindow(mkt, tradeDate)
+	if err != nil {
+		return nil
+	}
+	query := "SELECT symbol, IFNULL(event_type,''), IFNULL(summary,'') FROM sentiment_entity_impact WHERE market = ? AND COALESCE(revoked, 0) = 0 AND high_risk = 0 AND event_type IN ('earnings_beat','guidance_up','buyback','ma') AND sentiment >= 0.35 AND " + window + " ORDER BY sentiment DESC,event_time DESC LIMIT ?"
+	args = append([]any{mkt}, args...)
+	args = append(args, limit*3)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil
+	}
+	pool := []market.Candidate{}
+	symbols := []string{}
+	seen := map[string]bool{}
+	for rows.Next() {
+		var sym, typ, summary string
+		if rows.Scan(&sym, &typ, &summary) != nil {
+			_ = rows.Close()
+			return nil
+		}
+		key := pickSymbolKey(mkt, sym)
+		if key == "" || seen[key] || market.IsIndexSymbol(sym, "") {
+			continue
+		}
+		seen[key] = true
+		symbols = append(symbols, sym)
+		pool = append(pool, market.Candidate{Symbol: sym, Name: sym, Market: mkt})
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return nil
+	}
+	blocked := s.loadHighRiskEventBlocks(ctx, mkt, symbols, tradeDate)
+	out := []market.Candidate{}
+	for _, c := range pool {
+		if _, ok := blocked[pickSymbolKey(mkt, c.Symbol)]; !ok {
+			out = append(out, c)
+		}
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
 
 type pickResearchRow struct {
 	TotalScore float64

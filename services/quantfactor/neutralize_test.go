@@ -80,6 +80,119 @@ func TestNeutralizeOLSOrthogonalToIndustryAndLogCap(t *testing.T) {
 	}
 }
 
+func TestNeutralizeOLSRobustToExtremeOutlier(t *testing.T) {
+	industries := make([]string, 11)
+	logCaps := make([]float64, 11)
+	normalAlpha := []float64{-4, -1, 2, -3, 0, 3, -2, 1, 4, 0}
+	normalValues := make([]float64, len(normalAlpha))
+	for i, alpha := range normalAlpha {
+		industries[i] = "Tech"
+		logCaps[i] = float64(20 + i)
+		normalValues[i] = 100 + 2*(logCaps[i]-25) + alpha
+	}
+	industries[10] = "Tech"
+	logCaps[10] = 29.0
+	values := append(append([]float64(nil), normalValues...), 0)
+	sigma := sampleStdForTest(normalAlpha)
+	values[10] = 100 + 2*(logCaps[10]-25) + 50*sigma
+
+	robust := quantfactor.NeutralizeOLS(values, industries, logCaps)
+	cleanReference := ordinaryCapResidualsForTest(normalValues, logCaps[:len(normalValues)])
+	ordinary := ordinaryCapResidualsForTest(values, logCaps)
+	robustError, ordinaryError := 0.0, 0.0
+	robustInversions, ordinaryInversions := 0, 0
+	for i := 0; i < len(normalAlpha); i++ {
+		for j := i + 1; j < len(normalAlpha); j++ {
+			refOrder := cleanReference[i] < cleanReference[j]
+			if (robust[i] < robust[j]) != refOrder {
+				robustInversions++
+			}
+			if (ordinary[i] < ordinary[j]) != refOrder {
+				ordinaryInversions++
+			}
+		}
+		dRobust := robust[i] - cleanReference[i]
+		dOrdinary := ordinary[i] - cleanReference[i]
+		robustError += dRobust * dRobust
+		ordinaryError += dOrdinary * dOrdinary
+	}
+	if robustError >= ordinaryError*0.25 {
+		t.Fatalf("robust residual error %.3f should be substantially below ordinary OLS %.3f", math.Sqrt(robustError/10), math.Sqrt(ordinaryError/10))
+	}
+	if robustInversions >= ordinaryInversions {
+		t.Fatalf("robust ordering had %d inversions, ordinary OLS had %d", robustInversions, ordinaryInversions)
+	}
+}
+
+func TestMultiSourceABSABeliefSignals(t *testing.T) {
+	base := quantfactor.MultiSourceInputs{
+		HasSentiment: true, SentimentScore: 90, ABSAScore: 0.8, TSZScore: 1,
+		CSRank: 0.8, Divergence: 1, PropagatedScore: 0.6,
+	}
+	_, baseScore, _ := quantfactor.ComputeMultiSourceFamilies(base)
+	zeroFields := base
+	zeroFields.ABSASurprise = 0
+	zeroFields.ABSANovelty = 0
+	_, zeroScore, _ := quantfactor.ComputeMultiSourceFamilies(zeroFields)
+	if math.Float64bits(*baseScore) != math.Float64bits(*zeroScore) {
+		t.Fatalf("zero ABSA belief fields changed sentiment: base=%v zero=%v", *baseScore, *zeroScore)
+	}
+
+	positive := base
+	positive.ABSASurprise = 0.8
+	positive.ABSANovelty = 1
+	negative := positive
+	negative.ABSASurprise = -0.8
+	_, positiveScore, _ := quantfactor.ComputeMultiSourceFamilies(positive)
+	_, negativeScore, _ := quantfactor.ComputeMultiSourceFamilies(negative)
+	if *positiveScore <= *baseScore || *negativeScore >= *baseScore {
+		t.Fatalf("surprise direction did not modulate sentiment as expected: base=%v positive=%v negative=%v", *baseScore, *positiveScore, *negativeScore)
+	}
+
+	highRisk := positive
+	highRisk.HighRiskCount = 1
+	_, riskScore, _ := quantfactor.ComputeMultiSourceFamilies(highRisk)
+	if *riskScore > 35 {
+		t.Fatalf("high-risk sentiment score=%v, want <= 35", *riskScore)
+	}
+}
+
+func ordinaryCapResidualsForTest(values, caps []float64) []float64 {
+	meanX, meanY := 0.0, 0.0
+	for i := range values {
+		meanX += caps[i]
+		meanY += values[i]
+	}
+	meanX /= float64(len(values))
+	meanY /= float64(len(values))
+	numerator, denominator := 0.0, 0.0
+	for i := range values {
+		dx := caps[i] - meanX
+		numerator += dx * (values[i] - meanY)
+		denominator += dx * dx
+	}
+	slope := numerator / denominator
+	out := make([]float64, len(values))
+	for i := range values {
+		out[i] = values[i] - (meanY + slope*(caps[i]-meanX))
+	}
+	return out
+}
+
+func sampleStdForTest(values []float64) float64 {
+	mean := 0.0
+	for _, v := range values {
+		mean += v
+	}
+	mean /= float64(len(values))
+	sum := 0.0
+	for _, v := range values {
+		d := v - mean
+		sum += d * d
+	}
+	return math.Sqrt(sum / float64(len(values)-1))
+}
+
 func TestMultiSourceDynamicRenormAndScoreCrossSectionModes(t *testing.T) {
 	rows := make([]quantfactor.CrossSectionInput, 10)
 	for i := 0; i < 10; i++ {
@@ -100,19 +213,19 @@ func TestMultiSourceDynamicRenormAndScoreCrossSectionModes(t *testing.T) {
 			Liquidity:   float64(10 + i),
 		}
 		multi := quantfactor.MultiSourceInputs{
-			HasFundamental: i < 6, // half uncovered -> must NOT suffer 0 penalty!
-			RatingScore:    72 + float64(i),
-			ValuationScore: 60,
-			GrowthScore:    70,
-			QualityScore:   65,
-			TargetUpside:   18,
-			HasSentiment:   true,
-			SentimentScore: float64(-30 + i*10),
-			ABSAScore:      0.4,
-			TSZScore:       1.2,
-			HasSectorFlow:  true,
+			HasFundamental:  i < 6, // half uncovered -> must NOT suffer 0 penalty!
+			RatingScore:     72 + float64(i),
+			ValuationScore:  60,
+			GrowthScore:     70,
+			QualityScore:    65,
+			TargetUpside:    18,
+			HasSentiment:    true,
+			SentimentScore:  float64(-30 + i*10),
+			ABSAScore:       0.4,
+			TSZScore:        1.2,
+			HasSectorFlow:   true,
 			SectorHeatScore: 65,
-			AnomalyScore:   30,
+			AnomalyScore:    30,
 		}
 		rows[i] = quantfactor.CrossSectionInput{
 			Symbol:     fmt.Sprintf("SYM%d", i),

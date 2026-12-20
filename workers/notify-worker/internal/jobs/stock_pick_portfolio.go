@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
 	"math"
 	"sort"
 	"strings"
@@ -9,6 +10,32 @@ import (
 	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
+
+func rowMetrics(row map[string]interface{}) map[string]interface{} {
+	metrics, _ := row["metrics"].(map[string]interface{})
+	return metrics
+}
+
+func (s *Service) loadPreviousPickHoldings(ctx context.Context, mkt, tradeDate string) map[string]float64 {
+	out := map[string]float64{}
+	if s == nil || s.db == nil {
+		return out
+	}
+	query := "SELECT i.symbol, IFNULL(JSON_UNQUOTE(JSON_EXTRACT(i.factor_json,'$.targetWeight')),0) FROM market_stock_pick p JOIN market_stock_pick_item i ON i.pick_id=p.pick_id WHERE p.market=? AND p.status IN ('ok','partial') AND p.pick_id=(SELECT MAX(p2.pick_id) FROM market_stock_pick p2 WHERE p2.market=? AND p2.status IN ('ok','partial') AND p2.trade_date=(SELECT MAX(p3.trade_date) FROM market_stock_pick p3 WHERE p3.market=? AND p3.trade_date<? AND p3.status IN ('ok','partial') AND EXISTS (SELECT 1 FROM market_stock_pick_item pi WHERE pi.pick_id=p3.pick_id AND pi.market=?)) AND EXISTS (SELECT 1 FROM market_stock_pick_item pi WHERE pi.pick_id=p2.pick_id AND pi.market=?))"
+	rows, err := s.db.QueryContext(ctx, query, mkt, mkt, mkt, tradeDate, mkt, mkt)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sym string
+		var weight sql.NullFloat64
+		if rows.Scan(&sym, &weight) == nil && sym != "" {
+			out[sym] = weight.Float64
+		}
+	}
+	return out
+}
 
 var regimeIndexCandidates = map[string][]string{
 	"US": {"^GSPC", "^IXIC"},
@@ -84,6 +111,13 @@ func selectPortfolioPicks(
 	grossExposure float64,
 	regime factor.RegimeState,
 ) ([]map[string]interface{}, factor.PortfolioResult) {
+	return selectPortfolioPicksWithPrior(scored, klineMap, tradeDate, maxPicks, grossExposure, regime, nil)
+}
+
+func selectPortfolioPicksWithPrior(
+	scored []map[string]interface{}, klineMap map[string][]factor.Bar, tradeDate string,
+	maxPicks int, grossExposure float64, regime factor.RegimeState, prior map[string]float64,
+) ([]map[string]interface{}, factor.PortfolioResult) {
 	if len(scored) == 0 {
 		return nil, factor.PortfolioResult{}
 	}
@@ -119,6 +153,7 @@ func selectPortfolioPicks(
 			Score:        effScore,
 			Returns:      rets,
 			DatedReturns: datedRets,
+			MaxWeight:    floatFrom(rowMetrics(row)["maxTargetWeightCap"]),
 		})
 	}
 
@@ -130,6 +165,14 @@ func selectPortfolioPicks(
 		MinSingleWeight:   0.04,
 		MaxSingleWeight:   0.25,
 		GrossExposure:     grossExposure,
+		PriorHoldings:     prior,
+		RebalanceBuffer: map[string]float64{"US": 2.5, "CN": 3.5, "HK": 4.0}[func() string {
+			if len(scored) > 0 {
+				return strings.ToUpper(stringFrom(scored[0]["market"]))
+			}
+			return ""
+		}()],
+		TurnoverPenalty: 0.5,
 	})
 
 	picked := make([]map[string]interface{}, 0, len(pRes.Allocations))
@@ -150,8 +193,13 @@ func selectPortfolioPicks(
 			}
 			mCopy["targetWeight"] = math.Round(alloc.TargetWeight*10000) / 10000
 			mCopy["vol20"] = alloc.Volatility
+			mCopy["downsideVol20"] = alloc.DownsideVol
+			mCopy["cvar95"] = alloc.CVaR95
 			mCopy["maxCorr"] = alloc.MaxCorr
 			mCopy["corrPenalized"] = alloc.CorrPenalized
+			mCopy["turnoverRate"] = pRes.TurnoverRate
+			mCopy["retainedCount"] = pRes.RetainedCount
+			mCopy["retained"] = alloc.Retained
 			if alloc.CorrWith != "" {
 				mCopy["corrWith"] = alloc.CorrWith
 			}

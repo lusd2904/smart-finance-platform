@@ -1,6 +1,6 @@
 import router from './router'
 import { ElMessage } from 'element-plus'
-import { getToken } from '@/utils/auth'
+import { hasSession } from '@/utils/auth'
 import { isHttp, isPathMatch } from '@/utils/validate'
 import { isRelogin } from '@/utils/request'
 import modal from '@/plugins/modal'
@@ -62,7 +62,7 @@ router.beforeEach(async (to) => {
   const queryFlag = parseMFlag(to.query && to.query.m)
   if (queryFlag != null) persistShellForce(queryFlag)
   const shellForce = queryFlag != null ? queryFlag : readShellForce(to.query)
-  const forced = shellForceRedirect(to.path, shellForce, !!getToken())
+  const forced = shellForceRedirect(to.path, shellForce, hasSession())
   if (forced) {
     return { path: forced }
   }
@@ -70,7 +70,7 @@ router.beforeEach(async (to) => {
   if (isMobilePath(to.path)) {
     const loginPath = mobileLoginPath(to.path)
     const homePath = mobileHomePath(to.path)
-    if (getToken()) {
+    if (hasSession()) {
       to.meta.title && useSettingsStore().setTitle(to.meta.title)
       if (to.path === '/app/login') {
         return { path: homePath }
@@ -83,7 +83,7 @@ router.beforeEach(async (to) => {
     return `${loginPath}?redirect=${encodeURIComponent(to.fullPath)}`
   }
 
-  if (getToken()) {
+  if (hasSession()) {
     to.meta.title && useSettingsStore().setTitle(to.meta.title)
     if (to.path === '/login') {
       return { path: '/portal' }

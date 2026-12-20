@@ -196,6 +196,19 @@
           </div>
         </div>
       </template>
+      <div v-if="portfolioSummary || debateABSummary" class="portfolio-strip mb16">
+        <div v-if="portfolioSummary" class="portfolio-metrics">
+          <span class="portfolio-title">组合健康度</span>
+          <span>单边换手率 <b class="mono">{{ fmtRiskPct(portfolioSummary.turnoverRate) }}</b></span>
+          <span>续持标的 <b class="mono">{{ portfolioSummary.retainedCount != null ? `${portfolioSummary.retainedCount} 只` : '--' }}</b></span>
+          <span>95% CVaR <b class="mono">{{ fmtRiskPct(portfolioSummary.avgCvar95) }}</b></span>
+        </div>
+        <div v-if="debateABSummary" class="portfolio-debate">
+          <span>辩论 A/B 近窗口 ΔAlpha <b class="mono" :class="chgClass(debateABSummary.deltaAlpha)">{{ fmtPct(debateABSummary.deltaAlpha) }}</b></span>
+          <el-tag size="small" :type="debateABStatus.type" effect="plain">{{ debateABStatus.text }}</el-tag>
+          <span v-if="debateABSummary.degradeReason" class="portfolio-reason">{{ debateABSummary.degradeReason }}</span>
+        </div>
+      </div>
       <div v-if="droppedRows.length" class="dropped-strip mb16">
         <button class="dropped-toggle" type="button" @click="droppedOpen = !droppedOpen">
           较上期调出（{{ droppedRows.length }}只） <span>{{ droppedOpen ? '收起' : '展开' }}</span>
@@ -215,6 +228,9 @@
               <el-tag v-if="entryBadge(row)" size="small" :type="entryBadge(row).type" effect="plain">{{ entryBadge(row).text }}</el-tag>
               <el-tooltip v-if="resonanceBadge(row)" :content="resonanceBadge(row).tip"><el-tag size="small" type="success" effect="plain">{{ resonanceBadge(row).text }}</el-tag></el-tooltip>
               <el-tooltip v-if="debateGuardBadge(row)" :content="debateGuardBadge(row).tip"><el-tag size="small" type="danger" effect="plain">{{ debateGuardBadge(row).text }}</el-tag></el-tooltip>
+              <el-tag v-if="isRetained(row)" size="small" type="success" effect="plain">续持</el-tag>
+              <el-tooltip v-if="debateDowngradeText(row)" :content="debateDowngradeText(row)"><el-tag size="small" type="warning" effect="plain">辩论降级</el-tag></el-tooltip>
+              <el-tooltip v-if="earningsRiskText(row)" :content="earningsRiskText(row)"><el-tag size="small" type="warning" effect="plain">财报控仓</el-tag></el-tooltip>
               <span class="sub"><span class="mono">{{ row.symbol }}</span> · {{ marketLabel(row.market) }}<template v-if="!market && row.versionLabel"> · {{ row.versionLabel }}</template></span>
             </div>
             <div class="pk-quote">
@@ -253,6 +269,9 @@
             <el-tag v-if="entryBadge(row)" size="small" :type="entryBadge(row).type" effect="plain" class="pick-badge">{{ entryBadge(row).text }}</el-tag>
             <el-tooltip v-if="resonanceBadge(row)" :content="resonanceBadge(row).tip" placement="top"><el-tag size="small" :type="resonanceBadge(row).type" effect="plain" class="pick-badge">{{ resonanceBadge(row).text }}</el-tag></el-tooltip>
             <el-tooltip v-if="debateGuardBadge(row)" :content="debateGuardBadge(row).tip" placement="top"><el-tag size="small" :type="debateGuardBadge(row).type" effect="plain" class="pick-badge">{{ debateGuardBadge(row).text }}</el-tag></el-tooltip>
+            <el-tag v-if="isRetained(row)" size="small" type="success" effect="plain" class="pick-badge">续持</el-tag>
+            <el-tooltip v-if="debateDowngradeText(row)" :content="debateDowngradeText(row)" placement="top"><el-tag size="small" type="warning" effect="plain" class="pick-badge">辩论降级</el-tag></el-tooltip>
+            <el-tooltip v-if="earningsRiskText(row)" :content="earningsRiskText(row)" placement="top"><el-tag size="small" type="warning" effect="plain" class="pick-badge">财报控仓</el-tag></el-tooltip>
           </template>
         </el-table-column>
         <el-table-column label="最新价" width="100" align="right">
@@ -328,6 +347,13 @@
         <p><b>舆情</b> {{ detail.sentimentReview || '--' }}</p>
         <p><b>操作</b> {{ detail.operationAdvice || '--' }}</p>
         <p><b>风险</b> {{ detail.riskWarning || '--' }}</p>
+        <div v-if="detailTailRisk" class="drawer-ml-box mb16">
+          <div class="drawer-ml-title">个股尾部风险</div>
+          <div class="drawer-ml-grid mono">
+            <span>年化下行波动率（20日）: <b>{{ fmtRiskPct(detailTailRisk.downsideVol20) }}</b></span>
+            <span>单日 95% CVaR: <b>{{ fmtRiskPct(detailTailRisk.cvar95) }}</b></span>
+          </div>
+        </div>
         <div v-if="detailMlMeta" class="drawer-ml-box mb16">
           <div class="drawer-ml-title">
             <span>ML 排序预测（5D）</span>
@@ -410,6 +436,7 @@ import {
   getAlgoAiAb
 } from '@/api/market'
 import ShapWaterfallChart from '@/components/ShapWaterfallChart/index.vue'
+import request from '@/utils/request'
 import { useIsPhone } from '@/composables/useIsPhone'
 import { formatEntryBadge, formatMlResonanceBadge, formatDebateGuardBadge, groupDroppedItems } from '@/utils/pickStreakHelper'
 
@@ -434,6 +461,28 @@ const adding = ref('')
 const detailOpen = ref(false)
 const detail = ref(null)
 const detailTitle = computed(() => (detail.value ? `${detail.value.name || ''} ${detail.value.symbol || ''}` : '研判'))
+const portfolioSummary = computed(() => latest.value?.portfolio || latest.value?.runs?.find((run) => run?.portfolio)?.portfolio || null)
+const debateABSummary = computed(() => {
+  const rows = debateABRows.value
+  if (!rows.length) return null
+  return rows.find((row) => !market.value || !row?.market || row.market === market.value) || null
+})
+const debateABStatus = computed(() => {
+  const row = debateABSummary.value
+  if (!row) return { text: '状态未知', type: 'info' }
+  if (row.degraded === true || row.aiDegraded === true || row.enabled === false || row.readOnlyProtection === true) {
+    return { text: '自动降级 · 只读保护', type: 'warning' }
+  }
+  if (row.enabled === true) return { text: '正常启用', type: 'success' }
+  return { text: '状态未知', type: 'info' }
+})
+const detailTailRisk = computed(() => {
+  const row = detail.value
+  if (!row) return null
+  const downsideVol20 = row.metrics?.downsideVol20 ?? row.downsideVol20
+  const cvar95 = row.metrics?.cvar95 ?? row.cvar95
+  return downsideVol20 != null || cvar95 != null ? { downsideVol20, cvar95 } : null
+})
 
 const items = computed(() => latest.value.items || [])
 const droppedRows = computed(() => groupDroppedItems(latest.value.droppedItems, market.value))
@@ -500,6 +549,26 @@ function fmtPct(v) {
   const n = Number(v)
   if (!Number.isFinite(n)) return '--'
   return `${n > 0 ? '+' : ''}${n.toFixed(2)}%`
+}
+function fmtRiskPct(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return '--'
+  return `${(Math.abs(n) <= 1 ? n * 100 : n).toFixed(1)}%`
+}
+function isRetained(row) {
+  return row?.portfolio?.retained === true || row?.metrics?.retained === true
+}
+function debateDowngradeText(row) {
+  if (!(row?.debateDowngraded === true || row?.debateGuard?.downgraded === true)) return ''
+  const from = row?.preDebateRecommendation || '--'
+  const to = row?.recommendation || '--'
+  return `${from} → ${to}`
+}
+function earningsRiskText(row) {
+  const hasTag = Array.isArray(row?.tags) && row.tags.includes('财报临近控仓')
+  const date = row?.metrics?.upcomingEarningsDate
+  if (!hasTag && !date) return ''
+  return date ? `财报临近控仓 · 披露日期 ${date}` : '财报临近控仓'
 }
 function chgClass(v) {
   const n = Number(v)
@@ -616,15 +685,17 @@ async function loadLatest() {
 function onDateChange() {
   pickId.value = null
   loadLatest()
+  loadDebateAB()
 }
 function onMarketChange() {
   pickId.value = null
   loadLatest()
+  loadDebateAB()
 }
 
 async function loadAll() {
   await loadDates()
-  await Promise.allSettled([loadMood(), loadLatest()])
+  await Promise.allSettled([loadMood(), loadLatest(), loadDebateAB()])
 }
 
 async function refreshMood() {
@@ -727,6 +798,7 @@ async function loadLearner() {
 const shapChartRef = ref(null)
 const mlEvalRows = ref([])
 const aiAbRows = ref([])
+const debateABRows = ref([])
 const mlPredMap = ref({})
 
 const mlEvalFiltered = computed(() => {
@@ -802,6 +874,21 @@ async function loadMlAndAb() {
     mlPredMap.value = map
   } catch { /* ignore */ }
 }
+async function loadDebateAB() {
+  try {
+    const res = await request({
+      url: '/market/algo/debate-ab',
+      method: 'get',
+      params: { market: market.value || undefined, tradeDate: tradeDate.value || undefined },
+      timeout: 10000,
+      silent: true
+    }).catch(() => null)
+    const data = res?.data
+    debateABRows.value = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : (data && typeof data === 'object' ? [data] : [])
+  } catch {
+    debateABRows.value = []
+  }
+}
 
 onMounted(() => { loadAll(); loadBacktest(); loadLearner(); loadMlAndAb() })
 </script>
@@ -864,6 +951,10 @@ onMounted(() => { loadAll(); loadBacktest(); loadLearner(); loadMlAndAb() })
 .drawer-block p { line-height: 1.7; margin: 0 0 12px; color: var(--text-emphasis, #303133); }
 .drawer-src { font-size: 12px; color: var(--text-muted, #909399); }
 .ab-strip { display: flex; flex-wrap: wrap; gap: 10px; }
+.portfolio-strip { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--el-border-color-lighter); border-radius: 10px; background: var(--el-fill-color-light); font-size: 12px; }
+.portfolio-metrics, .portfolio-debate { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.portfolio-title { color: var(--el-text-color-primary); font-weight: 600; }
+.portfolio-reason { color: var(--el-color-warning-dark-2); }
 .ab-chip {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 8px 12px; border-radius: 10px; background: var(--el-fill-color-light);

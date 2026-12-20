@@ -679,7 +679,8 @@ func riskSymbolCandidates(symbol, market string) []string {
 	if symU == "" {
 		return nil
 	}
-	code, mkt := tradeexec.ParseSymbolMarket(symbol, market)
+	code, mkt := tradeexec.ParseSymbolMarket(symbol, strings.ToUpper(strings.TrimSpace(market)))
+	mkt = strings.ToUpper(strings.TrimSpace(mkt))
 	codeU := strings.ToUpper(strings.TrimSpace(code))
 	lbU := strings.ToUpper(strings.TrimSpace(tradeexec.ToLongbridgeSymbol(code, mkt)))
 	seen := map[string]struct{}{}
@@ -720,6 +721,7 @@ func riskSymbolCandidates(symbol, market string) []string {
 			for len(hk5) < 5 {
 				hk5 = "0" + hk5
 			}
+			add(trimmed)
 			add(hk4)
 			add(hk4 + ".HK")
 			add(hk5)
@@ -801,13 +803,34 @@ WHERE LOWER(TRIM(rule_type)) IN ('sentiment', 'sentiment_guard', 'negative_senti
 
 	var evType, evSummary string
 	var evSent, evSurp float64
-	if hErr := r.DB.QueryRowContext(ctx, `
+	_, mkt := tradeexec.ParseSymbolMarket(symbol, strings.ToUpper(strings.TrimSpace(market)))
+	mkt = strings.ToUpper(strings.TrimSpace(mkt))
+	highRiskQ := `
 SELECT IFNULL(event_type,''), IFNULL(summary,''), IFNULL(sentiment,0), IFNULL(surprise,0)
 FROM sentiment_entity_impact
-WHERE high_risk = 1
+WHERE high_risk = 1 AND COALESCE(revoked, 0) = 0
   AND event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
-  AND UPPER(symbol) IN (`+placeholders+`)
-ORDER BY event_time DESC, ABS(surprise) DESC LIMIT 1`, args...).Scan(&evType, &evSummary, &evSent, &evSurp); hErr == nil {
+  AND (? = '' OR UPPER(IFNULL(market,'')) IN ('', ?))
+  AND UPPER(symbol) IN (` + placeholders + `)
+ORDER BY event_time DESC, ABS(surprise) DESC LIMIT 1`
+	highArgs := append([]interface{}{mkt, mkt}, args...)
+	hErr := r.DB.QueryRowContext(ctx, highRiskQ, highArgs...).Scan(&evType, &evSummary, &evSent, &evSurp)
+	if isUnknownSentimentColumn(hErr) {
+		msg := strings.ToLower(hErr.Error())
+		if strings.Contains(msg, "revoked") {
+			highRiskQ = strings.Replace(highRiskQ, " AND COALESCE(revoked, 0) = 0", "", 1)
+		}
+		if strings.Contains(msg, "market") {
+			highRiskQ = strings.Replace(highRiskQ, "  AND (? = '' OR UPPER(IFNULL(market,'')) IN ('', ?))\n", "", 1)
+			highArgs = args
+		}
+		hErr = r.DB.QueryRowContext(ctx, highRiskQ, highArgs...).Scan(&evType, &evSummary, &evSent, &evSurp)
+		if isUnknownSentimentColumn(hErr) {
+			highRiskQ = `SELECT IFNULL(event_type,''), IFNULL(summary,''), IFNULL(sentiment,0), IFNULL(surprise,0) FROM sentiment_entity_impact WHERE high_risk=1 AND event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR) AND UPPER(symbol) IN (` + placeholders + `) ORDER BY event_time DESC LIMIT 1`
+			hErr = r.DB.QueryRowContext(ctx, highRiskQ, args...).Scan(&evType, &evSummary, &evSent, &evSurp)
+		}
+	}
+	if hErr == nil {
 		evSummary = truncate(strings.TrimSpace(evSummary), 60)
 		if evSummary == "" {
 			evSummary = "突发高危负面事件"
@@ -818,13 +841,13 @@ ORDER BY event_time DESC, ABS(surprise) DESC LIMIT 1`, args...).Scan(&evType, &e
 	var score float64
 	var cnt int
 	var lastTitle string
-	q := `
-SELECT score, IFNULL(news_count,0), IFNULL(last_title,'')
-FROM algo_symbol_sentiment
-WHERE as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
-  AND UPPER(symbol) IN (` + placeholders + `)
-ORDER BY as_of DESC LIMIT 1`
-	if qerr := r.DB.QueryRowContext(ctx, q, args...).Scan(&score, &cnt, &lastTitle); qerr != nil {
+	q := `SELECT score, IFNULL(news_count,0), IFNULL(last_title,'') FROM algo_symbol_sentiment WHERE as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY) AND (? = '' OR UPPER(IFNULL(market,'')) IN ('', ?)) AND UPPER(symbol) IN (` + placeholders + `) ORDER BY as_of DESC LIMIT 1`
+	qerr := r.DB.QueryRowContext(ctx, q, append([]interface{}{mkt, mkt}, args...)...).Scan(&score, &cnt, &lastTitle)
+	if isUnknownSentimentColumn(qerr) {
+		q = strings.Replace(q, "AND (? = '' OR UPPER(IFNULL(market,'')) IN ('', ?)) ", "", 1)
+		qerr = r.DB.QueryRowContext(ctx, q, args...).Scan(&score, &cnt, &lastTitle)
+	}
+	if qerr != nil {
 		return false, ""
 	}
 	if score <= -minThr {
@@ -901,4 +924,12 @@ WHERE LOWER(TRIM(rule_type)) IN ('stop_loss', 'stoploss')
 		bestThr = 50.0
 	}
 	return -bestThr
+}
+
+func isUnknownSentimentColumn(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unknown column") || strings.Contains(msg, "1054")
 }

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -15,6 +17,75 @@ const (
 	secUserAgent = "SmartFinancePlatform/1.0 (research@smartfinance.local)"
 	filingLimit  = 30
 )
+
+var (
+	secCIKMu     sync.Mutex
+	secCIKCache  map[string]string
+	secCIKExpiry time.Time
+	secCIKLoader = loadCIKTickersHTTP
+)
+
+var coreCIKTickers = map[string]string{
+	"0001045810": "NVDA",
+	"0000320193": "AAPL",
+	"0000789019": "MSFT",
+	"0001652044": "GOOGL",
+	"0001018724": "AMZN",
+	"0001326801": "META",
+	"0001318605": "TSLA",
+}
+
+var cikRE = regexp.MustCompile(`\((\d{10})\)`)
+var itemRE = regexp.MustCompile(`(?i)\bitem\s+([1-8]\.\d{2})\b`)
+
+func loadCIKTickersHTTP(ctx context.Context, c *Client) (map[string]string, error) {
+	body, err := c.get(ctx, "https://www.sec.gov/files/company_tickers.json", "https://www.sec.gov/")
+	if err != nil {
+		return nil, err
+	}
+	var rows map[string]struct {
+		CIK    any    `json:"cik_str"`
+		Ticker string `json:"ticker"`
+	}
+	if err := json.Unmarshal(body, &rows); err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(rows))
+	for _, row := range rows {
+		cik := strings.TrimLeft(asString(row.CIK), "0")
+		if cik == "" {
+			cik = "0"
+		}
+		for len(cik) < 10 {
+			cik = "0" + cik
+		}
+		if t := strings.ToUpper(strings.TrimSpace(row.Ticker)); t != "" {
+			out[cik] = t
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) secCIKTickers(ctx context.Context) map[string]string {
+	secCIKMu.Lock()
+	defer secCIKMu.Unlock()
+	if time.Now().Before(secCIKExpiry) && len(secCIKCache) > 0 {
+		return secCIKCache
+	}
+	m := make(map[string]string, len(coreCIKTickers))
+	for k, v := range coreCIKTickers {
+		m[k] = v
+	}
+	if secCIKLoader != nil {
+		if loaded, err := secCIKLoader(ctx, c); err == nil {
+			for k, v := range loaded {
+				m[k] = v
+			}
+		}
+	}
+	secCIKCache, secCIKExpiry = m, time.Now().Add(24*time.Hour)
+	return m
+}
 
 type secAtomFeed struct {
 	Entries []struct {
@@ -47,8 +118,9 @@ func (c *Client) fetchSECEdgar(ctx context.Context) ([]Item, error) {
 			lastErr = err
 			continue
 		}
-		out = append(out, parseSECEdgarAtom(body, form)...)
+		out = append(out, parseSECEdgarAtomWithMap(body, form, c.secCIKTickers(ctx))...)
 	}
+	out = enrichSECItems(ctx, c, out)
 	if len(out) == 0 && lastErr != nil {
 		return nil, lastErr
 	}
@@ -56,6 +128,10 @@ func (c *Client) fetchSECEdgar(ctx context.Context) ([]Item, error) {
 }
 
 func parseSECEdgarAtom(body []byte, formType string) []Item {
+	return parseSECEdgarAtomWithMap(body, formType, coreCIKTickers)
+}
+
+func parseSECEdgarAtomWithMap(body []byte, formType string, tickers map[string]string) []Item {
 	var feed secAtomFeed
 	if err := xml.Unmarshal(body, &feed); err != nil {
 		return nil
@@ -70,11 +146,25 @@ func parseSECEdgarAtom(body []byte, formType string) []Item {
 		if ttl == "" {
 			continue
 		}
-		title := Truncate("[SEC "+label+"] "+ttl, titleMax)
 		content := StripHTML(e.Summary)
 		if content == "" {
 			content = ttl
 		}
+		ticker := ""
+		if m := cikRE.FindStringSubmatch(ttl); len(m) == 2 {
+			ticker = strings.ToUpper(strings.TrimSpace(tickers[m[1]]))
+		}
+		prefix := "[SEC " + label
+		if ticker != "" {
+			prefix += " $" + ticker
+		}
+		prefix += "] "
+		if formType == "8-K" {
+			content = classify8K(content) + " " + content
+		} else if formType == "4" {
+			content = classifyForm4(content) + " " + content
+		}
+		title := Truncate(prefix+ttl, titleMax)
 		idKey := strings.TrimSpace(e.ID)
 		if idKey == "" {
 			idKey = label + ":" + ttl
@@ -89,6 +179,110 @@ func parseSECEdgarAtom(body []byte, formType string) []Item {
 		})
 	}
 	return out
+}
+
+func classify8K(s string) string {
+	items := itemRE.FindAllStringSubmatch(s, -1)
+	seen := map[string]bool{}
+	labels := make([]string, 0, len(items))
+	for _, m := range items {
+		item := strings.ToUpper(m[1])
+		if seen[item] {
+			continue
+		}
+		seen[item] = true
+		label := "8-K一般"
+		switch item {
+		case "4.02":
+			label = "8-K高危:财报重述"
+		case "1.05":
+			label = "8-K高危:网络安全事件"
+		case "2.06":
+			label = "8-K高危:重大减值"
+		case "2.02":
+			label = "8-K核心:业绩发布"
+		case "1.01":
+			label = "8-K核心:重大协议"
+		case "5.02":
+			label = "8-K核心:高管变动"
+		case "7.01", "8.01":
+			label = "8-K重大披露"
+		}
+		labels = append(labels, fmt.Sprintf("[%s/Item %s]", label, item))
+	}
+	return strings.Join(labels, " ")
+}
+
+func classifyForm4(s string) string {
+	l := strings.ToLower(s)
+	if strings.Contains(l, "10b5-1") || strings.Contains(l, "10b5–1") {
+		return "[Form4:10b5-1计划]"
+	}
+	if strings.Contains(l, "<transactioncode>p</transactioncode>") {
+		return "[Form4:公开市场增持]"
+	}
+	if strings.Contains(l, "<transactioncode>s</transactioncode>") {
+		return "[Form4:公开市场减持]"
+	}
+	if strings.Contains(l, "transaction code p") || regexp.MustCompile(`(?i)(?:transactioncode|transaction code|\bcode)\s*[:=]?\s*[<\w/]*\s*p\b`).MatchString(s) {
+		return "[Form4:公开市场增持]"
+	}
+	if strings.Contains(l, "transaction code s") || regexp.MustCompile(`(?i)(?:transactioncode|transaction code|\bcode)\s*[:=]?\s*[<\w/]*\s*s\b`).MatchString(s) {
+		return "[Form4:公开市场减持]"
+	}
+	if strings.Contains(l, "transaction code m") || strings.Contains(l, "transaction code f") || strings.Contains(l, "transaction code a") {
+		return "[Form4:常规行权/授予]"
+	}
+	return "[Form4:低信号例行交易]"
+}
+
+func classifyForm4XML(body []byte) string {
+	raw := strings.ToLower(string(body))
+	if strings.Contains(raw, "10b5-1") || strings.Contains(raw, "10b5–1") {
+		return "[Form4:10b5-1计划]"
+	}
+	if strings.Contains(raw, "<transactioncode>p</transactioncode>") {
+		return "[Form4:公开市场增持]"
+	}
+	if strings.Contains(raw, "<transactioncode>s</transactioncode>") {
+		return "[Form4:公开市场减持]"
+	}
+	if strings.Contains(raw, "<transactioncode>m</transactioncode>") || strings.Contains(raw, "<transactioncode>f</transactioncode>") || strings.Contains(raw, "<transactioncode>a</transactioncode>") {
+		return "[Form4:常规行权/授予]"
+	}
+	return classifyForm4(StripHTML(string(body)))
+}
+
+func enrichSECItems(ctx context.Context, c *Client, items []Item) []Item {
+	count := 0
+	for i := range items {
+		if count >= 5 || items[i].Source != "sec_edgar" {
+			continue
+		}
+		if strings.Contains(items[i].Title, "[SEC 8-K") {
+			if !strings.Contains(items[i].Content, "Item 2.02") && !strings.Contains(items[i].Content, "Item 4.02") && !strings.Contains(items[i].Content, "Item 1.05") && !strings.Contains(items[i].Content, "Item 2.06") {
+				continue
+			}
+		} else if !strings.Contains(items[i].Title, "[SEC Form 4") {
+			continue
+		}
+		idxCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		body, err := c.get(idxCtx, items[i].URL, "https://www.sec.gov/")
+		cancel()
+		count++
+		if err != nil || len(body) == 0 {
+			continue
+		}
+		if strings.Contains(items[i].Title, "[SEC Form 4") {
+			items[i].Content = classifyForm4XML(body) + " " + items[i].Content
+		} else {
+			text := StripHTML(string(body))
+			if text != "" {
+				items[i].Content = Truncate(items[i].Content+" | 正文摘要: "+text, contentMax)
+			}
+		}
+	}
+	return items
 }
 
 func normalizeHKCodeForTitle(raw string) string {
@@ -114,6 +308,8 @@ type hkexFilingRow struct {
 	Title     string `json:"TITLE"`
 	FileLink  string `json:"FILE_LINK"`
 	DateTime  string `json:"DATE_TIME"`
+	LongText  string `json:"LONG_TEXT"`
+	ShortText string `json:"SHORT_TEXT"`
 }
 
 func (c *Client) fetchHKEX(ctx context.Context) ([]Item, error) {
@@ -168,6 +364,14 @@ func parseHKEXFilings(body []byte) []Item {
 			prefix += " " + name
 		}
 		prefix += "] "
+		meta := classifyWeakHKEX(rawTitle)
+		content := prefix + rawTitle
+		if meta != "" {
+			content = meta + " " + content
+		}
+		if extra := strings.TrimSpace(StripHTML(r.LongText + " " + r.ShortText)); extra != "" {
+			content += " | 摘要: " + extra
+		}
 		link := strings.TrimSpace(r.FileLink)
 		if strings.HasPrefix(link, "/") {
 			link = "https://www1.hkexnews.hk" + link
@@ -180,13 +384,28 @@ func parseHKEXFilings(body []byte) []Item {
 		out = append(out, Item{
 			Source:   "hkex",
 			Title:    Truncate(prefix+rawTitle, titleMax),
-			Content:  Truncate(prefix+rawTitle, contentMax),
+			Content:  Truncate(content, contentMax),
 			URL:      link,
 			PubTime:  ParseTime(pubRaw),
 			UniqHash: MakeHash("hkex", idKey),
 		})
 	}
 	return out
+}
+
+func classifyWeakHKEX(title string) string {
+	l := strings.ToLower(strings.TrimSpace(title))
+	for _, kw := range []string{"盈喜", "盈警", "盈利警告", "業績預告", "业绩预告", "业绩快报", "立案调查", "行政处罚", "停牌", "復牌", "复牌", "回购", "減持", "减持", "增持", "重大合同", "并购重组"} {
+		if strings.Contains(l, strings.ToLower(kw)) {
+			return "[HKEX事件:" + kw + "]"
+		}
+	}
+	for _, kw := range []string{"海外监管公告", "海外監管公告", "自愿性公告", "自願性公告", "翌日披露报表", "翌日披露報表", "股票交易异常波动", "股票交易異常波動"} {
+		if strings.Contains(l, strings.ToLower(kw)) {
+			return "[HKEX弱标题:" + kw + "]"
+		}
+	}
+	return ""
 }
 
 func formatCNCodeForTitle(raw string) string {
@@ -237,12 +456,15 @@ func (c *Client) fetchCNInfo(ctx context.Context) ([]Item, error) {
 func parseCNInfoFilings(body []byte) []Item {
 	var payload struct {
 		Announcements []struct {
-			AnnouncementID    any    `json:"announcementId"`
-			SecCode           string `json:"secCode"`
-			SecName           string `json:"secName"`
-			AnnouncementTitle string `json:"announcementTitle"`
-			AdjunctURL        string `json:"adjunctUrl"`
-			AnnouncementTime  any    `json:"announcementTime"`
+			AnnouncementID       any    `json:"announcementId"`
+			SecCode              string `json:"secCode"`
+			SecName              string `json:"secName"`
+			AnnouncementTitle    string `json:"announcementTitle"`
+			AdjunctURL           string `json:"adjunctUrl"`
+			AnnouncementTime     any    `json:"announcementTime"`
+			AnnouncementTypeName string `json:"announcementTypeName"`
+			AdjunctTypeName      string `json:"adjunctTypeName"`
+			AnnouncementContent  string `json:"announcementContent"`
 		} `json:"announcements"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -264,6 +486,14 @@ func parseCNInfoFilings(body []byte) []Item {
 			prefix += " " + name
 		}
 		prefix += "] "
+		content := prefix + rawTitle
+		if tag := classifyCNInfo(rawTitle, a.AnnouncementTypeName); tag != "" {
+			content = tag + " " + content
+		}
+		meta := strings.TrimSpace(StripHTML(a.AnnouncementTypeName + " " + a.AdjunctTypeName + " " + a.AnnouncementContent))
+		if meta != "" && meta != rawTitle {
+			content += " | 类型: " + Truncate(meta, 200)
+		}
 		link := strings.TrimLeft(strings.TrimSpace(a.AdjunctURL), "/")
 		if link != "" && !strings.HasPrefix(link, "http") {
 			link = "https://static.cninfo.com.cn/" + link
@@ -275,11 +505,27 @@ func parseCNInfoFilings(body []byte) []Item {
 		out = append(out, Item{
 			Source:   "cninfo",
 			Title:    Truncate(prefix+rawTitle, titleMax),
-			Content:  Truncate(prefix+rawTitle, contentMax),
+			Content:  Truncate(content, contentMax),
 			URL:      link,
 			PubTime:  ParseTime(a.AnnouncementTime),
 			UniqHash: MakeHash("cninfo", idKey),
 		})
 	}
 	return out
+}
+
+func classifyCNInfo(title, typ string) string {
+	titleLower := strings.ToLower(strings.TrimSpace(title))
+	for _, kw := range []string{"海外监管公告", "自愿性公告", "翌日披露报表", "股票交易异常波动"} {
+		if strings.Contains(titleLower, strings.ToLower(kw)) {
+			return "[巨潮弱标题:" + kw + "]"
+		}
+	}
+	l := strings.ToLower(strings.TrimSpace(title + " " + typ))
+	for _, kw := range []string{"盈喜", "盈警", "盈利预告", "业绩预告", "业绩快报", "立案调查", "行政处罚", "停牌", "复牌", "回购", "减持", "增持", "重大合同", "并购重组"} {
+		if strings.Contains(l, strings.ToLower(kw)) {
+			return "[巨潮事件:" + kw + "]"
+		}
+	}
+	return ""
 }

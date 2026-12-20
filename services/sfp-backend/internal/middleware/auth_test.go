@@ -112,4 +112,44 @@ func TestBackendMiddlewareAuthPermsAndR7(t *testing.T) {
 	if int(b["code"].(float64)) != 500 {
 		t.Fatalf("expected 500 on R7 DB error, got %+v", b)
 	}
+
+	// 5. Cookie auth: GET passes without CSRF, POST requires matching X-CSRF-Token
+	mr.Set("current_user:7", `{"epoch":"0","user":{"user":{"userId":7,"userName":"u7"},"permissions":["system:user:list"]}}`)
+	reqCookieGet := httptest.NewRequest(http.MethodGet, "/system/user/list", nil)
+	reqCookieGet.AddCookie(&http.Cookie{Name: "Admin-Token", Value: tok})
+	recCookieGet := httptest.NewRecorder()
+	cookieGetOK := false
+	mw.RequirePerms("system:user:list")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookieGetOK = true
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(recCookieGet, reqCookieGet)
+	if !cookieGetOK {
+		t.Fatal("cookie GET should pass without CSRF token")
+	}
+
+	reqCookiePostBad := httptest.NewRequest(http.MethodPost, "/system/user/list", nil)
+	reqCookiePostBad.AddCookie(&http.Cookie{Name: "Admin-Token", Value: tok})
+	recCookiePostBad := httptest.NewRecorder()
+	mw.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("cookie POST without CSRF must be rejected")
+	})).ServeHTTP(recCookiePostBad, reqCookiePostBad)
+	b = map[string]any{}
+	_ = json.Unmarshal(recCookiePostBad.Body.Bytes(), &b)
+	if int(b["code"].(float64)) != 403 {
+		t.Fatalf("expected 403 on cookie POST without CSRF, got %+v", b)
+	}
+
+	reqCookiePostOK := httptest.NewRequest(http.MethodPost, "/system/user/list", nil)
+	reqCookiePostOK.AddCookie(&http.Cookie{Name: "Admin-Token", Value: tok})
+	reqCookiePostOK.AddCookie(&http.Cookie{Name: "XSRF-TOKEN", Value: "csrf-ok"})
+	reqCookiePostOK.Header.Set("X-CSRF-Token", "csrf-ok")
+	recCookiePostOK := httptest.NewRecorder()
+	cookiePostOK := false
+	mw.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookiePostOK = true
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(recCookiePostOK, reqCookiePostOK)
+	if !cookiePostOK {
+		t.Fatal("cookie POST with matching CSRF token should pass")
+	}
 }

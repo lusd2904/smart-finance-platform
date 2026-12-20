@@ -34,14 +34,22 @@ func (s *Server) AiModelList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) AiModelAll(w http.ResponseWriter, r *http.Request) {
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
 	q := store.AiModelQuery{Status: "0"}
+	if scope != "" && !strings.EqualFold(scope, "chat") {
+		q.Scope = scope
+	}
 	rows, _, err := s.Store.ListAiModels(r.Context(), q, false)
 	if err != nil {
 		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
 	}
+	filterChat := strings.EqualFold(scope, "chat")
 	out := make([]map[string]interface{}, 0, len(rows))
 	for _, row := range rows {
+		if filterChat && !store.IsChatUsableScope(row.Scope) {
+			continue
+		}
 		out = append(out, store.FormatAiModel(row, true))
 	}
 	response.Success(w, out)

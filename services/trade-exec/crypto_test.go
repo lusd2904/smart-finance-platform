@@ -34,3 +34,16 @@ func TestProdRequiresDedicatedKey(t *testing.T) {
 		}
 	}
 }
+
+func TestDecryptOrRawRejectLegacyPlaintextFlag(t *testing.T) {
+	t.Setenv("CREDENTIAL_REJECT_LEGACY_PLAINTEXT", "0")
+	if got := DecryptOrRaw("plain-legacy", "wrong-key", "", "prod"); got != "plain-legacy" {
+		t.Fatalf("expected compatibility pass-through when flag is off, got %q", got)
+	}
+	for _, flag := range []string{"1", "true", "TRUE"} {
+		t.Setenv("CREDENTIAL_REJECT_LEGACY_PLAINTEXT", flag)
+		if got := DecryptOrRaw("plain-legacy", "wrong-key", "", "prod"); got != "" {
+			t.Fatalf("flag=%q must reject legacy plaintext, got %q", flag, got)
+		}
+	}
+}

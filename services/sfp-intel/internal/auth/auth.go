@@ -73,6 +73,10 @@ func (a *Authenticator) Authenticate(ctx context.Context, header string) (*User,
 	if err != nil {
 		return nil, err
 	}
+	return a.AuthenticateToken(ctx, token)
+}
+
+func (a *Authenticator) AuthenticateToken(ctx context.Context, token string) (*User, error) {
 	userID, err := a.VerifySession(ctx, token)
 	if err != nil {
 		return nil, err

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """sfp-algo：预计算算法任务（2026-11-01，2026-11-19 深度优化重构）。只读业务表，只写 algo_* 新表。
-用法：python algo.py [all|backtest|ml_ranker|ai_ab|symsent|corr|event|anomaly|rating] ；--loop N 每 N 分钟跑一次。
+用法：python algo.py [all|backtest|ml_ranker|ai_ab|debate_ab|graph_mine|symsent|corr|event|anomaly|rating] ；--loop N 每 N 分钟跑一次。
 数据库连接取环境变量 DB_HOST DB_PORT DB_USER DB_PASSWORD DB_NAME（或 MYSQL_CNF 指向 my.cnf）。
 时间：库内 DATETIME 为 UTC；trade_date 为各市场当地交易日。"""
 import bisect
@@ -188,11 +188,13 @@ def load_daily_bars_batch(c, market, symbols, min_td):
     bars = {}
     if not symbols:
         return bars
-    source_expr = ", source" if "source" in table_columns(c, "market_price_history_daily") else ""
+    cols = table_columns(c, "market_price_history_daily")
+    source_expr = ", source" if "source" in cols else ""
+    turnover_expr = ", turnover" if "turnover" in cols else ""
     for batch in _chunks(sorted(set(symbols)), 500):
         ph = ",".join(["%s"] * len(batch))
         sql = (
-            f"SELECT symbol, trade_date, open_price, high_price, low_price, close_price, volume{source_expr} "
+            f"SELECT symbol, trade_date, open_price, high_price, low_price, close_price, volume{turnover_expr}{source_expr} "
             "FROM market_price_history_daily "
             f"WHERE market=%s AND trade_date>=%s AND symbol IN ({ph}) AND close_price>0 "
             "ORDER BY symbol, trade_date"
@@ -209,9 +211,16 @@ def load_daily_bars_batch(c, market, symbols, min_td):
             hi_f = float(hi) if hi is not None and float(hi) > 0 else None
             lo_f = float(lo) if lo is not None and float(lo) > 0 else None
             vol_f = float(vol) if vol is not None else None
+            turnover = None
+            source = None
+            if "turnover" in cols and len(row) > 7:
+                turnover = float(row[7]) if row[7] is not None else None
+                source = row[8] if len(row) > 8 else None
+            elif "source" in cols and len(row) > 7:
+                source = row[7]
             bar = (str(d), op_f, float(cl), hi_f, lo_f, vol_f)
             if len(row) >= 7:
-                bar += (row[7] if len(row) > 7 else None,)
+                bar += (source, turnover)
             bars.setdefault(sym, []).append(bar)
     return bars
 
@@ -366,6 +375,47 @@ def resolve_entry_price(sess, td, item_price, bars, adj_series=None, market=""):
     return 0.0, []
 
 
+def _is_untradable_exit(bar, prev_close, market):
+    """退出日停牌或 A 股一字跌停时不能卖出。"""
+    if bar is None:
+        return True
+    volume = bar[5] if len(bar) > 5 else None
+    if volume is not None and volume <= 0:
+        return True
+    if str(market or "").upper() == "CN" and len(bar) > 4:
+        high, low, close = bar[3], bar[4], bar[2]
+        if high is not None and low is not None and close > 0 and prev_close and prev_close > 0:
+            if abs(high - low) <= 1e-6 * close and close / prev_close - 1.0 <= -0.095:
+                return True
+    return False
+
+
+def _find_exit_bar(after, k, market, entry_prev_close=None):
+    """从目标持有期退出日开始，最多顺延五个交易日寻找可卖收盘日。"""
+    for idx in range(k - 1, min(len(after), k + 5)):
+        prev_close = after[idx - 1][2] if idx > 0 else entry_prev_close
+        if not _is_untradable_exit(after[idx], prev_close, market):
+            return after[idx]
+    return None
+
+
+def _backtest_cost_pct(bars, trade_date, market):
+    """仅使用选股日前最近 20 根日线成交额估计冲击成本，单位为百分点。"""
+    amounts = []
+    history = [bar for bar in bars if bar[0] < trade_date][-20:]
+    for bar in history:
+        amount = bar[7] if len(bar) > 7 else None
+        if (amount is None or amount <= 0) and len(bar) > 5 and bar[5] is not None:
+            amount = bar[2] * bar[5] * (100 if str(market).upper() == "CN" else 1)
+        if amount is not None and math.isfinite(amount) and amount > 0:
+            amounts.append(amount)
+    cost = BT_COST_PCT.get(str(market or "").upper(), 0.15)
+    if amounts:
+        adv20 = statistics.mean(amounts)
+        cost += min(1.0, 0.03 * math.sqrt(1e8 / max(adv20, 1e5)))
+    return cost
+
+
 def parse_pick_version(trade_date, context_json):
     """从 market_stock_pick.context_json 解析 run.modelVersion / run.scoringRule 生成版本标识。
     向后兼容：2026-10-28 前为 v1；旧版无模型版本为 v2；新版带模型版本为 v2-m{ver}。
@@ -461,10 +511,13 @@ def backtest(c):
         b = bench_series(c, mkt)
         benches[mkt] = b
         bench_dates[mkt] = sorted(b)
-        daily_bars[mkt] = load_daily_bars_batch(c, mkt, syms, mkt_min_td[mkt])
+        history_start = (dt.date.fromisoformat(mkt_min_td[mkt][:10]) - dt.timedelta(days=40)).isoformat()
+        daily_bars[mkt] = load_daily_bars_batch(c, mkt, syms, history_start)
         adj_factors[mkt] = load_adj_factors_batch(c, mkt, syms, mkt_min_td[mkt])
 
     now = NOW()
+    bt_cols = table_columns(c, "algo_pick_backtest")
+    has_10d = {"ret_10d", "bench_10d"}.issubset(bt_cols)
     out = []
     out_meta = []
     for item_id, pick_id, td, pm, sess, sym, name, im, reco, ps, price, ctx_json in items:
@@ -476,12 +529,19 @@ def backtest(c):
         sym_adj = adj_factors.get(mkt, {}).get(sym)
 
         entry_price, after = resolve_entry_price(sess, td_s, price, bars, sym_adj, market=mkt)
-        cost_pct = BT_COST_PCT.get(str(mkt or "").upper(), 0.15)
+        cost_pct = _backtest_cost_pct(bars, td_s, mkt)
+        adjusted = adjusted_daily_bars(bars, sym_adj)
+        prior_closes = [bar[2] for bar in adjusted if bar[0] <= td_s]
+        entry_prev_close = prior_closes[-1] if prior_closes else None
 
         def ret_and_bench(k):
             if len(after) >= k and entry_price > 0:
-                end_d = after[k - 1][0]
-                exit_close = after[k - 1][2]
+                exit_bar = _find_exit_bar(after, k, mkt, entry_prev_close)
+                if exit_bar is None:
+                    b_fallback = compound(bdates, b, td_s, k)
+                    return None, (round(b_fallback, 4) if b_fallback is not None else None)
+                end_d = exit_bar[0]
+                exit_close = exit_bar[2]
                 raw_ret = (exit_close / entry_price - 1.0) * 100.0
                 r_val = round(raw_ret - cost_pct, 4)
                 b_val = compound_range(bdates, b, td_s, end_d)
@@ -491,28 +551,35 @@ def backtest(c):
 
         r1, b1 = ret_and_bench(1)
         r5, b5 = ret_and_bench(5)
+        r10, b10 = ret_and_bench(10) if has_10d else (None, None)
         r20, b20 = ret_and_bench(20)
         ver = parse_pick_version(td_s, ctx_json)
 
-        rec = (
-            item_id, pick_id, td_s, mkt, sess, sym, name, reco, ps, round(entry_price, 6),
-            r1, r5, r20, b1, b5, b20, now,
-        )
+        if has_10d:
+            rec = (item_id, pick_id, td_s, mkt, sess, sym, name, reco, ps, round(entry_price, 6),
+                   r1, r5, r10, r20, b1, b5, b10, b20, now)
+        else:
+            rec = (item_id, pick_id, td_s, mkt, sess, sym, name, reco, ps, round(entry_price, 6),
+                   r1, r5, r20, b1, b5, b20, now)
         out.append(rec)
         out_meta.append((rec, ver))
 
-    ex(
-        c,
-        """REPLACE INTO algo_pick_backtest
+    if has_10d:
+        bt_sql = """REPLACE INTO algo_pick_backtest
+           (item_id,pick_id,trade_date,market,session_type,symbol,name,recommendation,pick_score,entry_price,
+            ret_1d,ret_5d,ret_10d,ret_20d,bench_1d,bench_5d,bench_10d,bench_20d,update_time)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"""
+    else:
+        bt_sql = """REPLACE INTO algo_pick_backtest
            (item_id,pick_id,trade_date,market,session_type,symbol,name,recommendation,pick_score,entry_price,
             ret_1d,ret_5d,ret_20d,bench_1d,bench_5d,bench_20d,update_time)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-        out,
-    )
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"""
+    ex(c, bt_sql, out)
 
     agg = {}
     for r, ver in out_meta:
-        for h, ri, bi in ((1, 10, 13), (5, 11, 14), (20, 12, 15)):
+        horizons = ((1, 10, 14), (5, 11, 15), (10, 12, 16), (20, 13, 17)) if has_10d else ((1, 10, 13), (5, 11, 14), (20, 12, 15))
+        for h, ri, bi in horizons:
             if r[ri] is None:
                 continue
             ex_val = None if r[bi] is None else r[ri] - r[bi]
@@ -1290,7 +1357,14 @@ def polarity(text):
     diff = pos_score - neg_score
     if abs(diff) < 1e-9:
         return 0.0
-    return (1.0 if diff > 0 else -1.0) * min(1.0, abs(diff) / 2.0)
+    result = (1.0 if diff > 0 else -1.0) * min(1.0, abs(diff) / 2.0)
+    clarification = re.search(
+        r"澄清公告|传闻不属实|报道不属实|失实报道|否认|不构成重大影响|未收到[^。！？\n]*调查"
+        r"|denies?\s+(?:a\s+|the\s+)?(?:rumou?r|report)|refutes|inaccurate\s+report|no\s+material\s+impact",
+        text, re.I,
+    )
+    confirmed = re.search(r"行政处罚|立案告知书|罚款|被批捕|SEC\s+charges|indicted|guilty\s+plea", text, re.I)
+    return result * 0.25 if result < 0 and clarification and not confirmed else result
 
 
 def extract_entity_context(text, spans, window=ENTITY_WINDOW_CHARS):
@@ -1449,67 +1523,216 @@ def match_news(c, hours):
     return matcher, hits
 
 
-def _load_absa_impacts(c, now):
-    """按事件类型差异化半衰期聚合近 45 天结构化 ABSA 实体情感。"""
-    if not table_columns(c, "sentiment_entity_impact"):
+def _normalize_market(mkt):
+    value = str(mkt or "").strip().upper()
+    return {"NASDAQ": "US", "NYSE": "US", "AMEX": "US", "SH": "CN", "SZ": "CN", "SSE": "CN", "SZSE": "CN"}.get(value, value)
+
+
+def _symbol_market_hint(sym):
+    value = str(sym or "").strip().upper()
+    if value.endswith(".HK"):
+        return "HK"
+    if value.endswith((".SH", ".SZ")):
+        return "CN"
+    if value.endswith(".US"):
+        return "US"
+    return ""
+
+
+def _canonicalize_market_symbol(sym, mkt, matcher=None):
+    """返回同市场规范证券键；市场缺失时只接受目录中唯一命中。"""
+    raw = str(sym or "").strip().upper()
+    market = _normalize_market(mkt)
+    hint = _symbol_market_hint(raw)
+    if not market:
+        market = hint
+    if not market and matcher:
+        matches = {}
+        raw_keys = {raw, raw.split(".", 1)[0]} | set(_code_lookup_keys(raw))
+        for mapping in (getattr(matcher, "ticker_map", {}), getattr(matcher, "code_map", {})):
+            for value in mapping.values():
+                if not value: continue
+                candidate = str(value[0]).strip().upper()
+                equivalent = _canonicalize_market_symbol(raw, value[1]) == _canonicalize_market_symbol(candidate, value[1])
+                if equivalent or raw in _code_lookup_keys(candidate) or candidate in raw_keys:
+                    key = (_normalize_market(value[1]), candidate)
+                    if key[0]: matches[key] = value
+        if len(matches) == 1:
+            return next(iter(matches))
+        return None
+    elif hint and hint != market:
+        return None
+    if not market:
+        return None
+    candidates = {}
+    if matcher:
+        maps = (getattr(matcher, "ticker_map", {}), getattr(matcher, "code_map", {}))
+        keys = {raw, raw.split(".", 1)[0]}
+        keys.update(_code_lookup_keys(raw))
+        for mapping in maps:
+            for key in keys:
+                info = mapping.get(key)
+                if info and _normalize_market(info[1]) == market:
+                    candidates[(market, str(info[0]).strip().upper())] = info
+        # Also allow a canonical directory code to match its equivalent spelling.
+        for mapping in maps:
+            for info in mapping.values():
+                if not info or _normalize_market(info[1]) != market:
+                    continue
+                candidate = str(info[0]).strip().upper()
+                if raw in _code_lookup_keys(candidate) or candidate in _code_lookup_keys(raw):
+                    candidates[(market, candidate)] = info
+        if len(candidates) > 1:
+            return None
+        if candidates:
+            return next(iter(candidates))
+    if market == "HK":
+        bare = raw[:-3] if raw.endswith(".HK") else raw
+        if bare.isdigit():
+            return market, f"{int(bare):05d}.HK"
+    if market == "CN":
+        bare = raw
+        if bare.endswith((".SH", ".SZ")):
+            return market, bare
+        if bare.isdigit() and len(bare) == 6:
+            return market, bare + (".SH" if bare.startswith(("5", "6", "9")) else ".SZ")
+    if market == "US" and raw.endswith(".US"):
+        raw = raw[:-3]
+    return market, raw
+
+
+def _load_sentiment_event_weights(c):
+    """读取按市场和事件类型配置的 ABSA 缩放；无配置时保守使用 0.70。"""
+    default = {"default": 0.70, "markets": {}, "_implicit_default": True}
+    try:
+        cols = table_columns(c, "algo_feature_rollout_config")
+        if not {"module", "config_json"}.issubset(cols):
+            return default
+        rows = q(c, "SELECT config_json FROM algo_feature_rollout_config WHERE module='sentiment_weights' LIMIT 1")
+        if not rows or not rows[0][0]:
+            return default
+        cfg = json.loads(rows[0][0]) if isinstance(rows[0][0], str) else rows[0][0]
+        if not isinstance(cfg, dict):
+            return default
+        return cfg
+    except (pymysql.MySQLError, RuntimeError, ValueError, TypeError, KeyError):
+        return default
+
+
+def _sentiment_event_weight(config, market, event_type):
+    config = config if isinstance(config, dict) else {}
+    mkt = _normalize_market(market)
+    ev = str(event_type or "general").strip().lower()
+    markets = config.get("markets", {})
+    mcfg = markets.get(mkt, {}) if isinstance(markets, dict) else {}
+    events = mcfg.get("event_types", mcfg) if isinstance(mcfg, dict) else {}
+    value = events.get(ev, events.get("default", config.get("default", 0.70))) if isinstance(events, dict) else config.get("default", 0.70)
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _load_calibrated_event_params(c):
+    """加载每个市场/事件类型最新的已校准权重与半衰期；旧库安全返回空映射。"""
+    cols = table_columns(c, "sentiment_event_calibration")
+    required = {"market", "event_type", "as_of", "calibrated", "recommended_weight", "recommended_half_life_hours"}
+    if not required.issubset(cols):
         return {}
-    rows = q(
-        c,
-        "SELECT symbol, COALESCE(market,''), role, event_type, sentiment, "
-        "COALESCE(surprise,0), COALESCE(novelty,0.7), COALESCE(horizon_hours,24), "
-        "COALESCE(summary,''), event_time "
-        "FROM sentiment_entity_impact "
-        "WHERE event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 45 DAY) "
-        "ORDER BY event_time DESC",
-    )
+    try:
+        rows = q(c, "SELECT market, event_type, recommended_weight, recommended_half_life_hours, as_of "
+                   "FROM sentiment_event_calibration WHERE calibrated=1 ORDER BY as_of DESC")
+    except (pymysql.MySQLError, RuntimeError):
+        return {}
+    out = {}
+    for market, event_type, weight, half_life, _as_of in rows:
+        key = (_normalize_market(market), str(event_type or "general").strip().lower())
+        if key not in out:
+            try:
+                out[key] = (max(0.0, float(weight)), max(1.0, float(half_life)))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _load_absa_impacts(c, now, matcher=None, event_weights=None):
+    """按复合键聚合已撤销过滤、经证券目录核验的结构化 ABSA 情绪。"""
+    cols = table_columns(c, "sentiment_entity_impact")
+    if not cols:
+        return {}
+    revoked_filter = " AND COALESCE(revoked, 0) = 0" if "revoked" in cols else ""
+    risk_expr = "COALESCE(i.high_risk,0)" if "high_risk" in cols else "0"
+    cluster_cols = table_columns(c, "sentiment_event_cluster")
+    status_expr = "COALESCE(ec.absa_status,'')" if "cluster_id" in cols and {"cluster_id", "absa_status"}.issubset(cluster_cols) else "''"
+    join = " LEFT JOIN sentiment_event_cluster ec ON ec.cluster_id=i.cluster_id" if status_expr != "''" else ""
+    cluster_id_expr = "i.cluster_id" if "cluster_id" in cols else "NULL"
+    rows = q(c,
+        "SELECT i.symbol, COALESCE(i.market,''), i.role, i.event_type, i.sentiment, "
+        "COALESCE(i.surprise,0), COALESCE(i.novelty,0.7), COALESCE(i.horizon_hours,24), "
+        f"COALESCE(i.summary,''), i.event_time, {status_expr}, {risk_expr}, {cluster_id_expr} "
+        "FROM sentiment_entity_impact i" + join +
+        " WHERE i.event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 90 DAY)" + revoked_filter + " ORDER BY i.event_time DESC")
+    if event_weights is None:
+        event_weights = _load_sentiment_event_weights(c)
+    calibrated = _load_calibrated_event_params(c)
     acc = {}
-    for sym, mkt, _role, ev_type, sent, surp, nov, h_hours, summary, ev_time in rows:
-        sym_u = str(sym or "").strip().upper()
-        if not sym_u:
+    for row in rows:
+        sym, mkt, _role, ev_type, sent, surp, nov, h_hours, summary, ev_time = row[:10]
+        absa_status = row[10] if len(row) > 10 else ""
+        high_risk = row[11] if len(row) > 11 else 0
+        key = _canonicalize_market_symbol(sym, mkt, matcher)
+        if not key or not key[1] or (matcher and key not in _canonicalize_directory_keys(matcher)):
             continue
         ts = _to_utc_naive(ev_time)
         if ts is None:
             continue
-        hh = max(1.0, float(h_hours or 24.0))
+        event_key = (_normalize_market(key[0]), str(ev_type or "general").strip().lower())
+        params = calibrated.get(event_key)
+        hh = params[1] if params else max(1.0, float(h_hours or 24.0))
         age = max(0.0, (now - ts).total_seconds() / 3600.0)
         if age > 3.0 * hh:
             continue
-        w = (0.5 ** (age / hh)) * (0.5 + 0.5 * max(0.0, min(1.0, float(nov or 0.7)))) * (1.0 + 0.25 * abs(float(surp or 0.0)))
+        # rollout 配置是人工控制，优先于自动校准；未显式配置时使用校准值。
+        manual = _sentiment_event_weight(event_weights, key[0], ev_type)
+        mkt_cfg = event_weights.get("markets", {}).get(key[0], {}) if isinstance(event_weights, dict) else {}
+        events_cfg = mkt_cfg.get("event_types", mkt_cfg) if isinstance(mkt_cfg, dict) else {}
+        manual_present = (isinstance(events_cfg, dict) and (str(ev_type or "general").lower() in events_cfg or "default" in events_cfg)) or (isinstance(event_weights, dict) and "default" in event_weights and not event_weights.get("_implicit_default"))
+        calibration = manual if manual_present else (params[0] if params else manual)
+        if calibration <= 0:
+            continue
+        w = (0.5 ** (age / hh)) * (0.5 + 0.5 * max(0.0, min(1.0, float(nov or 0.7)))) * (1.0 + 0.25 * abs(float(surp or 0.0))) * calibration
         if w <= 0:
             continue
-        a = acc.setdefault(
-            sym_u,
-            {
-                "m": str(mkt or "").strip().upper(),
-                "s": 0.0,
-                "w": 0.0,
-                "c": 0,
-                "dom_w": -1.0,
-                "dom_ev": str(ev_type or "general"),
-                "latest_t": ts,
-                "latest_title": str(summary or ""),
-            },
-        )
-        a["s"] += float(sent or 0.0) * w
-        a["w"] += w
-        a["c"] += 1
-        if w > a["dom_w"]:
-            a["dom_w"] = w
-            a["dom_ev"] = str(ev_type or "general")
-        if ts > a["latest_t"] and summary:
-            a["latest_t"] = ts
-            a["latest_title"] = str(summary)
-    out = {}
-    for sym_u, a in acc.items():
-        raw = 100.0 * a["s"] / (a["w"] + 0.35) if a["w"] > 0 else 0.0
-        out[sym_u] = {
-            "market": a["m"],
-            "absa_score": round(max(-100.0, min(100.0, raw)), 1),
-            "event_count": a["c"],
-            "dominant_event": a["dom_ev"],
-            "latest_title": a["latest_title"],
-        }
-    return out
+        a = acc.setdefault(key, {"s": 0.0, "w": 0.0, "c": 0, "done": 0, "surprise": 0.0, "novelty": 0.0, "feature_w": 0.0, "high_risk": 0, "dom_w": -1.0, "dom_ev": str(ev_type or "general"), "latest_t": ts, "latest_title": str(summary or "")})
+        a["s"] += float(sent or 0.0) * w; a["w"] += w; a["c"] += 1
+        if str(absa_status or "").lower() == "done": a["done"] += 1
+        a["surprise"] += float(surp or 0.0) * w; a["novelty"] += float(nov or 0.0) * w; a["feature_w"] += w
+        if high_risk and age <= 24.0: a["high_risk"] += 1
+        if w > a["dom_w"]: a["dom_w"], a["dom_ev"] = w, str(ev_type or "general")
+        if ts > a["latest_t"] and summary: a["latest_t"], a["latest_title"] = ts, str(summary)
+    return {key: {"market": key[0], "absa_score": round(max(-100.0, min(100.0, 100.0 * a["s"] / (a["w"] + 0.35))), 1), "event_count": a["c"], "done_count": a["done"], "avg_surprise": a["surprise"] / a["feature_w"] if a["feature_w"] else 0.0, "avg_novelty": a["novelty"] / a["feature_w"] if a["feature_w"] else 0.0, "high_risk_count": a["high_risk"], "dominant_event": a["dom_ev"], "latest_title": a["latest_title"]} for key, a in acc.items() if a["w"] > 0}
+
+
+def _canonicalize_directory_keys(matcher):
+    keys = set()
+    for mapping in (getattr(matcher, "ticker_map", {}), getattr(matcher, "code_map", {})):
+        for info in mapping.values():
+            if info:
+                key = _canonicalize_market_symbol(info[0], info[1])
+                if key: keys.add(key)
+    return keys
+
+
+def _resolve_score_key(sym, market, score_keys):
+    key = _canonicalize_market_symbol(sym, market)
+    if key in score_keys:
+        return key
+    if not _normalize_market(market):
+        raw = str(sym or "").strip().upper()
+        matches = [candidate for candidate in score_keys if raw in _code_lookup_keys(candidate[1]) or candidate[1] in _code_lookup_keys(raw)]
+        if len(matches) == 1:
+            return matches[0]
+    return key
 
 
 def _propagate_entity_graph(c, direct_scores):
@@ -1521,22 +1744,31 @@ def _propagate_entity_graph(c, direct_scores):
         "SELECT src_symbol, COALESCE(src_market,''), dst_symbol, COALESCE(dst_market,''), COALESCE(weight,0.35) "
         "FROM symbol_entity_graph WHERE enabled = '1'",
     )
+    normalized = {}
+    legacy_sources = {}
+    for src, sm, _dst, _dm, _weight in edges:
+        key = _canonicalize_market_symbol(src, sm)
+        if key:
+            legacy_sources.setdefault(key[1], set()).add(key)
+    for raw_key, info in direct_scores.items():
+        if isinstance(raw_key, tuple) and len(raw_key) == 2:
+            key = _canonicalize_market_symbol(raw_key[1], raw_key[0])
+        else:
+            key = _canonicalize_market_symbol(raw_key, info.get("market", ""))
+            if not _normalize_market(info.get("market", "")):
+                matches = legacy_sources.get(str(raw_key).strip().upper(), set())
+                key = next(iter(matches)) if len(matches) == 1 else None
+        if key:
+            normalized[key] = info
     prop = {}
-    for src, _sm, dst, dm, weight in edges:
-        src_u = str(src or "").strip().upper()
-        dst_u = str(dst or "").strip().upper()
-        if not src_u or not dst_u:
+    for src, sm, dst, dm, weight in edges:
+        src_key = _canonicalize_market_symbol(src, sm)
+        dst_key = _canonicalize_market_symbol(dst, dm)
+        if not src_key or not dst_key or src_key not in normalized:
             continue
-        src_info = direct_scores.get(src_u)
-        if src_info is None and "." in src_u:
-            src_info = direct_scores.get(src_u.split(".", 1)[0])
-        if src_info is None:
-            continue
-        contrib = float(src_info["absa_score"]) * float(weight or 0.0)
-        entry = prop.setdefault(dst_u, {"market": str(dm or "").strip().upper(), "val": 0.0})
+        contrib = float(normalized[src_key]["absa_score"]) * float(weight or 0.0)
+        entry = prop.setdefault(dst_key, {"market": dst_key[0], "val": 0.0})
         entry["val"] += contrib
-        if not entry["market"] and dm:
-            entry["market"] = str(dm).strip().upper()
     for _dst, entry in prop.items():
         entry["val"] = round(max(-40.0, min(40.0, entry["val"])), 1)
     return prop
@@ -1550,20 +1782,27 @@ def _compute_ts_zscores(c, today, current_scores):
     try:
         rows = q(
             c,
-            "SELECT symbol, score FROM algo_symbol_sentiment "
+            "SELECT symbol, score, COALESCE(market,'') FROM algo_symbol_sentiment "
             "WHERE as_of >= DATE_SUB(%s, INTERVAL 90 DAY) AND as_of < %s AND score IS NOT NULL "
             "ORDER BY symbol, as_of",
             (today, today),
         )
     except (pymysql.MySQLError, RuntimeError):
-        return out
+        # 老版单测/部署 stub 可能没有 market 列。
+        try:
+            rows = q(c, "SELECT symbol, score FROM algo_symbol_sentiment WHERE as_of >= DATE_SUB(%s, INTERVAL 90 DAY) AND as_of < %s AND score IS NOT NULL ORDER BY symbol, as_of", (today, today))
+            rows = [tuple(row[:2]) for row in rows]
+        except (pymysql.MySQLError, RuntimeError):
+            return out
     hist = {}
-    for sym, sc in rows:
-        sym_u = str(sym or "").strip().upper()
-        if sym_u in current_scores and sc is not None:
-            hist.setdefault(sym_u, []).append(float(sc))
-    for sym_u, cur in current_scores.items():
-        vals = hist.get(sym_u, [])
+    for row in rows:
+        if len(row) >= 3: sym, sc, mkt = row[0], row[1], row[2]
+        else: mkt, sym, sc = "", row[0], row[1]
+        key = _resolve_score_key(sym, mkt, current_scores)
+        if not key or sc is None: continue
+        if key in current_scores: hist.setdefault(key, []).append(float(sc))
+    for key, cur in current_scores.items():
+        vals = hist.get(key, [])
         if len(vals) < 5:
             continue
         mu = statistics.mean(vals)
@@ -1571,7 +1810,7 @@ def _compute_ts_zscores(c, today, current_scores):
         if sd <= 1e-6:
             continue
         z = max(-5.0, min(5.0, (cur - mu) / sd))
-        out[sym_u] = round(z, 2)
+        out[key] = round(z, 2)
     return out
 
 
@@ -1584,28 +1823,25 @@ def _compute_cs_ranks(c, sym_markets, current_scores):
     if table_columns(c, "market_symbol_industry"):
         try:
             for sym, mkt, ind in q(c, "SELECT symbol, COALESCE(market,''), COALESCE(industry,'') FROM market_symbol_industry"):
-                su = str(sym or "").strip().upper()
-                mu = str(mkt or "").strip().upper()
+                key = _canonicalize_market_symbol(sym, mkt)
                 iu = str(ind or "").strip()
-                if su and iu:
-                    ind_map[(su, mu)] = iu
-                    ind_map.setdefault((su, ""), iu)
+                if key and iu: ind_map[key] = iu
         except (pymysql.MySQLError, RuntimeError):
             pass
     by_ind = {}
-    for sym_u in current_scores:
-        mkt = sym_markets.get(sym_u, "US")
-        ind = ind_map.get((sym_u, mkt)) or ind_map.get((sym_u, "")) or ""
+    for key in current_scores:
+        mkt, sym_u = key
+        ind = ind_map.get(key, "")
         if ind:
-            by_ind.setdefault((mkt, ind), []).append(sym_u)
+            by_ind.setdefault((mkt, ind), []).append(key)
     groups = {}
-    for sym_u in current_scores:
-        mkt = sym_markets.get(sym_u, "US")
-        ind = ind_map.get((sym_u, mkt)) or ind_map.get((sym_u, "")) or ""
+    for key in current_scores:
+        mkt, _sym = key
+        ind = ind_map.get(key, "")
         if ind and len(by_ind.get((mkt, ind), [])) >= 5:
-            groups.setdefault((mkt, ind), []).append(sym_u)
+            groups.setdefault((mkt, ind), []).append(key)
         else:
-            groups.setdefault((mkt, ""), []).append(sym_u)
+            groups.setdefault((mkt, ""), []).append(key)
     for syms in groups.values():
         if len(syms) < 2:
             for sym_u in syms:
@@ -1621,46 +1857,177 @@ def _compute_cs_ranks(c, sym_markets, current_scores):
 def _compute_divergences(c, today, current_scores):
     """计算舆情方向与最近交易日涨跌幅的背离度：正值=强利好但放量滞涨/下跌（谨防利好兑现），负值=利空但企稳。"""
     out = {}
-    syms = list(current_scores.keys())
-    if not syms or not table_columns(c, "market_price_history_daily"):
+    syms = [key[1] if isinstance(key, tuple) else key for key in current_scores]
+    price_cols = table_columns(c, "market_price_history_daily")
+    if not syms or not price_cols:
         return out
+    market_expr = "COALESCE(market,'')" if "market" in price_cols else "''"
     closes_map = {}
     for batch in _chunks(syms, 200):
         ph = ",".join(["%s"] * len(batch))
         try:
             rows = q(
                 c,
-                f"SELECT symbol, trade_date, close_price FROM market_price_history_daily "
+                f"SELECT symbol, trade_date, close_price, {market_expr} FROM market_price_history_daily "
                 f"WHERE trade_date >= DATE_SUB(%s, INTERVAL 10 DAY) AND trade_date <= %s "
                 f"AND close_price > 0 AND symbol IN ({ph}) ORDER BY symbol, trade_date DESC",
                 [str(today), str(today), *batch],
             )
         except (pymysql.MySQLError, RuntimeError):
             break
-        for sym, _td, cl in rows:
-            su = str(sym or "").strip().upper()
-            lst = closes_map.setdefault(su, [])
+        for row in rows:
+            if len(row) >= 4: sym, _td, cl, mkt = row[0], row[1], row[2], row[3]
+            else: mkt, sym, _td, cl = "", row[0], row[1], row[2]
+            key = _resolve_score_key(sym, mkt, current_scores)
+            if not key: continue
+            lst = closes_map.setdefault(key, [])
             if len(lst) < 2:
                 lst.append(float(cl))
-    for sym_u, cur_score in current_scores.items():
-        pair = closes_map.get(sym_u)
+    for key, cur_score in current_scores.items():
+        pair = closes_map.get(key)
         if not pair or len(pair) < 2 or pair[1] <= 0:
             continue
         chg_pct = 100.0 * (pair[0] - pair[1]) / pair[1]
         sent_z = max(-3.0, min(3.0, cur_score / 33.3))
         ret_z = max(-3.0, min(3.0, chg_pct / 3.0))
-        out[sym_u] = round(sent_z - ret_z, 2)
+        out[key] = round(sent_z - ret_z, 2)
     return out
+
+
+def mine_entity_graph_candidates(c, lookback_days=90, min_cooccurrence=2):
+    """从 ABSA 同簇实体关系挖掘待审核图谱边。"""
+    impact_cols = table_columns(c, "sentiment_entity_impact")
+    candidate_cols = table_columns(c, "symbol_entity_graph_candidate")
+    required = {"cluster_id", "symbol", "market", "role", "event_time"}
+    if not required.issubset(impact_cols) or not candidate_cols:
+        return 0
+    revoked_filter = " AND COALESCE(revoked,0)=0" if "revoked" in impact_cols else ""
+    records = q(c, "SELECT cluster_id, COALESCE(market,''), symbol, role FROM sentiment_entity_impact "
+                  f"WHERE event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL {max(1, int(lookback_days))} DAY){revoked_filter}")
+    pairs = {}
+    grouped = {}
+    for cluster, market, symbol, role in records:
+        grouped.setdefault(cluster, []).append((_normalize_market(market), str(symbol or "").strip().upper(), str(role or "").lower()))
+    for entities in grouped.values():
+        direct = [(m, s) for m, s, r in entities if r == "direct" and s]
+        related = [(m, s, r) for m, s, r in entities if r in ("upstream", "downstream", "competitor") and s]
+        for src_m, src_s in set(direct):
+            for dst_m, dst_s, role in set(related):
+                if (src_m, src_s) == (dst_m, dst_s): continue
+                relation = "competitor" if role == "competitor" else "supply_chain"
+                key = (src_m, src_s, dst_m, dst_s, relation)
+                pairs[key] = pairs.get(key, 0) + 1
+    pairs = {k: n for k, n in pairs.items() if n >= max(1, int(min_cooccurrence))}
+    if not pairs: return 0
+    returns = _load_symbol_returns(c, {x for k in pairs for x in ((k[0], k[1]), (k[2], k[3]))})
+    saved = []
+    for key, count in pairs.items():
+        corr = _paired_return_corr(returns.get((key[0], key[1]), {}), returns.get((key[2], key[3]), {}))
+        weight = (0.30 if corr is not None and corr > 0.3 else 0.25) if key[4] == "supply_chain" else (-0.20 if corr is not None and corr < -0.3 else -0.18)
+        evidence = json.dumps({"lookback_days": int(lookback_days), "return_corr": corr}, separators=(",", ":"))
+        saved.append((*key, count, corr, weight, evidence))
+    required_candidate = {"src_market", "src_symbol", "dst_market", "dst_symbol", "relation_type", "status"}
+    if not required_candidate.issubset(candidate_cols): return 0
+    insert_cols = ["src_market", "src_symbol", "dst_market", "dst_symbol", "relation_type"]
+    values_cols = ["cooccurrence_count", "return_corr", "suggested_weight", "evidence_json", "status"]
+    payload = []
+    for row in saved:
+        data = list(row[:5])
+        for col, val in zip(values_cols[:4], row[5:]):
+            if col in candidate_cols: data.append(val)
+        if "status" in candidate_cols: data.append("pending")
+        payload.append(tuple(data))
+    insert_cols += [col for col in values_cols if col in candidate_cols]
+    placeholders = ",".join(["%s"] * len(insert_cols))
+    updates = [f"{col}=IF(status='pending',VALUES({col}),{col})" for col in insert_cols[5:] if col != "status"]
+    updates.append("status=IF(status='pending','pending',status)")
+    sql = f"INSERT INTO symbol_entity_graph_candidate ({','.join(insert_cols)}) VALUES ({placeholders}) ON DUPLICATE KEY UPDATE {','.join(updates)}"
+    ex(c, sql, payload)
+    return len(payload)
+
+
+def _load_symbol_returns(c, keys):
+    cols = table_columns(c, "market_price_history_daily")
+    if not {"symbol", "trade_date", "close_price"}.issubset(cols): return {}
+    out = {}
+    for market, symbol in keys:
+        try:
+            rows = q(c, "SELECT trade_date, close_price FROM market_price_history_daily WHERE symbol=%s "
+                       "AND COALESCE(market,'')=%s AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 61 DAY) "
+                       "AND close_price>0 ORDER BY trade_date DESC LIMIT 61", (symbol, market))
+        except (pymysql.MySQLError, RuntimeError):
+            continue
+        closes = [(str(day), float(price)) for day, price in rows if price and float(price) > 0]
+        closes.reverse()
+        out[(market, symbol)] = {closes[i][0]: closes[i][1] / closes[i-1][1] - 1.0 for i in range(1, len(closes))}
+    return out
+
+
+def _paired_return_corr(left, right):
+    dates = sorted(set(left) & set(right))
+    if len(dates) < 3: return None
+    xs, ys = [left[d] for d in dates], [right[d] for d in dates]
+    mx, my = statistics.mean(xs), statistics.mean(ys)
+    dx, dy = [x-mx for x in xs], [y-my for y in ys]
+    denom = math.sqrt(sum(x*x for x in dx) * sum(y*y for y in dy))
+    return round(sum(x*y for x, y in zip(dx, dy)) / denom, 4) if denom else None
+
+
+def sync_approved_graph_candidates(c):
+    """只将人工批准边幂等同步至正式图谱。"""
+    cols = table_columns(c, "symbol_entity_graph_candidate")
+    graph_cols = table_columns(c, "symbol_entity_graph")
+    required = {"src_market", "src_symbol", "dst_market", "dst_symbol", "relation_type", "status"}
+    if not required.issubset(cols) or not required - {"status"} <= graph_cols: return 0
+    weight_col = "suggested_weight" if "suggested_weight" in cols else None
+    weight_expr = f"COALESCE({weight_col},0.25)" if weight_col else "0.25"
+    rows = q(c, f"SELECT src_symbol,src_market,dst_symbol,dst_market,relation_type,{weight_expr} FROM symbol_entity_graph_candidate WHERE status='approved'")
+    if not rows: return 0
+    graph_required = ["src_symbol", "src_market", "dst_symbol", "dst_market", "relation_type", "weight"]
+    names = graph_required[:]
+    vals = ["%s"] * 6
+    args = []
+    for row in rows: args.append(tuple(row))
+    if "source" in graph_cols: names.append("source"); vals.append("'mined_approved'")
+    if "note" in graph_cols: names.append("note"); vals.append("'approved mined candidate'")
+    updates = ["weight=VALUES(weight)", "enabled='1'"]
+    if "source" in graph_cols: updates.append("source='mined_approved'")
+    ex(c, f"INSERT INTO symbol_entity_graph ({','.join(names)}) VALUES ({','.join(vals)}) ON DUPLICATE KEY UPDATE {','.join(updates)}", args)
+    return len(args)
+
+
+def _effective_decay_hours(eff_t, now, market=None):
+    """按市场当地日期积分，周末每小时仅按 0.25 小时衰减。输入无时区时视为 UTC。"""
+    start, end = _to_utc_naive(eff_t), _to_utc_naive(now)
+    if start is None or end is None or end <= start:
+        return 0.0
+    zone = MARKET_SESSION.get(str(market or "").upper(), (TZ_UTC, 0, 0))[0]
+    cursor = start.replace(tzinfo=TZ_UTC)
+    end = end.replace(tzinfo=TZ_UTC)
+    hours = 0.0
+    while cursor < end:
+        local = cursor.astimezone(zone)
+        next_midnight = dt.datetime.combine(local.date() + dt.timedelta(days=1), dt.time(), zone).astimezone(TZ_UTC)
+        stop = min(end, cursor + dt.timedelta(hours=1), next_midnight)
+        hours += (stop - cursor).total_seconds() / 3600.0 * (0.25 if local.weekday() >= 5 else 1.0)
+        cursor = stop
+    return hours
 
 
 def symsent(c):
     matcher, hits = match_news(c, 72)
     now = NOW()
+    directory_keys = _canonicalize_directory_keys(matcher)
     acc = {}
     for (sym, mkt, name), title, pol, eff_t, sw, _ in hits:
-        age = max(0.0, (now - eff_t).total_seconds() / 3600.0)
+        key = _canonicalize_market_symbol(sym, mkt, matcher)
+        if not key or key not in directory_keys or not key[0]:
+            continue
+        if not pol:
+            continue
+        age = _effective_decay_hours(eff_t, now, key[0])
         w = math.exp(-age / 24.0) * sw
-        a = acc.setdefault(sym, {"m": mkt, "n": name, "s": 0.0, "w": 0.0, "c": 0, "t": (eff_t, title)})
+        a = acc.setdefault(key, {"m": key[0], "n": name, "s": 0.0, "w": 0.0, "c": 0, "t": (eff_t, title)})
         a["s"] += pol * w
         a["w"] += w
         a["c"] += 1
@@ -1673,20 +2040,8 @@ def symsent(c):
         raw_score = 100.0 * a["s"] / (a["w"] + BAYES_PRIOR_K) if a["w"] > 0 else 0.0
         lex_scores[s] = round(max(-100.0, min(100.0, raw_score)), 1)
 
-    absa_raw = _load_absa_impacts(c, now)
-    absa_map = {}
-    for sym_u, val in absa_raw.items():
-        canon = sym_u
-        if matcher:
-            info = matcher.ticker_map.get(sym_u) or matcher.code_map.get(sym_u)
-            if not info and "." in sym_u:
-                info = matcher.ticker_map.get(sym_u.split(".", 1)[0]) or matcher.code_map.get(sym_u.split(".", 1)[0])
-            if info:
-                canon = info[0]
-                if not val["market"]:
-                    val["market"] = info[1]
-        absa_map[canon] = val
-    prop_map = _propagate_entity_graph(c, absa_map)
+    absa_map = _load_absa_impacts(c, now, matcher=matcher, event_weights=_load_sentiment_event_weights(c))
+    prop_map = {key: value for key, value in _propagate_entity_graph(c, absa_map).items() if key in directory_keys}
 
     all_syms = sorted(set(acc.keys()) | set(absa_map.keys()) | set(prop_map.keys()))
     sym_meta = {}
@@ -1696,9 +2051,11 @@ def symsent(c):
             continue
         info = None
         if matcher:
-            info = matcher.ticker_map.get(s) or matcher.code_map.get(s)
-        mkt = (info[1] if info else "") or (absa_map[s]["market"] if s in absa_map else "") or (prop_map[s]["market"] if s in prop_map else "") or "US"
-        name = (info[2] if info else "") or s
+            for mapping in (matcher.ticker_map, matcher.code_map):
+                info = next((v for v in mapping.values() if v and _canonicalize_market_symbol(v[0], v[1]) == s), None)
+                if info: break
+        mkt = s[0]
+        name = (info[2] if info else "") or s[1]
         ttl = (absa_map[s]["latest_title"] if s in absa_map else "") or f"图谱二跳传导关联情绪 ({s})"
         cnt = absa_map[s]["event_count"] if s in absa_map else 0
         sym_meta[s] = (mkt, name, cnt, ttl)
@@ -1711,7 +2068,14 @@ def symsent(c):
         absa_sc = absa_info["absa_score"] if absa_info else None
         prop_sc = prop_map[s]["val"] if s in prop_map else 0.0
         if absa_sc is not None and lex_sc is not None:
-            base = 0.70 * absa_sc + 0.30 * lex_sc
+            if absa_info.get("high_risk_count", 0) > 0:
+                base = absa_sc
+            elif absa_info.get("done_count", 0) > 0 and abs(absa_info.get("avg_surprise", 0.0)) >= 1.0:
+                base = 0.95 * absa_sc + 0.05 * lex_sc
+            elif absa_info.get("done_count", 0) > 0:
+                base = 0.88 * absa_sc + 0.12 * lex_sc
+            else:
+                base = 0.70 * absa_sc + 0.30 * lex_sc
         elif absa_sc is not None:
             base = absa_sc
         elif lex_sc is not None:
@@ -1719,11 +2083,12 @@ def symsent(c):
         else:
             base = 0.0
         final_scores[s] = round(max(-100.0, min(100.0, base + prop_sc)), 1)
-        sym_markets[s] = sym_meta[s][0]
+        sym_markets[s] = s[0]
 
     today = now.replace(tzinfo=TZ_UTC).astimezone(TZ_CN).date()
     ass_cols = table_columns(c, "algo_symbol_sentiment")
     has_ext = {"ts_zscore", "cs_rank", "divergence", "absa_score", "event_count", "dominant_event", "propagated_score"}.issubset(ass_cols)
+    has_absa_features = {"absa_surprise", "absa_novelty", "absa_done_count", "high_risk_count"}.issubset(ass_cols)
 
     ts_zscores = _compute_ts_zscores(c, today, final_scores) if has_ext else {}
     cs_ranks = _compute_cs_ranks(c, sym_markets, final_scores) if has_ext else {}
@@ -1740,22 +2105,36 @@ def symsent(c):
             dom_ev = absa_info["dominant_event"][:32] if absa_info else None
             prop_sc = prop_map[s]["val"] if s in prop_map else 0.0
             rows.append((
-                s, mkt, today, name, sc, cnt, (ttl or "")[:500], now,
+                s[1], mkt, today, name, sc, cnt, (ttl or "")[:500], now,
                 ts_zscores.get(s), cs_ranks.get(s), divergences.get(s),
                 absa_sc, ev_cnt, dom_ev, prop_sc,
             ))
+            if has_absa_features:
+                absa_info = absa_info or {}
+                rows[-1] += (absa_info.get("avg_surprise", 0.0), absa_info.get("avg_novelty", 0.0), absa_info.get("done_count", 0), absa_info.get("high_risk_count", 0))
         else:
-            rows.append((s, mkt, today, name, sc, cnt, (ttl or "")[:500], now))
+            rows.append((s[1], mkt, today, name, sc, cnt, (ttl or "")[:500], now))
 
     if has_ext:
-        ex(
-            c,
-            "REPLACE INTO algo_symbol_sentiment "
-            "(symbol,market,as_of,name,score,news_count,last_title,update_time,"
-            "ts_zscore,cs_rank,divergence,absa_score,event_count,dominant_event,propagated_score) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-            rows,
-        )
+        if has_absa_features:
+            ex(
+                c,
+                "REPLACE INTO algo_symbol_sentiment "
+                "(symbol,market,as_of,name,score,news_count,last_title,update_time,"
+                "ts_zscore,cs_rank,divergence,absa_score,event_count,dominant_event,propagated_score,"
+                "absa_surprise,absa_novelty,absa_done_count,high_risk_count) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                rows,
+            )
+        else:
+            ex(
+                c,
+                "REPLACE INTO algo_symbol_sentiment "
+                "(symbol,market,as_of,name,score,news_count,last_title,update_time,"
+                "ts_zscore,cs_rank,divergence,absa_score,event_count,dominant_event,propagated_score) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                rows,
+            )
     else:
         ex(
             c,
@@ -1771,12 +2150,16 @@ def symsent(c):
 
 def event(c):
     # 拉取窗口扩到 24*10h，确保 today-1 的 7 日基线（含 today-8 全天）完整不被截断
-    _, hits = match_news(c, 24 * 10)
+    matcher, hits = match_news(c, 24 * 10)
     now = NOW()
     daily = {}
+    directory_keys = _canonicalize_directory_keys(matcher)
     for (sym, mkt, name), title, pol, eff_t, sw, dk in hits:
+        key = _canonicalize_market_symbol(sym, mkt, matcher)
+        if not key or key not in directory_keys:
+            continue
         day = eff_t.replace(tzinfo=TZ_UTC).astimezone(TZ_CN).date()
-        d = daily.setdefault(sym, {"m": mkt, "n": name, "days": {}, "t": {}, "seen": set()})
+        d = daily.setdefault(key, {"m": key[0], "n": name, "days": {}, "t": {}, "seen": set()})
         # 同一标的同一天的重复事件键不重复计数
         ev_key = (day, dk)
         if ev_key in d["seen"]:
@@ -1792,7 +2175,7 @@ def event(c):
             cnt = d["days"].get(day, 0)
             base = sum(d["days"].get(day - dt.timedelta(days=i), 0) for i in range(1, 8)) / 7.0
             if cnt >= 3 and cnt >= 3.0 * max(base, 0.5):
-                rows.append((sym, day, d["m"], d["n"], cnt, round(base, 2), round(cnt / max(base, 0.5), 1), d["t"][day][:500], now))
+                rows.append((sym[1], day, d["m"], d["n"], cnt, round(base, 2), round(cnt / max(base, 0.5), 1), d["t"][day][:500], now))
 
     ex(
         c,
@@ -2164,27 +2547,39 @@ def anomaly(c):
 
 # ---------- 6. 研究评级变动 ----------
 def rating(c):
-    vs = q(c, "SELECT id,symbol,version_no,rating,total_score,trigger_type,create_time FROM research_company_rating_version ORDER BY symbol, version_no")
+    version_cols = table_columns(c, "research_company_rating_version")
+    has_market = "market" in version_cols
+    market_expr = "market" if has_market else "'' AS market"
+    vs = q(c, f"SELECT id,symbol,version_no,rating,total_score,trigger_type,create_time,{market_expr} FROM research_company_rating_version ORDER BY market, symbol, version_no")
+    change_cols = table_columns(c, "algo_rating_change")
+    change_market = "market" in change_cols
     prev, rows = {}, []
     order = {"建议买入": 4, "买入": 4, "逢低关注": 3, "关注": 3, "持有": 2, "持有观望": 2, "观望": 2, "不建议买入": 1, "回避": 0}
-    for vid, sym, vno, r, sc, trig, ct in vs:
-        p = prev.get(sym)
+    for row in vs:
+        vid, sym, vno, r, sc, trig, ct = row[:7]
+        market = row[7] if len(row) > 7 and has_market else ""
+        key = (market, sym)
+        p = prev.get(key)
         if p and (p[0] != r):
             o, n = order.get(p[0]), order.get(r)
             if o is not None and n is not None and o != n:
                 dirn = "up" if n > o else "down"
             else:
                 dirn = "up" if (sc or 0) > (p[1] or 0) else "down"
-            rows.append((vid, sym, vno, p[0], r, p[1], sc, dirn, trig, ct, NOW()))
-        prev[sym] = (r, sc)
+            record = (vid, sym, vno, p[0], r, p[1], sc, dirn, trig, ct)
+            rows.append(record + ((market,) if change_market else ()) + (NOW(),))
+        prev[key] = (r, sc)
+    market_sql_col = ",market" if change_market else ""
+    market_sql_val = ",%s" if change_market else ""
+    market_update = ", market=VALUES(market)" if change_market else ""
     ex(
         c,
-        """INSERT INTO algo_rating_change (id,symbol,version_no,old_rating,new_rating,old_score,new_score,direction,trigger_type,change_time,update_time)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        f"""INSERT INTO algo_rating_change (id,symbol,version_no,old_rating,new_rating,old_score,new_score,direction,trigger_type,change_time{market_sql_col},update_time)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s{market_sql_val},%s)
            ON DUPLICATE KEY UPDATE
              old_rating=VALUES(old_rating), new_rating=VALUES(new_rating),
              old_score=VALUES(old_score), new_score=VALUES(new_score),
-             direction=VALUES(direction), update_time=VALUES(update_time)""",
+             direction=VALUES(direction), update_time=VALUES(update_time){market_update}""",
         rows,
     )
     return f"rating changes={len(rows)}"
@@ -2202,6 +2597,18 @@ def _ai_ab_task(c):
     return ml_ranker.run_ai_ab_attribution(c)
 
 
+def _debate_ab_task(c):
+    import ml_ranker
+
+    return ml_ranker.run_debate_ab_attribution(c)
+
+
+def _graph_mine_task(c):
+    mined = mine_entity_graph_candidates(c)
+    synced = sync_approved_graph_candidates(c)
+    return f"graph_mine candidates={mined} synced={synced}"
+
+
 # E6b: 进程内累计的任务失败次数（task -> count）
 TASK_FAILURES = {}
 
@@ -2209,6 +2616,8 @@ TASKS = {
     "backtest": backtest,
     "ml_ranker": _ml_ranker_task,
     "ai_ab": _ai_ab_task,
+    "debate_ab": _debate_ab_task,
+    "graph_mine": _graph_mine_task,
     "symsent": symsent,
     "corr": corr,
     "event": event,

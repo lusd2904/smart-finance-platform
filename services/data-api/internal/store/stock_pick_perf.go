@@ -32,7 +32,9 @@ var (
 
 type perfBar struct {
 	d        string
-	c        float64
+	o, h, l  float64
+	c, v     float64
+	hasOHLC  bool
 	adjusted bool
 }
 
@@ -89,6 +91,7 @@ type perfItem struct {
 	PickID            int64
 	TradeDate         string
 	Symbol, Name, Mkt string
+	Session           string
 	Rank              int
 	PickPrice, Score  sql.NullFloat64
 	Rec, Stance       sql.NullString
@@ -235,14 +238,71 @@ func perfApplyFactors(bars []perfBar, factors map[string]float64) []perfBar {
 			price := bar.c * ratio
 			if validPerfFactor(ratio) && validPerfFactor(price) {
 				out[i].c = price
+				if bar.hasOHLC {
+					for _, p := range []*float64{&out[i].o, &out[i].h, &out[i].l} {
+						if scaled := *p * ratio; validPerfFactor(scaled) {
+							*p = scaled
+						}
+					}
+				}
 			}
 		}
 	}
 	return out
 }
 
-func (d *DB) perfBars(ctx context.Context, symbols []string, from string) (map[string][]perfBar, error) {
+func perfMarketSymbolKey(market, symbol string) string {
+	return strings.ToUpper(strings.TrimSpace(market)) + "|" + strings.ToUpper(strings.TrimSpace(symbol))
+}
+
+// Composite keys prevent symbols shared by markets from overwriting each other.
+// Symbol-only keys remain supported for callers and tests constructing legacy maps.
+func perfBarsForMarket(bars map[string][]perfBar, market, symbol string) []perfBar {
+	if b, ok := bars[perfMarketSymbolKey(market, symbol)]; ok {
+		return b
+	}
+	if b, ok := bars[perfMarketSymbolKey("", symbol)]; ok {
+		return b
+	}
+	if b, ok := bars[symbol]; ok {
+		return b
+	}
+	return nil
+}
+
+type perfBarRow struct {
+	market string
+	symbol string
+	bar    perfBar
+}
+
+func scanPerfBarRows(rows *sql.Rows, withOHLC bool) ([]perfBarRow, error, error) {
+	out := []perfBarRow{}
+	for rows.Next() {
+		var r perfBarRow
+		var source string
+		if withOHLC {
+			var open, high, low, volume sql.NullFloat64
+			if err := rows.Scan(&r.symbol, &r.market, &r.bar.d, &open, &high, &low, &r.bar.c, &volume, &source); err != nil {
+				return nil, err, nil
+			}
+			r.bar.o, r.bar.h, r.bar.l, r.bar.v = open.Float64, high.Float64, low.Float64, volume.Float64
+			r.bar.hasOHLC = open.Valid
+		} else if err := rows.Scan(&r.symbol, &r.market, &r.bar.d, &r.bar.c, &source); err != nil {
+			return nil, err, nil
+		}
+		r.bar.adjusted = strings.Contains(strings.ToLower(source), "|qfq")
+		out = append(out, r)
+	}
+	return out, nil, rows.Err()
+}
+
+func (d *DB) perfBars(ctx context.Context, symbols []string, from string, marketHints ...map[string][]string) (map[string][]perfBar, error) {
 	res := map[string][]perfBar{}
+	hints := map[string][]string{}
+	if len(marketHints) > 0 {
+		hints = marketHints[0]
+	}
 	for i := 0; i < len(symbols); i += 100 {
 		j := i + 100
 		if j > len(symbols) {
@@ -255,33 +315,49 @@ func (d *DB) perfBars(ctx context.Context, symbols []string, from string) (map[s
 			args = append(args, s)
 		}
 		args = append(args, from)
-		rows, err := d.sql.QueryContext(ctx, `SELECT symbol, market, trade_date, close_price, IFNULL(source,'') FROM market_price_history_daily
-WHERE symbol IN (`+ph+`) AND trade_date >= ? AND close_price > 0`, args...)
-		if err != nil {
-			return nil, err
+		query := `FROM market_price_history_daily WHERE symbol IN (` + ph + `) AND trade_date >= ? AND close_price > 0`
+		rows, err := d.sql.QueryContext(ctx, `SELECT symbol, market, trade_date, open_price, high_price, low_price, close_price, volume, IFNULL(source,'') `+query, args...)
+		useLegacy := err != nil
+		var records []perfBarRow
+		if err == nil {
+			var scanErr, iterErr error
+			records, scanErr, iterErr = scanPerfBarRows(rows, true)
+			rows.Close()
+			if iterErr != nil {
+				return nil, iterErr
+			}
+			useLegacy = scanErr != nil
 		}
-		byMarket := map[string]map[string]bool{}
-		for rows.Next() {
-			var symbol, market, source string
-			var bar perfBar
-			if err := rows.Scan(&symbol, &market, &bar.d, &bar.c, &source); err != nil {
-				rows.Close()
+		if useLegacy {
+			rows, err = d.sql.QueryContext(ctx, `SELECT symbol, market, trade_date, close_price, IFNULL(source,'') `+query, args...)
+			if err != nil {
 				return nil, err
 			}
-			bar.adjusted = strings.Contains(strings.ToLower(source), "|qfq")
-			res[symbol] = append(res[symbol], bar)
-			market = strings.ToUpper(strings.TrimSpace(market))
+			var scanErr, iterErr error
+			records, scanErr, iterErr = scanPerfBarRows(rows, false)
+			rows.Close()
+			if scanErr != nil {
+				return nil, scanErr
+			}
+			if iterErr != nil {
+				return nil, iterErr
+			}
+		}
+		byMarket := map[string]map[string]bool{}
+		for _, r := range records {
+			market, symbol, bar := strings.ToUpper(strings.TrimSpace(r.market)), r.symbol, r.bar
+			if market == "" {
+				if candidates := hints[strings.ToUpper(strings.TrimSpace(symbol))]; len(candidates) == 1 {
+					market = strings.ToUpper(strings.TrimSpace(candidates[0]))
+				}
+			}
+			res[perfMarketSymbolKey(market, symbol)] = append(res[perfMarketSymbolKey(market, symbol)], bar)
 			if !bar.adjusted && market != "" {
 				if byMarket[market] == nil {
 					byMarket[market] = map[string]bool{}
 				}
 				byMarket[market][symbol] = true
 			}
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
 		}
 		for market, syms := range byMarket {
 			batch := make([]string, 0, len(syms))
@@ -294,9 +370,10 @@ WHERE symbol IN (`+ph+`) AND trade_date >= ? AND close_price > 0`, args...)
 				return nil, err
 			}
 			for _, symbol := range batch {
-				bars := res[symbol]
+				k := perfMarketSymbolKey(market, symbol)
+				bars := res[k]
 				sort.Slice(bars, func(i, j int) bool { return bars[i].d < bars[j].d })
-				res[symbol] = perfApplyFactors(bars, factors[symbol])
+				res[k] = perfApplyFactors(bars, factors[symbol])
 			}
 		}
 	}
@@ -318,8 +395,10 @@ func barAtOrBefore(b []perfBar, d string) (perfBar, int, bool) {
 func r2(v float64) float64 { return math.Round(v*100) / 100 }
 
 type perfSum struct {
-	n, win, exN, exWin int
-	ret, ex            float64
+	n, win, exN, exWin   int
+	netN, netWin, netExN int
+	ret, ex              float64
+	netRet, netEx        float64
 }
 
 func (s *perfSum) add(ret float64, ex *float64) {
@@ -337,8 +416,23 @@ func (s *perfSum) add(ret float64, ex *float64) {
 	}
 }
 
+func (s *perfSum) addNet(ret, ex *float64) {
+	if ret == nil {
+		return
+	}
+	s.netN++
+	s.netRet += *ret
+	if *ret > 0 {
+		s.netWin++
+	}
+	if ex != nil {
+		s.netExN++
+		s.netEx += *ex
+	}
+}
+
 func (s perfSum) out() map[string]interface{} {
-	m := map[string]interface{}{"count": s.n, "avgReturn": nil, "winRate": nil, "avgExcess": nil, "excessWinRate": nil}
+	m := map[string]interface{}{"count": s.n, "avgReturn": nil, "winRate": nil, "avgExcess": nil, "excessWinRate": nil, "avgNetReturn": nil, "netWinRate": nil, "avgNetExcess": nil}
 	if s.n > 0 {
 		m["avgReturn"] = r2(s.ret / float64(s.n))
 		m["winRate"] = r2(float64(s.win) * 100 / float64(s.n))
@@ -346,6 +440,13 @@ func (s perfSum) out() map[string]interface{} {
 	if s.exN > 0 {
 		m["avgExcess"] = r2(s.ex / float64(s.exN))
 		m["excessWinRate"] = r2(float64(s.exWin) * 100 / float64(s.exN))
+	}
+	if s.netN > 0 {
+		m["avgNetReturn"] = r2(s.netRet / float64(s.netN))
+		m["netWinRate"] = r2(float64(s.netWin) * 100 / float64(s.netN))
+	}
+	if s.netExN > 0 {
+		m["avgNetExcess"] = r2(s.netEx / float64(s.netExN))
 	}
 	return m
 }
@@ -429,7 +530,23 @@ func (d *DB) StockPickPerformance(ctx context.Context, market, tradeDate string,
 	}
 	bars := map[string][]perfBar{}
 	if len(items) > 0 {
-		if bars, err = d.perfBars(ctx, syms, from); err != nil {
+		hints := map[string][]string{}
+		addHint := func(symbol, market string) {
+			symbol = strings.ToUpper(strings.TrimSpace(symbol))
+			for _, m := range hints[symbol] {
+				if m == market {
+					return
+				}
+			}
+			hints[symbol] = append(hints[symbol], market)
+		}
+		for _, m := range markets {
+			addHint(pickBench[m][0], m)
+		}
+		for _, it := range items {
+			addHint(it.Symbol, it.Mkt)
+		}
+		if bars, err = d.perfBars(ctx, syms, from, hints); err != nil {
 			return nil, err
 		}
 	}
@@ -437,6 +554,10 @@ func (d *DB) StockPickPerformance(ctx context.Context, market, tradeDate string,
 	compute := func(it perfItem) perfCalc { return perfCompute(it, bars) }
 
 	curSet := map[string]bool{}
+	sessionByRun := map[string]string{}
+	for _, r := range allRuns {
+		sessionByRun[runKey(r.PickID, r.Market)] = r.Session
+	}
 	for _, r := range cur {
 		curSet[runKey(r.PickID, r.Market)] = true
 	}
@@ -445,6 +566,7 @@ func (d *DB) StockPickPerformance(ctx context.Context, market, tradeDate string,
 	byRun := map[string]*perfSum{}
 	flagged := 0
 	for _, it := range items {
+		it.Session = sessionByRun[runKey(it.PickID, it.Mkt)]
 		c := compute(it)
 		if c.ok {
 			k := runKey(it.PickID, it.Mkt)
@@ -452,11 +574,13 @@ func (d *DB) StockPickPerformance(ctx context.Context, market, tradeDate string,
 				byRun[k] = &perfSum{}
 			}
 			byRun[k].add(*c.ret, c.ex)
+			byRun[k].addNet(c.netRet, c.netEx)
 		}
 		if curSet[runKey(it.PickID, it.Mkt)] {
 			list = append(list, c.row)
 			if c.ok {
 				sum.add(*c.ret, c.ex)
+				sum.addNet(c.netRet, c.netEx)
 			} else {
 				flagged++
 			}
@@ -480,7 +604,7 @@ func (d *DB) StockPickPerformance(ctx context.Context, market, tradeDate string,
 		if r.TradeDate > selDate {
 			selDate = r.TradeDate
 		}
-		bm := bars[pickBench[r.Market][0]]
+		bm := perfBarsForMarket(bars, r.Market, pickBench[r.Market][0])
 		bo := map[string]interface{}{"market": r.Market, "symbol": pickBench[r.Market][0], "name": pickBench[r.Market][1]}
 		if len(bm) > 0 {
 			if b0, _, ok := barAtOrBefore(bm, r.TradeDate); ok {
@@ -512,6 +636,11 @@ func (d *DB) StockPickPerformance(ctx context.Context, market, tradeDate string,
 			h.s.exN += s.exN
 			h.s.exWin += s.exWin
 			h.s.ex += s.ex
+			h.s.netN += s.netN
+			h.s.netWin += s.netWin
+			h.s.netExN += s.netExN
+			h.s.netRet += s.netRet
+			h.s.netEx += s.netEx
 		}
 	}
 	hl := []map[string]interface{}{}
@@ -569,11 +698,15 @@ func r2v(v float64) float64 {
 func runKey(id int64, m string) string { return fmt.Sprintf("%d|%s", id, m) }
 
 type perfCalc struct {
-	row map[string]interface{}
-	ret *float64
-	ex  *float64
-	ok  bool
+	row    map[string]interface{}
+	ret    *float64
+	ex     *float64
+	netRet *float64
+	netEx  *float64
+	ok     bool
 }
+
+var perfTradeCost = map[string]float64{"US": 0.14, "CN": 0.15, "HK": 0.24}
 
 func perfCompute(it perfItem, bars map[string][]perfBar) perfCalc {
 	row := map[string]interface{}{
@@ -582,8 +715,10 @@ func perfCompute(it perfItem, bars map[string][]perfBar) perfCalc {
 		"recommendation": nullStr(it.Rec), "stance": nullStr(it.Stance),
 		"baseDate": nil, "baseClose": nil, "lastDate": nil, "lastClose": nil, "days": 0,
 		"returnPct": nil, "benchReturnPct": nil, "excessPct": nil, "flag": "",
+		"netReturnPct": nil, "netExcessPct": nil,
+		"execEntryDate": nil, "execEntryPrice": nil,
 	}
-	b := bars[it.Symbol]
+	b := perfBarsForMarket(bars, it.Mkt, it.Symbol)
 	base, bi, ok := barAtOrBefore(b, it.TradeDate)
 	if !ok || len(b) == 0 {
 		row["flag"] = "无行情"
@@ -608,7 +743,7 @@ func perfCompute(it perfItem, bars map[string][]perfBar) perfCalc {
 	ret := (last.c/base.c - 1) * 100
 	row["returnPct"] = r2(ret)
 	c := perfCalc{row: row, ret: &ret, ok: true}
-	if bm := bars[pickBench[it.Mkt][0]]; len(bm) > 0 {
+	if bm := perfBarsForMarket(bars, it.Mkt, pickBench[it.Mkt][0]); len(bm) > 0 {
 		b0, _, ok0 := barAtOrBefore(bm, base.d)
 		b1, _, ok1 := barAtOrBefore(bm, last.d)
 		// 指数行情若比个股旧，超额按共同截止日计算（个股也取到该日）
@@ -621,6 +756,42 @@ func perfCompute(it perfItem, bars map[string][]perfBar) perfCalc {
 			}
 			row["benchReturnPct"], row["excessPct"] = r2(br), r2(ex)
 			c.ex = &ex
+		}
+	}
+	if strings.ToLower(strings.TrimSpace(it.Session)) != "intraday" {
+		entry := perfBar{}
+		entryDate := ""
+		for k := bi + 1; k < len(b); k++ {
+			bar, prev := b[k], b[k-1]
+			if bar.d <= it.TradeDate || !bar.hasOHLC || !validPerfFactor(bar.o) || bar.v <= 0 {
+				continue
+			}
+			limitUp := it.Mkt == "CN" && prev.c > 0 && bar.h > 0 && bar.l > 0 && math.Abs(bar.h-bar.l) <= 1e-6*bar.o && (bar.o/prev.c-1) >= 0.095
+			if limitUp {
+				continue
+			}
+			entry, entryDate = bar, bar.d
+			break
+		}
+		if entryDate != "" && entry.o > 0 {
+			net := (last.c/entry.o-1)*100 - perfTradeCost[it.Mkt]
+			row["execEntryDate"], row["execEntryPrice"] = entryDate, r2v(entry.o)
+			row["netReturnPct"] = r2(net)
+			c.netRet = &net
+			if bm := perfBarsForMarket(bars, it.Mkt, pickBench[it.Mkt][0]); len(bm) > 0 {
+				if b0, _, ok0 := barAtOrBefore(bm, entryDate); ok0 {
+					if be, _, okE := barAtOrBefore(bm, last.d); okE && b0.c > 0 {
+						if stockEnd, _, ok := barAtOrBefore(b, be.d); ok && stockEnd.d >= entryDate {
+							ne := (stockEnd.c/entry.o-1)*100 - perfTradeCost[it.Mkt] - (be.c/b0.c-1)*100
+							row["netExcessPct"] = r2(ne)
+							c.netEx = &ne
+							if be.d < last.d {
+								row["netExcessAsOf"] = be.d
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 	return c

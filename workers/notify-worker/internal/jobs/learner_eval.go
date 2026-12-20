@@ -5,6 +5,7 @@ package jobs
 import (
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
@@ -22,6 +23,7 @@ func shiftDate(d string, n int) string {
 type lrnRowPrecomp struct {
 	Sym         string
 	Comp        factor.FamilyScore
+	Multi       factor.MultiSourceInputs
 	Ret5        float64 // T+1 Open -> T+5 Close holding return
 	DollarVol20 float64 // trailing 20d avg dollar volume as of decision date
 }
@@ -85,8 +87,25 @@ func holdingReturn5dForMarket(b []factor.Bar, i int, mkt string) (float64, bool)
 	if entry <= 0 {
 		entry = t1.Close
 	}
-	exit := b[i+lrnHoldDays].Close
-	if entry <= 0 || exit <= 0 {
+	exitIdx := i + lrnHoldDays
+	// A scheduled exit that is suspended or locked at CN limit-down cannot be
+	// filled at that close. Defer by at most three trading bars.
+	filled := false
+	var exit float64
+	for j := exitIdx; j < len(b) && j <= exitIdx+3; j++ {
+		bar := b[j]
+		if bar.Close <= 0 || (bar.Volume <= 0 && bar.High > 0 && math.Abs(bar.High-bar.Low) < 1e-6) {
+			continue
+		}
+		prev := b[j-1].Close
+		if mkt == "CN" && prev > 0 && math.Abs(bar.High-bar.Low) < 1e-6 && math.Abs(bar.Close-bar.Low) < 1e-6 && bar.Close <= prev*0.905 {
+			continue
+		}
+		exit = bar.Close
+		filled = true
+		break
+	}
+	if entry <= 0 || !filled || exit <= 0 {
 		return 0, false
 	}
 	r := exit/entry - 1
@@ -94,6 +113,24 @@ func holdingReturn5dForMarket(b []factor.Bar, i int, mkt string) (float64, bool)
 		return 0, false
 	}
 	return r, true
+}
+
+func hasMultiWeights(w map[string]float64) bool {
+	return w["fundamental"]+w["sentiment"]+w["sectorFlow"] > 1e-9
+}
+
+// learnerTradeCost returns a one-way fee, spread/slippage and low-liquidity
+// impact estimate. The high-liquidity baseline matches ml_ranker BT costs.
+func learnerTradeCost(mkt string, dv20 float64) float64 {
+	base := map[string]float64{"US": 0.0007, "HK": 0.0012, "CN": 0.00075}[strings.ToUpper(mkt)]
+	if base == 0 {
+		base = 0.0007
+	}
+	if dv20 <= 0 {
+		return base + 0.01
+	}
+	impact := 0.00015 * math.Sqrt(1e8/math.Max(dv20, 1e5))
+	return base + math.Min(0.01, impact)
 }
 
 // buildLrnCache precomputes per-day trailing-20d top-80 pool, T+1 Open -> T+5 Close returns,
@@ -125,6 +162,9 @@ func buildLrnCache(d *lrnData, mkt string, win int, from string) *lrnCache {
 			if market.IsIndexSymbol(sym, "") {
 				continue
 			}
+			if _, snapshotForDate := d.universe[dt]; snapshotForDate && !d.universe[dt][sym] {
+				continue
+			}
 			i, ok := d.idx[sym][dt]
 			if !ok || i < 60 {
 				continue
@@ -152,9 +192,20 @@ func buildLrnCache(d *lrnData, mkt string, win int, from string) *lrnCache {
 				continue
 			}
 			comp := factor.ExtractFamilyComponents(m, "balanced", mkt)
-			rows = append(rows, lrnRowPrecomp{
-				Sym: pe.sym, Comp: comp, Ret5: r5, DollarVol20: pe.dv20,
-			})
+			multi := factor.MultiSourceInputs{}
+			if v, ok := d.fundamental[dt][pe.sym]; ok {
+				multi.HasFundamental = true
+				multi.RatingScore = v
+			}
+			if v, ok := d.sent[dt][pe.sym]; ok {
+				multi.HasSentiment = true
+				multi.SentimentScore = v
+			}
+			if v, ok := d.flow[dt][pe.sym]; ok {
+				multi.HasSectorFlow = true
+				multi.AnomalyScore = v
+			}
+			rows = append(rows, lrnRowPrecomp{Sym: pe.sym, Comp: comp, Multi: multi, Ret5: r5, DollarVol20: pe.dv20})
 		}
 		if len(rows) < 30 {
 			continue
@@ -188,22 +239,41 @@ func lrnEvalCached(d *lrnData, cache *lrnCache, mkt string, c *lrnCand, allowed 
 			origIdx = day.Idx
 		}
 		type sc struct {
-			s    string
-			buy  bool
-			v, r float64
+			s        string
+			buy      bool
+			v, r, dv float64
 		}
 		all := make([]sc, 0, len(day.Rows))
 		mean := 0.0
 		sentDay := d.sent[day.Date]
 		for _, row := range day.Rows {
-			score := factor.CombineFamilies(row.Comp, c.Weights)
+			techWeights := factor.NormalizeWeights(c.Weights)
+			score := factor.CombineFamilies(row.Comp, techWeights)
 			dec := factor.DecideSignal(score, "balanced", nil)
 			v := score.Total
-			if c.Rule == "item2" {
+			if hasMultiWeights(c.Weights) {
+				allw := factor.NormalizeAllWeights(c.Weights)
+				f, sent, flow := factor.ComputeMultiSourceFamilies(row.Multi)
+				techShare := 0.0
+				for _, key := range lrnFactors {
+					techShare += allw[key]
+				}
+				v = score.Total * techShare
+				if f != nil {
+					v += allw["fundamental"] * (50 + *f)
+				}
+				if sent != nil {
+					v += allw["sentiment"] * (50 + *sent)
+				}
+				if flow != nil {
+					v += allw["sectorFlow"] * (50 + *flow)
+				}
+			}
+			if c.Rule == "item2" && !hasMultiWeights(c.Weights) {
 				sent100 := resolveSymbolSentiment100(sentDay, row.Sym)
 				v = 0.75*v + 0.25*sent100
 			}
-			all = append(all, sc{s: row.Sym, buy: dec.Signal == "BUY", v: v, r: row.Ret5})
+			all = append(all, sc{s: row.Sym, buy: dec.Signal == "BUY", v: v, r: row.Ret5, dv: row.DollarVol20})
 			mean += row.Ret5
 		}
 		if len(all) < 30 {
@@ -221,13 +291,14 @@ func lrnEvalCached(d *lrnData, cache *lrnCache, mkt string, c *lrnCand, allowed 
 			return all[a].s < all[b].s
 		})
 		cur := map[string]bool{}
-		pr, h := 0.0, 0.0
+		pr, h, dv := 0.0, 0.0, 0.0
 		for _, x := range all[:lrnTopN] {
 			cur[x.s] = true
 			pr += x.r / lrnTopN
 			if x.r > mean {
 				h++
 			}
+			dv += x.dv / float64(lrnTopN)
 		}
 		to := 1.0
 		if len(cohorts) > 0 {
@@ -253,7 +324,7 @@ func lrnEvalCached(d *lrnData, cache *lrnCache, mkt string, c *lrnCand, allowed 
 		}
 		cohorts = append(cohorts, cohortRec{idx: origIdx, m: cur})
 		// Daily-equivalent excess return & turnover for 5-day overlapping cohorts
-		e := (pr - mean - 2*lrnCost[mkt]*to) / float64(lrnHoldDays)
+		e := (pr - mean - 2*learnerTradeCost(mkt, dv)*to) / float64(lrnHoldDays)
 		ex = append(ex, e)
 		hits = append(hits, h/lrnTopN)
 		tos = append(tos, to/float64(lrnHoldDays))

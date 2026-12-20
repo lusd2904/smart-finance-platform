@@ -140,4 +140,40 @@ func TestTradeMiddlewarePermsAndR7(t *testing.T) {
 	if int(b["code"].(float64)) != 500 {
 		t.Fatalf("expected 500 on R7 DB error, got %+v", b)
 	}
+
+	// Cookie POST without CSRF -> 403; with matching CSRF -> ok; OptionalUser skips bad CSRF cookie.
+	reqBad := httptest.NewRequest(http.MethodPost, "/trade/account", nil)
+	reqBad.AddCookie(&http.Cookie{Name: "Admin-Token", Value: tok})
+	recBad := httptest.NewRecorder()
+	mw.RequirePerms("trade:account:list")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("cookie POST without CSRF must be blocked")
+	})).ServeHTTP(recBad, reqBad)
+	b = map[string]any{}
+	_ = json.Unmarshal(recBad.Body.Bytes(), &b)
+	if int(b["code"].(float64)) != 403 {
+		t.Fatalf("expected 403 on missing CSRF, got %+v", b)
+	}
+
+	reqOptBad := httptest.NewRequest(http.MethodPost, "/trade/opt", nil)
+	reqOptBad.AddCookie(&http.Cookie{Name: "Admin-Token", Value: tok})
+	recOptBad := httptest.NewRecorder()
+	mw.OptionalUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth.UserFrom(r.Context()) != nil {
+			t.Fatal("OptionalUser must not inject user for cookie POST without CSRF")
+		}
+	})).ServeHTTP(recOptBad, reqOptBad)
+
+	reqOK := httptest.NewRequest(http.MethodPost, "/trade/account", nil)
+	reqOK.AddCookie(&http.Cookie{Name: "Admin-Token", Value: tok})
+	reqOK.AddCookie(&http.Cookie{Name: "XSRF-TOKEN", Value: "c1"})
+	reqOK.Header.Set("X-CSRF-Token", "c1")
+	recOK := httptest.NewRecorder()
+	ok := false
+	mw.RequirePerms("trade:account:list")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ok = true
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(recOK, reqOK)
+	if !ok {
+		t.Fatal("expected cookie POST with matching CSRF to succeed")
+	}
 }

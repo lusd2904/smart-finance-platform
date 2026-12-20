@@ -38,6 +38,8 @@ const (
 	lrnMonitorWin         = 20
 )
 
+// lrnCost retains the historical one-way baseline for compatibility with stored
+// learner diagnostics; new evaluations use learnerTradeCost and DollarVol20.
 var lrnCost = map[string]float64{"US": 0.0007, "HK": 0.0012, "CN": 0.00075}
 var lrnFactors = []string{"trend", "priceAction", "momentum", "breakout", "volumeFlow", "reversion", "volatility", "liquidity"}
 var lrnPresets = map[string]map[string]float64{
@@ -77,10 +79,14 @@ type lrnStat struct {
 }
 
 type lrnData struct {
-	dates []string
-	bars  map[string][]factor.Bar
-	idx   map[string]map[string]int
-	sent  map[string]map[string]float64 // date -> symbol -> -100..100
+	dates              []string
+	bars               map[string][]factor.Bar
+	idx                map[string]map[string]int
+	sent               map[string]map[string]float64 // date -> symbol -> -100..100
+	fundamental        map[string]map[string]float64 // PIT research total_score
+	flow               map[string]map[string]float64 // PIT anomaly score
+	universe           map[string]map[string]bool    // PIT snapshot membership, date -> symbol
+	pitSnapshotCovered bool
 }
 
 func (s *Service) RunLearner(ctx context.Context, payload map[string]interface{}) (map[string]interface{}, error) {
@@ -171,22 +177,14 @@ func (s *Service) lrnLoad(ctx context.Context, mkt string) (*lrnData, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT p.symbol, DATE_FORMAT(p.trade_date,'%Y-%m-%d'), p.open_price, p.high_price, p.low_price, p.close_price, p.volume, COALESCE(p.turnover, 0)
 FROM market_price_history_daily p
-JOIN (
-  SELECT DISTINCT symbol FROM (
-    SELECT symbol, DATE_FORMAT(trade_date,'%Y-%m') ym,
-      ROW_NUMBER() OVER (PARTITION BY DATE_FORMAT(trade_date,'%Y-%m') ORDER BY AVG(IF(turnover>0, turnover, close_price*volume)) DESC) rn
-    FROM market_price_history_daily
-    WHERE market=? AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) AND symbol NOT LIKE '^%'
-    GROUP BY symbol, DATE_FORMAT(trade_date,'%Y-%m')
-  ) m WHERE rn <= 240
-) u ON u.symbol=p.symbol
 WHERE p.market=? AND p.trade_date >= DATE_SUB(CURDATE(), INTERVAL 330 DAY)
-ORDER BY p.symbol, p.trade_date`, mkt, mkt)
+AND p.symbol NOT LIKE '^%'
+ORDER BY p.symbol, p.trade_date`, mkt)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	d := &lrnData{bars: map[string][]factor.Bar{}, idx: map[string]map[string]int{}, sent: map[string]map[string]float64{}}
+	d := &lrnData{bars: map[string][]factor.Bar{}, idx: map[string]map[string]int{}, sent: map[string]map[string]float64{}, fundamental: map[string]map[string]float64{}, flow: map[string]map[string]float64{}, universe: map[string]map[string]bool{}}
 	ds := map[string]bool{}
 	for rows.Next() {
 		var sym, dt string
@@ -213,6 +211,50 @@ ORDER BY p.symbol, p.trade_date`, mkt, mkt)
 		d.idx[s2] = map[string]int{}
 		for i, x := range b {
 			d.idx[s2][x.Date] = i
+		}
+	}
+	// Optional PIT membership snapshot. Use the most recent snapshot no later than dt.
+	if ur, uerr := s.db.QueryContext(ctx, `SELECT DATE_FORMAT(as_of_date,'%Y-%m-%d'), symbol, symbol_name, active FROM quant_universe_snapshot WHERE market=? AND as_of_date >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) AND as_of_date <= CURDATE() ORDER BY as_of_date, symbol`, mkt); uerr == nil {
+		type snap struct {
+			date, sym, name string
+			active          int
+		}
+		var snaps []snap
+		for ur.Next() {
+			var x snap
+			if ur.Scan(&x.date, &x.sym, &x.name, &x.active) == nil {
+				snaps = append(snaps, x)
+			}
+		}
+		_ = ur.Err()
+		_ = ur.Close()
+		if len(snaps) > 0 {
+			d.pitSnapshotCovered = true
+			pos := 0
+			members := map[string]bool{}
+			last := ""
+			for _, dt := range d.dates {
+				for pos < len(snaps) && snaps[pos].date <= dt {
+					if snaps[pos].date != last {
+						members = map[string]bool{}
+						last = snaps[pos].date
+					}
+					name := strings.ToUpper(strings.TrimSpace(snaps[pos].name))
+					isST := strings.HasPrefix(name, "ST") || strings.HasPrefix(name, "*ST") || strings.HasPrefix(name, "S*ST")
+					if snaps[pos].active == 1 && !(strings.EqualFold(mkt, "CN") && isST) {
+						members[snaps[pos].sym] = true
+					} else {
+						delete(members, snaps[pos].sym)
+					}
+					pos++
+				}
+				if last != "" {
+					d.universe[dt] = map[string]bool{}
+					for sym := range members {
+						d.universe[dt][sym] = true
+					}
+				}
+			}
 		}
 	}
 	// symbol sentiment history (as-of, no look-ahead: CN/HK strictly as_of < decision date)
@@ -252,7 +294,67 @@ WHERE market=? AND as_of >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY as_of
 			}
 		}
 	}
+	s.loadLrnMultiSource(ctx, mkt, d)
 	return d, nil
+}
+
+func (s *Service) loadLrnMultiSource(ctx context.Context, mkt string, d *lrnData) {
+	if d == nil {
+		return
+	}
+	type rec struct {
+		sym, date string
+		score     float64
+	}
+	load := func(query string, args ...interface{}) []rec {
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil
+		}
+		defer rows.Close()
+		out := []rec{}
+		for rows.Next() {
+			var r rec
+			var v sql.NullFloat64
+			if rows.Scan(&r.sym, &r.date, &v) == nil && v.Valid {
+				r.score = v.Float64
+				out = append(out, r)
+			}
+		}
+		if rows.Err() != nil {
+			return nil
+		}
+		return out
+	}
+	versions := load(`SELECT symbol, DATE_FORMAT(create_time,'%Y-%m-%d'), total_score FROM research_company_rating_version WHERE market=? AND total_score IS NOT NULL AND create_time >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY create_time, symbol`, mkt)
+	if len(versions) == 0 && strings.EqualFold(mkt, "US") {
+		versions = load(`SELECT symbol, DATE_FORMAT(create_time,'%Y-%m-%d'), total_score FROM research_company_rating_version WHERE total_score IS NOT NULL AND create_time >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY create_time, symbol`)
+	}
+	current := load(`SELECT symbol, DATE_FORMAT(create_time,'%Y-%m-%d'), total_score FROM research_company_rating WHERE market=? AND total_score IS NOT NULL AND create_time >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY create_time, symbol`, mkt)
+	if len(current) == 0 && strings.EqualFold(mkt, "US") {
+		current = load(`SELECT symbol, DATE_FORMAT(create_time,'%Y-%m-%d'), total_score FROM research_company_rating WHERE total_score IS NOT NULL AND create_time >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY create_time, symbol`)
+	}
+	versions = append(versions, current...)
+	sort.SliceStable(versions, func(i, j int) bool { return versions[i].date < versions[j].date })
+	for _, dt := range d.dates {
+		d.fundamental[dt] = map[string]float64{}
+		for _, r := range versions {
+			if r.date > dt {
+				break
+			}
+			d.fundamental[dt][r.sym] = r.score
+		}
+	}
+	flows := load(`SELECT symbol, trade_date, score FROM algo_heat_anomaly WHERE market=? AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) AND trade_date <= CURDATE() ORDER BY trade_date, symbol`, mkt)
+	for _, dt := range d.dates {
+		d.flow[dt] = map[string]float64{}
+		for _, r := range flows {
+			if r.date > dt {
+				break
+			}
+			d.flow[dt][r.sym] = r.score
+		}
+	}
 }
 
 // stepToward moves active weights toward target, each factor capped at ±lrnStepCap, normalized via factor.NormalizeWeights.
@@ -359,6 +461,22 @@ func (s *Service) learnerTune(ctx context.Context, mkt string, dry bool) (map[st
 	for _, n := range names {
 		add("preset:"+n, n, stepToward(aw, lrnPresets[n]), act.ScoringRule)
 	}
+	if multiSourceCoverageDays(d, cache) >= lrnMinRule {
+		for _, spec := range []struct {
+			name             string
+			fund, sent, flow float64
+		}{
+			{"multiBalanced", .08, .08, .08}, {"multiFundTilt", .08, .04, .04}, {"multiSentTilt", .04, .08, .04}, {"multiFlowTilt", .04, .04, .08},
+		} {
+			w := make(map[string]float64, 11)
+			techShare := 1 - spec.fund - spec.sent - spec.flow
+			for _, f := range lrnFactors {
+				w[f] = aw[f] * techShare
+			}
+			w["fundamental"], w["sentiment"], w["sectorFlow"] = spec.fund, spec.sent, spec.flow
+			add("preset:"+spec.name, spec.name, w, act.ScoringRule)
+		}
+	}
 	for _, f := range lrnFactors {
 		for _, dlt := range []float64{0.04, -0.04} {
 			t := copyWeights(aw)
@@ -414,7 +532,29 @@ VALUES('pick_weights',?,'tune',?,?,?,?,?,?,?)`, mkt, dry, nullID(act.ID), decisi
 		return nil, err
 	}
 	slog.Info("learner tune", "market", mkt, "dry", dry, "decision", decision, "candidates", len(cands), "activeEx", base.All.Ex, "reason", reason)
-	return map[string]interface{}{"decision": decision, "reason": reason, "candidates": len(cands), "active": base.All}, nil
+	return map[string]interface{}{"decision": decision, "reason": reason, "candidates": len(cands), "active": base.All, "pitSnapshotCovered": d.pitSnapshotCovered}, nil
+}
+
+func multiSourceCoverageDays(d *lrnData, cache *lrnCache) int {
+	n := 0
+	for _, day := range cache.days {
+		fund, sent, flow := 0, 0, 0
+		for _, row := range day.Rows {
+			if _, ok := d.fundamental[day.Date][row.Sym]; ok {
+				fund++
+			}
+			if _, ok := d.sent[day.Date][row.Sym]; ok {
+				sent++
+			}
+			if _, ok := d.flow[day.Date][row.Sym]; ok {
+				flow++
+			}
+		}
+		if fund >= 20 && sent >= 20 && flow >= 20 {
+			n++
+		}
+	}
+	return n
 }
 
 // evaluateCandidates gates each candidate against base via Purged+Embargo Walk-Forward CV,
