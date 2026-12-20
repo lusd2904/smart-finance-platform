@@ -159,9 +159,10 @@ func parseSECEdgarAtomWithMap(body []byte, formType string, tickers map[string]s
 			prefix += " $" + ticker
 		}
 		prefix += "] "
-		if formType == "8-K" {
+		switch formType {
+		case "8-K":
 			content = classify8K(content) + " " + content
-		} else if formType == "4" {
+		case "4":
 			content = classifyForm4(content) + " " + content
 		}
 		title := Truncate(prefix+ttl, titleMax)

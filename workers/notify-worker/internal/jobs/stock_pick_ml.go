@@ -257,10 +257,6 @@ func (s *Service) loadTopMLSymbols(ctx context.Context, mkt, tradeDate string, l
 	return out
 }
 
-func (s *Service) loadPickAIABState(ctx context.Context, mkt string) aiABState {
-	return s.loadPickAIABStateAsOf(ctx, mkt, "")
-}
-
 func (s *Service) loadPickAIABStateAsOf(ctx context.Context, mkt, tradeDate string) aiABState {
 	st := aiABState{}
 	if s == nil || s.db == nil {

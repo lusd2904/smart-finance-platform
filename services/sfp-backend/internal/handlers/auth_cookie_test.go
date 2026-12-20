@@ -28,7 +28,7 @@ type cookieLoginConnector struct {
 }
 
 func (c cookieLoginConnector) Connect(context.Context) (driver.Conn, error) {
-	return cookieLoginConn{hash: c.hash}, nil
+	return cookieLoginConn(c), nil
 }
 func (cookieLoginConnector) Driver() driver.Driver { return nil }
 

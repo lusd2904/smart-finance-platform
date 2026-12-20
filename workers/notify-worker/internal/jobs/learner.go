@@ -241,7 +241,7 @@ ORDER BY p.symbol, p.trade_date`, mkt)
 					}
 					name := strings.ToUpper(strings.TrimSpace(snaps[pos].name))
 					isST := strings.HasPrefix(name, "ST") || strings.HasPrefix(name, "*ST") || strings.HasPrefix(name, "S*ST")
-					if snaps[pos].active == 1 && !(strings.EqualFold(mkt, "CN") && isST) {
+					if snaps[pos].active == 1 && (!strings.EqualFold(mkt, "CN") || !isST) {
 						members[snaps[pos].sym] = true
 					} else {
 						delete(members, snaps[pos].sym)

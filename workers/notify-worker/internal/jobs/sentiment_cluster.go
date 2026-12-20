@@ -285,32 +285,7 @@ ORDER BY last_seen_at DESC LIMIT ?`, clusterLookbackHours, maxLoadedActiveCluste
 	return out, nil
 }
 
-func matchBestCluster(
-	clusters []*activeEventCluster,
-	denseVec []float32,
-	sparseVec map[string]float64,
-	simHash uint64,
-) (*activeEventCluster, float64) {
-	var best *activeEventCluster
-	bestScore := 0.0
-	for _, c := range clusters {
-		if len(denseVec) > 0 && len(c.DenseVec) == len(denseVec) {
-			cos := llm.CosineSimFloat32(denseVec, c.DenseVec)
-			if cos >= denseCosineMatchThresh && cos > bestScore {
-				best = c
-				bestScore = cos
-			}
-			continue
-		}
-		sp := llm.CosineSimSparse(sparseVec, c.SparseVec)
-		hd := llm.HammingDistance64(simHash, c.SimHash)
-		if (sp >= sparseCosineMatchThresh || (hd <= simHashMaxHammingDist && sp >= simHashMinSparseCosine)) && sp > bestScore {
-			best = c
-			bestScore = sp
-		}
-	}
-	return best, bestScore
-}
+var entityClueRE = regexp.MustCompile(`(?i)\$[A-Z]{1,8}\b|\b[0-9]{4,6}\.(?:HK|SH|SZ|BJ)\b`)
 
 func matchBestClusterWithAnchors(clusters []*activeEventCluster, denseVec []float32, sparseVec map[string]float64, simHash uint64, anchors, topics []string, eventAt time.Time) (*activeEventCluster, float64) {
 	var best *activeEventCluster
@@ -671,7 +646,7 @@ func (s *Service) maybeReanalyze(ctx context.Context, c *activeEventCluster, row
 	}
 	text := row.Title + " " + row.Content
 	oldText := c.RepTitle + " " + c.RepContent
-	clues := regexp.MustCompile("(?i)\\$[A-Z]{1,8}\\b|\\b[0-9]{4,6}\\.(?:HK|SH|SZ|BJ)\\b").FindAllString(text, -1)
+	clues := entityClueRE.FindAllString(text, -1)
 	newEntity := false
 	for _, clue := range clues {
 		if !strings.Contains(strings.ToUpper(oldText), strings.ToUpper(clue)) {

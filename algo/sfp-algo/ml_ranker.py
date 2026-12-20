@@ -478,13 +478,14 @@ def _relevance_labels_5bins(targets: Sequence[float]) -> List[int]:
 
 
 def _cross_section_z(vals: Sequence[float]) -> Tuple[List[float], float, float]:
-    if not vals:
+    seq = [float(v) for v in vals] if vals is not None else []
+    if not seq:
         return [], 0.0, 1.0
-    mu = sum(vals) / len(vals)
-    sd = math.sqrt(sum((v - mu) ** 2 for v in vals) / len(vals))
+    mu = sum(seq) / len(seq)
+    sd = math.sqrt(sum((v - mu) ** 2 for v in seq) / len(seq))
     if sd <= 1e-12:
-        return [0.0 for _ in vals], mu, 1.0
-    return [(v - mu) / sd for v in vals], mu, sd
+        return [0.0 for _ in seq], mu, 1.0
+    return [(v - mu) / sd for v in seq], mu, sd
 
 
 def _fit_fold_feature_scaler(X: Any) -> Tuple[Any, Any]:

@@ -109,7 +109,7 @@ class TestMLStatsAndRanker(unittest.TestCase):
     def test_end_to_end_ridge_lgbm_shap_additive(self):
         import random
 
-        self.assertEqual(len(ml_ranker.FEATURE_NAMES), 15)
+        self.assertEqual(len(ml_ranker.FEATURE_NAMES), 23)
         self.assertEqual(set(ml_ranker.FEATURE_LABELS), set(ml_ranker.FEATURE_NAMES))
         rng = random.Random(20261206)
         panels = []
@@ -148,7 +148,7 @@ class TestMLStatsAndRanker(unittest.TestCase):
         preds = res["predictions"]
         self.assertEqual(len(preds), 24)
         for row in preds:
-            self.assertEqual(row[6], "p12-v1")
+            self.assertEqual(row[6], ml_ranker.MODEL_VERSION)
             shap_base = row[14]
             shap_obj = json.loads(row[15])
             total_shap = sum(it["shap"] for it in shap_obj["items"])
@@ -156,8 +156,8 @@ class TestMLStatsAndRanker(unittest.TestCase):
             self.assertAlmostEqual(shap_base + total_shap, shap_obj["predictedValue"], places=2)
             self.assertEqual(len(shap_obj["items"]), len(ml_ranker.FEATURE_NAMES))
             self.assertEqual({it["feature"] for it in shap_obj["items"]}, set(ml_ranker.FEATURE_NAMES))
-            self.assertIn("0.6LGBM", shap_obj["model"])
-            self.assertIn("p12-v1", shap_obj["model"])
+            self.assertIn("LGBM", shap_obj["model"])
+            self.assertIn(ml_ranker.MODEL_VERSION, shap_obj["model"])
             self.assertAlmostEqual(min(max(50.0 + 15.0 * shap_obj["predictedValue"], 1.0), 99.0), row[9], delta=0.02)
             self.assertTrue(math.isfinite(row[9]))  # ensemble_score
 

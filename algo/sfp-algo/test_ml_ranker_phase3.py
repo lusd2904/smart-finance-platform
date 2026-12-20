@@ -118,5 +118,25 @@ class TestMultiHorizonAttribution(unittest.TestCase):
                 self.assertEqual(self._run(runner, False), [5] * 3)
 
 
+class TestCrossSectionZArrayLike(unittest.TestCase):
+    def test_accepts_array_like_raising_on_bool(self):
+        class _FakeNdarray:
+            def __init__(self, data):
+                self._data = data
+
+            def __bool__(self):
+                raise ValueError("The truth value of an array with more than one element is ambiguous")
+
+            def __iter__(self):
+                return iter(self._data)
+
+        zs, mu, sd = ml_ranker._cross_section_z(_FakeNdarray([1.0, 2.0, 3.0]))
+        self.assertAlmostEqual(mu, 2.0, places=6)
+        self.assertGreater(sd, 0.0)
+        self.assertAlmostEqual(sum(zs), 0.0, places=6)
+        self.assertAlmostEqual(zs[0], -zs[2], places=6)
+        self.assertEqual(ml_ranker._cross_section_z(_FakeNdarray([])), ([], 0.0, 1.0))
+
+
 if __name__ == "__main__":
     unittest.main()

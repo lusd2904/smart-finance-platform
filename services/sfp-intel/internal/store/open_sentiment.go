@@ -474,6 +474,9 @@ type OpenSymbol struct {
 // OpenSymbols: latest-day per-symbol sentiment (PK symbol,as_of). If syms empty, top N by news_count for market.
 func (s *Store) OpenSymbols(ctx context.Context, syms []string, market string, limit int) ([]OpenSymbol, string, error) {
 	market = strings.ToUpper(strings.TrimSpace(market))
+	if limit <= 0 {
+		limit = 100
+	}
 	var asOf sql.NullString
 	var q string
 	var args []interface{}
@@ -505,9 +508,6 @@ WHERE (?='' OR UPPER(s.market)=?) ORDER BY s.news_count DESC LIMIT ?`
 		}
 		q = `SELECT s.symbol,COALESCE(s.market,''),COALESCE(s.name,''),s.score,COALESCE(s.news_count,0),COALESCE(s.last_title,''),DATE_FORMAT(s.as_of,'%Y-%m-%d'),s.update_time FROM algo_symbol_sentiment s JOIN (SELECT market,MAX(as_of) max_as_of FROM algo_symbol_sentiment GROUP BY market) x ON x.market=s.market AND x.max_as_of=s.as_of ORDER BY s.news_count DESC LIMIT ?`
 		args = []interface{}{limit}
-	}
-	if limit <= 0 {
-		limit = 100
 	}
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
