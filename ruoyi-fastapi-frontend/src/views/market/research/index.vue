@@ -2,9 +2,9 @@
   <div class="app-container research-page">
     <div class="page-hero">
       <div>
-        <h2>美股研究</h2>
+        <h2>{{ marketTitle }}研究</h2>
         <p>
-          标普500 全成分股 + 纳指100（非标普）公司六维评分（估值 / 成长 / 财务 / 回报 / 护城河 / 催化剂，满分 30）。
+          {{ marketTitle }}公司六维评分（估值 / 成长 / 财务 / 回报 / 护城河 / 催化剂，满分 30；金额 {{ currencyUnit }}）。
           <span v-if="batch">当前批次 {{ batch.batchCode }} · 数据日期 {{ batch.asOfDate }} · {{ batch.companyCount }} 家</span>
         </p>
       </div>
@@ -19,6 +19,7 @@
           <el-option v-for="b in batches" :key="b.batchId" :label="b.batchCode + ' (' + b.asOfDate + ')'" :value="b.batchId" />
         </el-select>
         <el-button icon="Document" @click="overviewVisible = true" :disabled="!overviewMd">研究总览</el-button>
+        <el-button icon="Calendar" @click="calendarOpen = true; loadEarningsCalendar()">财报日历</el-button>
         <el-button icon="Refresh" :loading="loading" @click="reloadAll">刷新</el-button>
       </div>
     </div>
@@ -97,7 +98,7 @@
           </div>
           <div class="rs-kv">
             <div><span>现价</span><b class="mono">{{ num(row.price) }}</b></div>
-            <div><span>市值(十亿$)</span><b class="mono">{{ num(row.marketCapB, 1) }}</b></div>
+          <div><span>市值(十亿{{ currencyUnit }})</span><b class="mono">{{ num(row.marketCapB, 1) }}</b></div>
             <div><span>远期PE</span><b class="mono">{{ num(row.fwdPe, 1) }}</b></div>
             <div><span>营收增速</span><b class="mono" :class="sign(row.revGrowth)">{{ pctv(row.revGrowth) }}</b></div>
             <div><span>1年涨跌</span><b class="mono" :class="sign(row.chg1y)">{{ pctv(row.chg1y) }}</b></div>
@@ -131,7 +132,7 @@
           <template #default="{ row }"><strong>{{ num(row.totalScore, 0) }}</strong></template>
         </el-table-column>
         <el-table-column label="现价" width="90" align="right"><template #default="{ row }">{{ num(row.price) }}</template></el-table-column>
-        <el-table-column prop="marketCapB" label="市值(十亿$)" width="115" sortable="custom" align="right">
+        <el-table-column prop="marketCapB" :label="'市值(十亿' + currencyUnit + ')'" width="135" sortable="custom" align="right">
           <template #default="{ row }">{{ num(row.marketCapB, 1) }}</template>
         </el-table-column>
         <el-table-column prop="fwdPe" label="远期PE" width="92" sortable="custom" align="right">
@@ -150,6 +151,7 @@
           <template #default="{ row }"><span :class="sign(row.targetUpside)">{{ pctv(row.targetUpside) }}</span></template>
         </el-table-column>
         <el-table-column prop="nextEarnings" label="下次财报" width="110" sortable="custom" />
+        <el-table-column label="文本变化度" width="140" align="right"><template #default="{ row }"><el-button link type="primary" @click.stop="loadFilingDiff(row)">{{ field(filingDiffBySymbol[row.symbol], 'textChangeScore') ?? '查看' }}</el-button></template></el-table-column>
         <el-table-column label="操作" width="120" fixed="right" align="center">
           <template #default="{ row }">
             <el-button link type="primary" @click.stop="openDetail(row)">报告</el-button>
@@ -174,12 +176,13 @@
           </div>
           <el-alert v-if="!detail.company.hasKline" type="info" :closable="false" show-icon class="mb12"
                     title="该代码暂未接入行情库，K 线不可用" />
+          <el-card shadow="never" class="mb12"><template #header><div class="panel-header"><span>财报文本变化度（Lazy Prices）</span><el-button size="small" :loading="filingDiffLoading" @click="loadFilingDiff(detail.company)">加载 / 刷新</el-button></div></template><el-descriptions v-if="filingDiffBySymbol[detail.company.symbol]" :column="isPhone ? 1 : 3" size="small" border><el-descriptions-item label="Text Change Score">{{ filingDiffBySymbol[detail.company.symbol].textChangeScore ?? '--' }}</el-descriptions-item><el-descriptions-item label="Cosine Similarity">{{ filingDiffBySymbol[detail.company.symbol].cosineSimilarity ?? '--' }}</el-descriptions-item><el-descriptions-item label="Risk Tone Δ">{{ filingDiffBySymbol[detail.company.symbol].riskToneDelta ?? '--' }}</el-descriptions-item></el-descriptions><el-empty v-else-if="filingDiffLoaded" :image-size="42" description="暂无财报文本变化数据" /></el-card>
           <el-row :gutter="16">
             <el-col :xs="24" :md="10"><div ref="radarRef" class="radar"></div></el-col>
             <el-col :xs="24" :md="14">
               <el-descriptions :column="isPhone ? 1 : 2" size="small" border>
                 <el-descriptions-item label="现价">{{ num(detail.company.price) }}</el-descriptions-item>
-                <el-descriptions-item label="市值(十亿$)">{{ num(detail.company.marketCapB, 1) }}</el-descriptions-item>
+                <el-descriptions-item :label="'市值(十亿' + currencyUnit + ')'">{{ num(detail.company.marketCapB, 1) }}</el-descriptions-item>
                 <el-descriptions-item label="远期PE">{{ num(detail.company.fwdPe, 1) }}</el-descriptions-item>
                 <el-descriptions-item label="TTM PE">{{ num(detail.company.ttmPe, 1) }}</el-descriptions-item>
                 <el-descriptions-item label="历史PE">{{ detail.company.histPe || '--' }}</el-descriptions-item>
@@ -202,9 +205,10 @@
           <div class="conclusion" v-if="detail.company.accountRule"><b>账户规则：</b>{{ detail.company.accountRule }}</div>
 
           <el-card v-if="detail.financials && detail.financials.length" shadow="never" class="mt12">
-            <template #header><span>结构化财报三表与 EPS 预期差</span></template>
+            <template #header><div class="panel-header"><span>结构化财报三表与 EPS 预期差</span><el-button size="small" @click="versionsOpen = true; loadVersions(detail.company.symbol)">版本历史</el-button></div></template>
             <el-table :data="detail.financials" size="small" border>
               <el-table-column prop="periodEnd" label="报告期" width="102" />
+              <el-table-column prop="filed_date" label="披露日期" width="108"><template #default="{ row }">{{ row.filed_date || row.filedDate || '--' }}</template></el-table-column>
               <el-table-column label="期别" width="70">
                 <template #default="{ row }">{{ row.fiscalPeriod || row.periodType }}</template>
               </el-table-column>
@@ -229,6 +233,9 @@
                   <span v-if="row.epsSurprisePct != null" :class="sign(row.epsSurprisePct)">({{ num(row.epsSurprisePct, 1) }}%)</span>
                 </template>
               </el-table-column>
+              <el-table-column label="F-score" width="78" align="right"><template #default="{ row }">{{ row.fScore ?? row.piotroskiFScore ?? '--' }}</template></el-table-column>
+              <el-table-column label="应计比率" width="92" align="right"><template #default="{ row }">{{ pctv(row.accruals) }}</template></el-table-column>
+              <el-table-column label="OCF/净利" width="92" align="right"><template #default="{ row }">{{ num(row.ocfToNi, 2) }}</template></el-table-column>
               <el-table-column prop="source" label="来源" width="82" />
             </el-table>
           </el-card>
@@ -276,6 +283,12 @@
         </template>
       </div>
     </el-drawer>
+    <el-drawer v-model="calendarOpen" title="财报日历" :size="isPhone ? '92%' : '560px'" :direction="isPhone ? 'btt' : 'rtl'">
+      <el-table :data="earningsRows" size="small" border><el-table-column prop="symbol" label="代码" width="100"/><el-table-column prop="nameCn" label="公司" min-width="120"/><el-table-column prop="expectedDate" label="财报日期" width="120"/><el-table-column prop="fiscalPeriod" label="财报期" width="100"/></el-table>
+    </el-drawer>
+    <el-drawer v-model="versionsOpen" title="研究版本历史" :size="isPhone ? '92%' : '560px'" :direction="isPhone ? 'btt' : 'rtl'">
+      <el-table :data="versionRows" size="small" border><el-table-column prop="versionNo" label="版本" width="90"/><el-table-column prop="createTime" label="生成时间" width="160"/><el-table-column prop="batchId" label="批次" width="130"/><el-table-column prop="conclusion" label="结论" min-width="180" show-overflow-tooltip/></el-table>
+    </el-drawer>
 
     <el-dialog v-model="overviewVisible" title="研究总览" width="70%" top="5vh">
       <div class="markdown-body overview"><MarkdownRender :content="overviewMd || ''" :is-dark="isDark" /></div>
@@ -291,7 +304,8 @@ import { MarkdownRender } from 'markstream-vue'
 import 'markstream-vue/index.css'
 import echarts from '@/utils/echarts'
 import { useIsPhone } from '@/composables/useIsPhone'
-import { listResearch, listResearchBatches, getResearchSectors, getResearchDetail } from '@/api/market/research'
+import { listResearch, listResearchBatches, getResearchSectors, getResearchDetail, getResearchEarningsCalendar, getResearchVersions } from '@/api/market/research'
+import { getFilingDiff, field } from '@/api/market/phase5Signals'
 
 const router = useRouter()
 const route = useRoute()
@@ -301,7 +315,11 @@ const RATING_ORDER = ['建议买入', '逢低关注', '持有观望', '不建议
 const RATING_COLOR = { 建议买入: '#16a34a', 逢低关注: '#2563eb', 持有观望: '#d97706', 不建议买入: '#dc2626' }
 const ratingOrder = RATING_ORDER
 
-const indexCode = ref(route.query.index === 'NDX100_EX_SP' ? 'NDX100_EX_SP' : 'SP500')
+const marketCode = computed(() => String(route.query.market || '').toUpperCase())
+const initialIndex = route.query.index || ({ HK: 'HK_CORE', CN: 'CN_CORE', US: 'SP500' }[marketCode.value] || 'SP500')
+const indexCode = ref(['SP500', 'NDX100_EX_SP', 'HK_CORE', 'CN_CORE'].includes(initialIndex) ? initialIndex : 'SP500')
+const marketTitle = computed(() => ({ HK_CORE: '港股', CN_CORE: 'A股' }[indexCode.value] || '美股'))
+const currencyUnit = computed(() => ({ HK_CORE: 'HKD', CN_CORE: 'CNY' }[indexCode.value] || 'USD'))
 const batchId = ref(null)
 const batches = ref([])
 const batch = ref(null)
@@ -319,6 +337,13 @@ const detailVisible = ref(false)
 const detailLoading = ref(false)
 const detail = ref(null)
 const reportTab = ref('0')
+const calendarOpen = ref(false)
+const versionsOpen = ref(false)
+const earningsRows = ref([])
+const versionRows = ref([])
+const filingDiffBySymbol = ref({})
+const filingDiffLoading = ref(false)
+const filingDiffLoaded = ref(false)
 
 const pieRef = ref(null)
 const barRef = ref(null)
@@ -417,6 +442,33 @@ async function onIndexChange() {
   await loadBatches()
   await reloadAll()
 }
+async function loadEarningsCalendar() {
+  try {
+    const res = await getResearchEarningsCalendar({ ...baseParams(), market: rowMarket({}) })
+    const data = res?.data
+    earningsRows.value = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : []
+  } catch { earningsRows.value = [] }
+}
+async function loadVersions(symbol) {
+  try {
+    const res = await getResearchVersions(symbol, { ...baseParams(), market: rowMarket({}) })
+    const data = res?.data
+    versionRows.value = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : []
+  } catch { versionRows.value = [] }
+}
+async function loadFilingDiff(rowOrSymbol) {
+  const row = typeof rowOrSymbol === 'object' ? rowOrSymbol : { symbol: rowOrSymbol }
+  const symbol = row?.symbol
+  if (!symbol) return
+  filingDiffLoading.value = true
+  try {
+    const res = await getFilingDiff({ symbol, market: rowMarket(row) || undefined })
+    const data = res?.data ?? res
+    const list = Array.isArray(data) ? data : data?.items || data?.rows || (data && typeof data === 'object' ? [data] : [])
+    const row = list.find((item) => !item.symbol || String(item.symbol).toUpperCase() === String(symbol).toUpperCase())
+    if (row) filingDiffBySymbol.value = { ...filingDiffBySymbol.value, [symbol]: row }
+  } catch { /* optional signal: keep existing research data visible */ } finally { filingDiffLoaded.value = true; filingDiffLoading.value = false }
+}
 function search() {
   query.pageNum = 1
   loadList()
@@ -462,7 +514,7 @@ async function openDetail(row) {
   detail.value = null
   reportTab.value = '0'
   try {
-    const res = await getResearchDetail(row.symbol, { batchId: row.batchId })
+    const res = await getResearchDetail(row.symbol, { batchId: row.batchId, market: rowMarket(row) })
     detail.value = res.data
     await nextTick()
     renderRadar()

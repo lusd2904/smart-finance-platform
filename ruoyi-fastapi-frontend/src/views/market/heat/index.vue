@@ -50,6 +50,13 @@
     </div>
 
     <!-- 盘面分析 + 行业热力图（沿用原「行业表现」面板篇幅：16/8 栏，两栏等高 328px；左侧内部滚动） -->
+    <el-card shadow="never" class="mb12">
+      <template #header><div class="panel-header"><span class="panel-title">五维热度分位与温度</span><el-tag v-if="marketDivergence" type="warning" effect="plain">{{ marketDivergence }}</el-tag></div></template>
+      <el-row :gutter="12"><el-col v-for="item in heatDimensions" :key="item.key" :xs="12" :sm="8" :lg="4" class="heat-dimension">
+        <div class="heat-dimension-head"><b>{{ item.label }}</b><strong>{{ item.value }}</strong></div>
+        <small>热度 {{ item.regime }} · 历史分位 {{ item.percentile }}% · Z-score {{ item.zscore }}</small>
+      </el-col></el-row>
+    </el-card>
     <el-row :gutter="12" class="mb12 duo">
       <el-col :xs="24" :lg="16">
         <el-card shadow="never" class="analysis-card fixed-panel">
@@ -114,6 +121,15 @@
         </el-card>
       </el-col>
     </el-row>
+    <el-card shadow="never" class="mb12">
+      <template #header><div class="panel-header"><span class="panel-title">板块轮动与领涨主线</span><span class="muted">RPS5/20/60、动量加速度、扩散度、HHI集中度与主线分</span></div></template>
+      <el-table :data="sectorRotationRows" size="small" v-loading="rotationLoading">
+        <el-table-column label="板块" min-width="140"><template #default="{ row }">{{ row.sectorName || row.name || row.sector || '--' }}</template></el-table-column>
+        <el-table-column prop="rps5" label="RPS5" width="80"/><el-table-column prop="rps20" label="RPS20" width="85"/><el-table-column prop="rps60" label="RPS60" width="85"/>
+        <el-table-column prop="momAccel" label="动量加速度" width="110"/><el-table-column prop="breadthDiffusion" label="扩散度" width="90"/><el-table-column prop="hhiConc" label="HHI集中度" width="105"/><el-table-column prop="mainlineScore" label="主线分" width="85"/>
+      </el-table>
+      <el-empty v-if="!sectorRotationRows.length && !rotationLoading" description="暂无板块轮动数据" :image-size="55"/>
+    </el-card>
 
     <!-- 筛选 + 表格 -->
     <el-card shadow="never">
@@ -263,6 +279,7 @@ import echarts from '@/utils/echarts'
 import { getHeatSnapshotMeta, listHeatSnapshot } from '@/api/market/heatSnapshot'
 import { addMarketWatchlist, getKline } from '@/api/market'
 import SectorTreemap from './components/SectorTreemap.vue'
+import { getSectorRotation } from '@/api/market/phase4Insights'
 
 const route = useRoute()
 const router = useRouter()
@@ -286,6 +303,25 @@ const query = reactive({
 })
 
 const summary = computed(() => meta.value.summary || {})
+const rotationLoading = ref(false)
+const sectorRotationRows = ref([])
+const heatDimensions = computed(() => {
+  const heat = summary.value.heat || {}
+  const raw = heat.components || {}
+  const labels = { breadth: '市场宽度', activity: '成交活跃', momentum: '趋势动量', strength: '市场强度', structure: '市场结构' }
+  return Object.keys(labels).map(key => {
+    const v = raw[key]
+    const percentile = Number.isFinite(Number(heat.heatPctile)) ? Math.max(0, Math.min(100, Math.round(Number(heat.heatPctile)))) : 0
+    const z = Number(heat.heatZscore)
+    return { key, label: labels[key], value: v == null ? '--' : Number.isFinite(Number(v)) ? Number(v).toFixed(2) : v, percentile, zscore: Number.isFinite(z) ? z.toFixed(2) : '--', regime: heat.heatRegime || '暂无' }
+  })
+})
+const marketDivergence = computed(() => { const value = summary.value.heat?.divergences; return Array.isArray(value) ? value.join('；') : (value || '') })
+async function loadSectorRotation() {
+  rotationLoading.value = true
+  try { const res = await getSectorRotation({ market: market.value, tradeDate: tradeDate.value || undefined }); const d = res?.data; sectorRotationRows.value = Array.isArray(d) ? d : (d?.items || d?.rows || []) }
+  catch { sectorRotationRows.value = [] } finally { rotationLoading.value = false }
+}
 // 盘中快照超过 15 分钟没更新 → 提示延迟（任务排队/数据源异常时让用户知道不是实时）
 const nowTick = ref(Date.now())
 const staleMin = computed(() => {
@@ -525,6 +561,7 @@ function search() {
 function reloadAll() {
   loadMeta()
   search()
+  loadSectorRotation()
 }
 function onMarketChange() {
   tradeDate.value = ''
@@ -675,6 +712,9 @@ onBeforeUnmount(() => {
 <style scoped lang="scss">
 @use "@/assets/styles/mobile-mixins.scss" as m;
 .heat-page {
+  .heat-dimension { margin-bottom: 8px; }
+  .heat-dimension-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+  .heat-dimension small { color: var(--el-text-color-secondary); }
   --up: var(--stat-up, #dc2626);
   --down: var(--stat-down, #059669);
   .page-hero { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;

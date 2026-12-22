@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
+	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/heatsnap"
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/queue"
 	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/store"
 )
@@ -24,6 +25,10 @@ var nativeJobs = map[string]bool{
 	"market_heat_snapshot":   true,
 	"symbol_detail_snapshot": true,
 	"split_adjust":           true,
+	"sector_backfill":        true,
+	"microstructure_compute": true,
+	"smart_money_sync":       true,
+	"macro_calendar_sync":    true,
 }
 
 type Handler struct {
@@ -112,9 +117,37 @@ func (h *Handler) handleNative(ctx context.Context, job queue.Job) (interface{},
 		return h.store.SplitAdjust(ctx, job.Payload)
 	case "earnings_calendar_sync":
 		return h.store.RunEarningsCalendarSync(ctx, job.Payload)
+	case "sector_backfill":
+		market := marketOrAll(job.Payload)
+		days := intFrom(job.Payload["days"], 30)
+		return heatsnap.BackfillSectorDaily(ctx, h.store.DB(), market, days)
+	case "microstructure_compute":
+		market := marketOrAll(job.Payload)
+		tradeDate := stringFrom(job.Payload["tradeDate"])
+		if tradeDate == "" {
+			tradeDate = stringFrom(job.Payload["trade_date"])
+		}
+		return h.store.ComputeMicrostructureDaily(ctx, market, tradeDate)
+	case "smart_money_sync":
+		market := stringFrom(job.Payload["market"])
+		tradeDate := stringFrom(job.Payload["tradeDate"])
+		if tradeDate == "" {
+			tradeDate = stringFrom(job.Payload["trade_date"])
+		}
+		return h.store.SyncSmartMoney(ctx, market, tradeDate)
+	case "macro_calendar_sync":
+		return h.store.SyncMacroCalendar(ctx)
 	default:
 		return nil, jobspec.Permanent(fmt.Errorf("unhandled native job: %s", job.Type))
 	}
+}
+
+func marketOrAll(payload map[string]interface{}) string {
+	market := stringFrom(payload["market"])
+	if market == "" {
+		return "ALL"
+	}
+	return market
 }
 
 func intFrom(v interface{}, fallback int) int {

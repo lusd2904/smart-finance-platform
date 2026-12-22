@@ -133,7 +133,7 @@ func (s *Server) WatchlistOverview(w http.ResponseWriter, r *http.Request) {
 			if st, ok := analysis["stance"].(string); ok {
 				stanceCount[st]++
 			}
-			if analysis["analysisTime"] != nil {
+			if analysis["analysisTime"] != nil && (lastTime == nil || fmt.Sprint(analysis["analysisTime"]) > fmt.Sprint(lastTime)) {
 				lastTime = analysis["analysisTime"]
 			}
 		}
@@ -324,12 +324,24 @@ func (s *Server) symbolOverviewData(r *http.Request) map[string]interface{} {
 		wg         sync.WaitGroup
 	)
 	wg.Add(3)
-	go func() { defer wg.Done(); instrument, _ = s.DB.GetInstrumentBySymbol(r.Context(), symbol) }()
 	go func() {
 		defer wg.Done()
-		bars, _ = s.Influx.GetKlineSeries(r.Context(), market, symbol, "daily", "-1y", "now()", &limit)
+		if s != nil && s.DB != nil {
+			instrument, _ = s.DB.GetInstrumentBySymbol(r.Context(), symbol)
+		}
 	}()
-	go func() { defer wg.Done(); latestAI, _ = s.DB.LatestAIAnalysis(r.Context(), symbol, market) }()
+	go func() {
+		defer wg.Done()
+		if s != nil && s.Influx != nil {
+			bars, _ = s.Influx.GetKlineSeries(r.Context(), market, symbol, "daily", "-1y", "now()", &limit)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if s != nil && s.DB != nil {
+			latestAI, _ = s.DB.LatestAIAnalysis(r.Context(), symbol, market)
+		}
+	}()
 	wg.Wait()
 	name := symbol
 	if instrument != nil && instrument["name"] != nil {

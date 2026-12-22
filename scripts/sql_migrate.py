@@ -80,8 +80,19 @@ class MigrationError(Exception):
 
 
 def discover_files() -> list[str]:
-    """按文件名排序扫描 sql 目录（排除 PG 基线）。"""
-    return sorted(p.name for p in SQL_DIR.glob("*.sql") if p.name not in EXCLUDE_FILES)
+    """按初始化顺序排序：00、建表/基线、fix 增量。"""
+    files = [p.name for p in SQL_DIR.glob("*.sql") if p.name not in EXCLUDE_FILES]
+
+    def migration_order(name: str) -> tuple[int, str]:
+        if name.startswith("00-"):
+            group = 0
+        elif name.startswith("fix-"):
+            group = 2
+        else:
+            group = 1
+        return group, name
+
+    return sorted(files, key=migration_order)
 
 
 def resolve_password(args: argparse.Namespace) -> str:

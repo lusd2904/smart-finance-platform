@@ -3,7 +3,9 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
@@ -109,10 +111,12 @@ func (s *Service) collectMarketReviewContext(ctx context.Context, marketName str
 	}
 	benchmarks := []map[string]interface{}{}
 	tradeDate := nowBeijing().Format("2006-01-02")
-	for _, b := range benches {
+	for i, b := range benches {
 		quote := quoteFromBars(resolveBenchmarkBars(grouped, b.Symbol))
-		if td := stringFrom(quote["tradeDate"]); len(td) >= 10 {
-			tradeDate = td[:10]
+		if i == 0 {
+			if td := stringFrom(quote["tradeDate"]); len(td) >= 10 {
+				tradeDate = td[:10]
+			}
 		}
 		benchmarks = append(benchmarks, map[string]interface{}{
 			"symbol": b.Symbol, "name": b.Name,
@@ -160,6 +164,7 @@ func (s *Service) collectMarketReviewContext(ctx context.Context, marketName str
 		"benchmarks": benchmarks, "upCount": upCount, "downCount": downCount, "flatCount": flatCount,
 		"sampleCount": sampleCount, "news": newsRows, "sentiment": sentimentRows,
 	}
+	contextData["sentimentTrajectory"] = s.reviewP4SentimentTrajectory(ctx, marketName, benchmarks)
 	addMarketCoreClustersToReviewContext(contextData, clusters)
 	return contextData, nil
 }
@@ -192,6 +197,68 @@ func floatFromMap(v interface{}) float64 {
 	default:
 		return 0
 	}
+}
+
+func reviewP4Int(data map[string]interface{}, keys ...string) int {
+	for _, key := range keys {
+		if value, ok := data[key]; ok {
+			return int(floatFromMap(value))
+		}
+	}
+	return 0
+}
+
+func (s *Service) reviewP4SentimentTrajectory(ctx context.Context, market string, benchmarks []map[string]interface{}) map[string]interface{} {
+	column := map[string]string{"US": "us_score", "HK": "hk_score", "CN": "a_score"}[market]
+	result := map[string]interface{}{"dailyScores": []float64{}, "deltaS3d": 0.0, "acceleration": 0.0, "divergence": "无明显背离"}
+	if column == "" || s == nil || s.db == nil {
+		return result
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT create_time, "+column+" FROM sentiment_analysis WHERE create_time >= DATE_SUB(NOW(), INTERVAL 7 DAY) ORDER BY create_time DESC LIMIT 7")
+	if err != nil {
+		return result
+	}
+	defer rows.Close()
+	scores := []float64{}
+	for rows.Next() {
+		var at interface{}
+		var score sql.NullFloat64
+		if rows.Scan(&at, &score) == nil && score.Valid {
+			scores = append(scores, score.Float64)
+		}
+	}
+	for i, j := 0, len(scores)-1; i < j; i, j = i+1, j-1 {
+		scores[i], scores[j] = scores[j], scores[i]
+	}
+	result["dailyScores"] = scores
+	if len(scores) >= 3 {
+		recent := scores[len(scores)-3:]
+		prior := scores[:len(scores)-3]
+		avg := func(a []float64) float64 {
+			if len(a) == 0 {
+				return 0
+			}
+			n := 0.0
+			for _, v := range a {
+				n += v
+			}
+			return n / float64(len(a))
+		}
+		delta := avg(recent) - avg(prior)
+		result["deltaS3d"] = delta
+		if len(scores) >= 4 {
+			result["acceleration"] = delta - (scores[len(scores)-3] - scores[len(scores)-4])
+		}
+		if len(benchmarks) > 0 {
+			change := floatFromMap(benchmarks[0]["changeRate"])
+			if delta > 0.3 && change < 0 {
+				result["divergence"] = "价跌情绪升，底背离"
+			} else if delta < -0.3 && change > 0 {
+				result["divergence"] = "价升情绪降，顶背离"
+			}
+		}
+	}
+	return result
 }
 
 func isSchemaFallbackError(err error) bool {
@@ -259,8 +326,25 @@ func (s *Service) loadMarketBreadthFromSnapshot(ctx context.Context, marketName 
 	if s == nil || s.db == nil {
 		return 0, 0, 0, 0, false
 	}
+	var summary sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT IFNULL(summary_json,'{}') FROM market_heat_snapshot_meta WHERE market=? ORDER BY trade_date DESC, snap DESC LIMIT 1`, marketName).Scan(&summary)
+	if err == nil {
+		var data map[string]interface{}
+		if json.Unmarshal([]byte(summary.String), &data) == nil {
+			up = reviewP4Int(data, "advance", "advances", "advanceCount", "upCount")
+			down = reviewP4Int(data, "decline", "declines", "declineCount", "downCount")
+			flat = reviewP4Int(data, "flat", "flatCount")
+			total = reviewP4Int(data, "total", "totalCount", "sampleCount")
+			if total == 0 {
+				total = up + down + flat
+			}
+			if total > 0 {
+				return up, down, flat, total, true
+			}
+		}
+	}
 	var upCnt, downCnt, flatCnt, totCnt sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `
+	err = s.db.QueryRowContext(ctx, `
 SELECT
   COALESCE(SUM(CASE WHEN change_pct > 0 THEN 1 ELSE 0 END), 0),
   COALESCE(SUM(CASE WHEN change_pct < 0 THEN 1 ELSE 0 END), 0),
@@ -316,7 +400,12 @@ SELECT title, source, content FROM sentiment_news WHERE skip_analysis = 0 ORDER 
 		if len(keywords) > 0 {
 			matched := false
 			for _, kw := range keywords {
-				if strings.Contains(blob, strings.ToLower(kw)) {
+				if strings.EqualFold(kw, "US") {
+					if regexp.MustCompile(`(?i)(^|[^a-z])us([^a-z]|$)`).MatchString(title.String + " " + content.String) {
+						matched = true
+						break
+					}
+				} else if strings.Contains(blob, strings.ToLower(kw)) {
 					matched = true
 					break
 				}

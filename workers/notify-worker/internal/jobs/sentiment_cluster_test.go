@@ -522,6 +522,15 @@ func (db *statefulClusterDB) ExecContext(_ context.Context, q string, args []dri
 		}
 		db.clusters[c.id] = c
 		return clusterInsertResult{id: c.id, rows: 1}, nil
+	case strings.Contains(q, "SET first_seen_at=?,last_seen_at=?,news_count=?"):
+		if c := db.clusters[toInt64Arg(args[6].Value)]; c != nil {
+			c.firstSeen = args[0].Value.(time.Time)
+			c.lastSeen = args[1].Value.(time.Time)
+			c.newsCount = int(toInt64Arg(args[2].Value))
+			c.sourceCount = int(toInt64Arg(args[3].Value))
+			c.sourcesJSON = toStrArg(args[4].Value)
+		}
+		return clusterInsertResult{rows: 1}, nil
 	case strings.Contains(q, "SET last_seen_at = ?, news_count = ?"):
 		cid := toInt64Arg(args[5].Value)
 		if c := db.clusters[cid]; c != nil {
@@ -557,7 +566,7 @@ func (db *statefulClusterDB) ExecContext(_ context.Context, q string, args []dri
 		}
 		return clusterInsertResult{rows: 1}, nil
 	case strings.Contains(q, "SET absa_status='pending', absa_input_hash=?"):
-		cid := toInt64Arg(args[6].Value)
+		cid := toInt64Arg(args[len(args)-1].Value)
 		if c := db.clusters[cid]; c != nil {
 			now := time.Now().UTC()
 			c.status = "pending"
@@ -568,7 +577,7 @@ func (db *statefulClusterDB) ExecContext(_ context.Context, q string, args []dri
 			c.repURL = toStrArg(args[4].Value)
 			c.attempts = 0
 			c.nextRetryAt = nil
-			c.reanalyzeCount = int(toInt64Arg(args[5].Value))
+			c.reanalyzeCount = int(toInt64Arg(args[len(args)-2].Value))
 			c.lastReanalyzeAt = &now
 		}
 		return clusterInsertResult{rows: 1}, nil

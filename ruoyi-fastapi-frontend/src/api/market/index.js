@@ -354,6 +354,9 @@ export function collectMarketHeat(query) {
   })
 }
 
+export const getSectorRotation = (query) => request({ url: '/market/heat/sector-rotation', method: 'get', params: query, timeout: 15000, silent: true })
+export const getStockPickAttribution = (query) => request({ url: '/market/picks/attribution', method: 'get', params: query, timeout: 30000, silent: true })
+
 // 盘中大盘指数：美股全时段返回；港股/A股仅当地盘中
 export function getMarketIndexQuotes() {
   return request({
@@ -402,6 +405,10 @@ export const getAlgoLearnerModels = (q) => algoGet('learner/models', q)
 export const getAlgoLearnerRuns = (q) => algoGet('learner/runs', q)
 export const getAlgoMlPredictions = (q) => algoGet('ml-predictions', q)
 export const getAlgoMlEval = (q) => algoGet('ml-eval', q)
+export const getAlgoMlEvalTrend = (q) => algoGet('ml-eval/trend', q)
+export const getAlgoGovernance = (q) => algoGet('governance', q)
+export const getAlgoEventImpactStats = (q) => algoGet('event-impact-stats', q)
+export const getAlgoEntityGraphLinkage = (q) => algoGet('entity-graph/linkage', q)
 export const getAlgoAiAb = (q) => algoGet('ai-ab', q)
 export const getAlgoDebateAb = (q) => algoGet('debate-ab', q)
 export const getAlgoEventCalibration = (q) => algoGet('event-calibration', q)

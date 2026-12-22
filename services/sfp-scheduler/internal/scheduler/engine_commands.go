@@ -31,8 +31,7 @@ func (e *Engine) RunOnce(ctx context.Context, jobID int64) error {
 		tmp.schedule = cur.schedule
 	}
 	e.mu.Unlock()
-	_ = e.enqueueJob(ctx, tmp, "run")
-	return nil
+	return e.enqueueJob(ctx, tmp, "run")
 }
 
 func (e *Engine) listenCommands(ctx context.Context) {

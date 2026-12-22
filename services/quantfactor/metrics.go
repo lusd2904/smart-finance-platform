@@ -77,12 +77,18 @@ var metricMinHistory = map[string]int{
 	"rsi6": 7, "rsi14": 15, "rsi28": 29,
 	"return5": 6, "roc12": 13, "return20": 21, "return60": 61,
 	"maSlope20": 25,
-	"adx14": 28, "atr14": 15, "atr14Percent": 15,
+	"adx14":     28, "atr14": 15, "atr14Percent": 15,
 	"mfi14": 15, "cmf20": 20, "stochK14": 14, "williamsR14": 14, "cci20": 20,
 	"distanceHigh20": 20, "distanceHigh60": 60, "pricePosition20": 20, "pricePosition60": 60,
 	"volatility5": 6, "volatility20": 21, "volatility60": 61, "downsideVol20": 21,
 	"avgVolume5": 5, "avgVolume20": 20, "avgVolume60": 60, "volumeRatio60": 60,
 	"maxDrawdown20": 20, "maxDrawdown60": 60,
+	"amihudIlliq20": 21, "overnightRet20": 21, "intradayRet20": 20,
+	"near52WHigh": 252, "mom120_20": 141,
+	"latestClose": 1, "dayChangePercent": 2, "returnVolatilityRatio20": 21, "maSpread20_60": 60,
+	"kMid": 1, "upperShadow": 1, "lowerShadow": 1, "distanceLow20": 20, "supportDistance": 20,
+	"volumeRatio5": 5, "volumeRatio20": 20, "volumeTrend20": 20, "avgDollarVolume20": 20,
+	"obvSlope20": 20, "closeVolumeCorr20": 20,
 }
 
 // ComputeMetrics computes all core technical metrics plus Alpha101 & Alpha158.
@@ -101,6 +107,143 @@ func isFinitePositive(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0
 }
 
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func amihudIlliquidity(close, turnover []float64, window int) float64 {
+	if len(close) < 2 {
+		return 0
+	}
+	start := len(close) - window
+	if start < 1 {
+		start = 1
+	}
+	sum, count := 0.0, 0
+	for i := start; i < len(close); i++ {
+		if turnover[i] > 0 && close[i-1] > 0 {
+			sum += math.Abs(close[i]/close[i-1]-1) / turnover[i]
+			count++
+		}
+	}
+	if count == 0 {
+		return 0
+	}
+	return sum / float64(count) * 1e6
+}
+
+func overnightReturn(bars []Bar, window int) float64 {
+	start := len(bars) - window
+	if start < 1 {
+		start = 1
+	}
+	sum, count := 0.0, 0
+	for i := start; i < len(bars); i++ {
+		if bars[i-1].Close > 0 {
+			sum += bars[i].Open/bars[i-1].Close - 1
+			count++
+		}
+	}
+	if count == 0 {
+		return 0
+	}
+	return sum / float64(count)
+}
+
+func intradayReturn(bars []Bar, window int) float64 {
+	start := len(bars) - window
+	if start < 0 {
+		start = 0
+	}
+	sum, count := 0.0, 0
+	for i := start; i < len(bars); i++ {
+		if bars[i].Open > 0 {
+			sum += bars[i].Close/bars[i].Open - 1
+			count++
+		}
+	}
+	if count == 0 {
+		return 0
+	}
+	return sum / float64(count)
+}
+
+func momentumExcludingRecent(close []float64, lookback, skip int) float64 {
+	if len(close) <= lookback {
+		return 0
+	}
+	from := close[len(close)-1-lookback]
+	to := close[len(close)-1-skip]
+	if from <= 0 {
+		return 0
+	}
+	return (to/from - 1) * 100
+}
+
+// ComputeIdioMetrics estimates idiosyncratic volatility and residual momentum against an index.
+func ComputeIdioMetrics(stockBars, indexBars []Bar) map[string]float64 {
+	out := map[string]float64{"ivol60": 0, "resMom60": 0}
+	n := len(stockBars)
+	if len(indexBars) < n {
+		n = len(indexBars)
+	}
+	if n < 20 {
+		return out
+	}
+	sr, ir := make([]float64, 0, n-1), make([]float64, 0, n-1)
+	for i := 1; i < n; i++ {
+		if stockBars[i-1].Close > 0 && indexBars[i-1].Close > 0 {
+			sr = append(sr, stockBars[i].Close/stockBars[i-1].Close-1)
+			ir = append(ir, indexBars[i].Close/indexBars[i-1].Close-1)
+		}
+	}
+	if len(sr) < 20 {
+		return out
+	}
+	start := len(sr) - 60
+	if start < 0 {
+		start = 0
+	}
+	betaNum, betaDen := 0.0, 0.0
+	sm, im := meanSlice(sr), meanSlice(ir)
+	for i := range sr {
+		dx := ir[i] - im
+		betaNum += dx * (sr[i] - sm)
+		betaDen += dx * dx
+	}
+	beta := 0.0
+	if betaDen > 0 {
+		beta = betaNum / betaDen
+	}
+	resid := make([]float64, 0, len(sr)-start)
+	for i := start; i < len(sr); i++ {
+		resid = append(resid, sr[i]-beta*ir[i])
+	}
+	out["ivol60"] = annualizedVol(resid)
+	if len(resid) >= 20 {
+		out["resMom60"] = meanSlice(resid) * math.Min(float64(len(resid)), 60)
+	}
+	return out
+}
+
+// AttachIdioMetrics computes index-relative metrics and stores finite values on m.
+// The returned map is the same map attached to m when m.Values is available.
+func AttachIdioMetrics(m *Metrics, stockBars, indexBars []Bar) map[string]float64 {
+	values := ComputeIdioMetrics(stockBars, indexBars)
+	if m == nil || m.Values == nil {
+		return values
+	}
+	for _, key := range []string{"ivol60", "resMom60"} {
+		if value, ok := values[key]; ok && !math.IsNaN(value) && !math.IsInf(value, 0) {
+			m.Values[key] = value
+		}
+	}
+	return m.Values
+}
+
 func computeMetrics(bars []Bar, includeAlphas bool) Metrics {
 	cleanBars := make([]Bar, 0, len(bars))
 	for _, b := range bars {
@@ -112,12 +255,12 @@ func computeMetrics(bars []Bar, includeAlphas bool) Metrics {
 			o = b.Open
 		}
 		h := math.Max(o, b.Close)
-		if isFinitePositive(b.High) {
-			h = b.High
-		}
 		l := math.Min(o, b.Close)
+		if isFinitePositive(b.High) {
+			h = math.Max(h, b.High)
+		}
 		if isFinitePositive(b.Low) {
-			l = b.Low
+			l = math.Min(l, b.Low)
 		}
 		vol := 0.0
 		if isFinitePositive(b.Volume) {
@@ -316,6 +459,7 @@ func computeMetrics(bars []Bar, includeAlphas bool) Metrics {
 		"volumeRatio60":           roundN(vr60, 2),
 		"volumeTrend20":           roundN(volTrend20, 2),
 		"avgDollarVolume20":       roundN(avgDollar20, 2),
+		"amihudIlliq20":           roundN(amihudIlliquidity(close, dollar, 20), 8),
 		"obvSlope20":              roundN(obvSlopeNormalized(close, volume, 20), 2),
 		"mfi14":                   roundN(mfi(high, low, close, volume, 14), 2),
 		"cmf20":                   roundN(cmf(high, low, close, volume, 20), 4),
@@ -328,6 +472,10 @@ func computeMetrics(bars []Bar, includeAlphas bool) Metrics {
 		"downsideVol20":           roundN(downsideVol(close, 20), 2),
 		"maxDrawdown20":           roundN(maxDrawdown(close, 20), 2),
 		"maxDrawdown60":           roundN(maxDrawdown(close, 60), 2),
+		"overnightRet20":          roundN(overnightReturn(cleanBars, 20)*100, 6),
+		"intradayRet20":           roundN(intradayReturn(cleanBars, 20)*100, 6),
+		"near52WHigh":             roundN(ratio(latestClose, finite(rollingMax(high, minInt(n, 252)), latestClose)), 6),
+		"mom120_20":               roundN(momentumExcludingRecent(close, 140, 20), 6),
 	}
 
 	var a101, a158 map[string]float64

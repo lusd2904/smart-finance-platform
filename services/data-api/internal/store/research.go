@@ -254,9 +254,10 @@ func (d *DB) ResearchList(ctx context.Context, q ResearchQuery) (Page, error) {
 	query := fmt.Sprintf(`SELECT %s,
  EXISTS(SELECT 1 FROM research_company_report p WHERE p.batch_id=r.batch_id AND p.symbol=r.symbol AND p.report_type='featured') AS has_featured,
  pv.rating AS prev_rating, pv.total_score AS prev_score, pv.rank_no AS prev_rank,
- (SELECT ad.name_cn FROM research_analyst_rating_dict ad WHERE ad.code=r.analyst_rating) AS analyst_rating_cn,
- (SELECT GROUP_CONCAT(im.index_code ORDER BY im.index_code) FROM research_index_member im WHERE im.symbol=r.symbol) AS index_members
+ ad.name_cn AS analyst_rating_cn, im.index_members
  FROM research_company_rating r LEFT JOIN research_company_rating pv ON pv.batch_id=? AND pv.symbol=r.symbol
+ LEFT JOIN research_analyst_rating_dict ad ON ad.code=r.analyst_rating
+ LEFT JOIN (SELECT symbol, GROUP_CONCAT(index_code ORDER BY index_code) AS index_members FROM research_index_member GROUP BY symbol) im ON im.symbol=r.symbol
  WHERE %s ORDER BY (r.%s IS NULL), r.%s %s, r.rank_no ASC LIMIT ? OFFSET ?`,
 		researchListCols, w, col, col, dir)
 	qargs := append([]interface{}{prevID}, args...)
@@ -378,13 +379,81 @@ func (d *DB) ResearchFinancials(ctx context.Context, symbol, market string, limi
 		args = append(args, mkt)
 	}
 	args = append(args, limit)
-	return d.researchQuery(ctx, `SELECT symbol, market, DATE_FORMAT(period_end,'%Y-%m-%d') AS period_end,
+	base := `SELECT symbol, market, DATE_FORMAT(period_end,'%Y-%m-%d') AS period_end,
  period_type, fiscal_year, fiscal_period, revenue, revenue_yoy, net_income, net_income_yoy,
  operating_income, gross_margin, operating_margin, operating_cash_flow, free_cash_flow,
  total_assets, total_liabilities, total_equity, eps_actual, eps_estimate, eps_surprise_pct,
- source, filing_url
+ source, filing_url`
+	query := base + `, DATE_FORMAT(filed_date,'%Y-%m-%d') AS filed_date, raw_json
  FROM research_company_financials
- WHERE `+where+` ORDER BY period_end DESC, FIELD(period_type,'quarterly','annual') LIMIT ?`, args...)
+ WHERE ` + where + ` ORDER BY period_end DESC, FIELD(period_type,'quarterly','annual') LIMIT ?`
+	rows, err := loadResearchFinancialRows(func(q string, a ...interface{}) ([]map[string]interface{}, error) {
+		return d.researchQuery(ctx, q, a...)
+	}, query, base, where, args...)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		attachResearchFinancialQuality(row)
+	}
+	return rows, nil
+}
+
+func attachResearchFinancialQuality(row map[string]interface{}) {
+	rawValue := row["rawJson"]
+	if rawValue == nil {
+		rawValue = row["raw_json"]
+	}
+	raw := ""
+	switch v := rawValue.(type) {
+	case string:
+		raw = v
+	case []byte:
+		raw = string(v)
+	}
+	decoded := map[string]interface{}{}
+	valid := strings.TrimSpace(raw) != "" && json.Unmarshal([]byte(raw), &decoded) == nil
+	row["rawJsonValid"] = valid
+	row["rawJsonBytes"] = len(raw)
+	if valid {
+		quality, _ := decoded["quality"].(map[string]interface{})
+		if quality == nil {
+			quality = decoded
+		}
+		if score, ok := quality["piotroskiFScore"]; ok {
+			row["piotroskiFScore"] = score
+			row["fScore"] = score
+		} else if score, ok := quality["fScore"]; ok {
+			row["piotroskiFScore"] = score
+			row["fScore"] = score
+		}
+		for _, key := range []string{"accruals", "ocfToNi"} {
+			if value, ok := quality[key]; ok {
+				row[key] = value
+			}
+		}
+	}
+	delete(row, "rawJson")
+	delete(row, "raw_json")
+}
+
+func loadResearchFinancialRows(query func(string, ...interface{}) ([]map[string]interface{}, error), primary, base, where string, args ...interface{}) ([]map[string]interface{}, error) {
+	rows, err := query(primary, args...)
+	if err != nil && isUnknownFinancialColumn(err) {
+		rows, err = query(base+`, NULL AS filed_date, raw_json FROM research_company_financials WHERE `+where+` ORDER BY period_end DESC, FIELD(period_type,'quarterly','annual') LIMIT ?`, args...)
+	}
+	if err != nil && isUnknownFinancialColumn(err) {
+		rows, err = query(base+`, NULL AS filed_date, NULL AS raw_json FROM research_company_financials WHERE `+where+` ORDER BY period_end DESC, FIELD(period_type,'quarterly','annual') LIMIT ?`, args...)
+	}
+	return rows, err
+}
+
+func isUnknownFinancialColumn(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unknown column") || strings.Contains(msg, "no such column")
 }
 
 // LatestResearchDebate returns the latest decoded Bull/Bear/Risk debate JSON for symbol, or nil.

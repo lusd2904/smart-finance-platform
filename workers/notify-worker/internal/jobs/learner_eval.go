@@ -119,6 +119,13 @@ func hasMultiWeights(w map[string]float64) bool {
 	return w["fundamental"]+w["sentiment"]+w["sectorFlow"] > 1e-9
 }
 
+func lrnP4NormalizeWeights(w map[string]float64) map[string]float64 {
+	if hasMultiWeights(w) {
+		return factor.NormalizeAllWeights(w)
+	}
+	return factor.NormalizeWeights(w)
+}
+
 // learnerTradeCost returns a one-way fee, spread/slippage and low-liquidity
 // impact estimate. The high-liquidity baseline matches ml_ranker BT costs.
 func learnerTradeCost(mkt string, dv20 float64) float64 {
@@ -197,6 +204,11 @@ func buildLrnCache(d *lrnData, mkt string, win int, from string) *lrnCache {
 				multi.HasFundamental = true
 				multi.RatingScore = v
 			}
+			if bySym := d.multi[dt]; bySym != nil {
+				if loaded, ok := bySym[pe.sym]; ok {
+					multi = loaded
+				}
+			}
 			if v, ok := d.sent[dt][pe.sym]; ok {
 				multi.HasSentiment = true
 				multi.SentimentScore = v
@@ -245,29 +257,19 @@ func lrnEvalCached(d *lrnData, cache *lrnCache, mkt string, c *lrnCand, allowed 
 		}
 		all := make([]sc, 0, len(day.Rows))
 		mean := 0.0
+		csInputs := make([]factor.CrossSectionInput, 0, len(day.Rows))
+		allw := lrnP4NormalizeWeights(c.Weights)
+		techWeights := factor.NormalizeWeights(c.Weights)
+		if hasMultiWeights(c.Weights) {
+			techWeights = factor.NormalizeWeights(allw)
+		}
 		sentDay := d.sent[day.Date]
 		for _, row := range day.Rows {
-			techWeights := factor.NormalizeWeights(c.Weights)
 			score := factor.CombineFamilies(row.Comp, techWeights)
 			dec := factor.DecideSignal(score, "balanced", nil)
 			v := score.Total
 			if hasMultiWeights(c.Weights) {
-				allw := factor.NormalizeAllWeights(c.Weights)
-				f, sent, flow := factor.ComputeMultiSourceFamilies(row.Multi)
-				techShare := 0.0
-				for _, key := range lrnFactors {
-					techShare += allw[key]
-				}
-				v = score.Total * techShare
-				if f != nil {
-					v += allw["fundamental"] * (50 + *f)
-				}
-				if sent != nil {
-					v += allw["sentiment"] * (50 + *sent)
-				}
-				if flow != nil {
-					v += allw["sectorFlow"] * (50 + *flow)
-				}
+				csInputs = append(csInputs, factor.CrossSectionInput{Symbol: row.Sym, Market: mkt, Components: row.Comp, Multi: row.Multi})
 			}
 			if c.Rule == "item2" && !hasMultiWeights(c.Weights) {
 				sent100 := resolveSymbolSentiment100(sentDay, row.Sym)
@@ -278,6 +280,18 @@ func lrnEvalCached(d *lrnData, cache *lrnCache, mkt string, c *lrnCand, allowed 
 		}
 		if len(all) < 30 {
 			continue
+		}
+		if hasMultiWeights(c.Weights) && len(csInputs) >= 8 {
+			cs := factor.ScoreCrossSection(csInputs, allw, factor.CrossSectionOptions{Mode: factor.ModeCSNeutralV1})
+			bySymbol := make(map[string]float64, len(cs))
+			for _, out := range cs {
+				bySymbol[out.Symbol] = out.Score.Total
+			}
+			for i := range all {
+				if v, ok := bySymbol[all[i].s]; ok {
+					all[i].v = v
+				}
+			}
 		}
 		mean /= float64(len(all))
 		// Match live stock_pick / SelectTopPicks ordering: BUY priority then pickScore desc
@@ -291,14 +305,13 @@ func lrnEvalCached(d *lrnData, cache *lrnCache, mkt string, c *lrnCand, allowed 
 			return all[a].s < all[b].s
 		})
 		cur := map[string]bool{}
-		pr, h, dv := 0.0, 0.0, 0.0
+		pr, h := 0.0, 0.0
 		for _, x := range all[:lrnTopN] {
 			cur[x.s] = true
 			pr += x.r / lrnTopN
 			if x.r > mean {
 				h++
 			}
-			dv += x.dv / float64(lrnTopN)
 		}
 		to := 1.0
 		if len(cohorts) > 0 {
@@ -324,7 +337,11 @@ func lrnEvalCached(d *lrnData, cache *lrnCache, mkt string, c *lrnCand, allowed 
 		}
 		cohorts = append(cohorts, cohortRec{idx: origIdx, m: cur})
 		// Daily-equivalent excess return & turnover for 5-day overlapping cohorts
-		e := (pr - mean - 2*learnerTradeCost(mkt, dv)*to) / float64(lrnHoldDays)
+		cost := 0.0
+		for _, x := range all[:lrnTopN] {
+			cost += learnerTradeCost(mkt, x.dv) / float64(lrnTopN)
+		}
+		e := (pr - mean - 2*cost*to) / float64(lrnHoldDays)
 		ex = append(ex, e)
 		hits = append(hits, h/lrnTopN)
 		tos = append(tos, to/float64(lrnHoldDays))

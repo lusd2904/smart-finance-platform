@@ -45,6 +45,10 @@ func (s *Server) MarketIndicators(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "symbol 不能为空")
 		return
 	}
+	if !validIndicatorRange(start) || !validIndicatorRange(stop) {
+		response.Error(w, "start/stop 参数无效")
+		return
+	}
 
 	cacheKey := fmt.Sprintf("sfp:data:indicators:%s:%s:%s:%s", market, symbol, start, stop)
 	if s.Cache != nil {
@@ -67,6 +71,20 @@ func (s *Server) MarketIndicators(w http.ResponseWriter, r *http.Request) {
 		_ = s.Cache.SetJSON(r.Context(), cacheKey, series, indicatorCacheTTLSec)
 	}
 	Success(w, series)
+}
+
+func validIndicatorRange(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > 32 || strings.ContainsAny(v, ";\"'\n\r\t") {
+		return false
+	}
+	for _, r := range v {
+		valid := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_().+/:", r)
+		if !valid {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) MarketAIAnalyzeStream(w http.ResponseWriter, r *http.Request) {

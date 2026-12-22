@@ -22,7 +22,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
 )
 
-// 只读舆情开放接口 GET /open/sentiment/{market,news,analysis,symbols}
+// 只读舆情开放接口 GET /open/sentiment/{market,news,analysis,symbols,clusters,impacts}
 // 鉴权：Authorization: Bearer <token> 或 X-API-Token 或 X-Sentiment-Token，
 // 与环境变量 OPEN_SENTIMENT_TOKEN_SHA256（令牌的 SHA-256 十六进制）比对；未配置则 503。
 // 服务端 60s 缓存（命中缓存不消耗限流配额），按令牌整体限流（默认 60 次/分钟，OPEN_SENTIMENT_RATE_PER_MIN）。
@@ -55,7 +55,7 @@ const (
 	openFailIPMax     = 30
 )
 
-var errOpenNotFound = errors.New("use /open/sentiment/{market,news,analysis,symbols}")
+var errOpenNotFound = errors.New("use /open/sentiment/{market,news,analysis,symbols,clusters,impacts}")
 
 func NewOpenSentiment(st *store.Store) *OpenSentiment {
 	o := &OpenSentiment{
@@ -156,7 +156,7 @@ func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if cleanPath != "/open/sentiment/market" &&
 		cleanPath != "/open/sentiment/news" &&
 		cleanPath != "/open/sentiment/analysis" &&
-		cleanPath != "/open/sentiment/symbols" {
+		cleanPath != "/open/sentiment/symbols" && cleanPath != "/open/sentiment/clusters" && cleanPath != "/open/sentiment/impacts" {
 		openJSON(w, http.StatusNotFound, map[string]interface{}{"code": 404, "msg": errOpenNotFound.Error()})
 		return
 	}
@@ -185,6 +185,10 @@ func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			data, qErr = o.analysis(sr)
 		case "/open/sentiment/symbols":
 			data, qErr = o.symbols(sr)
+		case "/open/sentiment/clusters":
+			data = o.Store.ToolEventClusters(sr.Context(), sr.URL.Query().Get("market"), sr.URL.Query().Get("event_type"), sr.URL.Query().Get("high_risk_only") == "1" || strings.EqualFold(sr.URL.Query().Get("high_risk_only"), "true"), intParam(sr, "hours", 72, 1, 720), intParam(sr, "limit", 20, 1, 100))
+		case "/open/sentiment/impacts":
+			data = o.Store.ToolRecentImpacts(sr.Context(), sr.URL.Query().Get("market"), intParam(sr, "hours", 72, 1, 720), intParam(sr, "limit", 50, 1, 200))
 		}
 		if qErr != nil {
 			return nil, qErr
@@ -296,6 +300,8 @@ var openQueryWhitelist = map[string]map[string]bool{
 	"/open/sentiment/symbols": {
 		"symbols": true, "market": true, "limit": true,
 	},
+	"/open/sentiment/clusters": {"market": true, "event_type": true, "high_risk_only": true, "hours": true, "limit": true},
+	"/open/sentiment/impacts":  {"market": true, "hours": true, "limit": true},
 }
 
 func canonicalQuery(cleanPath string, r *http.Request) string {
@@ -548,27 +554,69 @@ var symRe = regexp.MustCompile(`^[A-Z0-9.\-]{1,16}$`)
 
 // GET /open/sentiment/symbols?symbols=AAPL,MRVL  或 ?market=US&limit=30 — 个股舆情分（-100~100，近72h时间衰减，约30分钟更新）
 func (o *OpenSentiment) symbols(r *http.Request) (interface{}, error) {
+	market := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("market")))
+	if market != "US" && market != "HK" && market != "CN" {
+		market = ""
+	}
 	var syms []string
 	seen := map[string]bool{}
-	for _, s := range strings.Split(r.URL.Query().Get("symbols"), ",") {
-		s = strings.ToUpper(strings.TrimSpace(s))
-		if s == "" || seen[s] || !symRe.MatchString(s) {
+	add := func(v string) {
+		v = strings.ToUpper(strings.TrimSpace(v))
+		if v == "" || !symRe.MatchString(v) {
+			return
+		}
+		for _, x := range syms {
+			if x == v {
+				return
+			}
+		}
+		syms = append(syms, v)
+	}
+	for _, raw := range strings.Split(r.URL.Query().Get("symbols"), ",") {
+		s := strings.ToUpper(strings.TrimSpace(raw))
+		if s == "" || !symRe.MatchString(s) {
 			continue
 		}
 		seen[s] = true
-		syms = append(syms, s)
-		if strings.HasSuffix(s, ".US") {
-			syms = append(syms, strings.TrimSuffix(s, ".US"))
-		} else if !strings.Contains(s, ".") {
-			syms = append(syms, s+".US")
+		m := market
+		if m == "" {
+			switch {
+			case strings.HasSuffix(s, ".HK"):
+				m = "HK"
+			case strings.HasSuffix(s, ".SH") || strings.HasSuffix(s, ".SZ") || strings.HasSuffix(s, ".BJ"):
+				m = "CN"
+			case len(s) == 6:
+				m = "CN"
+			case len(s) == 4 || len(s) == 5:
+				m = "HK"
+			default:
+				m = "US"
+			}
+		}
+		switch m {
+		case "CN":
+			bare := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(s, ".SH"), ".SZ"), ".BJ")
+			add(bare)
+			if strings.HasPrefix(bare, "6") {
+				add(bare + ".SH")
+			} else {
+				add(bare + ".SZ")
+			}
+		case "HK":
+			bare := strings.TrimSuffix(s, ".HK")
+			if len(bare) == 4 {
+				bare = "0" + bare
+			}
+			add(bare)
+			add(bare + ".HK")
+		case "US":
+			bare := strings.TrimSuffix(s, ".US")
+			add(bare)
+			add(bare + ".US")
 		}
 		if len(syms) >= 100 {
 			break
 		}
-	}
-	market := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("market")))
-	if market != "US" && market != "HK" && market != "CN" {
-		market = ""
 	}
 	limit := intParam(r, "limit", 30, 1, 100)
 	rows, asOf, err := o.Store.OpenSymbols(r.Context(), syms, market, limit)

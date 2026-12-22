@@ -10,10 +10,14 @@ import ml_ranker
 
 class TestPhase2Features(unittest.TestCase):
     def test_feature_matrix_appends_eight_and_direct_values_survive(self):
-        self.assertEqual(len(ml_ranker.FEATURE_NAMES), 23)
-        self.assertEqual(ml_ranker.FEATURE_NAMES[-8:], [
+        self.assertEqual(len(ml_ranker.FEATURE_NAMES), 44)
+        self.assertEqual(ml_ranker.FEATURE_NAMES[15:23], [
             "rel_ret_20d", "ind_rel_ret_20d", "vol_compression", "pead_signal",
             "absa_surprise", "absa_novelty", "propagated_score", "sent_divergence",
+        ])
+        self.assertEqual(ml_ranker.FEATURE_NAMES[23:28], [
+            "parkinson_vol_20d", "downside_semivol_20d", "amihud_20d",
+            "volume_price_corr_20d", "idio_momentum_60d",
         ])
         bars = [(f"2026-01-{i+1:02d}", 100.0, 100.0 + i, 101.0 + i, 99.0 + i, 1000.0, 100000.0) for i in range(25)]
         features = ml_ranker.compute_bar_features(

@@ -91,6 +91,15 @@ func defaultAgentTools() []llm.ToolDef {
 		{
 			Type: "function", Function: llm.ToolFunctionDef{Name: "get_research_debate", Description: "查询公司最新研究评级与 Bull/Bear/Risk 辩论", Parameters: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"symbol": map[string]interface{}{"type": "string"}, "market": map[string]interface{}{"type": "string"}}, "required": []string{"symbol"}}},
 		},
+		{Type: "function", Function: llm.ToolFunctionDef{Name: "get_entity_graph_impact", Description: "查询标的产业链图谱及近期实体事件影响", Parameters: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"symbol": map[string]interface{}{"type": "string"}, "market": map[string]interface{}{"type": "string"}}, "required": []string{"symbol"}}}},
+		{Type: "function", Function: llm.ToolFunctionDef{Name: "get_event_clusters", Description: "查询近期事件簇及高风险事件", Parameters: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"market": map[string]interface{}{"type": "string"}, "event_type": map[string]interface{}{"type": "string"}, "high_risk_only": map[string]interface{}{"type": "boolean"}, "hours": map[string]interface{}{"type": "integer"}, "limit": map[string]interface{}{"type": "integer"}}}}},
+		{Type: "function", Function: llm.ToolFunctionDef{Name: "get_market_heat_and_anomalies", Description: "查询市场热度与异常快照", Parameters: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"market": map[string]interface{}{"type": "string"}, "limit": map[string]interface{}{"type": "integer"}}}}},
+		{Type: "function", Function: llm.ToolFunctionDef{Name: "get_symbol_corr_and_divergence", Description: "查询标的图谱关系及实体情绪分歧", Parameters: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"symbol": map[string]interface{}{"type": "string"}, "market": map[string]interface{}{"type": "string"}}, "required": []string{"symbol"}}}},
+		{Type: "function", Function: llm.ToolFunctionDef{Name: "get_model_eval_and_factor_qc", Description: "查询模型评估和因子质量检查", Parameters: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"market": map[string]interface{}{"type": "string"}}}}},
+		{Type: "function", Function: llm.ToolFunctionDef{Name: "search_news_and_filings", Description: "按关键词检索限时新闻和公告", Parameters: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"query": map[string]interface{}{"type": "string"}, "source": map[string]interface{}{"type": "string"}, "hours": map[string]interface{}{"type": "integer"}, "limit": map[string]interface{}{"type": "integer"}}, "required": []string{"query"}}}},
+		{Type: "function", Function: llm.ToolFunctionDef{Name: "get_smart_money_and_microstructure", Description: "查询标的最新聪明钱与分钟微观结构四因子", Parameters: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"symbol": map[string]interface{}{"type": "string"}, "market": map[string]interface{}{"type": "string"}}, "required": []string{"symbol"}}}},
+		{Type: "function", Function: llm.ToolFunctionDef{Name: "get_macro_risk_calendar", Description: "查询未来指定天数内高影响宏观风险事件", Parameters: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"market": map[string]interface{}{"type": "string"}, "days": map[string]interface{}{"type": "integer"}}}}},
+		{Type: "function", Function: llm.ToolFunctionDef{Name: "get_pick_falsification_alerts", Description: "查询近期选股逻辑证伪和止损触发提醒", Parameters: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"market": map[string]interface{}{"type": "string"}, "only_triggered": map[string]interface{}{"type": "boolean"}, "limit": map[string]interface{}{"type": "integer"}}}}},
 	}
 }
 
@@ -108,10 +117,16 @@ func (s *Server) buildChatToolExecutor(authHeader string) llm.ToolExecutor {
 		defer cancel()
 
 		var args struct {
-			Symbol string `json:"symbol"`
-			Market string `json:"market"`
-			Days   int    `json:"days"`
-			Limit  int    `json:"limit"`
+			Symbol        string `json:"symbol"`
+			Market        string `json:"market"`
+			Days          int    `json:"days"`
+			Limit         int    `json:"limit"`
+			Query         string `json:"query"`
+			Source        string `json:"source"`
+			Hours         int    `json:"hours"`
+			EventType     string `json:"event_type"`
+			HighRiskOnly  bool   `json:"high_risk_only"`
+			OnlyTriggered bool   `json:"only_triggered"`
 		}
 		if strings.TrimSpace(argsJSON) != "" {
 			if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
@@ -144,6 +159,24 @@ func (s *Server) buildChatToolExecutor(authHeader string) llm.ToolExecutor {
 			return marshalToolPayload(s.Store.ToolPickRankingLatest(tctx, args.Market, args.Days, args.Limit)), nil
 		case "get_research_debate":
 			return marshalToolPayload(s.Store.ToolResearchDebate(tctx, args.Symbol, args.Market)), nil
+		case "get_entity_graph_impact":
+			return marshalToolPayload(s.Store.ToolEntityGraphImpact(tctx, args.Symbol, args.Market)), nil
+		case "get_event_clusters":
+			return marshalToolPayload(s.Store.ToolEventClusters(tctx, args.Market, args.EventType, args.HighRiskOnly, args.Hours, args.Limit)), nil
+		case "get_market_heat_and_anomalies":
+			return marshalToolPayload(s.Store.ToolMarketHeatAnomalies(tctx, args.Market, args.Limit)), nil
+		case "get_symbol_corr_and_divergence":
+			return marshalToolPayload(s.Store.ToolSymbolCorrDivergence(tctx, args.Symbol, args.Market)), nil
+		case "get_model_eval_and_factor_qc":
+			return marshalToolPayload(s.Store.ToolModelEvalFactorQC(tctx, args.Market)), nil
+		case "search_news_and_filings":
+			return marshalToolPayload(s.Store.ToolSearchNewsFilings(tctx, args.Query, args.Source, args.Hours, args.Limit)), nil
+		case "get_smart_money_and_microstructure":
+			return marshalToolPayload(s.Store.ToolSmartMoneyMicrostructure(tctx, args.Symbol, args.Market)), nil
+		case "get_macro_risk_calendar":
+			return marshalToolPayload(s.Store.ToolMacroRiskCalendar(tctx, args.Market, args.Days)), nil
+		case "get_pick_falsification_alerts":
+			return marshalToolPayload(s.Store.ToolPickFalsificationAlerts(tctx, args.Market, args.OnlyTriggered, args.Limit)), nil
 		default:
 			return "", fmt.Errorf("未知只读工具: %s", name)
 		}

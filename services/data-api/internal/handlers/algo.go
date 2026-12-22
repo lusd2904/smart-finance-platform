@@ -5,6 +5,7 @@ package handlers
 import (
 	"database/sql"
 	"encoding/json"
+	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -106,8 +107,9 @@ func (s *Server) AlgoSymbolSentiment(w http.ResponseWriter, r *http.Request) {
 	args := []interface{}{}
 	prefix := ""
 	if sym := strings.TrimSpace(q.Get("symbol")); sym != "" {
-		tail = ` FROM algo_symbol_sentiment WHERE symbol=?`
-		args = append(args, sym)
+		filter, values := algoAliasFilter("symbol", sym, m)
+		tail = ` FROM algo_symbol_sentiment WHERE ` + filter
+		args = append(args, values...)
 		if m != "" {
 			tail += ` AND market=?`
 			args = append(args, m)
@@ -150,6 +152,7 @@ func (s *Server) AlgoEventClusters(w http.ResponseWriter, r *http.Request) {
 	clusterQuery := `SELECT c.cluster_id AS clusterId, c.fingerprint, c.rep_news_id AS repNewsId,
 IFNULL(c.rep_source,'') AS repSource, c.rep_title AS repTitle, IFNULL(c.rep_url,'') AS repUrl,
 c.event_type AS eventType, c.novelty, c.surprise, c.sentiment, c.horizon_hours AS horizonHours,
+IFNULL(c.verification_state,'') AS verificationState, IFNULL(c.lifecycle_stage,'') AS lifecycleStage, c.burst_zscore AS burstZscore,
 DATE_FORMAT(DATE_ADD(c.first_seen_at, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS firstSeenAt,
 DATE_FORMAT(DATE_ADD(c.last_seen_at, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS lastSeenAt,
 c.news_count AS newsCount, c.source_count AS sourceCount, IFNULL(c.sources_json,'[]') AS sourcesJson,
@@ -160,8 +163,8 @@ FROM sentiment_event_cluster c
 WHERE c.last_seen_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL ? HOUR)
   AND (? = '' OR c.event_type = ?)
   AND (? = 0 OR EXISTS (
-    SELECT 1 FROM sentiment_entity_impact ei
-    WHERE ei.cluster_id = c.cluster_id AND ei.high_risk = 1 AND COALESCE(ei.revoked, 0) = 0
+    SELECT 1 FROM sentiment_entity_impact ei2
+    WHERE ei2.cluster_id = c.cluster_id AND ei2.high_risk = 1 AND COALESCE(ei2.revoked, 0) = 0
   ))
 ORDER BY c.last_seen_at DESC, ABS(c.surprise) DESC, c.news_count DESC
 LIMIT ?`
@@ -170,28 +173,31 @@ LIMIT ?`
 	mkt := algoMarket(q.Get("market"))
 	sym := strings.ToUpper(strings.TrimSpace(q.Get("symbol")))
 	if mkt != "" || sym != "" {
-		filter := ` AND EXISTS (SELECT 1 FROM sentiment_entity_impact ei2 WHERE ei2.cluster_id = c.cluster_id AND COALESCE(ei2.revoked,0)=0`
+		filter := ""
 		if mkt != "" {
-			filter += ` AND ei2.market=?`
+			filter += ` AND ei3.market=?`
 			args = append(args, mkt)
 		}
 		if sym != "" {
-			filter += ` AND ei2.symbol=?`
-			args = append(args, sym)
+			f, a := algoAliasFilter("ei3.symbol", sym, mkt)
+			filter += " AND " + f
+			args = append(args, a...)
 		}
-		filter += `)`
-		clusterQuery = strings.Replace(clusterQuery, "\nORDER BY c.last_seen_at", filter+"\nORDER BY c.last_seen_at", 1)
+		clusterQuery = strings.Replace(clusterQuery, "ORDER BY c.last_seen_at", `AND EXISTS (SELECT 1 FROM sentiment_entity_impact ei3 WHERE ei3.cluster_id=c.cluster_id AND COALESCE(ei3.revoked,0)=0`+filter+`)
+ORDER BY c.last_seen_at`, 1)
 	}
+
 	args = append(args, limit)
 	clusters, err := algoRows(r, s.DB.SQL(), clusterQuery, args...)
 	legacyCluster := false
 	if algoUnknownColumn(err) {
 		phase2Query := strings.Replace(clusterQuery, ",\nIFNULL(c.entity_anchors_json,'[]') AS entityAnchorsJson, IFNULL(c.multi_source_summary,'') AS multiSourceSummary", "", 1)
+		phase2Query = strings.Replace(phase2Query, "IFNULL(c.verification_state,'') AS verificationState, IFNULL(c.lifecycle_stage,'') AS lifecycleStage, c.burst_zscore AS burstZscore,\n", "", 1)
 		clusters, err = algoRows(r, s.DB.SQL(), phase2Query, args...)
 		if algoUnknownColumn(err) {
 			legacyQuery := strings.Replace(phase2Query, ",\n"+"c.absa_attempts AS absaAttempts, c.absa_version AS absaVersion, IFNULL(c.absa_prompt_version,'') AS absaPromptVersion, c.absa_next_retry_at AS absaNextRetryAt", "", 1)
-			legacyQuery = strings.ReplaceAll(legacyQuery, " AND COALESCE(ei.revoked, 0) = 0", "")
-			legacyQuery = strings.ReplaceAll(legacyQuery, " AND COALESCE(ei2.revoked,0)=0", "")
+			legacyQuery = strings.ReplaceAll(legacyQuery, " AND COALESCE(ei2.revoked, 0) = 0", "")
+			legacyQuery = strings.ReplaceAll(legacyQuery, " AND COALESCE(ei3.revoked,0)=0", "")
 			clusters, err = algoRows(r, s.DB.SQL(), legacyQuery, args...)
 			legacyCluster = err == nil
 		}
@@ -221,7 +227,7 @@ LIMIT ?`
 		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(clusterIDs)), ",")
 		impactQuery := `SELECT cluster_id AS clusterId, symbol, market, role, event_type AS eventType,
 sentiment, surprise, novelty, horizon_hours AS horizonHours, high_risk AS highRisk, analysis_version AS analysisVersion,
-IFNULL(summary,'') AS summary, DATE_FORMAT(DATE_ADD(event_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS eventTime
+IFNULL(summary,'') AS summary, IFNULL(salience,'') AS salience, confidence, DATE_FORMAT(DATE_ADD(event_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS eventTime
 FROM sentiment_entity_impact
 WHERE cluster_id IN (` + placeholders + `) AND COALESCE(revoked, 0) = 0
 ORDER BY high_risk DESC, ABS(surprise) DESC, ABS(sentiment) DESC, id ASC`
@@ -233,7 +239,12 @@ ORDER BY high_risk DESC, ABS(surprise) DESC, ABS(sentiment) DESC, id ASC`
 		}
 		impRows, ierr = algoRows(r, s.DB.SQL(), impactQuery, clusterIDs...)
 		if algoUnknownColumn(ierr) {
+			legacyQuery := strings.Replace(impactQuery, ", IFNULL(salience,'') AS salience, confidence", "", 1)
+			impRows, ierr = algoRows(r, s.DB.SQL(), legacyQuery, clusterIDs...)
+		}
+		if algoUnknownColumn(ierr) {
 			legacyQuery := strings.Replace(impactQuery, ", analysis_version AS analysisVersion", "", 1)
+			legacyQuery = strings.Replace(legacyQuery, ", IFNULL(salience,'') AS salience, confidence", "", 1)
 			legacyQuery = strings.Replace(legacyQuery, " AND COALESCE(revoked, 0) = 0", "", 1)
 			impRows, ierr = algoRows(r, s.DB.SQL(), legacyQuery, clusterIDs...)
 		}
@@ -266,6 +277,22 @@ ORDER BY high_risk DESC, ABS(surprise) DESC, ABS(sentiment) DESC, id ASC`
 		}
 		c["entityImpacts"] = imps
 		c["hasHighRisk"] = hasHighRisk
+		if len(imps) > 0 {
+			if _, ok := c["market"]; !ok || c["market"] == "" {
+				c["market"] = imps[0]["market"]
+			}
+			if _, ok := c["primarySymbol"]; !ok || c["primarySymbol"] == "" {
+				for _, imp := range imps {
+					if salience, _ := imp["salience"].(string); strings.EqualFold(strings.TrimSpace(salience), "primary") {
+						c["primarySymbol"] = imp["symbol"]
+						break
+					}
+				}
+				if c["primarySymbol"] == nil || c["primarySymbol"] == "" {
+					c["primarySymbol"] = imps[0]["symbol"]
+				}
+			}
+		}
 	}
 	Success(w, clusters)
 }
@@ -322,8 +349,10 @@ func asBool(v interface{}) bool {
 
 // GET /market/algo/events
 func (s *Server) AlgoEvents(w http.ResponseWriter, r *http.Request) {
-	s.algoReply(w, r, `SELECT symbol, market, name, DATE_FORMAT(day,'%Y-%m-%d') AS day, news_count AS newsCount, baseline, ratio, sample_title AS sampleTitle
-FROM algo_news_event WHERE day >= DATE_SUB(CURDATE(), INTERVAL 7 DAY) ORDER BY day DESC, ratio DESC LIMIT 50`)
+	m := algoMarket(r.URL.Query().Get("market"))
+	filter, args := algoAliasFilter("symbol", r.URL.Query().Get("symbol"), m)
+	args = append([]interface{}{m, m}, args...)
+	s.algoReply(w, r, `SELECT symbol, market, name, DATE_FORMAT(day,'%Y-%m-%d') AS day, news_count AS newsCount, baseline, ratio, sample_title AS sampleTitle FROM algo_news_event WHERE day >= DATE_SUB(CURDATE(), INTERVAL 7 DAY) AND (?='' OR market=?) AND `+filter+` ORDER BY day DESC, ratio DESC LIMIT 50`, args...)
 }
 
 // GET /market/algo/heat-anomaly[?market=CN]
@@ -342,26 +371,38 @@ func (s *Server) AlgoRatingChanges(w http.ResponseWriter, r *http.Request) {
 	}
 	sym := strings.TrimSpace(r.URL.Query().Get("symbol"))
 	m := algoMarket(r.URL.Query().Get("market"))
+	filter, symArgs := algoAliasFilter("symbol", sym, m)
 	const cols = `symbol, version_no AS versionNo, old_rating AS oldRating, new_rating AS newRating, old_score AS oldScore, new_score AS newScore, direction,
  DATE_FORMAT(DATE_ADD(change_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS changeTime`
-	const tail = ` FROM algo_rating_change WHERE (?='' OR symbol=?) ORDER BY change_time DESC LIMIT 50`
-	query := "SELECT " + cols + tail
-	args := []interface{}{sym, sym}
+	query := "SELECT market, " + cols + " FROM algo_rating_change WHERE " + filter + " ORDER BY change_time DESC LIMIT 50"
+	args := symArgs
 	if m != "" {
-		query = "SELECT market, " + cols + ` FROM algo_rating_change WHERE market=? AND (?='' OR symbol=?) ORDER BY change_time DESC LIMIT 50`
-		args = []interface{}{m, sym, sym}
+		query = "SELECT market, " + cols + " FROM algo_rating_change WHERE market=? AND " + filter + " ORDER BY change_time DESC LIMIT 50"
+		args = append([]interface{}{m}, symArgs...)
 	}
 	rows, err := algoRows(r, s.DB.SQL(), query, args...)
-	if m != "" && algoUnknownColumn(err) {
-		marketFallback := "SELECT market, " + cols + tail
-		rows, err = algoRows(r, s.DB.SQL(), marketFallback, sym, sym)
-		if algoUnknownColumn(err) {
-			rows, err = algoRows(r, s.DB.SQL(), "SELECT "+cols+tail, sym, sym)
-		}
+	if algoUnknownColumn(err) {
+		legacy := "SELECT " + cols + " FROM algo_rating_change WHERE " + filter + " ORDER BY change_time DESC LIMIT 50"
+		rows, err = algoRows(r, s.DB.SQL(), legacy, symArgs...)
 	}
 	if err != nil {
 		slog.Error("algo rating-changes query failed", "err", err)
 		rows = []map[string]interface{}{}
 	}
 	Success(w, rows)
+}
+
+func algoAliasFilter(column, symbol, market string) (string, []interface{}) {
+	aliases := store.SymbolAliases(symbol, market)
+	if len(aliases) == 0 {
+		return "1=1", nil
+	}
+	args := make([]interface{}, len(aliases))
+	for i, a := range aliases {
+		args[i] = a
+	}
+	if len(aliases) == 1 {
+		return column + "=?", args
+	}
+	return column + " IN (" + strings.TrimSuffix(strings.Repeat("?,", len(aliases)), ",") + ")", args
 }

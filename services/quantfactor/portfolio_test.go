@@ -142,8 +142,8 @@ func TestConstructPortfolioRebalanceBufferRetainsBoundaryHolding(t *testing.T) {
 	if len(res.Allocations) != 1 || res.Allocations[0].Symbol != " old " || !res.Allocations[0].Retained {
 		t.Fatalf("expected prior holding retained, got %+v", res)
 	}
-	if res.RetainedCount != 1 || res.TurnoverRate != 0 {
-		t.Fatalf("expected retained count 1 and zero turnover, got count=%d turnover=%.4f", res.RetainedCount, res.TurnoverRate)
+	if res.RetainedCount != 1 || res.GrossExposure > 0.3501 || res.TurnoverRate <= 0 {
+		t.Fatalf("expected retained count 1 with industry-cap cash reserve, got gross=%.4f count=%d turnover=%.4f", res.GrossExposure, res.RetainedCount, res.TurnoverRate)
 	}
 }
 

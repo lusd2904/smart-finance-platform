@@ -9,8 +9,12 @@ import (
 func (d *DB) ResearchEarningsCalendar(ctx context.Context, from, to, status, symbols string, limit int) ([]map[string]interface{}, error) {
 	q := `SELECT c.id, c.symbol, c.fiscal_period, c.expected_date, c.time_of_day, c.eps_estimate, c.eps_actual, c.source,
  c.av_date, c.date_conflict, c.filer_type, c.form, c.accession_no, c.filed_at, c.release_url, c.status, c.update_time,
- (SELECT r.name_cn FROM research_company_rating r WHERE r.symbol=c.symbol ORDER BY r.batch_id DESC LIMIT 1) AS name_cn
-FROM research_earnings_calendar c WHERE 1=1`
+ r.name_cn AS name_cn
+FROM research_earnings_calendar c
+LEFT JOIN (SELECT r.symbol, r.name_cn FROM research_company_rating r
+ JOIN (SELECT symbol, MAX(batch_id) AS batch_id FROM research_company_rating GROUP BY symbol) latest
+ ON latest.symbol=r.symbol AND latest.batch_id=r.batch_id) r ON r.symbol=c.symbol
+WHERE 1=1`
 	args := []interface{}{}
 	if isDate(from) {
 		q += ` AND c.expected_date >= ?`

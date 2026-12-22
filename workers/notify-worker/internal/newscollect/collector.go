@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,15 +57,20 @@ type Client struct {
 }
 
 func NewClient() *Client {
+	transport := &http.Transport{
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+	}
+	if proxy := strings.TrimSpace(os.Getenv("NEWS_HTTP_PROXY")); proxy != "" {
+		if proxyURL, err := url.Parse(proxy); err == nil && proxyURL.Scheme != "" && proxyURL.Host != "" {
+			transport.Proxy = http.ProxyURL(proxyURL)
+		}
+	}
 	return &Client{
 		HTTP: &http.Client{
-			Timeout: httpTimeout,
-			Transport: &http.Transport{
-				Proxy:                 nil,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 20 * time.Second,
-				IdleConnTimeout:       30 * time.Second,
-			},
+			Timeout:   httpTimeout,
+			Transport: transport,
 		},
 	}
 }
@@ -104,7 +110,7 @@ func Collect(ctx context.Context, client *Client, sources []string) ([]Item, []S
 		switch {
 		case name == "x_monitor":
 			slots[i].report.Skipped = "ingest-only"
-		case name == "cls" && hasTHS:
+		case (name == "cls" || name == "ths") && hasTHS:
 			slots[i].report.Skipped = "alias-of-ths"
 		case !Supported[name]:
 			slog.Warn("sentiment collect unknown source", "source", name)
@@ -257,11 +263,15 @@ func (c *Client) fetchGoogleNews(ctx context.Context) ([]Item, error) {
 }
 
 func (c *Client) get(ctx context.Context, canonical, referer string) ([]byte, error) {
+	return c.getWithUA(ctx, canonical, referer, UserAgent)
+}
+
+func (c *Client) getWithUA(ctx context.Context, canonical, referer, userAgent string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url(canonical), nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", UserAgent)
+	req.Header.Set("User-Agent", userAgent)
 	if referer != "" {
 		req.Header.Set("Referer", referer)
 	}
@@ -310,7 +320,7 @@ func waitNewsRetry(ctx context.Context, d time.Duration) error {
 }
 
 func (c *Client) do(req *http.Request) ([]byte, error) {
-	canRetry := req != nil && (req.Method == http.MethodGet || req.Method == http.MethodHead) && req.Body == nil
+	canRetry := req != nil && (((req.Method == http.MethodGet || req.Method == http.MethodHead) && req.Body == nil) || (req.Method == http.MethodPost && req.GetBody != nil))
 	maxAttempts := 1
 	if canRetry {
 		maxAttempts = 3
@@ -324,6 +334,13 @@ func (c *Client) do(req *http.Request) ([]byte, error) {
 		attemptReq := req
 		if attempt > 0 {
 			attemptReq = req.Clone(req.Context())
+			if req.GetBody != nil {
+				attemptBody, err := req.GetBody()
+				if err != nil {
+					return nil, err
+				}
+				attemptReq.Body = attemptBody
+			}
 		}
 		resp, err := c.http().Do(attemptReq)
 		if err != nil {
@@ -369,6 +386,11 @@ func dedupItems(items []Item) []Item {
 	out := make([]Item, 0, len(fresh))
 	seenURLs := make(map[string]bool, len(fresh))
 	for _, item := range fresh {
+		if isGenericRootURL(item.URL) {
+			item.URL = ""
+			out = append(out, item)
+			continue
+		}
 		canonical := canonicalNewsURL(item.URL)
 		if canonical != "" && seenURLs[canonical] {
 			continue
@@ -379,6 +401,11 @@ func dedupItems(items []Item) []Item {
 		out = append(out, item)
 	}
 	return out
+}
+
+func isGenericRootURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && u.Host != "" && (u.Path == "" || u.Path == "/") && u.RawQuery == ""
 }
 
 func canonicalNewsURL(raw string) string {

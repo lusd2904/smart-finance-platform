@@ -187,6 +187,32 @@ func evalPurgedWalkForward(
 
 // deflatedSharpeRatio computes Bailey & Lopez de Prado (2014) DSR probability in [0, 1].
 func deflatedSharpeRatio(diffSeries []float64, nTrials int) float64 {
+	omega, gamma0 := lrnP4HACVariance(diffSeries, lrnHoldDays-1)
+	effN := float64(len(diffSeries))
+	if omega > 1e-15 && gamma0 > 0 {
+		effN = math.Max(2, math.Min(float64(len(diffSeries)), float64(len(diffSeries))*gamma0/omega))
+	}
+	return lrnP4DeflatedSharpeRatio(diffSeries, nTrials, 1/math.Max(1, effN-1))
+}
+
+func lrnP4Variance(values []float64) float64 {
+	if len(values) < 2 {
+		return 0
+	}
+	m, _ := lrnMeanSD(values)
+	sum := 0.0
+	for _, v := range values {
+		d := v - m
+		sum += d * d
+	}
+	return sum / float64(len(values)-1)
+}
+
+func lrnP4DeflatedSharpeRatio(diffSeries []float64, nTrials int, trialSharpeVariance float64) float64 {
+	return lrnP4DeflatedSharpeRatioWithTrials(diffSeries, nTrials, 0, trialSharpeVariance)
+}
+
+func lrnP4DeflatedSharpeRatioWithTrials(diffSeries []float64, nTrials int, trialSharpeMean, trialSharpeVariance float64) float64 {
 	t := len(diffSeries)
 	if t < 5 {
 		return 0
@@ -195,6 +221,12 @@ func deflatedSharpeRatio(diffSeries []float64, nTrials int) float64 {
 		nTrials = 1
 	}
 	mu, sd := lrnMeanSD(diffSeries)
+	omega, gamma0 := lrnP4HACVariance(diffSeries, lrnHoldDays-1)
+	effN := float64(t)
+	if omega > 1e-15 && gamma0 > 0 {
+		effN = math.Max(2, math.Min(float64(t), float64(t)*gamma0/omega))
+	}
+	trialSE := math.Sqrt(math.Max(0, trialSharpeVariance))
 	if sd <= 1e-12 {
 		if mu <= 1e-12 {
 			return 0
@@ -204,9 +236,9 @@ func deflatedSharpeRatio(diffSeries []float64, nTrials int) float64 {
 			const euler = 0.5772156649015329
 			z1 := invNormalCDF(1.0 - 1.0/float64(nTrials))
 			z2 := invNormalCDF(1.0 - 1.0/(float64(nTrials)*math.E))
-			sr0 = ((1.0-euler)*z1 + euler*z2) / math.Sqrt(float64(t-1))
+			sr0 = trialSharpeMean + trialSE*((1.0-euler)*z1+euler*z2)
 		}
-		se := 1.0 / math.Sqrt(float64(t-1))
+		se := 1.0 / math.Sqrt(math.Max(1, effN-1))
 		return r4(normalCDF((10.0 - sr0) / se))
 	}
 	sr := mu / sd
@@ -220,15 +252,38 @@ func deflatedSharpeRatio(diffSeries []float64, nTrials int) float64 {
 	g3 /= float64(t)
 	g4 /= float64(t)
 	numer := math.Max(0.05, 1.0-g3*sr+((g4-1.0)/4.0)*sr*sr)
-	se := math.Sqrt(numer / float64(t-1))
+	se := math.Sqrt(numer / math.Max(1, effN-1))
 	sr0 := 0.0
 	if nTrials > 1 {
 		const euler = 0.5772156649015329
 		z1 := invNormalCDF(1.0 - 1.0/float64(nTrials))
 		z2 := invNormalCDF(1.0 - 1.0/(float64(nTrials)*math.E))
-		sr0 = ((1.0-euler)*z1 + euler*z2) / math.Sqrt(float64(t-1))
+		sr0 = trialSharpeMean + trialSE*((1.0-euler)*z1+euler*z2)
 	}
 	return r4(math.Min(1.0, math.Max(0.0, normalCDF((sr-sr0)/math.Max(se, 1e-12)))))
+}
+
+func lrnP4HACVariance(values []float64, lag int) (float64, float64) {
+	if len(values) == 0 {
+		return 0, 0
+	}
+	mu, _ := lrnMeanSD(values)
+	gamma0 := 0.0
+	for _, v := range values {
+		d := v - mu
+		gamma0 += d * d
+	}
+	gamma0 /= float64(len(values))
+	omega := gamma0
+	for k := 1; k <= lag && k < len(values); k++ {
+		g := 0.0
+		for i := k; i < len(values); i++ {
+			g += (values[i] - mu) * (values[i-k] - mu)
+		}
+		g /= float64(len(values))
+		omega += 2 * (1 - float64(k)/float64(lag+1)) * g
+	}
+	return math.Max(omega, 1e-15), gamma0
 }
 
 // benjaminiHochbergFDR computes BH-adjusted q-values preserving input slice order.

@@ -13,6 +13,13 @@
           <b>仓位上限 {{ run.exposureMultiplier == null ? '--' : Math.round(run.exposureMultiplier * 100) + '%' }}</b>
         </div>
       </div>
+      <div class="a-picks__health">
+        <label>历史交易日<select v-model="selectedDate" @change="load(); loadHealth()"><option value="">最新</option><option v-for="d in dates" :key="d.tradeDate" :value="d.tradeDate">{{ d.tradeDate }}</option></select></label>
+        <span>换手率 <b>{{ fmtPctValue(health.turnoverRate) }}</b></span><span>续持数 <b>{{ health.retainedCount ?? '--' }}</b></span>
+        <span>CVaR95 <b>{{ fmtPctValue(health.avgCvar95 ?? health.cvar95) }}</b></span><span>辩论 ΔAlpha <b>{{ fmtPctPoints(debateDelta) }}</b></span>
+      </div>
+      <section v-if="highImpactMacro.length || macroDefenseActive" class="p5-alert"><b>宏观事件防御提示{{ macroDefenseActive ? ' · 防御已启用' : '' }}</b><span v-for="event in highImpactMacro.slice(0, 2)" :key="event.id || event.eventId || event.title">{{ event.title || event.name || event.event || '高影响宏观事件' }} · {{ event.eventDate || event.event_date || event.eventTime || event.time || event.date || '' }} · {{ event.impactLevel || event.impact_level || '--' }}</span></section>
+      <section v-if="triggeredFalsifications.length" class="p5-falsification"><b>逻辑证伪提醒</b><span v-for="item in triggeredFalsifications.slice(0, 3)" :key="item.id || item.symbol + item.rule">{{ item.name || item.symbol || '选股逻辑' }} · {{ item.message || item.reason || item.rule || '触发预警' }}</span></section>
       <div v-if="tradeDate || btLine" class="m-date">
         <span>{{ tradeDate }}</span>
         <router-link v-if="btLine" class="bt" to="/app/signals">{{ btLine }} ›</router-link>
@@ -24,7 +31,7 @@
       </div>
       <EmptyState v-if="picksErrorPlacement(error, items.length) === 'empty'" :message="error || '加载失败'" retry @retry="load" />
       <EmptyState v-else-if="!loading && !items.length" :message="emptyMsg || '暂无选股单'" retry @retry="load" />
-      <div v-for="row in items" :key="row.symbol + (row.market || '')">
+      <div v-for="row in items" :key="`${row.market}:${row.symbol}`">
         <div v-if="row.tracking.entryBadge || row.tracking.resonance || row.guardBadge" class="a-picks__badges">
           <span v-if="row.tracking.entryBadge" class="a-picks__badge" :class="{ 'is-continued': row.entryStatus === 'continued' }">{{ row.tracking.entryBadge }}</span>
           <span v-if="row.resonanceBadge" class="a-picks__badge" :title="row.resonanceBadge.tip">{{ row.resonanceBadge.text }} · {{ row.resonanceBadge.tip }}</span>
@@ -38,12 +45,20 @@
         :change-pct="row.changePct"
         :tag="row.recommendation"
         :tag-tone="recTone(row.recommendation)"
-        :subtitle="expanded === row.symbol ? row.fullSubtitle : row.subtitle"
+        :subtitle="expanded === `${row.market}:${row.symbol}` ? row.fullSubtitle : row.subtitle"
         expandable
-        :expanded="expanded === row.symbol"
+        :expanded="expanded === `${row.market}:${row.symbol}`"
         @click="openSymbol(row)"
-        @expand="expanded = expanded === row.symbol ? '' : row.symbol"
+        @expand="toggleDetail(row)"
         />
+        <section v-if="expanded === `${row.market}:${row.symbol}`" class="a-picks__detail">
+          <div>ML 胜率 <b>{{ pctValue(row.ml?.mlCalibratedProb ?? row.ml?.calibratedProb ?? mlPredictions[`${row.market}:${row.symbol}`]?.calibratedProb) }}</b> · 预期 5D 超额 <b>{{ fmtPctPoints(row.ml?.mlPredExcess5d ?? mlPredictions[`${row.market}:${row.symbol}`]?.predExcessPct) }}</b></div>
+          <div>下行波动 <b>{{ fmtPctValue(row.portfolio?.downsideVol20 ?? row.metrics?.downsideVol20) }}</b> · CVaR95 <b>{{ fmtPctValue(row.portfolio?.cvar95 ?? row.metrics?.cvar95) }}</b></div>
+          <div>ATR 止盈/止损 <b>{{ row.atrTakeProfit1 ?? row.atrTakeProfit ?? row.metrics?.atrTakeProfit ?? '--' }} / {{ row.atrStopLoss ?? row.metrics?.atrStopLoss ?? '--' }}</b></div>
+          <div>三方辩论 · {{ row.debate?.verdict || row.debateVerdict || '--' }}{{ [row.debate?.bull?.thesis, row.debate?.bear?.thesis, row.debate?.risk?.thesis].filter(Boolean).length ? '：' + [row.debate?.bull?.thesis, row.debate?.bear?.thesis, row.debate?.risk?.thesis].filter(Boolean).join(' / ') : '' }}</div>
+          <div v-if="earningsRisk(row)">财报控仓 · {{ earningsRisk(row) }}</div>
+          <div v-if="row.tags?.length">风控标签 · {{ row.tags.join(' · ') }}</div>
+        </section>
       </div>
       <Skeleton v-if="loading && !items.length" :rows="8" />
     </PullRefresh>
@@ -51,7 +66,9 @@
 </template>
 
 <script setup name="AppPicks">
-import { getStockPickLatest, getAlgoBacktest } from '@/api/market'
+import { getAlgoBacktest } from '@/api/market'
+import { getMacroCalendar, getPickFalsification } from '@/api/market/phase5Signals'
+import { getStockPickLatest, getStockPickDates, getAlgoMlPredictions, getAlgoDebateAb } from '../utils/phase4Api'
 import PullRefresh from '@/app/components/PullRefresh.vue'
 import QuoteRow from '@/app/components/QuoteRow.vue'
 import EmptyState from '@/app/components/EmptyState.vue'
@@ -74,6 +91,14 @@ const route = useRoute()
 const market = ref('')
 const items = ref([])
 const tradeDate = ref('')
+const selectedDate = ref('')
+const dates = ref([])
+const health = ref({})
+const mlPredictions = ref({})
+const debateDelta = ref(null)
+const highImpactMacro = ref([])
+const macroDefenseActive = ref(false)
+const triggeredFalsifications = ref([])
 const emptyMsg = ref('暂无选股单')
 const error = ref('')
 const loading = ref(false)
@@ -121,6 +146,18 @@ function switchMarket(next) {
   const marketRefs = { items, droppedItems, regimeRuns, tradeDate, expanded, emptyMsg, error }
   for (const [key, value] of Object.entries(emptyPicksMarketState())) marketRefs[key].value = value
   load()
+  loadHealth()
+}
+function fmtPctValue(value) { const n = num(value); return n == null ? '--' : (Math.abs(n) <= 1 ? (n * 100).toFixed(1) : n.toFixed(1)) + '%' }
+function fmtPctPoints(value) { const n = num(value); return n == null ? '--' : n.toFixed(1) + '%' }
+function pctValue(value) { return value == null ? '--' : fmtPctValue(value) }
+function earningsRisk(row) { return row.upcomingEarningsDate || row.metrics?.upcomingEarningsDate || (row.tags || []).find((tag) => String(tag).includes('财报')) || '' }
+function toggleDetail(row) {
+  const key = `${row.market}:${row.symbol}`
+  expanded.value = expanded.value === key ? '' : key
+  if (expanded.value === key && !mlPredictions.value[key]) {
+    getAlgoMlPredictions({ symbol: row.symbol, market: row.market, horizon: 5 }).then((res) => { const pred = unwrapList(res)[0]; if (pred) mlPredictions.value = { ...mlPredictions.value, [key]: pred } }).catch(() => {})
+  }
 }
 
 function openSymbol(row) {
@@ -141,10 +178,12 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const res = await getStockPickLatest({ market: market.value || undefined })
+    const res = await getStockPickLatest({ market: market.value || undefined, tradeDate: selectedDate.value || undefined })
     const data = unwrapData(res)
     if (current !== loadSequence) return
     tradeDate.value = str(data.tradeDate)
+    const selectedRun = data.run || (Array.isArray(data.runs) ? data.runs.find((run) => !market.value || run.market === market.value) : null)
+    health.value = selectedRun?.portfolio || data.health || data.portfolio || {}
     regimeRuns.value = normalizeRegimeRuns(data.runs)
     droppedItems.value = normalizeDroppedPicks(data.droppedItems, market.value)
     const list = Array.isArray(data.items) ? data.items : []
@@ -201,7 +240,18 @@ async function refresh() {
   await load()
 }
 
-onMounted(() => { load(); loadBacktest() })
+async function loadDates() { try { const data = unwrapData(await getStockPickDates({ limit: 60 })); dates.value = data.dates || [] } catch { dates.value = [] } }
+async function loadHealth() { try { const data = unwrapList(await getAlgoDebateAb({ market: market.value || undefined, tradeDate: selectedDate.value || undefined }))[0] || {}; debateDelta.value = data.deltaAlpha ?? data.deltaAlphaPct ?? data.alphaDelta } catch { debateDelta.value = null } }
+async function loadPhase5() {
+  const [macro, falsification] = await Promise.allSettled([getMacroCalendar({ highImpactOnly: 1, limit: 10 }), getPickFalsification({ days: 5, market: market.value || undefined, onlyTriggered: 1 })])
+  const rows = (result) => { const data = result.status === 'fulfilled' ? (result.value?.data ?? result.value) : []; return Array.isArray(data) ? data : (data?.items || data?.rows || data?.events || []) }
+  const macroData = macro.status === 'fulfilled' ? (macro.value?.data ?? macro.value) : {}
+  const defenseActive = macroData.defenseActive ?? macroData.defense_active
+  macroDefenseActive.value = defenseActive === true || defenseActive === 1 || defenseActive === '1'
+  highImpactMacro.value = (macroData.items || rows(macro)).filter((item) => item.highImpact !== false && (item.highImpact || ['high', 'critical'].includes(String(item.impact || item.impactLevel || '').toLowerCase()) || Number(item.impactLevel) >= 3))
+  triggeredFalsifications.value = rows(falsification).filter((item) => item.triggered === true || item.triggered === 1 || item.triggered === '1')
+}
+onMounted(() => { loadDates(); load(); loadBacktest(); loadHealth(); loadPhase5() })
 watch(() => route.meta?.tab, (tab) => {
   if (tab === 'picks' && !items.value.length) load()
 })
@@ -229,4 +279,13 @@ watch(() => route.meta?.tab, (tab) => {
 .a-picks__badge { padding: 2px 6px; border-radius: 4px; background: #e7f7ef; color: #19724c; font-size: 11px; }
 .a-picks__badge.is-continued { background: #fff7e8; color: #8a5b14; }
 .a-picks__badge.is-risk { background: #fff0f0; color: #b42318; }
+.a-picks__health { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; margin: 8px 12px; padding: 10px; border: 1px solid #e8ebf0; border-radius: 12px; background: #fff; color: #737783; font-size: 11px; }
+.a-picks__health label { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.a-picks__health select { min-height: 36px; flex: 1; padding: 0 8px; border: 1px solid #e5e7eb; border-radius: 8px; background: #fff; }
+.a-picks__health b { color: #111827; }
+.a-picks__detail { display: grid; gap: 7px; margin: -1px 12px 8px; padding: 12px; border: 1px solid #ececef; border-radius: 0 0 12px 12px; background: #fff; color: #6b7280; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.a-picks__detail b { color: #111827; }
+.p5-alert, .p5-falsification { display: grid; gap: 5px; margin: 8px 12px; padding: 10px 12px; border-radius: 10px; font-size: 12px; }
+.p5-alert { background: #fff7e6; color: #8a5b14; }
+.p5-falsification { background: #fff1f0; color: #a4262c; }
 </style>

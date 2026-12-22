@@ -52,6 +52,14 @@ func TestMapXMonitorItemForcesSourceAndHashesURL(t *testing.T) {
 	}
 }
 
+func TestNormalizeXURLForUniqHash(t *testing.T) {
+	first := ingest.URLHash("https://twitter.com/acct/status/123?s=20&utm_source=a")
+	second := ingest.URLHash("https://x.com/acct/status/123?t=abc")
+	if first != second {
+		t.Fatalf("normalized URL hashes differ: %s != %s", first, second)
+	}
+}
+
 func TestMapXMonitorItemSkipsEmpty(t *testing.T) {
 	if ingest.MapXMonitorItem(map[string]interface{}{"text": "", "url": ""}) != nil {
 		t.Fatal("empty should skip")

@@ -47,6 +47,10 @@
             <el-checkbox value="google_news">谷歌新闻(中文)</el-checkbox>
             <el-checkbox value="jin10">金十数据</el-checkbox>
             <el-checkbox value="x_monitor">X 监控</el-checkbox>
+            <el-checkbox value="sec_edgar">SEC公告</el-checkbox>
+            <el-checkbox value="hkex">港交所披露易</el-checkbox>
+            <el-checkbox value="cninfo">巨潮资讯</el-checkbox>
+            <el-checkbox value="cls">财联社</el-checkbox>
           </el-checkbox-group>
         </el-form-item>
         <el-form-item>

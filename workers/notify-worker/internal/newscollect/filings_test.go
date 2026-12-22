@@ -2,10 +2,13 @@ package newscollect
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestParseSECEdgarHKEXCNInfo(t *testing.T) {
@@ -49,6 +52,67 @@ func TestParseSECEdgarHKEXCNInfo(t *testing.T) {
 	}
 }
 
+func TestCNInfoNorthboundCodeAndThreeMarketFetch(t *testing.T) {
+	if got := formatCNCodeForTitle("920001"); got != "920001.BJ" {
+		t.Fatalf("Beijing code: %s", got)
+	}
+	if got := formatCNCodeForTitle("900901"); got != "900901.SH" {
+		t.Fatalf("Shanghai B share code: %s", got)
+	}
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		column := r.Form.Get("column")
+		mu.Lock()
+		seen[column] = true
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"announcements":[{"announcementId":"` + column + `","secCode":"920001","announcementTitle":"重大合同公告"}]}`))
+	}))
+	defer srv.Close()
+	client := &Client{HTTP: srv.Client(), Rewrite: func(string) string { return srv.URL }}
+	items, err := client.fetchCNInfo(context.Background())
+	if err != nil || len(items) != 3 || !strings.Contains(items[0].Title, "920001.BJ") {
+		t.Fatalf("three market rows: len=%d err=%v items=%+v", len(items), err, items)
+	}
+	for _, column := range []string{"sse", "szse", "bj"} {
+		if !seen[column] {
+			t.Errorf("missing CNInfo market %s", column)
+		}
+	}
+}
+
+func TestSECUAIndexExtractionAndNegativeCIKCache(t *testing.T) {
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.Header.Get("User-Agent") != secUserAgent {
+			t.Errorf("SEC UA = %q", r.Header.Get("User-Agent"))
+		}
+		switch r.URL.Path {
+		case "/index":
+			_, _ = w.Write([]byte(`<html><a href="doc.xml">XML</a></html>`))
+		case "/doc.xml":
+			_, _ = w.Write([]byte(`<ownershipDocument><transactionCode> S </transactionCode></ownershipDocument>`))
+		}
+	}))
+	defer srv.Close()
+	client := &Client{HTTP: srv.Client()}
+	items := enrichSECItems(context.Background(), client, []Item{{Source: "sec_edgar", Title: "[SEC Form 4] filing", URL: srv.URL + "/index", Content: "[Form4:低信号例行交易] old"}})
+	if len(items) != 1 || !strings.Contains(items[0].Content, "[Form4:公开市场减持]") || strings.Contains(items[0].Content, "低信号") || items[0].URL != srv.URL+"/doc.xml" {
+		t.Fatalf("SEC index XML enrichment: %+v", items)
+	}
+
+	oldLoader, oldCache, oldExpiry := secCIKLoader, secCIKCache, secCIKExpiry
+	defer func() { secCIKLoader, secCIKCache, secCIKExpiry = oldLoader, oldCache, oldExpiry }()
+	secCIKLoader = func(context.Context, *Client) (map[string]string, error) { return nil, errors.New("offline") }
+	secCIKCache, secCIKExpiry = nil, time.Time{}
+	client.secCIKTickers(context.Background())
+	if time.Until(secCIKExpiry) > 5*time.Minute || time.Until(secCIKExpiry) < 4*time.Minute {
+		t.Fatalf("failed CIK lookup should cache for about 5 minutes: %v", time.Until(secCIKExpiry))
+	}
+}
+
 func TestSECMappingInjectionAndItemFallback(t *testing.T) {
 	secXML := "<feed><entry><title>8-K - Test Corp (0001234567) (Filer)</title><summary>Item 4.02 financial restatement</summary><id>x</id><updated>2026-12-06T08:00:00Z</updated></entry></feed>"
 	items := parseSECEdgarAtomWithMap([]byte(secXML), "8-K", map[string]string{"0001234567": "TEST"})
@@ -75,8 +139,22 @@ func TestForm4Classification(t *testing.T) {
 			t.Errorf("%q => %q, want %q", tc.in, got, tc.want)
 		}
 	}
-	if got := classifyForm4XML([]byte("<ownership><transactionCode>P</transactionCode></ownership>")); got != "[Form4:公开市场增持]" {
+	if got := classifyForm4XML([]byte("<ownership><transactionCode>P</transactionCode></ownership>")); !strings.HasPrefix(got, "[Form4:公开市场增持]") {
 		t.Fatalf("xml P classification: %s", got)
+	}
+}
+
+func TestForm4StructuredXMLMarker(t *testing.T) {
+	body := []byte("<ownershipDocument><reportingOwner><reportingOwnerId><rptOwnerName>Jane Doe</rptOwnerName></reportingOwnerId><reportingOwnerRelationship><officerTitle>Chief Financial Officer</officerTitle></reportingOwnerRelationship></reportingOwner><nonDerivativeTransaction><transactionCoding><transactionCode>P</transactionCode></transactionCoding><transactionAmounts><transactionShares><value>1250</value></transactionShares><transactionPricePerShare><value>42.50</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction></ownershipDocument>")
+	got := classifyForm4XML(body)
+	for _, want := range []string{"[Form4:公开市场增持]", "[Form4:P shares=1250 usd=53125.00 insider=Jane_Doe_(Chief_Financial_Officer)]"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("structured marker missing %q: %s", want, got)
+		}
+	}
+	withoutOptionalFields := classifyForm4XML([]byte("<ownershipDocument><nonDerivativeTransaction><transactionCoding><transactionCode>S</transactionCode></transactionCoding><transactionAmounts><transactionShares><value>10</value></transactionShares></transactionAmounts></nonDerivativeTransaction></ownershipDocument>"))
+	if !strings.Contains(withoutOptionalFields, "[Form4:S shares=10]") || strings.Contains(withoutOptionalFields, "usd=") || strings.Contains(withoutOptionalFields, "insider=") {
+		t.Fatalf("missing price/name should be omitted safely: %s", withoutOptionalFields)
 	}
 }
 

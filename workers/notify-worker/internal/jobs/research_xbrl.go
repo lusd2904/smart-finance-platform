@@ -59,15 +59,15 @@ type xbrlFactPoint struct {
 type companyFactsPayload struct {
 	EntityName string `json:"entityName"`
 	Facts      struct {
-		USGAAP map[string]struct {
-			Units map[string][]xbrlFactPoint `json:"units"`
-		} `json:"us-gaap"`
+		USGAAP map[string]xbrlFactEntry `json:"us-gaap"`
+		IFRS   map[string]xbrlFactEntry `json:"ifrs-full"`
 	} `json:"facts"`
 }
-
-func extractGAAPSeries(facts map[string]struct {
+type xbrlFactEntry struct {
 	Units map[string][]xbrlFactPoint `json:"units"`
-}, tags []string, unitPref []string) map[string]xbrlFactPoint {
+}
+
+func extractGAAPSeries(facts map[string]xbrlFactEntry, tags []string, unitPref []string) map[string]xbrlFactPoint {
 	out := map[string]xbrlFactPoint{}
 	for _, tag := range tags {
 		entry, ok := facts[tag]
@@ -98,11 +98,14 @@ func extractGAAPSeries(facts map[string]struct {
 				pType = "annual"
 			}
 			// Prefer standalone quarter (~<= 120d) over YTD 6m/9m durations for flow tags when Start is present
-			if pType == "quarterly" && len(p.Start) >= 10 {
+			if len(p.Start) >= 10 {
 				if st, e1 := time.Parse("2006-01-02", p.Start[:10]); e1 == nil {
 					if en, e2 := time.Parse("2006-01-02", pEnd); e2 == nil {
 						dur := en.Sub(st).Hours() / 24
-						if dur > 125 {
+						if formU == "10-K" && (dur < 330 || dur > 400) {
+							continue
+						}
+						if pType == "quarterly" && dur > 125 {
 							continue
 						}
 					}
@@ -110,12 +113,106 @@ func extractGAAPSeries(facts map[string]struct {
 			}
 			key := pEnd + "|" + pType
 			prev, exists := out[key]
-			if !exists || p.Filed >= prev.Filed {
+			if !exists || p.Filed > prev.Filed {
 				out[key] = p
 			}
 		}
-		if len(out) > 0 {
-			break
+	}
+	return out
+}
+
+func xbrlP4FlowSeries(facts map[string]xbrlFactEntry, tags, units []string) map[string]xbrlFactPoint {
+	type factPair struct {
+		q, ytd       xbrlFactPoint
+		hasQ, hasYTD bool
+	}
+	byEnd := map[string]factPair{}
+	for _, tag := range tags {
+		entry, ok := facts[tag]
+		if !ok {
+			continue
+		}
+		for _, unit := range units {
+			for _, p := range entry.Units[unit] {
+				if len(p.End) < 10 {
+					continue
+				}
+				form := strings.ToUpper(strings.TrimSpace(p.Form))
+				if form != "10-Q" && form != "10-K" && form != "20-F" && form != "6-K" {
+					continue
+				}
+				end, e2 := time.Parse("2006-01-02", p.End[:10])
+				if e2 != nil {
+					continue
+				}
+				pair := byEnd[p.End[:10]]
+				if len(p.Start) < 10 {
+					// Some companyfacts points omit start; for 10-Q/6-K data the report
+					// end still identifies a direct quarter point.
+					if form == "10-Q" || form == "6-K" {
+						if !pair.hasQ || p.Filed > pair.q.Filed {
+							pair.q, pair.hasQ = p, true
+						}
+					}
+					byEnd[p.End[:10]] = pair
+					continue
+				}
+				start, e1 := time.Parse("2006-01-02", p.Start[:10])
+				if e1 != nil {
+					continue
+				}
+				dur := int(end.Sub(start).Hours() / 24)
+				if dur >= 70 && dur <= 125 {
+					if !pair.hasQ || p.Filed > pair.q.Filed {
+						pair.q = p
+						pair.hasQ = true
+					}
+				} else if dur >= 150 && dur <= 400 {
+					if !pair.hasYTD || p.Filed > pair.ytd.Filed {
+						pair.ytd = p
+						pair.hasYTD = true
+					}
+				}
+				byEnd[p.End[:10]] = pair
+			}
+		}
+	}
+	ends := make([]string, 0, len(byEnd))
+	for end := range byEnd {
+		ends = append(ends, end)
+	}
+	sort.Strings(ends)
+	out := map[string]xbrlFactPoint{}
+	prevYTD := map[int]float64{}
+	q1 := map[int]float64{}
+	for _, end := range ends {
+		pair := byEnd[end]
+		dt, e := time.Parse("2006-01-02", end)
+		if e != nil {
+			continue
+		}
+		year, month := dt.Year(), dt.Month()
+		if pair.hasQ {
+			out[end+"|quarterly"] = pair.q
+			if month <= 3 {
+				q1[year] = pair.q.Val
+			}
+		}
+		if pair.hasYTD && !pair.hasQ {
+			p := pair.ytd
+			if month == 6 {
+				if prior, ok := q1[year]; ok {
+					p.Val -= prior
+				}
+			} else if month == 9 {
+				if prior, ok := prevYTD[year]; ok {
+					p.Val -= prior
+				}
+			}
+			if month == 6 || month == 9 {
+				prevYTD[year] = pair.ytd.Val
+			}
+			out[end+"|quarterly"] = p
 		}
 	}
 	return out
@@ -124,6 +221,60 @@ func extractGAAPSeries(facts map[string]struct {
 func optF64(v float64) *float64 {
 	c := math.Round(v*10000) / 10000
 	return &c
+}
+
+func xbrlP4Liabilities(assets, equity *float64) *float64 {
+	if assets == nil || equity == nil {
+		return nil
+	}
+	return optF64(*assets - *equity)
+}
+func xbrlP4FScore(ni, ocf *float64) int {
+	score := 0
+	if ni != nil && *ni > 0 {
+		score++
+	}
+	if ocf != nil && *ocf > 0 {
+		score++
+	}
+	if ni != nil && ocf != nil && *ocf > *ni {
+		score++
+	}
+	return score
+}
+
+func xbrlP4FullFScore(cur, prev XBRLFinancialPeriod, curQ, prevQ map[string]interface{}) int {
+	score := xbrlP4FScore(cur.NetIncome, cur.OperatingCashFlow)
+	if cur.NetIncome != nil && prev.NetIncome != nil && cur.TotalAssets != nil && prev.TotalAssets != nil && *cur.TotalAssets > 0 && *prev.TotalAssets > 0 && *cur.NetIncome / *cur.TotalAssets > *prev.NetIncome / *prev.TotalAssets {
+		score++
+	}
+	if cur.TotalLiabilities != nil && prev.TotalLiabilities != nil && cur.TotalAssets != nil && prev.TotalAssets != nil && *cur.TotalAssets > 0 && *prev.TotalAssets > 0 && *cur.TotalLiabilities / *cur.TotalAssets < *prev.TotalLiabilities / *prev.TotalAssets {
+		score++
+	}
+	if ca, ok := curQ["assetsCurrent"].(float64); ok {
+		if cl, ok := curQ["liabilitiesCurrent"].(float64); ok && cl > 0 {
+			if pa, ok := prevQ["assetsCurrent"].(float64); ok {
+				if pl, ok := prevQ["liabilitiesCurrent"].(float64); ok && pl > 0 && ca/cl > pa/pl {
+					score++
+				}
+			}
+		}
+	}
+	if cs, ok := curQ["commonStockSharesOutstanding"].(float64); ok {
+		if ps, ok := prevQ["commonStockSharesOutstanding"].(float64); ok && cs <= ps {
+			score++
+		}
+	}
+	if cur.GrossMargin != nil && prev.GrossMargin != nil && *cur.GrossMargin > *prev.GrossMargin {
+		score++
+	}
+	if cur.Revenue != nil && prev.Revenue != nil && cur.TotalAssets != nil && prev.TotalAssets != nil && *cur.TotalAssets > 0 && *prev.TotalAssets > 0 && *cur.Revenue / *cur.TotalAssets > *prev.Revenue / *prev.TotalAssets {
+		score++
+	}
+	if score > 9 {
+		return 9
+	}
+	return score
 }
 
 func computeYoYIfMatch(cur, prior *float64) *float64 {
@@ -139,21 +290,35 @@ func parseCompanyFactsPeriods(sym, filingURL string, raw []byte) ([]XBRLFinancia
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, fmt.Errorf("parse SEC XBRL companyfacts: %w", err)
 	}
-	if len(payload.Facts.USGAAP) == 0 {
+	if len(payload.Facts.USGAAP) == 0 && len(payload.Facts.IFRS) == 0 {
 		return nil, nil
 	}
 
-	g := payload.Facts.USGAAP
-	revMap := extractGAAPSeries(g, []string{"RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet", "RevenueFromContractWithCustomerIncludingAssessedTax"}, []string{"USD"})
-	niMap := extractGAAPSeries(g, []string{"NetIncomeLoss", "ProfitLoss"}, []string{"USD"})
-	opMap := extractGAAPSeries(g, []string{"OperatingIncomeLoss"}, []string{"USD"})
-	gpMap := extractGAAPSeries(g, []string{"GrossProfit"}, []string{"USD"})
-	ocfMap := extractGAAPSeries(g, []string{"NetCashProvidedByUsedInOperatingActivities"}, []string{"USD"})
-	capexMap := extractGAAPSeries(g, []string{"PaymentsToAcquirePropertyPlantAndEquipment"}, []string{"USD"})
-	assetsMap := extractGAAPSeries(g, []string{"Assets"}, []string{"USD"})
-	liabMap := extractGAAPSeries(g, []string{"Liabilities", "LiabilitiesAndStockholdersEquity"}, []string{"USD"})
-	eqMap := extractGAAPSeries(g, []string{"StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"}, []string{"USD"})
-	epsMap := extractGAAPSeries(g, []string{"EarningsPerShareDiluted", "EarningsPerShareBasic"}, []string{"USD/shares"})
+	g := map[string]xbrlFactEntry{}
+	for k, v := range payload.Facts.USGAAP {
+		g[k] = v
+	}
+	for k, v := range payload.Facts.IFRS {
+		if _, ok := g[k]; !ok {
+			g[k] = v
+		}
+	}
+	units := []string{"USD", "EUR", "GBP", "JPY", "CNY", "HKD"}
+	series := func(tags ...string) map[string]xbrlFactPoint { return extractGAAPSeries(g, tags, units) }
+	revMap := series("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet", "RevenueFromContractWithCustomerIncludingAssessedTax", "Revenue")
+	niMap := series("NetIncomeLoss", "ProfitLoss", "ProfitLossAttributableToOwnersOfParent")
+	opMap := series("OperatingIncomeLoss", "ProfitLossFromOperatingActivities")
+	gpMap := series("GrossProfit", "GrossProfitLoss")
+	ocfMap := xbrlP4FlowSeries(g, []string{"NetCashProvidedByUsedInOperatingActivities", "CashFlowsFromUsedInOperatingActivities"}, units)
+	capexMap := xbrlP4FlowSeries(g, []string{"PaymentsToAcquirePropertyPlantAndEquipment", "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"}, units)
+	assetsMap := series("Assets")
+	assetsCurrentMap := series("AssetsCurrent")
+	liabilitiesCurrentMap := series("LiabilitiesCurrent")
+	longTermDebtMap := series("LongTermDebtCurrent", "LongTermDebtNoncurrent", "LongTermDebt")
+	sharesMap := extractGAAPSeries(g, []string{"CommonStockSharesOutstanding"}, []string{"shares"})
+	liabMap := series("Liabilities")
+	eqMap := series("StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest", "Equity")
+	epsMap := extractGAAPSeries(g, []string{"EarningsPerShareDiluted", "EarningsPerShareBasic", "EarningsPerShareBasicAndDiluted"}, []string{"USD/shares", "EUR/shares", "GBP/shares", "CNY/shares", "HKD/shares"})
 
 	keySet := map[string]struct{}{}
 	for _, m := range []map[string]xbrlFactPoint{revMap, niMap, epsMap, assetsMap} {
@@ -163,6 +328,7 @@ func parseCompanyFactsPeriods(sym, filingURL string, raw []byte) ([]XBRLFinancia
 	}
 
 	var periods []XBRLFinancialPeriod
+	qualityByKey := map[string]map[string]interface{}{}
 	for key := range keySet {
 		parts := strings.SplitN(key, "|", 2)
 		if len(parts) != 2 {
@@ -219,11 +385,28 @@ func parseCompanyFactsPeriods(sym, filingURL string, raw []byte) ([]XBRLFinancia
 			setMeta(v)
 			p.TotalAssets = optF64(v.Val)
 		}
+		quality := map[string]interface{}{}
+		if v, ok := assetsCurrentMap[key]; ok {
+			quality["assetsCurrent"] = v.Val
+		}
+		if v, ok := liabilitiesCurrentMap[key]; ok {
+			quality["liabilitiesCurrent"] = v.Val
+		}
+		if v, ok := longTermDebtMap[key]; ok {
+			quality["longTermDebt"] = v.Val
+		}
+		if v, ok := sharesMap[key]; ok {
+			quality["commonStockSharesOutstanding"] = v.Val
+		}
+		qualityByKey[key] = quality
 		if v, ok := liabMap[key]; ok {
 			p.TotalLiabilities = optF64(v.Val)
 		}
 		if v, ok := eqMap[key]; ok {
 			p.TotalEquity = optF64(v.Val)
+		}
+		if p.TotalLiabilities == nil {
+			p.TotalLiabilities = xbrlP4Liabilities(p.TotalAssets, p.TotalEquity)
 		}
 		if v, ok := epsMap[key]; ok {
 			setMeta(v)
@@ -271,7 +454,47 @@ func parseCompanyFactsPeriods(sym, filingURL string, raw []byte) ([]XBRLFinancia
 				break
 			}
 		}
+		quality := qualityByKey[periods[i].PeriodEnd+"|"+periods[i].PeriodType]
+		if quality == nil {
+			quality = map[string]interface{}{}
+		}
+		if periods[i].NetIncome != nil && periods[i].OperatingCashFlow != nil {
+			quality["ocfToNi"] = nil
+			quality["fcfToNi"] = nil
+			if math.Abs(*periods[i].NetIncome) > 1e-9 {
+				quality["ocfToNi"] = *periods[i].OperatingCashFlow / *periods[i].NetIncome
+				if periods[i].FreeCashFlow != nil {
+					quality["fcfToNi"] = *periods[i].FreeCashFlow / *periods[i].NetIncome
+				}
+			}
+		}
+		if periods[i].TotalAssets != nil && periods[i].NetIncome != nil && periods[i].OperatingCashFlow != nil {
+			avgAssets := *periods[i].TotalAssets
+			if i+1 < len(periods) && periods[i+1].TotalAssets != nil {
+				avgAssets = (avgAssets + *periods[i+1].TotalAssets) / 2
+			}
+			if avgAssets > 0 {
+				quality["accruals"] = (*periods[i].NetIncome - *periods[i].OperatingCashFlow) / avgAssets
+			}
+		}
+		if periods[i].RevenueYoY != nil && i+1 < len(periods) && periods[i+1].RevenueYoY != nil {
+			quality["revenueAcceleration"] = *periods[i].RevenueYoY - *periods[i+1].RevenueYoY
+		}
+		if periods[i].GrossMargin != nil && i+1 < len(periods) && periods[i+1].GrossMargin != nil {
+			quality["grossMarginAcceleration"] = *periods[i].GrossMargin - *periods[i+1].GrossMargin
+		}
+		var prior XBRLFinancialPeriod
+		priorQuality := map[string]interface{}{}
+		if i+1 < len(periods) {
+			prior = periods[i+1]
+			priorQuality = qualityByKey[prior.PeriodEnd+"|"+prior.PeriodType]
+		}
+		quality["piotroskiFScore"] = xbrlP4FullFScore(periods[i], prior, quality, priorQuality)
+		var obj map[string]interface{}
 		rawObj, _ := json.Marshal(periods[i])
+		_ = json.Unmarshal(rawObj, &obj)
+		obj["quality"] = quality
+		rawObj, _ = json.Marshal(obj)
 		periods[i].RawJSON = string(rawObj)
 	}
 
@@ -391,7 +614,7 @@ ON DUPLICATE KEY UPDATE
  total_equity=VALUES(total_equity),
  eps_actual=VALUES(eps_actual),
  eps_estimate=IFNULL(research_company_financials.eps_estimate, VALUES(eps_estimate)),
- eps_surprise_pct=VALUES(eps_surprise_pct),
+	eps_surprise_pct=IF(research_company_financials.eps_estimate IS NOT NULL,research_company_financials.eps_surprise_pct,VALUES(eps_surprise_pct)),
  filing_url=IF(VALUES(filing_url)<>'', VALUES(filing_url), research_company_financials.filing_url),
  raw_json=VALUES(raw_json),
  update_time=UTC_TIMESTAMP()`

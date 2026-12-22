@@ -1,6 +1,9 @@
 package timeutil
 
-import "time"
+import (
+	"strconv"
+	"time"
+)
 
 var beijing = time.FixedZone("CST", 8*3600)
 
@@ -63,10 +66,20 @@ func ParseFlexible(s string) time.Time {
 	if s == "" {
 		return NowBeijing()
 	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if n > 100000000000 {
+			return time.UnixMilli(n).In(beijing)
+		}
+		if n > 1000000000 {
+			return time.Unix(n, 0).In(beijing)
+		}
+	}
 	if t, err := time.ParseInLocation(time.RFC3339, stringsReplaceZ(s), beijing); err == nil {
 		return t
 	}
 	for _, layout := range []string{
+		time.RFC1123, time.RFC1123Z, time.RFC822, time.RFC822Z,
+		"Mon Jan 02 15:04:05 -0700 2006", "Mon Jan 02 15:04:05 MST 2006",
 		"2006-01-02 15:04:05",
 		"2006-01-02T15:04:05",
 		"2006-01-02",

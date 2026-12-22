@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"math/rand"
 	"sort"
 	"strings"
 	"time"
@@ -84,6 +85,7 @@ type lrnData struct {
 	idx                map[string]map[string]int
 	sent               map[string]map[string]float64 // date -> symbol -> -100..100
 	fundamental        map[string]map[string]float64 // PIT research total_score
+	multi              map[string]map[string]factor.MultiSourceInputs
 	flow               map[string]map[string]float64 // PIT anomaly score
 	universe           map[string]map[string]bool    // PIT snapshot membership, date -> symbol
 	pitSnapshotCovered bool
@@ -184,7 +186,7 @@ ORDER BY p.symbol, p.trade_date`, mkt)
 		return nil, err
 	}
 	defer rows.Close()
-	d := &lrnData{bars: map[string][]factor.Bar{}, idx: map[string]map[string]int{}, sent: map[string]map[string]float64{}, fundamental: map[string]map[string]float64{}, flow: map[string]map[string]float64{}, universe: map[string]map[string]bool{}}
+	d := &lrnData{bars: map[string][]factor.Bar{}, idx: map[string]map[string]int{}, sent: map[string]map[string]float64{}, fundamental: map[string]map[string]float64{}, multi: map[string]map[string]factor.MultiSourceInputs{}, flow: map[string]map[string]float64{}, universe: map[string]map[string]bool{}}
 	ds := map[string]bool{}
 	for rows.Next() {
 		var sym, dt string
@@ -304,48 +306,88 @@ func (s *Service) loadLrnMultiSource(ctx context.Context, mkt string, d *lrnData
 	}
 	type rec struct {
 		sym, date string
-		score     float64
+		in        factor.MultiSourceInputs
 	}
-	load := func(query string, args ...interface{}) []rec {
+	loadRatings := func(query string, args ...interface{}) []rec {
 		rows, err := s.db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil
 		}
 		defer rows.Close()
-		out := []rec{}
+		var out []rec
 		for rows.Next() {
 			var r rec
-			var v sql.NullFloat64
-			if rows.Scan(&r.sym, &r.date, &v) == nil && v.Valid {
-				r.score = v.Float64
-				out = append(out, r)
+			var total, valuation, growth, quality, upside sql.NullFloat64
+			if rows.Scan(&r.sym, &r.date, &total, &valuation, &growth, &quality, &upside) != nil || !total.Valid {
+				continue
 			}
+			r.in = factor.MultiSourceInputs{HasFundamental: true, RatingScore: lrnP4ScaleTotal(total.Float64)}
+			if valuation.Valid {
+				r.in.ValuationScore = lrnP4ScaleSubscore(valuation.Float64)
+			}
+			if growth.Valid {
+				r.in.GrowthScore = lrnP4ScaleSubscore(growth.Float64)
+			}
+			if quality.Valid {
+				r.in.QualityScore = lrnP4ScaleSubscore(quality.Float64)
+			}
+			if upside.Valid {
+				r.in.TargetUpside = lrnP4ScaleUpside(upside.Float64)
+			}
+			out = append(out, r)
 		}
 		if rows.Err() != nil {
 			return nil
 		}
 		return out
 	}
-	versions := load(`SELECT symbol, DATE_FORMAT(create_time,'%Y-%m-%d'), total_score FROM research_company_rating_version WHERE market=? AND total_score IS NOT NULL AND create_time >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY create_time, symbol`, mkt)
+	versions := loadRatings(`SELECT symbol, DATE_FORMAT(create_time,'%Y-%m-%d'), total_score, score_valuation, score_growth, score_financial, target_price / NULLIF(price,0) - 1 FROM research_company_rating_version WHERE market=? AND total_score IS NOT NULL AND create_time >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY create_time, id`, mkt)
 	if len(versions) == 0 && strings.EqualFold(mkt, "US") {
-		versions = load(`SELECT symbol, DATE_FORMAT(create_time,'%Y-%m-%d'), total_score FROM research_company_rating_version WHERE total_score IS NOT NULL AND create_time >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY create_time, symbol`)
+		versions = loadRatings(`SELECT symbol, DATE_FORMAT(create_time,'%Y-%m-%d'), total_score, score_valuation, score_growth, score_financial, target_price / NULLIF(price,0) - 1 FROM research_company_rating_version WHERE total_score IS NOT NULL AND create_time >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY create_time, id`)
 	}
-	current := load(`SELECT symbol, DATE_FORMAT(create_time,'%Y-%m-%d'), total_score FROM research_company_rating WHERE market=? AND total_score IS NOT NULL AND create_time >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY create_time, symbol`, mkt)
+	current := loadRatings(`SELECT symbol, DATE_FORMAT(GREATEST(create_time, IFNULL(analyzed_at, create_time)),'%Y-%m-%d'), total_score, score_valuation, score_growth, score_financial, target_upside FROM research_company_rating WHERE market=? AND total_score IS NOT NULL AND GREATEST(create_time, IFNULL(analyzed_at, create_time)) >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY GREATEST(create_time, IFNULL(analyzed_at, create_time)), id`, mkt)
 	if len(current) == 0 && strings.EqualFold(mkt, "US") {
-		current = load(`SELECT symbol, DATE_FORMAT(create_time,'%Y-%m-%d'), total_score FROM research_company_rating WHERE total_score IS NOT NULL AND create_time >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY create_time, symbol`)
+		current = loadRatings(`SELECT symbol, DATE_FORMAT(GREATEST(create_time, IFNULL(analyzed_at, create_time)),'%Y-%m-%d'), total_score, score_valuation, score_growth, score_financial, target_upside FROM research_company_rating WHERE total_score IS NOT NULL AND GREATEST(create_time, IFNULL(analyzed_at, create_time)) >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) ORDER BY GREATEST(create_time, IFNULL(analyzed_at, create_time)), id`)
 	}
-	versions = append(versions, current...)
-	sort.SliceStable(versions, func(i, j int) bool { return versions[i].date < versions[j].date })
+	// Version snapshots are authoritative; current mutable rows only fill dates before their first saved snapshot.
 	for _, dt := range d.dates {
 		d.fundamental[dt] = map[string]float64{}
-		for _, r := range versions {
-			if r.date > dt {
-				break
+		d.multi[dt] = map[string]factor.MultiSourceInputs{}
+		latest := map[string]rec{}
+		for _, r := range current {
+			if r.date <= dt {
+				if prev, ok := latest[r.sym]; !ok || r.date >= prev.date {
+					latest[r.sym] = r
+				}
 			}
-			d.fundamental[dt][r.sym] = r.score
+		}
+		for _, r := range versions {
+			if r.date <= dt {
+				if prev, ok := latest[r.sym]; !ok || r.date >= prev.date {
+					latest[r.sym] = r
+				}
+			}
+		}
+		for sym, r := range latest {
+			d.fundamental[dt][sym] = r.in.RatingScore
+			d.multi[dt][sym] = r.in
 		}
 	}
-	flows := load(`SELECT symbol, trade_date, score FROM algo_heat_anomaly WHERE market=? AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) AND trade_date <= CURDATE() ORDER BY trade_date, symbol`, mkt)
+	type flowRec struct {
+		sym, date string
+		score     float64
+	}
+	var flows []flowRec
+	flowRows, err := s.db.QueryContext(ctx, `SELECT symbol, trade_date, score FROM algo_heat_anomaly WHERE market=? AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 330 DAY) AND trade_date <= CURDATE() ORDER BY trade_date, symbol`, mkt)
+	if err == nil {
+		for flowRows.Next() {
+			var r flowRec
+			if flowRows.Scan(&r.sym, &r.date, &r.score) == nil {
+				flows = append(flows, r)
+			}
+		}
+		flowRows.Close()
+	}
 	for _, dt := range d.dates {
 		d.flow[dt] = map[string]float64{}
 		for _, r := range flows {
@@ -357,8 +399,37 @@ func (s *Service) loadLrnMultiSource(ctx context.Context, mkt string, d *lrnData
 	}
 }
 
+func lrnP4ScaleTotal(v float64) float64 {
+	if v <= 30 {
+		return v * 100 / 30
+	}
+	return v
+}
+func lrnP4ScaleSubscore(v float64) float64 {
+	if v <= 5 {
+		return v * 20
+	}
+	return v
+}
+func lrnP4ScaleUpside(v float64) float64 {
+	if math.Abs(v) <= 3 {
+		return v * 100
+	}
+	return v
+}
+
 // stepToward moves active weights toward target, each factor capped at ±lrnStepCap, normalized via factor.NormalizeWeights.
 func stepToward(active, target map[string]float64) map[string]float64 {
+	if hasMultiWeights(active) || hasMultiWeights(target) {
+		act := factor.NormalizeAllWeights(active)
+		tgt := factor.NormalizeAllWeights(target)
+		o := make(map[string]float64, len(factor.AllFactorKeys))
+		for _, key := range factor.AllFactorKeys {
+			delta := math.Max(-lrnStepCap, math.Min(lrnStepCap, tgt[key]-act[key]))
+			o[key] = math.Max(0.001, act[key]+delta)
+		}
+		return lrnP4CapWeights(act, factor.NormalizeAllWeights(o))
+	}
 	act := factor.NormalizeWeights(active)
 	if act == nil {
 		act = factor.NormalizeWeights(lrnPresets["balanced"])
@@ -393,10 +464,163 @@ func stepToward(active, target map[string]float64) map[string]float64 {
 
 func maxDiff(a, b map[string]float64) float64 {
 	m := 0.0
-	for _, f := range lrnFactors {
+	keys := lrnFactors
+	if hasMultiWeights(a) || hasMultiWeights(b) {
+		keys = factor.AllFactorKeys
+	}
+	for _, f := range keys {
 		m = math.Max(m, math.Abs(a[f]-b[f]))
 	}
 	return m
+}
+
+func lrnP4ExploreWeights(cache *lrnCache, prior map[string]float64, seed int64) []map[string]float64 {
+	keys := []string{"trend", "priceAction", "momentum", "breakout", "volumeFlow", "reversion", "volatility", "liquidity", "fundamental", "sentiment", "sectorFlow"}
+	sort.Strings(keys)
+	if len(cache.days) == 0 {
+		return nil
+	}
+	decay := math.Exp(math.Log(0.5) / 40.0)
+	means, weights := map[string]float64{}, map[string]float64{}
+	for _, key := range keys {
+		w := 0.0
+		for i := 0; i < len(cache.days); i++ {
+			day := cache.days[i]
+			xs, ys := make([]float64, 0, len(day.Rows)), make([]float64, 0, len(day.Rows))
+			for _, row := range day.Rows {
+				var x float64
+				covered := true
+				switch key {
+				case "trend":
+					x = row.Comp.Trend
+				case "priceAction":
+					x = row.Comp.PriceAction
+				case "momentum":
+					x = row.Comp.Momentum
+				case "breakout":
+					x = row.Comp.Breakout
+				case "volumeFlow":
+					x = row.Comp.VolumeFlow
+				case "reversion":
+					x = row.Comp.Reversion
+				case "volatility":
+					x = row.Comp.Volatility
+				case "liquidity":
+					x = row.Comp.Liquidity
+				case "fundamental":
+					x, covered = row.Multi.RatingScore, row.Multi.HasFundamental
+				case "sentiment":
+					x, covered = row.Multi.SentimentScore, row.Multi.HasSentiment
+				case "sectorFlow":
+					x, covered = row.Multi.AnomalyScore, row.Multi.HasSectorFlow
+				}
+				if covered {
+					xs = append(xs, x)
+					ys = append(ys, row.Ret5)
+				}
+			}
+			ic := lrnP4Correlation(xs, ys)
+			w = w*decay + ic*(1-decay)
+		}
+		means[key] = math.Max(0, w*math.Sqrt(252))
+	}
+	priorNorm := lrnP4NormalizeWeights(prior)
+	for _, lambda := range []float64{0.5} {
+		var total float64
+		for _, key := range keys {
+			weights[key] = (1-lambda)*means[key] + lambda*priorNorm[key]
+			total += weights[key]
+		}
+		if total > 0 {
+			for key := range weights {
+				weights[key] /= total
+			}
+		}
+	}
+	if seed == 0 {
+		return []map[string]float64{lrnP4CapWeights(priorNorm, weights)}
+	}
+	rng := rand.New(rand.NewSource(seed))
+	out := make([]map[string]float64, 0, 3)
+	for arm := 0; arm < 3; arm++ {
+		armKeys := append([]string(nil), keys...)
+		draw := make(map[string]float64, len(keys))
+		for _, key := range armKeys {
+			draw[key] = math.Max(0, means[key]+rng.NormFloat64()*0.20)
+		}
+		sort.Slice(armKeys, func(i, j int) bool {
+			if draw[armKeys[i]] == draw[armKeys[j]] {
+				return armKeys[i] < armKeys[j]
+			}
+			return draw[armKeys[i]] > draw[armKeys[j]]
+		})
+		a, b := armKeys[(arm*2)%len(armKeys)], armKeys[(arm*2+1)%len(armKeys)]
+		target := copyWeights(priorNorm)
+		target[a] += 0.04
+		target[b] += 0.04
+		out = append(out, lrnP4CapWeights(priorNorm, factor.NormalizeAllWeights(target)))
+	}
+	return out
+}
+
+func lrnP4Correlation(x, y []float64) float64 {
+	if len(x) < 8 || len(x) != len(y) {
+		return 0
+	}
+	x, y = lrnP4Ranks(x), lrnP4Ranks(y)
+	mx, my := 0.0, 0.0
+	for i := range x {
+		mx += x[i]
+		my += y[i]
+	}
+	mx /= float64(len(x))
+	my /= float64(len(y))
+	cov, vx, vy := 0.0, 0.0, 0.0
+	for i := range x {
+		dx, dy := x[i]-mx, y[i]-my
+		cov += dx * dy
+		vx += dx * dx
+		vy += dy * dy
+	}
+	if vx <= 1e-12 || vy <= 1e-12 {
+		return 0
+	}
+	return cov / math.Sqrt(vx*vy)
+}
+
+func lrnP4Ranks(values []float64) []float64 {
+	indices := make([]int, len(values))
+	for i := range indices {
+		indices[i] = i
+	}
+	sort.Slice(indices, func(i, j int) bool { return values[indices[i]] < values[indices[j]] })
+	ranks := make([]float64, len(values))
+	for start := 0; start < len(indices); {
+		end := start + 1
+		for end < len(indices) && values[indices[end]] == values[indices[start]] {
+			end++
+		}
+		rank := (float64(start+1) + float64(end)) / 2
+		for pos := start; pos < end; pos++ {
+			ranks[indices[pos]] = rank
+		}
+		start = end
+	}
+	return ranks
+}
+
+func lrnP4CapWeights(prior, target map[string]float64) map[string]float64 {
+	prior = factor.NormalizeAllWeights(prior)
+	target = factor.NormalizeAllWeights(target)
+	step := maxDiff(prior, target)
+	if step <= lrnStepCap || step == 0 {
+		return target
+	}
+	alpha := lrnStepCap / step
+	for key, value := range target {
+		target[key] = prior[key] + alpha*(value-prior[key])
+	}
+	return factor.NormalizeAllWeights(target)
 }
 
 func marketLoc(mkt string) *time.Location {
@@ -435,9 +659,9 @@ WHERE learner='pick_weights' AND market=? AND demoted_at IS NOT NULL`, mkt).Scan
 
 func (s *Service) learnerTune(ctx context.Context, mkt string, dry bool) (map[string]interface{}, error) {
 	act := s.activePickModelFresh(ctx, mkt)
-	aw := factor.NormalizeWeights(act.Weights)
+	aw := lrnP4NormalizeWeights(act.Weights)
 	if aw == nil {
-		aw = factor.NormalizeWeights(lrnPresets["balanced"])
+		aw = lrnP4NormalizeWeights(lrnPresets["balanced"])
 	}
 	d, err := s.lrnLoad(ctx, mkt)
 	if err != nil {
@@ -482,6 +706,14 @@ func (s *Service) learnerTune(ctx context.Context, mkt string, dry bool) (map[st
 			t := copyWeights(aw)
 			t[f] += dlt
 			add(fmt.Sprintf("perturb:%s%+.2f", f, dlt), "", stepToward(aw, t), act.ScoringRule)
+		}
+	}
+	if multiSourceCoverageDays(d, cache) >= lrnMinRule {
+		for idx, w := range lrnP4ExploreWeights(cache, aw, 0) {
+			add(fmt.Sprintf("ewmaIC:%d", idx+1), "", w, act.ScoringRule)
+		}
+		for idx, w := range lrnP4ExploreWeights(cache, aw, 0x4c524e5034) {
+			add(fmt.Sprintf("thompsonPair:%d", idx+1), "", w, act.ScoringRule)
 		}
 	}
 	alt := "item2"
@@ -565,6 +797,7 @@ func evaluateCandidates(d *lrnData, cache *lrnCache, mkt string, base *lrnCand, 
 		nTrials = 1
 	}
 	refs := make([]*lrnCand, len(others))
+	diffSeriesByIdx := make([][]float64, len(others))
 	minDaysArr := make([]int, len(others))
 	pIndices := make([]int, 0, len(others))
 	rawPs := make([]float64, 0, len(others))
@@ -601,7 +834,7 @@ func evaluateCandidates(d *lrnData, cache *lrnCache, mkt string, base *lrnCand, 
 		for _, dt := range dates {
 			diffs = append(diffs, c.series[dt]-ref.series[dt])
 		}
-		c.DSR = deflatedSharpeRatio(diffs, nTrials)
+		diffSeriesByIdx[idx] = diffs
 		folds, passFolds, _ := evalPurgedWalkForward(c.series, ref.series, lrnMargin, lrnCVFolds, lrnPurgeDays, lrnEmbargoDays)
 		c.Folds = folds
 		c.CVPassFolds = passFolds
@@ -609,6 +842,26 @@ func evaluateCandidates(d *lrnData, cache *lrnCache, mkt string, base *lrnCand, 
 
 		pIndices = append(pIndices, idx)
 		rawPs = append(rawPs, c.PValue)
+	}
+	trialSharpe := make([]float64, 0, len(others))
+	for _, diffs := range diffSeriesByIdx {
+		if len(diffs) == 0 {
+			continue
+		}
+		_, sd := lrnMeanSD(diffs)
+		if sd > 1e-12 {
+			mu, _ := lrnMeanSD(diffs)
+			trialSharpe = append(trialSharpe, mu/sd)
+		} else {
+			trialSharpe = append(trialSharpe, 0)
+		}
+	}
+	trialVar := lrnP4Variance(trialSharpe)
+	trialMean, _ := lrnMeanSD(trialSharpe)
+	for idx, diffs := range diffSeriesByIdx {
+		if diffs != nil {
+			others[idx].DSR = lrnP4DeflatedSharpeRatioWithTrials(diffs, nTrials, trialMean, trialVar)
+		}
 	}
 
 	if len(rawPs) > 0 {
@@ -681,7 +934,11 @@ func (s *Service) lrnPromote(ctx context.Context, mkt string, act PickModel, c *
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM algo_model_versions WHERE learner='pick_weights' AND market=? FOR UPDATE`, mkt).Scan(&ver); err != nil {
 		return 0, err
 	}
-	pj, _ := json.Marshal(map[string]interface{}{"preset": c.Name, "weights": c.Weights, "scoringRule": c.Rule})
+	scoringMode := factor.ModeLegacy
+	if hasMultiWeights(c.Weights) {
+		scoringMode = factor.ModeCSNeutralV1
+	}
+	pj, _ := json.Marshal(map[string]interface{}{"preset": c.Name, "weights": c.Weights, "scoringRule": c.Rule, "scoringMode": scoringMode})
 	bm, _ := json.Marshal(map[string]interface{}{
 		"all": c.All, "h1": c.H1, "h2": c.H2,
 		"folds": c.Folds, "cvPass": c.CVPassFolds, "cvTotal": c.CVTotalFolds,
@@ -706,15 +963,14 @@ VALUES('pick_weights',?,?,?,1,?,?,?,NOW())`, mkt, ver, string(pj), nullID(act.ID
 	return id, nil
 }
 
-// learnerMonitor: after >=20 trading days live, replay active vs previous on post-activation days (true out-of-sample);
-// demote to previous when active is clearly below previous version's backtest expectation and below previous's live replay.
+// learnerMonitor compares active and previous replays on shared post-activation dates.
 func (s *Service) learnerMonitor(ctx context.Context, mkt string, dry bool) (map[string]interface{}, error) {
 	var id, prevID sql.NullInt64
-	var params, prevParams, prevBM []byte
+	var params, prevParams []byte
 	var activated sql.NullTime
-	err := s.db.QueryRowContext(ctx, `SELECT a.id, a.prev_id, a.params, a.activated_at, p.params, p.bt_metrics
+	err := s.db.QueryRowContext(ctx, `SELECT a.id, a.prev_id, a.params, a.activated_at, p.params
 FROM algo_model_versions a LEFT JOIN algo_model_versions p ON p.id=a.prev_id
-WHERE a.learner='pick_weights' AND a.market=? AND a.active=1 ORDER BY a.id DESC LIMIT 1`, mkt).Scan(&id, &prevID, &params, &activated, &prevParams, &prevBM)
+WHERE a.learner='pick_weights' AND a.market=? AND a.active=1 ORDER BY a.id DESC LIMIT 1`, mkt).Scan(&id, &prevID, &params, &activated, &prevParams)
 	if err != nil {
 		return nil, err
 	}
@@ -736,8 +992,8 @@ VALUES('pick_weights',?,'monitor',?,?,?,?,?,?,?)`, mkt, dry, id, decision, prevI
 		logRun("ok", "上一版本参数损坏，跳过自动回退", nil, 0)
 		return map[string]interface{}{"decision": "ok", "reason": "invalid previous params"}, nil
 	}
-	a.Weights = factor.NormalizeWeights(a.Weights)
-	p.Weights = factor.NormalizeWeights(p.Weights)
+	a.Weights = lrnP4NormalizeWeights(a.Weights)
+	p.Weights = lrnP4NormalizeWeights(p.Weights)
 	if len(p.Weights) == 0 {
 		logRun("ok", "上一版本权重为空，跳过自动回退", nil, 0)
 		return map[string]interface{}{"decision": "ok", "reason": "empty previous weights"}, nil
@@ -747,13 +1003,6 @@ VALUES('pick_weights',?,'monitor',?,?,?,?,?,?,?)`, mkt, dry, id, decision, prevI
 	}
 	if p.ScoringRule != "legacy" {
 		p.ScoringRule = "item2"
-	}
-	var pb struct {
-		All lrnStat `json:"all"`
-	}
-	if !tryUnmarshalJSON(prevBM, &pb) || pb.All.Days <= 0 {
-		logRun("ok", "上一版本回测基准缺失或无效，跳过自动降级", nil, 0)
-		return map[string]interface{}{"decision": "ok", "reason": "invalid previous bt_metrics"}, nil
 	}
 	d, err := s.lrnLoad(ctx, mkt)
 	if err != nil {
@@ -765,27 +1014,29 @@ VALUES('pick_weights',?,'monitor',?,?,?,?,?,?,?)`, mkt, dry, id, decision, prevI
 	cp := &lrnCand{Name: "previous", Weights: p.Weights, Rule: p.ScoringRule}
 	lrnEvalCached(d, cache, mkt, ca, nil)
 	lrnEvalCached(d, cache, mkt, cp, nil)
-	if ca.All.Days < lrnMonitorWin {
-		logRun("ok", fmt.Sprintf("上线后仅 %d 个交易日 < %d，继续观察", ca.All.Days, lrnMonitorWin), []*lrnCand{ca, cp}, ca.All.Days)
-		return map[string]interface{}{"decision": "ok", "days": ca.All.Days}, nil
+	dates := sharedSortedDates(ca.series, cp.series)
+	if len(dates) < lrnMonitorWin {
+		logRun("ok", fmt.Sprintf("上线后仅 %d 个共同交易日 < %d，继续观察", len(dates), lrnMonitorWin), []*lrnCand{ca, cp}, len(dates))
+		return map[string]interface{}{"decision": "ok", "days": len(dates)}, nil
 	}
-	// rolling last 20 days
-	var keys []string
-	for k := range ca.series {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	keys = keys[len(keys)-lrnMonitorWin:]
+	dates = dates[len(dates)-lrnMonitorWin:]
 	am, pm := 0.0, 0.0
-	for _, k := range keys {
-		am += ca.series[k] / lrnMonitorWin
-		pm += cp.series[k] / lrnMonitorWin
+	pairedActive, pairedPrevious := make(map[string]float64, lrnMonitorWin), make(map[string]float64, lrnMonitorWin)
+	for _, dt := range dates {
+		pairedActive[dt], pairedPrevious[dt] = ca.series[dt], cp.series[dt]
+		am += ca.series[dt] / lrnMonitorWin
+		pm += cp.series[dt] / lrnMonitorWin
 	}
-	expect := pb.All.Ex / 100
-	reason := fmt.Sprintf("近20日 现版本 %.3f%%/日，上一版本回放 %.3f%%/日，上一版本回测期望 %.3f%%/日", am*100, pm*100, expect*100)
-	if am < expect-lrnDemoteGap && am < pm {
+	meanDiff := 0.0
+	for _, dt := range dates {
+		meanDiff += pairedActive[dt] - pairedPrevious[dt]
+	}
+	meanDiff /= float64(len(dates))
+	tStat := pairedNeweyWestTStat(pairedActive, pairedPrevious, lrnHoldDays-1)
+	reason := fmt.Sprintf("近20日共同交易日 %d 天，现版本 %.3f%%/日，上一版本回放 %.3f%%/日，配对差 %.3f%%/日，HAC t=%.2f", len(dates), am*100, pm*100, meanDiff*100, tStat)
+	if tStat < -1.0 && meanDiff < -lrnDemoteGap {
 		if dry {
-			logRun("would_demote", reason, []*lrnCand{ca, cp}, len(keys))
+			logRun("would_demote", reason, []*lrnCand{ca, cp}, len(dates))
 			return map[string]interface{}{"decision": "would_demote", "reason": reason}, nil
 		}
 		tx, err := s.db.BeginTx(ctx, nil)
@@ -810,9 +1061,9 @@ VALUES('pick_weights',?,'monitor',?,?,?,?,?,?,?)`, mkt, dry, id, decision, prevI
 		pickModelMu.Lock()
 		delete(pickModelCache, mkt)
 		pickModelMu.Unlock()
-		logRun("demote", reason, []*lrnCand{ca, cp}, len(keys))
+		logRun("demote", reason, []*lrnCand{ca, cp}, len(dates))
 		return map[string]interface{}{"decision": "demote", "reason": reason}, nil
 	}
-	logRun("ok", reason, []*lrnCand{ca, cp}, len(keys))
+	logRun("ok", reason, []*lrnCand{ca, cp}, len(dates))
 	return map[string]interface{}{"decision": "ok", "reason": reason}, nil
 }

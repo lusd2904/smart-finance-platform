@@ -79,11 +79,12 @@ def _nw_t_stat(values: list[float], lags: int | None = None) -> float | None:
     return mean / math.sqrt(variance / n)
 
 
-def _metrics(rows: list[dict[str, Any]], cost: float = 0.0) -> dict[str, Any]:
+def _metrics(rows: list[dict[str, Any]], cost: float | dict[str, float] = 0.0) -> dict[str, Any]:
     if not rows:
         return {"n": 0, "hit_rate": None, "avg_gross_excess": None, "avg_excess": None, "t_stat": None, "annualized_ir": None}
     gross = [float(r["excess"]) for r in rows]
-    net = [x - cost for x in gross]
+    costs = [float(cost.get(str(r.get("market") or "").upper(), 0.15)) if isinstance(cost, dict) else float(cost) for r in rows]
+    net = [x - c for x, c in zip(gross, costs)]
     grouped: dict[str, list[float]] = defaultdict(list)
     for row, value in zip(rows, net):
         grouped[str(row["trade_date"])].append(value)
@@ -105,17 +106,27 @@ def collect_rows(conn: Any, market: str = "ALL", window_days: int = 90) -> tuple
               *(f"p.{c} AS pick_{c}" for c in ("run_time", "create_time") if c in pick_cols),
               *(f"i.{c} AS {c}" for c in ("symbol", "market", "recommendation", "source", "rule_recommendation", "pre_debate_recommendation", "debate_downgraded") if c in item_cols),
               *(f"b.{c} AS {c}" for c in ("ret_5d", "bench_5d", "ret_10d", "bench_10d") if c in back_cols)]
-    sql = f"SELECT {', '.join(select)} FROM market_stock_pick p JOIN market_stock_pick_item i ON i.pick_id=p.pick_id LEFT JOIN algo_pick_backtest b ON b.item_id=i.item_id ORDER BY p.trade_date,p.pick_id,i.item_id"
-    rows = _rows(conn, sql)
-    valid_days = sorted({d for r in rows if (d := _day(r.get("trade_date"))) is not None})
-    keep = set(valid_days[-window_days:])
-    rows = [r for r in rows if _day(r.get("trade_date")) in keep and (market == "ALL" or str(r.get("market") or "").upper() == market)]
+    placeholder = "?" if isinstance(conn, sqlite3.Connection) else "%s"
+    params: list[Any] = []
+    where = []
+    if market != "ALL":
+        where.append(f"i.market={placeholder}"); params.append(market)
+    where.append(f"p.trade_date >= (SELECT MIN(trade_date) FROM (SELECT DISTINCT trade_date FROM market_stock_pick ORDER BY trade_date DESC LIMIT {int(window_days)}) recent)")
+    sql = f"SELECT {', '.join(select)} FROM market_stock_pick p JOIN market_stock_pick_item i ON i.pick_id=p.pick_id LEFT JOIN algo_pick_backtest b ON b.item_id=i.item_id WHERE {' AND '.join(where)} ORDER BY p.trade_date,p.pick_id,i.item_id"
+    rows = _rows(conn, sql, tuple(params))
     impact_cols = _columns(conn, "sentiment_entity_impact")
     impacts = []
-    needed = {"symbol", "market", "event_time", "high_risk"} <= impact_cols
+    needed = {"symbol", "market", "event_time", "high_risk", "revoked"} <= impact_cols
     if needed:
         icols = [c for c in ("symbol", "market", "event_time", "high_risk", "revoked") if c in impact_cols]
-        impacts = _rows(conn, f"SELECT {', '.join(icols)} FROM sentiment_entity_impact WHERE COALESCE(high_risk,0)=1" + (" AND COALESCE(revoked,0)=0" if "revoked" in impact_cols else ""))
+        earliest = min((_day(row.get("trade_date")) for row in rows if _day(row.get("trade_date")) is not None), default=None)
+        params = []
+        where = ["high_risk=1", "revoked=0"]
+        if earliest is not None:
+            where.append(f"event_time >= {placeholder}"); params.append((earliest - timedelta(days=1)).isoformat())
+        if market != "ALL":
+            where.append(f"market={placeholder}"); params.append(market)
+        impacts = _rows(conn, f"SELECT {', '.join(icols)} FROM sentiment_entity_impact WHERE {' AND '.join(where)}", tuple(params))
     flagged = set()
     by_key: dict[tuple[str, str], list[datetime]] = defaultdict(list)
     for event in impacts:
@@ -153,13 +164,13 @@ def evaluate(conn: Any, market: str = "ALL", window_days: int = 90, horizon: int
     final = [r for r in usable if str(r.get("recommendation") or "") in POSITIVE]
     clean = [r for r in final if not r["high_risk_24h"]] if schema.get("high_risk_filter_available") else []
     market_set = {str(r.get("market") or "").upper() for r in final}
-    base_cost = statistics.fmean(BASE_COST.get(m, 0.15) for m in market_set) if market_set else BASE_COST.get(market, 0.15) if market != "ALL" else 0.15
-    layers = {"rule_baseline": _metrics(rule, base_cost), "ai_override": _metrics(ai, base_cost),
-              "debate_final": _metrics(final, base_cost),
+    base_cost = BASE_COST.get(market, 0.15) if market != "ALL" else (statistics.fmean(BASE_COST.get(m, 0.15) for m in market_set) if market_set else 0.15)
+    layers = {"rule_baseline": _metrics(rule, BASE_COST), "ai_override": _metrics(ai, BASE_COST),
+              "debate_final": _metrics(final, BASE_COST),
               "debate_downgraded": _metrics([r for r in usable if bool(_num(r.get("debate_downgraded")) or 0)], 0.0) if schema.get("has_debate") else None,
-              "high_risk_filtered": _metrics(clean, base_cost)}
+              "high_risk_filtered": _metrics(clean, BASE_COST)}
     cost = {f"{mult:.2f}x": {"multiplier": mult, "base_cost_pct": base_cost,
-             **_metrics(final, base_cost * mult)} for mult in (1.0, 1.25, 1.5)}
+             **_metrics(final, {m: c * mult for m, c in BASE_COST.items()})} for mult in (1.0, 1.25, 1.5)}
     return {"market": market, "horizon": horizon, "window_days": window_days, "schema": schema,
             "layers": layers, "cost_sensitivity": cost}
 

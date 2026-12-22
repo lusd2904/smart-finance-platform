@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"math"
 	"strings"
 	"time"
@@ -12,12 +13,15 @@ import (
 )
 
 type researchRatingRow struct {
-	TotalScore float64
-	Valuation  float64
-	Growth     float64
-	Quality    float64
-	Upside     float64
-	MarketCapB float64
+	TotalScore        float64
+	Valuation         float64
+	Growth            float64
+	Quality           float64
+	Upside            float64
+	MarketCapB        float64
+	PiotroskiFScore   float64
+	Accruals          float64
+	HasQualityMetrics bool
 }
 
 type datedResearchRating struct {
@@ -31,19 +35,158 @@ type sectorHeatRow struct {
 }
 
 type sentSnapshotRow struct {
-	AsOf       string
-	Score      float64
-	TSZScore   float64
-	CSRank     float64
-	Divergence float64
-	ABSAScore  float64
-	Propagated float64
+	AsOf          string
+	Score         float64
+	TSZScore      float64
+	CSRank        float64
+	Divergence    float64
+	ABSAScore     float64
+	Propagated    float64
+	ABSASurprise  float64
+	ABSANovelty   float64
+	HighRiskCount int
+	SentMom       float64
+	Disagreement  float64
 }
 
 type heatAnomalyRow struct {
-	Score     float64
-	TurnoverZ float64
-	ChangePct float64
+	Score         float64
+	TurnoverZ     float64
+	ChangePct     float64
+	AnomalyType   string
+	CLV           float64
+	ChipZ         float64
+	NewsResonance float64
+}
+
+type filingDiffRow struct {
+	TextChangeScore float64
+	RiskToneDelta   float64
+}
+
+func loadRecentScore(ctx context.Context, db *sql.DB, table, valueColumn, market string, symbols []string) map[string]float64 {
+	out := map[string]float64{}
+	if db == nil || len(symbols) == 0 {
+		return out
+	}
+	args := []any{strings.ToUpper(strings.TrimSpace(market))}
+	for _, sym := range symbols {
+		args = append(args, sym)
+	}
+	queries := []string{
+		"SELECT symbol, IFNULL(" + valueColumn + ",0) FROM " + table + " WHERE market=? AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 5 DAY) AND symbol IN (" + inPlaceholders(len(symbols)) + ") ORDER BY trade_date DESC",
+		"SELECT symbol, IFNULL(" + valueColumn + ",0) FROM " + table + " WHERE trade_date >= DATE_SUB(CURDATE(), INTERVAL 5 DAY) AND symbol IN (" + inPlaceholders(len(symbols)) + ") ORDER BY trade_date DESC",
+	}
+	for i, query := range queries {
+		queryArgs := args
+		if i == 1 {
+			queryArgs = args[1:]
+		}
+		rows, err := db.QueryContext(ctx, query, queryArgs...)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var sym string
+			var value float64
+			if rows.Scan(&sym, &value) == nil {
+				if _, exists := out[sym]; !exists {
+					out[sym] = value
+				}
+			}
+		}
+		_ = rows.Close()
+		return out
+	}
+	return out
+}
+
+func loadQualityMetrics(ctx context.Context, db *sql.DB, market string, symbols []string) map[string]researchRatingRow {
+	out := map[string]researchRatingRow{}
+	if db == nil || len(symbols) == 0 {
+		return out
+	}
+	args := []any{strings.ToUpper(strings.TrimSpace(market))}
+	for _, sym := range symbols {
+		args = append(args, sym)
+	}
+	queries := []struct {
+		query string
+		args  []any
+	}{
+		{"SELECT symbol, raw_json FROM research_company_financials WHERE market=? AND symbol IN (" + inPlaceholders(len(symbols)) + ") ORDER BY period_end DESC", args},
+	}
+	legacyArgs := append([]any(nil), args[1:]...)
+	queries = append(queries, struct {
+		query string
+		args  []any
+	}{"SELECT symbol, raw_json FROM research_company_financials WHERE symbol IN (" + inPlaceholders(len(symbols)) + ") ORDER BY period_end DESC", legacyArgs})
+	for _, item := range queries {
+		rows, err := db.QueryContext(ctx, item.query, item.args...)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var sym string
+			var raw sql.NullString
+			if rows.Scan(&sym, &raw) != nil || !raw.Valid {
+				continue
+			}
+			var payload struct {
+				Quality struct {
+					PiotroskiFScore float64 `json:"piotroskiFScore"`
+					Accruals        float64 `json:"accruals"`
+				} `json:"quality"`
+			}
+			if json.Unmarshal([]byte(raw.String), &payload) == nil {
+				if _, exists := out[sym]; !exists {
+					out[sym] = researchRatingRow{PiotroskiFScore: payload.Quality.PiotroskiFScore, Accruals: payload.Quality.Accruals, HasQualityMetrics: true}
+				}
+			}
+		}
+		_ = rows.Close()
+		return out
+	}
+	return out
+}
+
+func loadFilingDiffs(ctx context.Context, db *sql.DB, market string, symbols []string) map[string]filingDiffRow {
+	out := map[string]filingDiffRow{}
+	if db == nil || len(symbols) == 0 {
+		return out
+	}
+	args := []any{strings.ToUpper(strings.TrimSpace(market))}
+	for _, sym := range symbols {
+		args = append(args, sym)
+	}
+	queries := []struct {
+		query string
+		args  []any
+	}{
+		{"SELECT symbol, IFNULL(text_change_score,0), IFNULL(risk_tone_delta,0) FROM research_filing_diff WHERE market=? AND symbol IN (" + inPlaceholders(len(symbols)) + ") ORDER BY filed_date DESC, period_end DESC", args},
+	}
+	queries = append(queries, struct {
+		query string
+		args  []any
+	}{"SELECT symbol, IFNULL(text_change_score,0), IFNULL(risk_tone_delta,0) FROM research_filing_diff WHERE symbol IN (" + inPlaceholders(len(symbols)) + ") ORDER BY filed_date DESC, period_end DESC", args[1:]})
+	for _, item := range queries {
+		rows, err := db.QueryContext(ctx, item.query, item.args...)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var sym string
+			var row filingDiffRow
+			if rows.Scan(&sym, &row.TextChangeScore, &row.RiskToneDelta) == nil {
+				if _, ok := out[sym]; !ok {
+					out[sym] = row
+				}
+			}
+		}
+		_ = rows.Close()
+		return out
+	}
+	return out
 }
 
 func inPlaceholders(n int) string {
@@ -159,49 +302,33 @@ WHERE market = ? AND trade_date = ?`, mkt, latestDate.String)
 	return res
 }
 
-func loadResearchFundamentals(ctx context.Context, db *sql.DB, symbols []string) map[string]researchRatingRow {
+func loadResearchFundamentals(ctx context.Context, db *sql.DB, market string, symbols []string) map[string]researchRatingRow {
 	out := map[string]researchRatingRow{}
 	if db == nil || len(symbols) == 0 {
 		return out
 	}
-	args := make([]any, 0, len(symbols))
-	for _, s := range symbols {
-		args = append(args, s)
+	market = strings.ToUpper(strings.TrimSpace(market))
+	args := []any{market}
+	for _, sym := range symbols {
+		args = append(args, sym)
 	}
-	rows, err := db.QueryContext(ctx, `
-SELECT symbol, total_score, IFNULL(score_valuation, 0), IFNULL(score_growth, 0),
-       IFNULL(score_financial, 0), IFNULL(score_moat, 0), IFNULL(target_upside, 0), IFNULL(market_cap_b, 0)
-FROM research_company_rating
-WHERE symbol IN (`+inPlaceholders(len(symbols))+`) AND total_score IS NOT NULL
-ORDER BY id DESC`, args...)
+	query := "SELECT symbol, total_score, IFNULL(score_valuation,0), IFNULL(score_growth,0), IFNULL(score_financial,0), IFNULL(score_moat,0), IFNULL(target_upside,0), IFNULL(market_cap_b,0) FROM research_company_rating WHERE market = ? AND symbol IN (" + inPlaceholders(len(symbols)) + ") AND total_score IS NOT NULL ORDER BY id DESC"
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil && market == "US" && isMissingMarketColumn(err) {
+		rows, err = db.QueryContext(ctx, strings.Replace(query, "market = ? AND ", "", 1), args[1:]...)
+	}
 	if err != nil {
 		return out
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var sym string
-		var tot, val, gro, fin, moat, upside, mcapB float64
-		if rows.Scan(&sym, &tot, &val, &gro, &fin, &moat, &upside, &mcapB) != nil {
+		var total, val, growth, financial, moat, upside, cap float64
+		if rows.Scan(&sym, &total, &val, &growth, &financial, &moat, &upside, &cap) != nil {
 			continue
 		}
-		if _, exists := out[sym]; exists {
-			continue
-		}
-		var qual float64
-		if fin > 0 && moat > 0 {
-			qual = (fin + moat) / 2.0
-		} else if fin > 0 {
-			qual = fin
-		} else {
-			qual = moat
-		}
-		out[sym] = researchRatingRow{
-			TotalScore: tot,
-			Valuation:  val,
-			Growth:     gro,
-			Quality:    qual,
-			Upside:     upside,
-			MarketCapB: mcapB,
+		if _, exists := out[sym]; !exists {
+			out[sym] = researchRatingFromScores(total, val, growth, financial, moat, upside, cap)
 		}
 	}
 	return out
@@ -216,7 +343,7 @@ func researchRatingFromScores(total, valuation, growth, financial, moat, upside,
 	} else {
 		quality = moat
 	}
-	return researchRatingRow{TotalScore: total, Valuation: valuation, Growth: growth, Quality: quality, Upside: upside, MarketCapB: marketCapB}
+	return researchRatingRow{TotalScore: total, Valuation: normalizeResearchSubscore(valuation), Growth: normalizeResearchSubscore(growth), Quality: normalizeResearchSubscore(quality), Upside: upside, MarketCapB: marketCapB}
 }
 
 // loadResearchFundamentalHistory keeps versioned ratings market-scoped. The
@@ -316,6 +443,57 @@ func isMissingMarketColumn(err error) bool {
 	return strings.Contains(msg, "unknown column") && strings.Contains(msg, "market")
 }
 
+func loadMarketCapHistory(ctx context.Context, db *sql.DB, market string, dates, symbols []string) [][]float64 {
+	out := nanMatrix(len(dates), len(symbols))
+	if db == nil || len(dates) == 0 || len(symbols) == 0 {
+		return out
+	}
+	args := []any{strings.ToUpper(strings.TrimSpace(market)), dates[0], dates[len(dates)-1]}
+	for _, sym := range symbols {
+		args = append(args, sym)
+	}
+	query := `SELECT trade_date, symbol, IFNULL(market_cap, 0) FROM market_heat_snapshot
+WHERE market = ? AND trade_date >= ? AND trade_date <= ? AND symbol IN (` + inPlaceholders(len(symbols)) + `)
+ORDER BY trade_date ASC, symbol ASC`
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	dateSet, symbolIndex := map[string]bool{}, map[string]int{}
+	for _, d := range dates {
+		dateSet[d] = true
+	}
+	for j, sym := range symbols {
+		symbolIndex[sym] = j
+	}
+	events := map[string]map[int]float64{}
+	for rows.Next() {
+		var dt, sym string
+		var cap float64
+		if rows.Scan(&dt, &sym, &cap) == nil && dateSet[dt] {
+			if j, ok := symbolIndex[sym]; ok {
+				if events[dt] == nil {
+					events[dt] = map[int]float64{}
+				}
+				events[dt][j] = cap
+			}
+		}
+	}
+	latest := make([]float64, len(symbols))
+	for i, dt := range dates {
+		for j, cap := range events[dt] {
+			latest[j] = cap
+		}
+		for j, cap := range latest {
+			if cap > 0 {
+				out[i][j] = cap
+			}
+		}
+	}
+	return out
+}
+
 func loadSectorHeatHistory(ctx context.Context, db *sql.DB, market string, dates []string) map[string]map[string]sectorHeatRow {
 	out := map[string]map[string]sectorHeatRow{}
 	if db == nil || len(dates) == 0 {
@@ -344,91 +522,91 @@ GROUP BY trade_date, industry`, strings.ToUpper(strings.TrimSpace(market)), date
 	return out
 }
 
-func loadLatestSentimentInputs(ctx context.Context, db *sql.DB, market string, symbols []string) map[string]sentSnapshotRow {
-	out := map[string]sentSnapshotRow{}
+// Sentiment schemas are upgraded independently; retain available channels on old databases.
+func loadSentimentInputs(ctx context.Context, db *sql.DB, market string, symbols []string, history bool) map[string][]sentSnapshotRow {
+	out := map[string][]sentSnapshotRow{}
 	if db == nil || len(symbols) == 0 {
 		return out
 	}
-	mkt := strings.ToUpper(strings.TrimSpace(market))
-	args := make([]any, 0, len(symbols)+1)
-	args = append(args, mkt)
-	for _, s := range symbols {
-		args = append(args, s)
+	args := []any{strings.ToUpper(strings.TrimSpace(market))}
+	for _, sym := range symbols {
+		args = append(args, sym)
 	}
-	ph := inPlaceholders(len(symbols))
-	rows, err := db.QueryContext(ctx, `
-SELECT symbol, DATE_FORMAT(as_of,'%Y-%m-%d'), IFNULL(score, 0),
-       IFNULL(ts_zscore, 0), IFNULL(cs_rank, 0), IFNULL(divergence, 0),
-       IFNULL(absa_score, 0), IFNULL(propagated_score, 0)
-FROM algo_symbol_sentiment
-WHERE market = ? AND symbol IN (`+ph+`)
-ORDER BY as_of DESC`, args...)
-	if err != nil {
-		// Pre-P4 schema fallback
-		rows2, err2 := db.QueryContext(ctx, `
-SELECT symbol, DATE_FORMAT(as_of,'%Y-%m-%d'), IFNULL(score, 0)
-FROM algo_symbol_sentiment
-WHERE market = ? AND symbol IN (`+ph+`)
-ORDER BY as_of DESC`, args...)
-		if err2 != nil {
+	window, order := "7", "DESC"
+	if history {
+		window, order = "300", "ASC"
+	}
+	fields := []string{
+		"IFNULL(score,0), IFNULL(ts_zscore,0), IFNULL(cs_rank,0), IFNULL(divergence,0), IFNULL(absa_score,0), IFNULL(propagated_score,0), IFNULL(absa_surprise,0), IFNULL(absa_novelty,0), IFNULL(high_risk_count,0), IFNULL(sent_mom,0), IFNULL(disagreement,0)",
+		"IFNULL(score,0), IFNULL(ts_zscore,0), IFNULL(cs_rank,0), IFNULL(divergence,0), IFNULL(absa_score,0), IFNULL(propagated_score,0), IFNULL(absa_surprise,0), IFNULL(absa_novelty,0), IFNULL(high_risk_count,0)",
+		"IFNULL(score,0), IFNULL(ts_zscore,0), IFNULL(cs_rank,0), IFNULL(divergence,0), IFNULL(absa_score,0), IFNULL(propagated_score,0)",
+		"IFNULL(score,0)",
+	}
+	for level, columns := range fields {
+		rows, err := db.QueryContext(ctx, "SELECT symbol, DATE_FORMAT(as_of,'%Y-%m-%d'), "+columns+" FROM algo_symbol_sentiment WHERE market = ? AND as_of >= DATE_SUB(CURDATE(), INTERVAL "+window+" DAY) AND as_of <= NOW() AND symbol IN ("+inPlaceholders(len(symbols))+") ORDER BY as_of "+order, args...)
+		if err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "unknown column") {
+				return out
+			}
+			continue
+		}
+		loaded := 0
+		for rows.Next() {
+			var sym string
+			var r sentSnapshotRow
+			dest := []any{&sym, &r.AsOf, &r.Score}
+			if level == 0 {
+				dest = append(dest, &r.TSZScore, &r.CSRank, &r.Divergence, &r.ABSAScore, &r.Propagated, &r.ABSASurprise, &r.ABSANovelty, &r.HighRiskCount, &r.SentMom, &r.Disagreement)
+			} else if level < 3 {
+				dest = append(dest, &r.TSZScore, &r.CSRank, &r.Divergence, &r.ABSAScore, &r.Propagated)
+			}
+			if level == 1 {
+				dest = append(dest, &r.ABSASurprise, &r.ABSANovelty, &r.HighRiskCount)
+			}
+			if rows.Scan(dest...) == nil {
+				out[sym] = append(out[sym], r)
+				loaded++
+			}
+		}
+		rows.Close()
+		if loaded > 0 || level == len(fields)-1 {
 			return out
 		}
-		defer rows2.Close()
-		for rows2.Next() {
-			var sym, dt string
-			var sc float64
-			if rows2.Scan(&sym, &dt, &sc) == nil {
-				if _, ok := out[sym]; !ok {
-					out[sym] = sentSnapshotRow{AsOf: dt, Score: sc}
-				}
-			}
-		}
-		return out
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var sym, dt string
-		var r sentSnapshotRow
-		if rows.Scan(&sym, &dt, &r.Score, &r.TSZScore, &r.CSRank, &r.Divergence, &r.ABSAScore, &r.Propagated) == nil {
-			if _, ok := out[sym]; !ok {
-				r.AsOf = dt
-				out[sym] = r
-			}
+	return out
+}
+
+func loadLatestSentimentInputs(ctx context.Context, db *sql.DB, market string, symbols []string) map[string]sentSnapshotRow {
+	out := map[string]sentSnapshotRow{}
+	for sym, rows := range loadSentimentInputs(ctx, db, market, symbols, false) {
+		if len(rows) > 0 {
+			out[sym] = rows[0]
 		}
 	}
 	return out
 }
 
 func loadSentimentSeriesForQC(ctx context.Context, db *sql.DB, market string, symbols []string) map[string][]sentSnapshotRow {
-	out := map[string][]sentSnapshotRow{}
-	if db == nil || len(symbols) == 0 {
-		return out
-	}
-	args := make([]any, 0, len(symbols)+1)
-	args = append(args, strings.ToUpper(strings.TrimSpace(market)))
-	for _, s := range symbols {
-		args = append(args, s)
-	}
-	rows, err := db.QueryContext(ctx, `
-SELECT symbol, DATE_FORMAT(as_of,'%Y-%m-%d'), IFNULL(score, 0),
-       IFNULL(ts_zscore, 0), IFNULL(cs_rank, 0), IFNULL(divergence, 0),
-       IFNULL(absa_score, 0), IFNULL(propagated_score, 0)
-FROM algo_symbol_sentiment
-WHERE market = ? AND as_of >= DATE_SUB(CURDATE(), INTERVAL 300 DAY)
-  AND symbol IN (`+inPlaceholders(len(symbols))+`)
-ORDER BY as_of ASC`, args...)
-	if err != nil {
-		return out
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var sym string
-		var r sentSnapshotRow
-		if rows.Scan(&sym, &r.AsOf, &r.Score, &r.TSZScore, &r.CSRank, &r.Divergence, &r.ABSAScore, &r.Propagated) == nil {
-			out[sym] = append(out[sym], r)
+	return loadSentimentInputs(ctx, db, market, symbols, true)
+}
+
+func normalizeResearchSubscore(value float64) float64 {
+	return math.Max(0, math.Min(100, value*100/30))
+}
+
+func crossSectionRegime(inputs []quantfactor.CrossSectionInput) quantfactor.RegimeState {
+	var advanced, total float64
+	for _, row := range inputs {
+		total++
+		if row.Components.Momentum > 0 {
+			advanced++
 		}
 	}
-	return out
+	breadth := 0.0
+	if total > 0 {
+		breadth = advanced / total
+	}
+	return quantfactor.DetectRegime(quantfactor.RegimeInput{BreadthRatio: breadth, HasBreadth: total > 0})
 }
 
 func loadHeatAnomalyLatest(ctx context.Context, db *sql.DB, market string, symbols []string) map[string]heatAnomalyRow {
@@ -442,11 +620,22 @@ func loadHeatAnomalyLatest(ctx context.Context, db *sql.DB, market string, symbo
 	for _, s := range symbols {
 		args = append(args, s)
 	}
-	rows, err := db.QueryContext(ctx, `
-SELECT symbol, IFNULL(score, 0), IFNULL(turnover_z, 0), IFNULL(change_pct, 0)
+	columns := []string{
+		"IFNULL(score,0), IFNULL(turnover_z,0), IFNULL(change_pct,0), IFNULL(anomaly_type,''), IFNULL(clv,0), IFNULL(chip_z,0), IFNULL(news_resonance,0)",
+		"IFNULL(score,0), IFNULL(turnover_z,0), IFNULL(change_pct,0)",
+	}
+	var rows *sql.Rows
+	var err error
+	for _, cols := range columns {
+		rows, err = db.QueryContext(ctx, `
+SELECT symbol, `+cols+`
 FROM algo_heat_anomaly
-WHERE market = ? AND symbol IN (`+inPlaceholders(len(symbols))+`)
+WHERE market = ? AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 5 DAY) AND trade_date <= CURDATE() AND symbol IN (`+inPlaceholders(len(symbols))+`)
 ORDER BY trade_date DESC`, args...)
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
 		return out
 	}
@@ -454,7 +643,12 @@ ORDER BY trade_date DESC`, args...)
 	for rows.Next() {
 		var sym string
 		var r heatAnomalyRow
-		if rows.Scan(&sym, &r.Score, &r.TurnoverZ, &r.ChangePct) == nil {
+		dest := []any{&sym, &r.Score, &r.TurnoverZ, &r.ChangePct}
+		rowColumns, _ := rows.Columns()
+		if len(rowColumns) == 8 {
+			dest = append(dest, &r.AnomalyType, &r.CLV, &r.ChipZ, &r.NewsResonance)
+		}
+		if rows.Scan(dest...) == nil {
 			if _, ok := out[sym]; !ok {
 				out[sym] = r
 			}
@@ -527,17 +721,21 @@ func enrichQCPanel(ctx context.Context, db *sql.DB, market string, p *factorqc.P
 	nD, nS := len(p.Dates), len(p.Symbols)
 	inds := loadSymbolIndustries(ctx, db, market, p.Symbols)
 	snap := loadSnapshotMeta(ctx, db, market, p.Symbols)
-	research := loadResearchFundamentals(ctx, db, p.Symbols)
 	fundamentalHistory := loadResearchFundamentalHistory(ctx, db, market, p.Symbols)
 	sentSeries := loadSentimentSeriesForQC(ctx, db, market, p.Symbols)
 	anomSeries := loadHeatAnomalySeries(ctx, db, market, p.Symbols)
 	sectorHistory := loadSectorHeatHistory(ctx, db, market, p.Dates)
 
 	p.Industry = make([]string, nS)
-	p.MarketCap = make([]float64, nS)
+	p.MarketCaps = loadMarketCapHistory(ctx, db, market, p.Dates, p.Symbols)
+	p.ActiveMask = LoadUniverseActiveMask(ctx, db, market, p.Dates, p.Symbols)
 	fundM := nanMatrix(nD, nS)
 	sentM := nanMatrix(nD, nS)
 	flowM := nanMatrix(nD, nS)
+	multiM := make([][]quantfactor.MultiSourceInputs, nD)
+	for i := range multiM {
+		multiM[i] = make([]quantfactor.MultiSourceInputs, nS)
+	}
 	for j, sym := range p.Symbols {
 		ind := inds[sym]
 		if ind == "" {
@@ -566,26 +764,12 @@ func enrichQCPanel(ctx context.Context, db *sql.DB, market string, p *factorqc.P
 			panelSectorChanges[dt][ind] = acc
 		}
 	}
-	isUS := strings.EqualFold(strings.TrimSpace(market), "US")
-
 	for j, sym := range p.Symbols {
 		ind := inds[sym]
 		if ind == "" {
 			ind = snap.Industries[sym]
 		}
 		p.Industry[j] = ind
-		mcap := snap.MarketCaps[sym]
-		if mcap <= 0 {
-			if rr, ok := research[sym]; ok && rr.MarketCapB > 0 {
-				mcap = rr.MarketCapB * 1e9
-			}
-		}
-		if mcap > 0 {
-			p.MarketCap[j] = mcap
-		} else {
-			p.MarketCap[j] = math.NaN()
-		}
-
 		// Point-in-time causal fundamental & sentiment / flow alignment per date row.
 		fHist := fundamentalHistory[sym]
 		fCursor := 0
@@ -602,6 +786,12 @@ func enrichQCPanel(ctx context.Context, db *sql.DB, market string, p *factorqc.P
 				fCursor++
 			}
 			if currentFundamental != nil {
+				multiM[i][j].HasFundamental = true
+				multiM[i][j].RatingScore = currentFundamental.TotalScore
+				multiM[i][j].ValuationScore = currentFundamental.Valuation
+				multiM[i][j].GrowthScore = currentFundamental.Growth
+				multiM[i][j].QualityScore = currentFundamental.Quality
+				multiM[i][j].TargetUpside = currentFundamental.Upside
 				fundVal, _, _ := quantfactor.ComputeMultiSourceFamilies(quantfactor.MultiSourceInputs{
 					HasFundamental: true,
 					RatingScore:    currentFundamental.TotalScore,
@@ -614,12 +804,22 @@ func enrichQCPanel(ctx context.Context, db *sql.DB, market string, p *factorqc.P
 					fundM[i][j] = *fundVal
 				}
 			}
-			for sCursor < len(sHist) && (sHist[sCursor].AsOf < dt || (isUS && sHist[sCursor].AsOf == dt)) {
+			for sCursor < len(sHist) && sHist[sCursor].AsOf < dt {
 				cur := sHist[sCursor]
 				lastSent = &cur
 				sCursor++
 			}
 			if lastSent != nil && sentimentIsFresh(lastSent.AsOf, dt) {
+				multiM[i][j].HasSentiment = true
+				multiM[i][j].SentimentScore = lastSent.Score
+				multiM[i][j].ABSAScore = lastSent.ABSAScore
+				multiM[i][j].TSZScore = lastSent.TSZScore
+				multiM[i][j].CSRank = lastSent.CSRank
+				multiM[i][j].Divergence = lastSent.Divergence
+				multiM[i][j].PropagatedScore = lastSent.Propagated
+				multiM[i][j].ABSASurprise = lastSent.ABSASurprise
+				multiM[i][j].ABSANovelty = lastSent.ABSANovelty
+				multiM[i][j].HighRiskCount = lastSent.HighRiskCount
 				_, sv, _ := quantfactor.ComputeMultiSourceFamilies(quantfactor.MultiSourceInputs{
 					HasSentiment:    true,
 					SentimentScore:  lastSent.Score,
@@ -628,12 +828,16 @@ func enrichQCPanel(ctx context.Context, db *sql.DB, market string, p *factorqc.P
 					CSRank:          lastSent.CSRank,
 					Divergence:      lastSent.Divergence,
 					PropagatedScore: lastSent.Propagated,
+					ABSASurprise:    lastSent.ABSASurprise, ABSANovelty: lastSent.ABSANovelty, HighRiskCount: lastSent.HighRiskCount,
 				})
 				if sv != nil {
 					sentM[i][j] = *sv
 				}
 			}
 			if ar, ok := aByDate[dt]; ok {
+				multiM[i][j].HasSectorFlow = true
+				multiM[i][j].AnomalyScore = ar.Score
+				multiM[i][j].TurnoverZ = ar.TurnoverZ
 				secChg := ar.ChangePct
 				secHeat := 50.0
 				if ind != "" {
@@ -660,4 +864,5 @@ func enrichQCPanel(ctx context.Context, db *sql.DB, market string, p *factorqc.P
 	p.Fundamental = fundM
 	p.Sentiment = sentM
 	p.SectorFlow = flowM
+	p.MultiSources = multiM
 }

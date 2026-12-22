@@ -92,6 +92,35 @@ func trailingReturnsFromBars(bars []factor.Bar) []float64 {
 	return rets
 }
 
+func datedReturnsFromBars(bars []factor.Bar) []factor.DatedReturn {
+	if len(bars) < 2 {
+		return nil
+	}
+	start := len(bars) - 61
+	if start < 0 {
+		start = 0
+	}
+	out := make([]factor.DatedReturn, 0, len(bars)-start-1)
+	for i := start + 1; i < len(bars); i++ {
+		if bars[i-1].Close > 0 && bars[i].Close > 0 {
+			out = append(out, factor.DatedReturn{Date: bars[i].Date, Ret: bars[i].Close/bars[i-1].Close - 1})
+		}
+	}
+	return out
+}
+
+func extractScore(opp map[string]interface{}) float64 {
+	if value, ok := opp["score"].(float64); ok {
+		return value
+	}
+	if score, ok := opp["score"].(map[string]interface{}); ok {
+		if value, ok := score["total"].(float64); ok {
+			return value
+		}
+	}
+	return 0
+}
+
 func pearsonTailCorr(a, b []float64) (float64, bool) {
 	n := len(a)
 	if len(b) < n {
@@ -172,6 +201,17 @@ func ApplyPortfolioRiskOverlay(
 	if len(buyCands) == 0 {
 		return out
 	}
+	sort.SliceStable(buyCands, func(i, j int) bool {
+		si, sj := extractScore(buyCands[i]), extractScore(buyCands[j])
+		if si != sj {
+			return si > sj
+		}
+		mi, mj := strings.ToUpper(strings.TrimSpace(fmt.Sprint(buyCands[i]["market"]))), strings.ToUpper(strings.TrimSpace(fmt.Sprint(buyCands[j]["market"])))
+		if mi != mj {
+			return mi < mj
+		}
+		return strings.ToUpper(strings.TrimSpace(fmt.Sprint(buyCands[i]["symbol"]))) < strings.ToUpper(strings.TrimSpace(fmt.Sprint(buyCands[j]["symbol"])))
+	})
 
 	// 汇总当前持仓行业敞口与近 60 日收益率
 	heldSyms := make([]struct {
@@ -211,7 +251,7 @@ func ApplyPortfolioRiskOverlay(
 			indHeldMV[ind] += h.mv
 		}
 		if bars, err := repo.LoadDailyBars(ctx, h.mkt, h.sym, 70); err == nil && len(bars) >= 16 {
-			heldRets[h.sym] = trailingReturnsFromBars(bars)
+			heldRets[h.mkt+":"+strings.ToUpper(h.sym)] = trailingReturnsFromBars(bars)
 		}
 	}
 
@@ -227,7 +267,7 @@ func ApplyPortfolioRiskOverlay(
 	}
 	var idxCloses []float64
 	for _, idxSym := range idxMap[primaryMkt] {
-		if bars, err := repo.LoadDailyBars(ctx, primaryMkt, idxSym, 90); err == nil && len(bars) >= 25 {
+		if bars, err := repo.LoadDailyBars(ctx, primaryMkt, idxSym, 140); err == nil && len(bars) >= 25 {
 			for _, b := range bars {
 				if b.Close > 0 {
 					idxCloses = append(idxCloses, b.Close)
@@ -256,6 +296,7 @@ func ApplyPortfolioRiskOverlay(
 	indCapUSD := refEquity * 0.35
 
 	candRets := map[string][]float64{}
+	candDatedRets := map[string][]factor.DatedReturn{}
 	hasAnyBars := false
 	for _, opp := range buyCands {
 		sym := strings.TrimSpace(fmt.Sprint(opp["symbol"]))
@@ -264,7 +305,9 @@ func ApplyPortfolioRiskOverlay(
 			mkt = "US"
 		}
 		if bars, err := repo.LoadDailyBars(ctx, mkt, sym, 70); err == nil && len(bars) >= 16 {
-			candRets[sym] = trailingReturnsFromBars(bars)
+			key := mkt + ":" + strings.ToUpper(sym)
+			candRets[key] = trailingReturnsFromBars(bars)
+			candDatedRets[key] = datedReturnsFromBars(bars)
 			hasAnyBars = true
 		}
 	}
@@ -296,7 +339,8 @@ func ApplyPortfolioRiskOverlay(
 		}
 
 		// 2) 相关性去重（与现有持仓 + 已保留候选比较，corr > 0.75 去重跳过）
-		rets := candRets[sym]
+		key := mkt + ":" + strings.ToUpper(sym)
+		rets := candRets[key]
 		dupWith := ""
 		dupCorr := 0.0
 		for hSym, hr := range heldRets {
@@ -323,24 +367,40 @@ func ApplyPortfolioRiskOverlay(
 			continue
 		}
 
-		keptRets[sym] = rets
+		keptRets[key] = rets
 		keptBuys = append(keptBuys, opp)
-		scoreVal, _ := opp["score"].(float64)
+		scoreVal := extractScore(opp)
 		if scoreVal <= 0 {
 			conf, _ := opp["confidence"].(int)
 			scoreVal = float64(conf)
 		}
+		maxWeight, _ := opp["maxWeight"].(float64)
 		pCands = append(pCands, factor.PortfolioCandidate{
-			Symbol:   sym,
-			Market:   mkt,
-			Industry: ind,
-			Score:    scoreVal,
-			Returns:  rets,
+			Symbol:       key,
+			Market:       mkt,
+			Industry:     ind,
+			Score:        scoreVal,
+			Returns:      rets,
+			DatedReturns: candDatedRets[key],
+			MaxWeight:    maxWeight,
 		})
 	}
 
 	if maxBuySymbols <= 0 {
 		maxBuySymbols = len(pCands)
+	}
+	priorHoldings := map[string]float64{}
+	if netAssets > 0 {
+		for _, p := range positions {
+			if tradeexec.PositionQuantity(&p) <= 0 {
+				continue
+			}
+			sym, mkt := tradeexec.ParseSymbolMarket(p.Symbol, "US")
+			mv := tradeexec.ExistingPositionMarketValue(&p, p.LastPrice, &fx)
+			if mv > 0 {
+				priorHoldings[mkt+":"+strings.ToUpper(sym)] += mv / netAssets
+			}
+		}
 	}
 	pRes := factor.ConstructPortfolio(pCands, factor.PortfolioOptions{
 		MaxPicks:          maxBuySymbols,
@@ -350,9 +410,12 @@ func ApplyPortfolioRiskOverlay(
 		MinSingleWeight:   0.08,
 		MaxSingleWeight:   0.45,
 		GrossExposure:     expMult,
+		PriorHoldings:     priorHoldings,
+		RebalanceBuffer:   0.02,
+		TurnoverPenalty:   0.01,
 	})
 
-	cashScaled := math.Max(0, availableCash) * expMult
+	cashScaled := math.Max(0, availableCash)
 	grossRoom := math.Max(0, refEquity*tradeexec.MaxGrossExposurePct*expMult-totalMV)
 	deployable := math.Min(cashScaled, grossRoom)
 
@@ -368,7 +431,8 @@ func ApplyPortfolioRiskOverlay(
 		if mkt == "" {
 			mkt = "US"
 		}
-		al, ok := allocBySym[sym]
+		key := mkt + ":" + strings.ToUpper(sym)
+		al, ok := allocBySym[key]
 		if !ok {
 			continue
 		}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,9 +38,13 @@ var coreCIKTickers = map[string]string{
 
 var cikRE = regexp.MustCompile(`\((\d{10})\)`)
 var itemRE = regexp.MustCompile(`(?i)\bitem\s+([1-8]\.\d{2})\b`)
+var form4TransactionRE = regexp.MustCompile(`(?is)<transactioncode>\s*([A-Z])\s*</transactioncode>`)
+var secHrefRE = regexp.MustCompile(`(?i)href=["']([^"']+)["']`)
+var secClassificationRE = regexp.MustCompile(`\[(?:Form4:[^\]]+|8-K[^\]]+)\]`)
+var transactionTextRE = regexp.MustCompile(`(?i)(?:transactioncode|transaction code|\bcode)\s*[:=]?\s*[<\w/]*\s*([PSMFA])\b`)
 
 func loadCIKTickersHTTP(ctx context.Context, c *Client) (map[string]string, error) {
-	body, err := c.get(ctx, "https://www.sec.gov/files/company_tickers.json", "https://www.sec.gov/")
+	body, err := c.getWithUA(ctx, "https://www.sec.gov/files/company_tickers.json", "https://www.sec.gov/", secUserAgent)
 	if err != nil {
 		return nil, err
 	}
@@ -76,14 +81,17 @@ func (c *Client) secCIKTickers(ctx context.Context) map[string]string {
 	for k, v := range coreCIKTickers {
 		m[k] = v
 	}
+	cacheTTL := 24 * time.Hour
 	if secCIKLoader != nil {
 		if loaded, err := secCIKLoader(ctx, c); err == nil {
 			for k, v := range loaded {
 				m[k] = v
 			}
+		} else {
+			cacheTTL = 5 * time.Minute
 		}
 	}
-	secCIKCache, secCIKExpiry = m, time.Now().Add(24*time.Hour)
+	secCIKCache, secCIKExpiry = m, time.Now().Add(cacheTTL)
 	return m
 }
 
@@ -225,10 +233,10 @@ func classifyForm4(s string) string {
 	if strings.Contains(l, "<transactioncode>s</transactioncode>") {
 		return "[Form4:公开市场减持]"
 	}
-	if strings.Contains(l, "transaction code p") || regexp.MustCompile(`(?i)(?:transactioncode|transaction code|\bcode)\s*[:=]?\s*[<\w/]*\s*p\b`).MatchString(s) {
+	if strings.Contains(l, "transaction code p") || transactionTextRE.MatchString(s) && strings.EqualFold(transactionTextRE.FindStringSubmatch(s)[1], "P") {
 		return "[Form4:公开市场增持]"
 	}
-	if strings.Contains(l, "transaction code s") || regexp.MustCompile(`(?i)(?:transactioncode|transaction code|\bcode)\s*[:=]?\s*[<\w/]*\s*s\b`).MatchString(s) {
+	if strings.Contains(l, "transaction code s") || transactionTextRE.MatchString(s) && strings.EqualFold(transactionTextRE.FindStringSubmatch(s)[1], "S") {
 		return "[Form4:公开市场减持]"
 	}
 	if strings.Contains(l, "transaction code m") || strings.Contains(l, "transaction code f") || strings.Contains(l, "transaction code a") {
@@ -239,19 +247,100 @@ func classifyForm4(s string) string {
 
 func classifyForm4XML(body []byte) string {
 	raw := strings.ToLower(string(body))
+	classification := ""
 	if strings.Contains(raw, "10b5-1") || strings.Contains(raw, "10b5–1") {
-		return "[Form4:10b5-1计划]"
+		classification = "[Form4:10b5-1计划]"
+	} else if match := form4TransactionRE.FindSubmatch(body); len(match) == 2 {
+		switch strings.ToUpper(string(match[1])) {
+		case "P":
+			classification = "[Form4:公开市场增持]"
+		case "S":
+			classification = "[Form4:公开市场减持]"
+		case "M", "F", "A":
+			classification = "[Form4:常规行权/授予]"
+		}
 	}
-	if strings.Contains(raw, "<transactioncode>p</transactioncode>") {
-		return "[Form4:公开市场增持]"
+	if classification == "" {
+		classification = classifyForm4(StripHTML(string(body)))
 	}
-	if strings.Contains(raw, "<transactioncode>s</transactioncode>") {
-		return "[Form4:公开市场减持]"
+	return classification + form4StructuredMarker(body)
+}
+
+func form4StructuredMarker(body []byte) string {
+	decoder := xml.NewDecoder(strings.NewReader(string(body)))
+	var owner, title, code, sharesRaw, priceRaw string
+	stack := make([]string, 0, 16)
+	for {
+		tok, err := decoder.Token()
+		if err != nil {
+			break
+		}
+		switch value := tok.(type) {
+		case xml.StartElement:
+			stack = append(stack, strings.ToLower(value.Name.Local))
+		case xml.EndElement:
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		case xml.CharData:
+			text := strings.TrimSpace(string(value))
+			if text == "" || len(stack) == 0 {
+				continue
+			}
+			last := stack[len(stack)-1]
+			if last == "value" && len(stack) >= 2 {
+				switch stack[len(stack)-2] {
+				case "transactionshares":
+					if sharesRaw == "" {
+						sharesRaw = text
+					}
+				case "transactionpricepershare":
+					if priceRaw == "" {
+						priceRaw = text
+					}
+				}
+			} else {
+				switch last {
+				case "rptownername":
+					if owner == "" {
+						owner = text
+					}
+				case "officertitle":
+					if title == "" {
+						title = text
+					}
+				case "transactioncode":
+					if code == "" {
+						code = strings.ToUpper(text)
+					}
+				}
+			}
+		}
 	}
-	if strings.Contains(raw, "<transactioncode>m</transactioncode>") || strings.Contains(raw, "<transactioncode>f</transactioncode>") || strings.Contains(raw, "<transactioncode>a</transactioncode>") {
-		return "[Form4:常规行权/授予]"
+	if code == "" {
+		return ""
 	}
-	return classifyForm4(StripHTML(string(body)))
+	parts := []string{code}
+	shares, sharesErr := strconv.ParseFloat(strings.ReplaceAll(sharesRaw, ",", ""), 64)
+	price, priceErr := strconv.ParseFloat(strings.ReplaceAll(priceRaw, ",", ""), 64)
+	if sharesErr == nil && shares > 0 {
+		parts = append(parts, fmt.Sprintf("shares=%s", strconv.FormatFloat(shares, 'f', -1, 64)))
+		if priceErr == nil && price >= 0 {
+			parts = append(parts, fmt.Sprintf("usd=%.2f", shares*price))
+		}
+	}
+	insider := strings.TrimSpace(owner)
+	if title != "" {
+		if insider != "" {
+			insider += " (" + strings.TrimSpace(title) + ")"
+		} else {
+			insider = strings.TrimSpace(title)
+		}
+	}
+	if insider != "" {
+		parts = append(parts, "insider="+strings.Join(strings.Fields(insider), "_"))
+	}
+	return " [Form4:" + strings.Join(parts, " ") + "]"
 }
 
 func enrichSECItems(ctx context.Context, c *Client, items []Item) []Item {
@@ -268,22 +357,61 @@ func enrichSECItems(ctx context.Context, c *Client, items []Item) []Item {
 			continue
 		}
 		idxCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		body, err := c.get(idxCtx, items[i].URL, "https://www.sec.gov/")
-		cancel()
+		body, err := c.getWithUA(idxCtx, items[i].URL, "https://www.sec.gov/", secUserAgent)
 		count++
 		if err != nil || len(body) == 0 {
+			cancel()
 			continue
 		}
 		if strings.Contains(items[i].Title, "[SEC Form 4") {
-			items[i].Content = classifyForm4XML(body) + " " + items[i].Content
+			detail := secDetailURL(items[i].URL, body, true)
+			if detail != items[i].URL {
+				if detailBody, detailErr := c.getWithUA(idxCtx, detail, items[i].URL, secUserAgent); detailErr == nil && len(detailBody) > 0 {
+					body = detailBody
+					items[i].URL = detail
+				}
+			}
+			content := secClassificationRE.ReplaceAllString(items[i].Content, "")
+			items[i].Content = classifyForm4XML(body) + " " + strings.TrimSpace(content)
 		} else {
+			detail := secDetailURL(items[i].URL, body, false)
+			if detail != items[i].URL {
+				if detailBody, detailErr := c.getWithUA(idxCtx, detail, items[i].URL, secUserAgent); detailErr == nil && len(detailBody) > 0 {
+					body = detailBody
+					items[i].URL = detail
+				}
+			}
 			text := StripHTML(string(body))
 			if text != "" {
-				items[i].Content = Truncate(items[i].Content+" | 正文摘要: "+text, contentMax)
+				content := secClassificationRE.ReplaceAllString(items[i].Content, "")
+				items[i].Content = Truncate(classify8K(text)+" "+strings.TrimSpace(content)+" | 正文摘要: "+text, contentMax)
 			}
 		}
+		cancel()
 	}
 	return items
+}
+
+func secDetailURL(indexURL string, body []byte, form4 bool) string {
+	base, err := url.Parse(indexURL)
+	if err != nil {
+		return indexURL
+	}
+	for _, match := range secHrefRE.FindAllSubmatch(body, -1) {
+		ref := strings.TrimSpace(string(match[1]))
+		lower := strings.ToLower(ref)
+		if form4 && !strings.HasSuffix(lower, ".xml") {
+			continue
+		}
+		if !form4 && !strings.HasSuffix(lower, ".htm") && !strings.HasSuffix(lower, ".html") {
+			continue
+		}
+		resolved, err := base.Parse(ref)
+		if err == nil {
+			return resolved.String()
+		}
+	}
+	return indexURL
 }
 
 func normalizeHKCodeForTitle(raw string) string {
@@ -319,7 +447,7 @@ func (c *Client) fetchHKEX(ctx context.Context) ([]Item, error) {
 	toDate := nowHK.Format("20060102")
 	canonical := fmt.Sprintf(
 		"https://www1.hkexnews.hk/search/titleSearchServlet.do?sortDir=0&sortByOptions=DateTime&category=0&market=SEHK&stockId=-1&documentType=-1&fromDate=%s&toDate=%s&title=&searchType=0&t1code=-2&t2Gcode=-2&t2code=-2&rowRange=%d&lang=ZH",
-		fromDate, toDate, filingLimit,
+		fromDate, toDate, filingLimit*2,
 	)
 	body, err := c.get(ctx, canonical, "https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=zh")
 	if err != nil {
@@ -418,9 +546,11 @@ func formatCNCodeForTitle(raw string) string {
 		return code
 	}
 	switch {
-	case strings.HasPrefix(code, "6") || strings.HasPrefix(code, "9"):
+	case strings.HasPrefix(code, "92"):
+		return code + ".BJ"
+	case strings.HasPrefix(code, "6") || strings.HasPrefix(code, "900"):
 		return code + ".SH"
-	case strings.HasPrefix(code, "4") || strings.HasPrefix(code, "8") || strings.HasPrefix(code, "92"):
+	case strings.HasPrefix(code, "4") || strings.HasPrefix(code, "8"):
 		return code + ".BJ"
 	default:
 		return code + ".SZ"
@@ -428,15 +558,44 @@ func formatCNCodeForTitle(raw string) string {
 }
 
 func (c *Client) fetchCNInfo(ctx context.Context) ([]Item, error) {
+	columns := []string{"sse", "szse", "bj"}
+	type result struct {
+		items []Item
+		err   error
+	}
+	results := make(chan result, len(columns))
+	for _, column := range columns {
+		go func(column string) {
+			items, err := c.fetchCNInfoColumn(ctx, column)
+			results <- result{items: items, err: err}
+		}(column)
+	}
+	out := make([]Item, 0, filingLimit*3)
+	var lastErr error
+	for range columns {
+		r := <-results
+		if r.err != nil {
+			lastErr = r.err
+			continue
+		}
+		out = append(out, r.items...)
+	}
+	if len(out) == 0 && lastErr != nil {
+		return nil, lastErr
+	}
+	return out, nil
+}
+
+func (c *Client) fetchCNInfoColumn(ctx context.Context, column string) ([]Item, error) {
 	canonical := "https://www.cninfo.com.cn/new/hisAnnouncement/query"
 	nowCN := time.Now().In(time.FixedZone("CST", 8*3600))
 	seDate := nowCN.AddDate(0, 0, -2).Format("2006-01-02") + "~" + nowCN.Format("2006-01-02")
 	form := url.Values{}
 	form.Set("pageNum", "1")
 	form.Set("pageSize", "30")
-	form.Set("column", "szse")
+	form.Set("column", column)
 	form.Set("tabName", "fulltext")
-	form.Set("category", "category_ndbg_szsh;category_bndbg_szsh;category_yjdbg_szsh;category_sdbg_szsh;category_yjygjxz_szsh;category_qyfpxzcs_szsh")
+	form.Set("category", "category_ndbg_szsh;category_bndbg_szsh;category_yjdbg_szsh;category_sdbg_szsh;category_yjygjxz_szsh;category_qyfpxzcs_szsh;category_lcdd_szsh;category_xzcf_szsh;category_tjfx_szsh;category_zhtz_szsh;category_zf_szsh;category_gqzy_szsh;category_hg_szsh;category_jz_szsh")
 	form.Set("seDate", seDate)
 	form.Set("isHLtitle", "false")
 

@@ -256,6 +256,23 @@ func TestValidateDebateCitationsAndNumbers(t *testing.T) {
 	}
 }
 
+func TestValidateDebateCitationScopeIncludesSentenceLocalRefs(t *testing.T) {
+	evs := []EvidenceItem{
+		{ID: "src1", Source: "财报", Summary: "收入增长 12.5%"},
+		{ID: "src2", Source: "行情", Summary: "收盘价 185.2"},
+	}
+	text := "收入增长 12.5% [src1]。收盘价 185.2 [src2]。"
+	citOK, numOK, warnings := ValidateDebateCitationsAndNumbers(evs, text, []string{"src1", "src2"})
+	if !citOK || !numOK || len(warnings) != 0 {
+		t.Fatalf("sentence-local citations should validate their own claims, got cit=%v num=%v warnings=%v", citOK, numOK, warnings)
+	}
+	text = "收入增长 99.9% [src1]。收盘价 185.2 [src2]。"
+	_, numOK, warnings = ValidateDebateCitationsAndNumbers(evs, text, []string{"src1", "src2"})
+	if numOK || len(warnings) == 0 {
+		t.Fatalf("wrong numeric claim should fail sentence-local evidence check, got num=%v warnings=%v", numOK, warnings)
+	}
+}
+
 func TestRunBullBearRiskDebateLowersConfidenceOnHallucination(t *testing.T) {
 	var turn int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

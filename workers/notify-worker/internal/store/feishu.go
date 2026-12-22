@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	mwcfg "github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/config"
+	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/newscollect"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/timeutil"
 )
 
@@ -57,8 +59,9 @@ func (s *Service) Close() error {
 
 func (s *Service) RunFeishuPush(ctx context.Context) (map[string]interface{}, error) {
 	ratingAlertsSent, _ := PushRatingChangeAlerts(ctx, s.db)
-	if !timeutil.IsCNTradingDay(time.Now()) {
-		return map[string]interface{}{"skipped": true, "reason": "non_trading_day", "ratingAlertsSent": ratingAlertsSent}, nil
+	falsificationAlertsSent, _ := s.PushFalsificationAlerts(ctx)
+	if !IsCNTradingDay(s.db, time.Now()) {
+		return map[string]interface{}{"skipped": true, "reason": "non_trading_day", "ratingAlertsSent": ratingAlertsSent, "falsificationAlertsSent": falsificationAlertsSent}, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT sub_id, user_id, personal_enabled, group_enabled, personal_webhook, group_webhook,
@@ -129,7 +132,7 @@ FROM plat_feishu_subscription`)
 			_, _ = s.db.ExecContext(ctx, `UPDATE plat_feishu_subscription SET last_error=?, update_time=NOW() WHERE sub_id=?`, lastErr, sub.subID)
 		}
 	}
-	return map[string]interface{}{"skipped": false, "sent": sent, "silent": silent, "ratingAlertsSent": ratingAlertsSent}, nil
+	return map[string]interface{}{"skipped": false, "sent": sent, "silent": silent, "ratingAlertsSent": ratingAlertsSent, "falsificationAlertsSent": falsificationAlertsSent}, nil
 }
 
 func (s *Service) latestOpenList(ctx context.Context, userID int64) (map[string]interface{}, []map[string]interface{}, string, error) {
@@ -210,7 +213,57 @@ func dueNow(pushTime, timezone string, now time.Time) bool {
 		fmt.Sscan(parts[0], &hour)
 		fmt.Sscan(parts[1], &minute)
 	}
-	return local.Hour() == hour && local.Minute() >= minute && local.Minute() < minute+5
+	nowMin := local.Hour()*60 + local.Minute()
+	targetMin := hour*60 + minute
+	return (nowMin-targetMin+1440)%1440 < 5
+}
+
+var tradingDayCache = struct {
+	sync.Mutex
+	m map[string]tradingDayCacheEntry
+}{m: make(map[string]tradingDayCacheEntry)}
+
+type tradingDayCacheEntry struct {
+	trading bool
+	expires time.Time
+}
+
+// IsCNTradingDay consults the database holiday calendar first and falls back to weekdays.
+func IsCNTradingDay(db *sql.DB, now time.Time) bool {
+	date := now.In(timeutil.Shanghai).Format("2006-01-02")
+	cacheKey := fmt.Sprintf("%p:%s", db, date)
+	tradingDayCache.Lock()
+	if entry, ok := tradingDayCache.m[cacheKey]; ok && now.Before(entry.expires) {
+		tradingDayCache.Unlock()
+		return entry.trading
+	}
+	for key, entry := range tradingDayCache.m {
+		if !now.Before(entry.expires) {
+			delete(tradingDayCache.m, key)
+		}
+	}
+	tradingDayCache.Unlock()
+	weekday := now.In(timeutil.Shanghai).Weekday()
+	result := weekday != time.Saturday && weekday != time.Sunday
+	if db != nil {
+		var holiday int
+		err := db.QueryRow("SELECT 1 FROM market_holiday WHERE market='CN' AND holiday_date=? LIMIT 1", date).Scan(&holiday)
+		if err == nil {
+			result = false
+		}
+	}
+	tradingDayCache.Lock()
+	tradingDayCache.m[cacheKey] = tradingDayCacheEntry{trading: result, expires: now.Add(time.Hour)}
+	tradingDayCache.Unlock()
+	return result
+}
+
+func isMissingTableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "1146") || (strings.Contains(s, "table") && strings.Contains(s, "doesn't exist"))
 }
 
 // FIX 2026-11-22 (S4/R5c): 推送前再次做白名单校验（库中可能存有历史恶意地址），
@@ -395,7 +448,7 @@ func pushSentimentRiskAlertsWithSender(
 		return 0, nil
 	}
 
-	alertRows, err := db.QueryContext(ctx, `
+	alertQuery := fmt.Sprintf(`
 SELECT w.user_id, w.symbol, w.market, COALESCE(NULLIF(w.name,''), NULLIF(ss.name,''), w.symbol),
        ss.score, COALESCE(ss.news_count, 0), COALESCE(ss.last_title, ''), COALESCE(ev.max_ratio, 0)
 FROM market_watchlist w
@@ -404,17 +457,21 @@ JOIN (
   FROM algo_symbol_sentiment
   WHERE as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
   GROUP BY symbol, market
-) latest ON latest.symbol = w.symbol AND latest.market = w.market
-JOIN algo_symbol_sentiment ss ON ss.symbol = latest.symbol AND ss.market = latest.market AND ss.as_of = latest.max_as_of
+) latest ON %s = %s AND UPPER(latest.market) = UPPER(w.market)
+JOIN algo_symbol_sentiment ss ON %s = %s AND UPPER(ss.market) = UPPER(w.market) AND ss.as_of = latest.max_as_of
 LEFT JOIN (
   SELECT symbol, market, MAX(ratio) AS max_ratio
   FROM algo_news_event
   WHERE day >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
   GROUP BY symbol, market
-) ev ON ev.symbol = w.symbol AND ev.market = w.market
+) ev ON %s = %s AND UPPER(ev.market) = UPPER(w.market)
 WHERE w.enabled = '1'
   AND (ss.score <= -50 OR (COALESCE(ev.max_ratio, 0) >= 3.0 AND ss.score <= -20))
-ORDER BY ss.score ASC`)
+ORDER BY ss.score ASC`,
+		canonicalSQLSymbol("w.symbol", "w.market"), canonicalSQLSymbol("latest.symbol", "latest.market"),
+		canonicalSQLSymbol("w.symbol", "w.market"), canonicalSQLSymbol("ss.symbol", "ss.market"),
+		canonicalSQLSymbol("w.symbol", "w.market"), canonicalSQLSymbol("ev.symbol", "ev.market"))
+	alertRows, err := db.QueryContext(ctx, alertQuery)
 	if err != nil {
 		return 0, err
 	}
@@ -536,6 +593,140 @@ func PushRatingChangeAlerts(ctx context.Context, db *sql.DB) (int, error) {
 	return pushRatingChangeAlertsWithSender(ctx, db, postWebhook)
 }
 
+type falsificationAlertItem struct {
+	ID                                          int64
+	Market, Symbol, CheckDate, Metric, Operator string
+	Threshold, Actual                           sql.NullFloat64
+	Reason                                      sql.NullString
+}
+
+func buildFalsificationAlertCard(items []falsificationAlertItem) map[string]interface{} {
+	lines := make([]string, 0, len(items))
+	for i, item := range items {
+		if i >= 12 {
+			break
+		}
+		threshold, actual := "未设置", "未设置"
+		if item.Threshold.Valid {
+			threshold = strconv.FormatFloat(item.Threshold.Float64, 'f', -1, 64)
+		}
+		if item.Actual.Valid {
+			actual = strconv.FormatFloat(item.Actual.Float64, 'f', -1, 64)
+		}
+		reason := strings.TrimSpace(item.Reason.String)
+		if reason == "" {
+			reason = "触发监控条件"
+		}
+		lines = append(lines, fmt.Sprintf("- **%s/%s** · %s：阈值 %s %s，实际值 %s · %s", item.Symbol, item.Market, item.Metric, item.Operator, threshold, actual, reason))
+	}
+	body := strings.Join(lines, string(rune(10)))
+	if body == "" {
+		body = "暂无选股逻辑证伪记录"
+	}
+	return map[string]interface{}{
+		"msg_type": "interactive",
+		"card": map[string]interface{}{
+			"header": map[string]interface{}{"title": map[string]interface{}{"tag": "plain_text", "content": "选股逻辑证伪预警"}, "template": "orange"},
+			"elements": []map[string]interface{}{
+				{"tag": "div", "text": map[string]interface{}{"tag": "lark_md", "content": body}},
+				{"tag": "hr"},
+				{"tag": "note", "elements": []map[string]interface{}{{"tag": "plain_text", "content": disclaimer}}},
+			},
+		},
+	}
+}
+
+func (s *Service) PushFalsificationAlerts(ctx context.Context) (int, error) {
+	if s == nil {
+		return 0, nil
+	}
+	return pushFalsificationAlertsWithSender(ctx, s.db, postWebhook)
+}
+
+func pushFalsificationAlertsWithSender(ctx context.Context, db *sql.DB, sender func(context.Context, string, map[string]interface{}) (bool, string)) (int, error) {
+	if db == nil {
+		return 0, nil
+	}
+	rows, err := db.QueryContext(ctx, "SELECT id, market, symbol, DATE_FORMAT(check_date,'%Y-%m-%d'), trigger_metric, trigger_op, trigger_threshold, actual_value, reason FROM market_stock_pick_falsification WHERE triggered=1 AND alerted=0 ORDER BY check_date DESC LIMIT 50")
+	if err != nil {
+		if isMissingTableErr(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	items := make([]falsificationAlertItem, 0, 50)
+	for rows.Next() {
+		var item falsificationAlertItem
+		if rows.Scan(&item.ID, &item.Market, &item.Symbol, &item.CheckDate, &item.Metric, &item.Operator, &item.Threshold, &item.Actual, &item.Reason) == nil {
+			items = append(items, item)
+		}
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return 0, rowsErr
+	}
+	if len(items) == 0 {
+		return 0, nil
+	}
+	subs, _, err := listActiveFeishuSubscribers(ctx, db)
+	if err != nil {
+		return 0, err
+	}
+	sent := 0
+	for _, item := range items {
+		matchedSubs := make([]feishuSubWebhook, 0)
+		for _, sub := range subs {
+			watched, watchErr := loadUserWatchlist(ctx, db, sub.userID)
+			if watchErr != nil {
+				return sent, watchErr
+			}
+			market := strings.ToUpper(strings.TrimSpace(item.Market))
+			key := market + "|" + canonicalAlertSymbol(item.Symbol, market)
+			if watched[key] || watched["|"+canonicalAlertSymbol(item.Symbol, market)] || watched["|"+strings.ToUpper(strings.TrimSpace(item.Symbol))] {
+				matchedSubs = append(matchedSubs, sub)
+			}
+		}
+		if len(matchedSubs) == 0 {
+			continue
+		}
+		claim, claimErr := db.ExecContext(ctx, "UPDATE market_stock_pick_falsification SET alerted=1 WHERE id=? AND triggered=1 AND alerted=0", item.ID)
+		if claimErr != nil {
+			if isMissingTableErr(claimErr) {
+				return sent, nil
+			}
+			return sent, claimErr
+		}
+		claimed, claimErr := claim.RowsAffected()
+		if claimErr != nil {
+			return sent, claimErr
+		}
+		if claimed == 0 {
+			continue
+		}
+		card := buildFalsificationAlertCard([]falsificationAlertItem{item})
+		itemSent := false
+		for _, sub := range matchedSubs {
+			if sub.personalEnabled == "1" && sub.personalWebhook.Valid && sub.personalWebhook.String != "" {
+				if ok, _ := sender(ctx, sub.personalWebhook.String, card); ok {
+					sent++
+					itemSent = true
+				}
+			}
+			if sub.groupEnabled == "1" && sub.groupWebhook.Valid && sub.groupWebhook.String != "" {
+				if ok, _ := sender(ctx, sub.groupWebhook.String, card); ok {
+					sent++
+					itemSent = true
+				}
+			}
+		}
+		if !itemSent {
+			_, _ = db.ExecContext(ctx, "UPDATE market_stock_pick_falsification SET alerted=0 WHERE id=? AND alerted=1", item.ID)
+		}
+	}
+	return sent, nil
+}
+
 func pushRatingChangeAlertsWithSender(
 	ctx context.Context,
 	db *sql.DB,
@@ -604,19 +795,30 @@ ORDER BY change_time DESC LIMIT 20`)
 
 // HighRiskEventAlertItem represents a newly detected severe negative corporate event impact.
 type HighRiskEventAlertItem struct {
-	ImpactID        int64
-	ClusterID       int64
-	AnalysisVersion int
-	Symbol          string
-	Market          string
-	EventType       string
-	Sentiment       float64
-	Surprise        float64
-	RepTitle        string
-	RepSource       string
-	RepURL          string
-	Summary         string
-	WatchlistHit    bool
+	ImpactID          int64
+	ClusterID         int64
+	AnalysisVersion   int
+	Symbol            string
+	Market            string
+	Role              string
+	EventType         string
+	Sentiment         float64
+	Surprise          float64
+	Salience          float64
+	Confidence        float64
+	SourceCount       int
+	VerificationState string
+	RepTitle          string
+	RepSource         string
+	RepURL            string
+	Summary           string
+	WatchlistHit      bool
+	Relevance         float64
+	Urgency           float64
+	Clarification     bool
+	Alerted           bool
+	Revoked           bool
+	HighRisk          bool
 }
 
 func isUnknownColumnErr(err error) bool {
@@ -641,7 +843,27 @@ func canonicalAlertSymbol(symbol, market string) string {
 	return s
 }
 
+func canonicalSQLSymbol(column, marketColumn string) string {
+	upperMarket := "UPPER(" + marketColumn + ")"
+	upperSymbol := "UPPER(" + column + ")"
+	hkCode := "CAST(REPLACE(" + upperSymbol + ",'.HK','') AS UNSIGNED)"
+	return "CASE WHEN " + upperMarket + "='HK' THEN LPAD(" + hkCode + ",4,'0') WHEN " + upperMarket + "='CN' THEN REPLACE(REPLACE(REPLACE(" + upperSymbol + ",'.SH',''),'.SZ',''),'.BJ','') WHEN " + upperMarket + "='US' THEN REPLACE(" + upperSymbol + ",'.US','') ELSE " + upperSymbol + " END"
+}
+
+func sanitizeMarkdownURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return ""
+	}
+	clean := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "%5C"), "(", "%28")
+	return strings.ReplaceAll(clean, ")", "%29")
+}
+
 func buildHighRiskEventCard(items []HighRiskEventAlertItem) map[string]interface{} {
+	return buildHighRiskEventCardWithTemplate(items, "red", "高危负面事件即时预警")
+}
+
+func buildHighRiskEventCardWithTemplate(items []HighRiskEventAlertItem, template, title string) map[string]interface{} {
 	lines := make([]string, 0, len(items))
 	for i, it := range items {
 		if i >= 10 {
@@ -661,8 +883,8 @@ func buildHighRiskEventCard(items []HighRiskEventAlertItem) map[string]interface
 		}
 		line := fmt.Sprintf("- **%s/%s**%s 【%s】情感 `%.2f` / 预期差 `%+.2f`\n  %s · %s",
 			it.Symbol, it.Market, watchBadge, it.EventType, it.Sentiment, it.Surprise, titleLine, src)
-		if strings.TrimSpace(it.RepURL) != "" {
-			line += fmt.Sprintf(" ([原文](%s))", it.RepURL)
+		if safeURL := sanitizeMarkdownURL(it.RepURL); safeURL != "" {
+			line += fmt.Sprintf(" ([原文](%s))", safeURL)
 		}
 		lines = append(lines, line)
 	}
@@ -674,8 +896,8 @@ func buildHighRiskEventCard(items []HighRiskEventAlertItem) map[string]interface
 		"msg_type": "interactive",
 		"card": map[string]interface{}{
 			"header": map[string]interface{}{
-				"title":    map[string]interface{}{"tag": "plain_text", "content": "高危负面事件即时预警"},
-				"template": "red",
+				"title":    map[string]interface{}{"tag": "plain_text", "content": title},
+				"template": template,
 			},
 			"elements": []map[string]interface{}{
 				{"tag": "div", "text": map[string]interface{}{"tag": "lark_md", "content": fmt.Sprintf("检测到 **%d** 条高危负面事件（建议关注买入风控阻断与持仓敞口）", len(items))}},
@@ -687,10 +909,180 @@ func buildHighRiskEventCard(items []HighRiskEventAlertItem) map[string]interface
 	}
 }
 
+func buildHighRiskClarificationCard(items []HighRiskEventAlertItem) map[string]interface{} {
+	lines := make([]string, 0, len(items))
+	for i, it := range items {
+		if i >= 10 {
+			break
+		}
+		title := strings.TrimSpace(it.RepTitle)
+		if title == "" {
+			title = strings.TrimSpace(it.Summary)
+		}
+		lines = append(lines, fmt.Sprintf("- **%s/%s** %s：风险已澄清/解除（%s）", it.Symbol, it.Market, title, it.VerificationState))
+	}
+	body := strings.Join(lines, "\n")
+	if body == "" {
+		body = "此前高危事件已完成澄清，解除预警。"
+	}
+	return map[string]interface{}{
+		"msg_type": "interactive",
+		"card": map[string]interface{}{
+			"header": map[string]interface{}{"title": map[string]interface{}{"tag": "plain_text", "content": "澄清/反转解除预警"}, "template": "green"},
+			"elements": []map[string]interface{}{
+				{"tag": "div", "text": map[string]interface{}{"tag": "lark_md", "content": body}},
+				{"tag": "hr"},
+				{"tag": "note", "elements": []map[string]interface{}{{"tag": "plain_text", "content": disclaimer}}},
+			},
+		},
+	}
+}
+
+func sourceWeight(source string) float64 {
+	return newscollect.SourceCredibility(source)
+}
+
+func roleWeight(role string) float64 {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "direct", "":
+		return 1.0
+	case "upstream", "downstream":
+		return 0.6
+	case "competitor":
+		return 0.4
+	case "incidental":
+		return 0
+	default:
+		return 0.4
+	}
+}
+
+func urgencyForEvent(it HighRiskEventAlertItem, relationWeight float64) float64 {
+	return absFloat(it.Sentiment) * (0.5 + 0.25*absFloat(it.Surprise)) * sourceWeight(it.RepSource) * roleWeight(it.Role) * relationWeight
+}
+
+func absFloat(v float64) float64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func routeHighRisk(urgency float64, source string, sourceCount int, role string) string {
+	if strings.EqualFold(strings.TrimSpace(role), "incidental") {
+		return "P2"
+	}
+	if urgency >= 1.2 && (sourceWeight(source) >= 1.0 || sourceCount >= 2) {
+		return "P0"
+	}
+	if urgency >= 0.7 {
+		return "P1"
+	}
+	return "P2"
+}
+
+func shouldRetriggerHighRisk(previousHighRisk bool, currentHighRisk bool, previousSentiment, currentSentiment float64) bool {
+	return (!previousHighRisk && currentHighRisk) || absFloat(currentSentiment-previousSentiment) >= 0.25
+}
+
 // PushHighRiskEventAlerts sends immediate red Feishu alerts for newly detected high-risk
 // cluster entity impacts (e.g. regulatory_probe / delisting_risk / earnings_miss).
 func PushHighRiskEventAlerts(ctx context.Context, db *sql.DB, rdb *redis.Client) (int, error) {
 	return pushHighRiskEventAlertsWithSender(ctx, db, rdb, postWebhook)
+}
+
+func loadUserWatchlist(ctx context.Context, db *sql.DB, userID int64) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT UPPER(market), UPPER(symbol) FROM market_watchlist WHERE enabled='1' AND user_id=?`, userID)
+	if isUnknownColumnErr(err) {
+		rows, err = db.QueryContext(ctx, `SELECT '', UPPER(symbol) FROM market_watchlist WHERE enabled='1'`)
+	}
+	if err != nil {
+		if isMissingTableErr(err) {
+			return map[string]bool{}, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	watched := map[string]bool{}
+	for rows.Next() {
+		var market, symbol string
+		if rows.Scan(&market, &symbol) != nil {
+			continue
+		}
+		market = strings.ToUpper(strings.TrimSpace(market))
+		symbol = strings.ToUpper(strings.TrimSpace(symbol))
+		watched[market+"|"+canonicalAlertSymbol(symbol, market)] = true
+		if market == "" {
+			watched["|"+symbol] = true
+		}
+	}
+	return watched, rows.Err()
+}
+
+func loadUserPositionKeys(ctx context.Context, db *sql.DB, userID int64) (map[string]float64, error) {
+	queries := []string{
+		`SELECT market, symbol, IFNULL(position_type,'live') FROM user_position WHERE user_id=?`,
+		`SELECT market, symbol, IFNULL(position_type,'live') FROM quant_position WHERE user_id=?`,
+		`SELECT market, symbol, IFNULL(position_type,'live') FROM trade_position WHERE user_id=?`,
+	}
+	for _, query := range queries {
+		rows, err := db.QueryContext(ctx, query, userID)
+		if err != nil {
+			if isMissingTableErr(err) || isUnknownColumnErr(err) {
+				continue
+			}
+			return nil, err
+		}
+		defer rows.Close()
+		positions := map[string]float64{}
+		for rows.Next() {
+			var market, symbol, typ string
+			if rows.Scan(&market, &symbol, &typ) != nil {
+				continue
+			}
+			weight := 2.0
+			if strings.Contains(strings.ToLower(typ), "sim") || strings.Contains(strings.ToLower(typ), "paper") {
+				weight = 1.5
+			}
+			positions[strings.ToUpper(strings.TrimSpace(market))+"|"+canonicalAlertSymbol(symbol, market)] = weight
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return positions, nil
+	}
+	return map[string]float64{}, nil
+}
+
+func loadRefutedHighRiskItems(ctx context.Context, db *sql.DB) ([]HighRiskEventAlertItem, bool) {
+	rows, err := db.QueryContext(ctx, `SELECT i.id, i.cluster_id, i.symbol, IFNULL(i.market,''), IFNULL(i.event_type,''), i.sentiment, i.surprise, IFNULL(i.summary,''), IFNULL(c.rep_title,''), IFNULL(c.rep_source,''), IFNULL(c.rep_url,''), IFNULL(i.analysis_version,1), IFNULL(i.verification_state,''), IFNULL(i.alerted,0) FROM sentiment_entity_impact i JOIN sentiment_event_cluster c ON c.cluster_id=i.cluster_id WHERE (i.verification_state='refuted' OR i.revoked=1) AND i.alerted=1 AND i.event_time>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL 72 HOUR) ORDER BY i.event_time DESC LIMIT 15`)
+	if err != nil {
+		if isUnknownColumnErr(err) || isMissingTableErr(err) {
+			return nil, false
+		}
+		return nil, false
+	}
+	defer rows.Close()
+	items := []HighRiskEventAlertItem{}
+	for rows.Next() {
+		var it HighRiskEventAlertItem
+		if rows.Scan(&it.ImpactID, &it.ClusterID, &it.Symbol, &it.Market, &it.EventType, &it.Sentiment, &it.Surprise, &it.Summary, &it.RepTitle, &it.RepSource, &it.RepURL, &it.AnalysisVersion, &it.VerificationState, &it.Alerted) == nil {
+			it.Clarification = true
+			it.VerificationState = strings.ToLower(strings.TrimSpace(it.VerificationState))
+			items = append(items, it)
+		}
+	}
+	return items, true
+}
+
+func loadPreviousRisk(ctx context.Context, db *sql.DB, item HighRiskEventAlertItem) (bool, float64, bool) {
+	var high int
+	var sentiment float64
+	err := db.QueryRowContext(ctx, `SELECT high_risk, sentiment FROM sentiment_entity_impact_history WHERE cluster_id=? AND symbol=? AND market=? ORDER BY create_time DESC LIMIT 1`, item.ClusterID, item.Symbol, item.Market).Scan(&high, &sentiment)
+	if err != nil {
+		return false, 0, false
+	}
+	return high != 0, sentiment, true
 }
 
 func pushHighRiskEventAlertsWithSender(
@@ -702,65 +1094,61 @@ func pushHighRiskEventAlertsWithSender(
 	if db == nil {
 		return 0, nil
 	}
-	query := `
-SELECT i.id, i.cluster_id, i.symbol, IFNULL(i.market,''), IFNULL(i.event_type,''),
-       i.sentiment, i.surprise, IFNULL(i.summary,''),
-       IFNULL(c.rep_title,''), IFNULL(c.rep_source,''), IFNULL(c.rep_url,''), IFNULL(i.analysis_version,1)
-FROM sentiment_entity_impact i
-JOIN sentiment_event_cluster c ON c.cluster_id = i.cluster_id
-WHERE i.high_risk = 1
-  AND i.alerted = 0
-  AND i.revoked = 0
-  AND i.event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
-ORDER BY i.event_time DESC, ABS(i.surprise) DESC
-LIMIT 15`
+	query := "SELECT i.id, i.cluster_id, i.symbol, IFNULL(i.market,''), IFNULL(i.event_type,''), i.sentiment, i.surprise, IFNULL(i.summary,''), IFNULL(c.rep_title,''), IFNULL(c.rep_source,''), IFNULL(c.rep_url,''), IFNULL(i.analysis_version,1) FROM sentiment_entity_impact i JOIN sentiment_event_cluster c ON c.cluster_id=i.cluster_id WHERE i.high_risk = 1 AND i.alerted = 0 AND i.revoked = 0 AND i.event_time>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL 24 HOUR) ORDER BY i.event_time DESC, ABS(i.surprise) DESC LIMIT 15"
 	rows, err := db.QueryContext(ctx, query)
-	versionColumns := true
+	versioned := true
 	if isUnknownColumnErr(err) {
-		versionColumns = false
-		rows, err = db.QueryContext(ctx, `
-SELECT i.id, i.cluster_id, i.symbol, IFNULL(i.market,''), IFNULL(i.event_type,''),
-       i.sentiment, i.surprise, IFNULL(i.summary,''),
-       IFNULL(c.rep_title,''), IFNULL(c.rep_source,''), IFNULL(c.rep_url,'')
-FROM sentiment_entity_impact i
-JOIN sentiment_event_cluster c ON c.cluster_id = i.cluster_id
-WHERE i.high_risk = 1 AND i.alerted = 0
-  AND i.event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
-ORDER BY i.event_time DESC, ABS(i.surprise) DESC LIMIT 15`)
+		versioned = false
+		rows, err = db.QueryContext(ctx, "SELECT i.id, i.cluster_id, i.symbol, IFNULL(i.market,''), IFNULL(i.event_type,''), i.sentiment, i.surprise, IFNULL(i.summary,''), IFNULL(c.rep_title,''), IFNULL(c.rep_source,''), IFNULL(c.rep_url,'') FROM sentiment_entity_impact i JOIN sentiment_event_cluster c ON c.cluster_id=i.cluster_id WHERE i.high_risk=1 AND i.alerted=0 AND i.event_time>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL 24 HOUR) ORDER BY i.event_time DESC, ABS(i.surprise) DESC LIMIT 15")
 	}
 	if err != nil {
-		if strings.Contains(err.Error(), "1146") {
-			err = nil
+		if isMissingTableErr(err) {
+			return 0, nil
 		}
 		return 0, err
 	}
 	items := []HighRiskEventAlertItem{}
 	for rows.Next() {
 		var it HighRiskEventAlertItem
-		var scanErr error
-		if versionColumns {
-			scanErr = rows.Scan(
-				&it.ImpactID, &it.ClusterID, &it.Symbol, &it.Market, &it.EventType,
-				&it.Sentiment, &it.Surprise, &it.Summary,
-				&it.RepTitle, &it.RepSource, &it.RepURL, &it.AnalysisVersion)
+		if versioned {
+			err = rows.Scan(&it.ImpactID, &it.ClusterID, &it.Symbol, &it.Market, &it.EventType, &it.Sentiment, &it.Surprise, &it.Summary, &it.RepTitle, &it.RepSource, &it.RepURL, &it.AnalysisVersion)
 		} else {
-			scanErr = rows.Scan(&it.ImpactID, &it.ClusterID, &it.Symbol, &it.Market, &it.EventType,
-				&it.Sentiment, &it.Surprise, &it.Summary, &it.RepTitle, &it.RepSource, &it.RepURL)
+			err = rows.Scan(&it.ImpactID, &it.ClusterID, &it.Symbol, &it.Market, &it.EventType, &it.Sentiment, &it.Surprise, &it.Summary, &it.RepTitle, &it.RepSource, &it.RepURL)
 			it.AnalysisVersion = 1
 		}
-		if scanErr == nil {
+		if err == nil {
+			it.Role = "direct"
+			it.HighRisk = true
 			items = append(items, it)
 		}
 	}
-	rErr := rows.Err()
+	if err = rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
 	_ = rows.Close()
-	if rErr != nil {
-		return 0, rErr
+	for i := range items {
+		var role, verify string
+		var salience, confidence float64
+		var sourceCount int
+		metaErr := db.QueryRowContext(ctx, "SELECT IFNULL(i.role,'direct'), IFNULL(i.salience,1), IFNULL(i.confidence,0), IFNULL(c.source_count,1), IFNULL(i.verification_state,'') FROM sentiment_entity_impact i JOIN sentiment_event_cluster c ON c.cluster_id=i.cluster_id WHERE i.id=?", items[i].ImpactID).Scan(&role, &salience, &confidence, &sourceCount, &verify)
+		if metaErr == nil {
+			items[i].Role = role
+			items[i].Salience = salience
+			items[i].Confidence = confidence
+			items[i].SourceCount = sourceCount
+			items[i].VerificationState = strings.ToLower(strings.TrimSpace(verify))
+		}
+		if items[i].Role == "" {
+			items[i].Role = "direct"
+		}
+		if items[i].SourceCount == 0 {
+			items[i].SourceCount = 1
+		}
 	}
 	if len(items) == 0 {
 		return 0, nil
 	}
-
 	subs, _, err := listActiveFeishuSubscribers(ctx, db)
 	if err != nil {
 		return 0, err
@@ -768,79 +1156,122 @@ ORDER BY i.event_time DESC, ABS(i.surprise) DESC LIMIT 15`)
 	if len(subs) == 0 {
 		return 0, nil
 	}
-
-	watched := map[string]bool{}
-	wRows, wErr := db.QueryContext(ctx, `SELECT DISTINCT UPPER(market), UPPER(symbol) FROM market_watchlist WHERE enabled='1'`)
-	if wErr != nil && isUnknownColumnErr(wErr) {
-		wRows, wErr = db.QueryContext(ctx, `SELECT DISTINCT '', UPPER(symbol) FROM market_watchlist WHERE enabled='1'`)
+	refuted, phase4 := loadRefutedHighRiskItems(ctx, db)
+	if phase4 {
+		items = append(items, refuted...)
 	}
-	if wErr == nil {
-		for wRows.Next() {
-			var market, sym string
-			if wRows.Scan(&market, &sym) == nil {
-				market = strings.ToUpper(strings.TrimSpace(market))
-				sym = strings.ToUpper(strings.TrimSpace(sym))
-				watched[market+"|"+sym] = true
-				watched[market+"|"+canonicalAlertSymbol(sym, market)] = true
-			}
-		}
-		_ = wRows.Close()
-	}
-	for idx := range items {
-		symU := strings.ToUpper(strings.TrimSpace(items[idx].Symbol))
-		mkt := strings.ToUpper(strings.TrimSpace(items[idx].Market))
-		canon := canonicalAlertSymbol(symU, mkt)
-		items[idx].WatchlistHit = watched[mkt+"|"+symU] || watched[mkt+"|"+canon] || watched["|"+symU] || watched["|"+canon]
-	}
-
-	if rdb != nil {
-		filtered := make([]HighRiskEventAlertItem, 0, len(items))
-		now := time.Now()
-		for _, it := range items {
-			dkey := fmt.Sprintf("sfp:notify:hr_event:%d:v%d", it.ImpactID, max(1, it.AnalysisVersion))
-			if claimAlertDedup(ctx, rdb, dkey, now) {
-				filtered = append(filtered, it)
-			}
-		}
-		items = filtered
-		if len(items) == 0 {
-			return 0, nil
-		}
-	}
-
-	card := buildHighRiskEventCard(items)
-	sent := 0
+	type userPlan struct{ red, orange, green []HighRiskEventAlertItem }
+	plans := map[int64]*userPlan{}
+	watches := map[int64]map[string]bool{}
+	positions := map[int64]map[string]float64{}
 	for _, sub := range subs {
-		if sub.personalEnabled == "1" && sub.personalWebhook.Valid && sub.personalWebhook.String != "" {
-			if ok, _ := sender(ctx, sub.personalWebhook.String, card); ok {
-				sent++
+		w, e := loadUserWatchlist(ctx, db, sub.userID)
+		if e != nil {
+			w = map[string]bool{}
+		}
+		watches[sub.userID] = w
+		pos, e := loadUserPositionKeys(ctx, db, sub.userID)
+		if e != nil {
+			pos = map[string]float64{}
+		}
+		positions[sub.userID] = pos
+		plans[sub.userID] = &userPlan{}
+	}
+	for _, it := range items {
+		for _, sub := range subs {
+			if it.Clarification {
+				if it.Alerted && (it.VerificationState == "refuted" || it.Revoked) {
+					plans[sub.userID].green = append(plans[sub.userID].green, it)
+				}
+				continue
+			}
+			key := strings.ToUpper(strings.TrimSpace(it.Market)) + "|" + canonicalAlertSymbol(it.Symbol, it.Market)
+			rel := 0.25
+			if v, ok := positions[sub.userID][key]; ok {
+				rel = v
+			} else if watches[sub.userID][key] || watches[sub.userID]["|"+canonicalAlertSymbol(it.Symbol, it.Market)] {
+				rel = 1.2
+			}
+			it.WatchlistHit = rel >= 1.2
+			it.Relevance = rel
+			it.Urgency = urgencyForEvent(it, rel)
+			previousHigh, previousSentiment, found := loadPreviousRisk(ctx, db, it)
+			if found && !shouldRetriggerHighRisk(previousHigh, it.HighRisk, previousSentiment, it.Sentiment) {
+				continue
+			}
+			route := routeHighRisk(it.Urgency, it.RepSource, it.SourceCount, it.Role)
+			if route == "P0" {
+				plans[sub.userID].red = append(plans[sub.userID].red, it)
+			} else if route == "P1" {
+				plans[sub.userID].orange = append(plans[sub.userID].orange, it)
 			}
 		}
-		if sub.groupEnabled == "1" && sub.groupWebhook.Valid && sub.groupWebhook.String != "" {
-			if ok, _ := sender(ctx, sub.groupWebhook.String, card); ok {
-				sent++
+	}
+	sent := 0
+	claimed := map[string]bool{}
+	claim := func(uid int64, it HighRiskEventAlertItem) bool {
+		k := fmt.Sprintf("sfp:notify:hr_event:%d:u%d:v%d", it.ImpactID, uid, max(1, it.AnalysisVersion))
+		if !claimAlertDedup(ctx, rdb, k, time.Now()) {
+			return false
+		}
+		claimed[k] = true
+		return true
+	}
+	for _, sub := range subs {
+		p := plans[sub.userID]
+		send := func(card map[string]interface{}) {
+			if sub.personalEnabled == "1" && sub.personalWebhook.Valid && sub.personalWebhook.String != "" {
+				if ok, _ := sender(ctx, sub.personalWebhook.String, card); ok {
+					sent++
+				}
 			}
+			if sub.groupEnabled == "1" && sub.groupWebhook.Valid && sub.groupWebhook.String != "" {
+				if ok, _ := sender(ctx, sub.groupWebhook.String, card); ok {
+					sent++
+				}
+			}
+		}
+		red := []HighRiskEventAlertItem{}
+		for _, it := range p.red {
+			if claim(sub.userID, it) {
+				red = append(red, it)
+			}
+		}
+		for _, it := range red {
+			send(buildHighRiskEventCard([]HighRiskEventAlertItem{it}))
+		}
+		orange := []HighRiskEventAlertItem{}
+		for _, it := range p.orange {
+			if claim(sub.userID, it) {
+				orange = append(orange, it)
+			}
+		}
+		if len(orange) > 0 {
+			send(buildHighRiskEventCardWithTemplate(orange, "orange", "高危事件聚合摘要"))
+		}
+		green := []HighRiskEventAlertItem{}
+		for _, it := range p.green {
+			if claim(sub.userID, it) {
+				green = append(green, it)
+			}
+		}
+		if len(green) > 0 {
+			send(buildHighRiskClarificationCard(green))
 		}
 	}
 	if sent > 0 {
-		ph := strings.Repeat("?,", len(items))
-		ph = ph[:len(ph)-1]
-		args := make([]interface{}, len(items))
-		for i, it := range items {
-			args[i] = it.ImpactID
-		}
-		if versionColumns {
-			for _, it := range items {
-				if _, uerr := db.ExecContext(ctx, `UPDATE sentiment_entity_impact SET alerted=1, alert_version=? WHERE id=? AND analysis_version=? AND revoked=0`, it.AnalysisVersion, it.ImpactID, it.AnalysisVersion); isUnknownColumnErr(uerr) {
-					_, _ = db.ExecContext(ctx, `UPDATE sentiment_entity_impact SET alerted=1 WHERE id=?`, it.ImpactID)
+		for _, it := range items {
+			if versioned {
+				if _, e := db.ExecContext(ctx, "UPDATE sentiment_entity_impact SET alerted=1, alert_version=? WHERE id=? AND analysis_version=? AND revoked=0", it.AnalysisVersion, it.ImpactID, it.AnalysisVersion); isUnknownColumnErr(e) {
+					_, _ = db.ExecContext(ctx, "UPDATE sentiment_entity_impact SET alerted=1 WHERE id=?", it.ImpactID)
 				}
+			} else {
+				_, _ = db.ExecContext(ctx, "UPDATE sentiment_entity_impact SET alerted=1 WHERE id=?", it.ImpactID)
 			}
-		} else {
-			_, _ = db.ExecContext(ctx, "UPDATE sentiment_entity_impact SET alerted = 1 WHERE id IN ("+ph+")", args...)
 		}
 	} else if rdb != nil {
-		for _, it := range items {
-			releaseAlertDedup(ctx, rdb, fmt.Sprintf("sfp:notify:hr_event:%d:v%d", it.ImpactID, max(1, it.AnalysisVersion)))
+		for k := range claimed {
+			releaseAlertDedup(ctx, rdb, k)
 		}
 	}
 	return sent, nil

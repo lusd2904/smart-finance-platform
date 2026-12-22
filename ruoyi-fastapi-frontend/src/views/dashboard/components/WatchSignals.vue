@@ -65,7 +65,7 @@ function go(path) {
 }
 
 function goKline(signal) {
-  router.push({ path: '/market/kline', query: { symbol: signal.symbol } }).catch(() => {})
+  router.push({ path: '/market/kline', query: { symbol: signal.symbol, market: signal.market } }).catch(() => {})
 }
 </script>
 

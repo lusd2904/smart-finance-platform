@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -16,10 +17,29 @@ type top50MissingRow struct {
 	symbol    string
 }
 
+func parseISODateInput(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if len(value) < len("2006-01-02") {
+		return "", fmt.Errorf("expected YYYY-MM-DD")
+	}
+	value = value[:len("2006-01-02")]
+	parsed, err := time.Parse("2006-01-02", value)
+	if err != nil {
+		return "", err
+	}
+	return parsed.Format("2006-01-02"), nil
+}
+
 // BackfillTop50Last fills null/zero last on market_top50_snapshot from market_price_history_daily.close_price.
 func (s *Service) BackfillTop50Last(ctx context.Context, market string, startDate, endDate string, dryRun bool) (map[string]interface{}, error) {
-	start := strings.TrimSpace(startDate)[:10]
-	end := strings.TrimSpace(endDate)[:10]
+	start, err := parseISODateInput(startDate)
+	if err != nil {
+		return nil, fmt.Errorf("invalid start_date: %w", err)
+	}
+	end, err := parseISODateInput(endDate)
+	if err != nil {
+		return nil, fmt.Errorf("invalid end_date: %w", err)
+	}
 	if start > end {
 		return nil, fmt.Errorf("start_date %s must be <= end_date %s", start, end)
 	}
@@ -51,7 +71,8 @@ WHERE trade_date >= ? AND trade_date <= ?
 			return nil, err
 		}
 		pending = append(pending, r)
-		byDate[r.tradeDate] = append(byDate[r.tradeDate], r)
+		key := strings.ToUpper(strings.TrimSpace(r.market)) + "|" + r.tradeDate
+		byDate[key] = append(byDate[key], r)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -59,15 +80,21 @@ WHERE trade_date >= ? AND trade_date <= ?
 
 	patched := 0
 	stillMissing := 0
-	for tradeDate, dayRows := range byDate {
-		mkt := market
-		if mkt == "" || mkt == "ALL" {
-			mkt = dayRows[0].market
-		}
+	keys := make([]string, 0, len(byDate))
+	for key := range byDate {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		dayRows := byDate[key]
+		tradeDate := dayRows[0].tradeDate
+		mkt := dayRows[0].market
 		closes, err := s.closeOnTradeDate(ctx, dayRows, tradeDate, mkt)
 		if err != nil {
 			return nil, err
 		}
+		updates := make([]top50MissingRow, 0, len(dayRows))
+		values := make([]float64, 0, len(dayRows))
 		for _, r := range dayRows {
 			last, ok := closes[strings.ToUpper(strings.TrimSpace(r.symbol))]
 			if !ok || last <= 0 {
@@ -78,8 +105,29 @@ WHERE trade_date >= ? AND trade_date <= ?
 			if dryRun {
 				continue
 			}
-			if _, err := s.db.ExecContext(ctx, `UPDATE market_top50_snapshot SET last=? WHERE id=?`, last, r.id); err != nil {
-				return nil, fmt.Errorf("patch %s %s: %w", r.symbol, tradeDate, err)
+			updates = append(updates, r)
+			values = append(values, last)
+		}
+		if !dryRun && len(updates) > 0 {
+			var q strings.Builder
+			q.WriteString("UPDATE market_top50_snapshot SET last = CASE id ")
+			args := make([]any, 0, len(updates)*2+2)
+			for i, r := range updates {
+				q.WriteString("WHEN ? THEN ? ")
+				args = append(args, r.id, values[i])
+			}
+			q.WriteString("END WHERE market=? AND trade_date=? AND id IN (")
+			args = append(args, updates[0].market, tradeDate)
+			for i, r := range updates {
+				if i > 0 {
+					q.WriteByte(',')
+				}
+				q.WriteByte('?')
+				args = append(args, r.id)
+			}
+			q.WriteByte(')')
+			if _, err := s.db.ExecContext(ctx, q.String(), args...); err != nil {
+				return nil, fmt.Errorf("patch %s %s: %w", updates[0].market, tradeDate, err)
 			}
 		}
 	}
@@ -136,8 +184,9 @@ func (s *Service) closeOnTradeDate(ctx context.Context, dayRows []top50MissingRo
 	}
 	q := fmt.Sprintf(`
 SELECT symbol, close_price FROM market_price_history_daily
-WHERE trade_date >= ? AND trade_date <= ? AND symbol IN (%s)
+WHERE market = ? AND trade_date >= ? AND trade_date <= ? AND symbol IN (%s)
 ORDER BY trade_date DESC`, strings.Join(placeholders, ","))
+	args = append([]any{market}, args...)
 	dbRows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err

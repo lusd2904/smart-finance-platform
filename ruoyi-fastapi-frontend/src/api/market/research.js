@@ -24,3 +24,15 @@ export function getResearchDetail(symbol, query) {
 export function getResearchFinancials(symbol, query) {
   return request({ url: '/market/research/financials/' + encodeURIComponent(symbol), method: 'get', params: query })
 }
+
+export function getResearchEarningsCalendar(query) {
+  return request({ url: '/market/research/earnings-calendar', method: 'get', params: query, timeout: 15000, silent: true })
+}
+
+export function getResearchVersions(symbol, query) {
+  return request({ url: '/market/research/versions/' + encodeURIComponent(symbol), method: 'get', params: query, timeout: 15000, silent: true })
+}
+
+export function getResearchReanalysisTasks(query) {
+  return request({ url: '/market/research/reanalysis-tasks', method: 'get', params: query, timeout: 15000, silent: true })
+}

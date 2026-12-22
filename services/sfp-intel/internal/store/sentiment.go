@@ -9,15 +9,26 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/cache"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/config"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/crypto"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/ingest"
+	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/queue"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/timeutil"
 )
 
 type Store struct {
 	db  *sql.DB
 	cfg *config.Config
+}
+
+func (s *Store) EnqueueSentimentAnalysis(ctx context.Context) (*queue.Ticket, error) {
+	if s == nil || s.cfg == nil {
+		return nil, fmt.Errorf("redis queue is not configured")
+	}
+	client := cache.New(s.cfg)
+	defer client.Close()
+	return queue.NewEnqueuer(client.Client()).Submit(ctx, "sentiment_analyze", map[string]any{})
 }
 
 func New(cfg *config.Config) (*Store, error) {
@@ -323,7 +334,7 @@ func (s *Store) IngestXMonitor(ctx context.Context, items []map[string]interface
 			return nil, err
 		}
 		stmt, err := tx.PrepareContext(ctx, `
-INSERT INTO sentiment_news (source, title, content, url, pub_time, uniq_hash, analyzed, create_time)
+INSERT IGNORE INTO sentiment_news (source, title, content, url, pub_time, uniq_hash, analyzed, create_time)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 		if err != nil {
 			_ = tx.Rollback()

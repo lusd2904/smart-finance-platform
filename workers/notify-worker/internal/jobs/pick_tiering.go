@@ -92,10 +92,8 @@ func applyPickTieringWithRegime(picked []map[string]interface{}, buyTh float64, 
 		limit = min(4, int(math.Ceil(float64(n)*0.40)))
 	case "high_vol":
 		limit = 1
-		buyTh += 10
 	case "bear":
 		limit = 1
-		buyTh += 5
 	default:
 		limit = min(2, int(math.Ceil(float64(n)*0.25)))
 	}

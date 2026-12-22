@@ -24,12 +24,20 @@ type EvidenceItem struct {
 
 // DebateRoleOutput captures one analyst perspective in the multi-role debate.
 type DebateRoleOutput struct {
-	Role         string   `json:"role"` // bull | bear | risk
-	Stance       string   `json:"stance"`
-	Thesis       string   `json:"thesis"`
-	KeyPoints    []string `json:"keyPoints"`
-	CitedSources []string `json:"citedSources"`
-	Confidence   int      `json:"confidence"`
+	Role                  string                         `json:"role"` // bull | bear | risk
+	Stance                string                         `json:"stance"`
+	Thesis                string                         `json:"thesis"`
+	KeyPoints             []string                       `json:"keyPoints"`
+	CitedSources          []string                       `json:"citedSources"`
+	Confidence            int                            `json:"confidence"`
+	FalsificationTriggers []debateP4FalsificationTrigger `json:"falsificationTriggers,omitempty"`
+}
+
+type debateP4FalsificationTrigger struct {
+	Metric    string  `json:"metric"`
+	Op        string  `json:"op"`
+	Threshold float64 `json:"threshold"`
+	Horizon   string  `json:"horizon"`
 }
 
 // DebateResult stores Bull/Bear/Risk multi-agent arguments, final synthesis, and hallucination audit.
@@ -50,23 +58,49 @@ type DebateResult struct {
 }
 
 var (
-	citeTagRe   = regexp.MustCompile(`(?i)\[src(\d+)\]`)
-	claimNumRe  = regexp.MustCompile(`(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)`)
-	srcRefStrip = regexp.MustCompile(`(?i)\[src\d+\]`)
+	citeTagRe            = regexp.MustCompile(`(?i)\[src(\d+)\]`)
+	claimNumRe           = regexp.MustCompile(`[+-]?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?:\s*%)?`)
+	srcRefStrip          = regexp.MustCompile(`(?i)\[src\d+\]`)
+	debateP4MetricNameRe = regexp.MustCompile(`(?i)(?:MA\s*20|MA\s*60|RSI\s*14|ATR\s*14|EMA\s*20|KDJ|52\s*周|10-K|Q\s*1)\b`)
 )
 
 func extractCorpusNumbers(s string) []float64 {
-	cleaned := srcRefStrip.ReplaceAllString(strings.ReplaceAll(s, ",", ""), " ")
+	cleaned := debateP4MetricNameRe.ReplaceAllStringFunc(s, func(match string) string { return strings.Repeat(" ", len(match)) })
+	cleaned = srcRefStrip.ReplaceAllString(cleaned, " ")
 	matches := claimNumRe.FindAllString(cleaned, -1)
 	out := make([]float64, 0, len(matches))
 	for _, m := range matches {
-		v, err := strconv.ParseFloat(m, 64)
+		v, err := debateP4ParseNumber(m)
 		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 			continue
 		}
-		out = append(out, math.Abs(v))
+		out = append(out, v)
 	}
 	return out
+}
+
+func debateP4ParseNumber(raw string) (float64, error) {
+	clean := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, ",", ""), "%", ""))
+	return strconv.ParseFloat(clean, 64)
+}
+
+func debateP4OpposedStances(bull, bear string) bool {
+	b, r := strings.ToLower(bull), strings.ToLower(bear)
+	return (strings.Contains(b, "多") || strings.Contains(b, "买")) && (strings.Contains(r, "空") || strings.Contains(r, "回避")) ||
+		(strings.Contains(r, "多") || strings.Contains(r, "买")) && (strings.Contains(b, "空") || strings.Contains(b, "回避"))
+}
+
+func debateP4RoleContext(label string, role DebateRoleOutput) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n【%s】立场：%s；论点：%s\n", label, role.Stance, role.Thesis)
+	for _, point := range role.KeyPoints {
+		fmt.Fprintf(&b, "- %s\n", point)
+	}
+	if len(role.FalsificationTriggers) > 0 {
+		encoded, _ := json.Marshal(role.FalsificationTriggers)
+		fmt.Fprintf(&b, "反证触发器：%s\n", encoded)
+	}
+	return b.String()
 }
 
 func isTrivialNonMetricNum(raw string, val float64) bool {
@@ -85,6 +119,9 @@ func isTrivialNonMetricNum(raw string, val float64) bool {
 func numberMatchesCorpus(target float64, corpus []float64) bool {
 	for _, cv := range corpus {
 		if math.Abs(target-cv) <= 0.05 {
+			return true
+		}
+		if math.Abs(target-cv*100) <= 0.05 || math.Abs(target*100-cv) <= 0.05 {
 			return true
 		}
 		denom := math.Max(math.Abs(cv), math.Abs(target))
@@ -140,22 +177,62 @@ func ValidateDebateCitationsAndNumbers(evidences []EvidenceItem, text string, ci
 	}
 
 	numberOK := true
-	cleanedText := srcRefStrip.ReplaceAllString(strings.ReplaceAll(text, ",", ""), " ")
-	for _, raw := range claimNumRe.FindAllString(cleanedText, -1) {
-		v, err := strconv.ParseFloat(raw, 64)
+	// Keep byte offsets aligned with the citation-bearing text so numeric claims
+	// can be checked against only the evidence cited in their sentence.
+	citationText := debateP4MetricNameRe.ReplaceAllStringFunc(text, func(match string) string { return strings.Repeat(" ", len(match)) })
+	cleanedText := srcRefStrip.ReplaceAllStringFunc(citationText, func(match string) string { return strings.Repeat(" ", len(match)) })
+	for _, match := range claimNumRe.FindAllStringIndex(cleanedText, -1) {
+		raw := cleanedText[match[0]:match[1]]
+		v, err := debateP4ParseNumber(raw)
 		if err != nil {
 			continue
 		}
-		av := math.Abs(v)
-		if isTrivialNonMetricNum(raw, av) {
+		if isTrivialNonMetricNum(raw, math.Abs(v)) {
 			continue
 		}
-		if !numberMatchesCorpus(av, corpus) {
+		localCorpus := corpus
+		prefix := citationText[:match[0]]
+		lastBoundary := strings.LastIndexAny(prefix, ".!?。！？\n")
+		segment := citationText[lastBoundary+1:]
+		refs := citeTagRe.FindAllStringSubmatch(segment, -1)
+		if len(refs) > 0 {
+			localCorpus = nil
+			for _, ref := range refs {
+				id := "src" + ref[1]
+				for i, ev := range evidences {
+					evID := strings.ToLower(strings.TrimSpace(ev.ID))
+					if evID == "" {
+						evID = fmt.Sprintf("src%d", i+1)
+					}
+					if evID == id {
+						localCorpus = append(localCorpus, extractCorpusNumbers(ev.Summary+" "+ev.Source)...)
+						break
+					}
+				}
+			}
+		}
+		if !debateP4NumberMatches(v, strings.HasSuffix(strings.TrimSpace(raw), "%"), localCorpus) {
 			numberOK = false
 			warnings = append(warnings, fmt.Sprintf("未经证据核实的数值声明: %s", raw))
 		}
 	}
 	return citationOK, numberOK, warnings
+}
+
+func debateP4NumberMatches(value float64, percent bool, corpus []float64) bool {
+	for _, cv := range corpus {
+		if (value < 0) != (cv < 0) && value != 0 && cv != 0 {
+			continue
+		}
+		target := value
+		if percent {
+			target /= 100
+		}
+		if numberMatchesCorpus(target, []float64{cv}) {
+			return true
+		}
+	}
+	return false
 }
 
 func formatEvidencePromptBlock(evidences []EvidenceItem) string {
@@ -190,11 +267,12 @@ func parseRoleOutputJSON(raw, defaultRole, defaultStance string) DebateRoleOutpu
 		}
 	}
 	var parsed struct {
-		Stance       string   `json:"stance"`
-		Thesis       string   `json:"thesis"`
-		KeyPoints    []string `json:"keyPoints"`
-		CitedSources []string `json:"citedSources"`
-		Confidence   int      `json:"confidence"`
+		Stance                string                         `json:"stance"`
+		Thesis                string                         `json:"thesis"`
+		KeyPoints             []string                       `json:"keyPoints"`
+		CitedSources          []string                       `json:"citedSources"`
+		Confidence            int                            `json:"confidence"`
+		FalsificationTriggers []debateP4FalsificationTrigger `json:"falsificationTriggers"`
 	}
 	if err := json.Unmarshal([]byte(llm.RepairJSON(cleaned)), &parsed); err != nil {
 		out.Thesis = llm.TruncateRunes(strings.TrimSpace(raw), 240)
@@ -209,6 +287,7 @@ func parseRoleOutputJSON(raw, defaultRole, defaultStance string) DebateRoleOutpu
 	if parsed.Confidence > 0 && parsed.Confidence <= 100 {
 		out.Confidence = parsed.Confidence
 	}
+	out.FalsificationTriggers = parsed.FalsificationTriggers
 	return out
 }
 
@@ -280,7 +359,7 @@ func runBullBearRiskDebateWithStatus(ctx context.Context, client *llm.Client, mo
 	}
 
 	askRole := func(roleName, rolePrompt, priorContext, defStance string) (DebateRoleOutput, bool) {
-		sys := "你是机构投研团队成员。严格基于给定 [srcN] 证据输出纯 JSON（不含 markdown 代码块）：{\"stance\":\"看多/谨慎/中性/回避\",\"thesis\":\"100字内核心论点(须包含[src1]等引用)\",\"keyPoints\":[\"要点1 [src1]\"],\"citedSources\":[\"src1\"],\"confidence\":70}。禁止编造证据中不存在的数值！"
+		sys := "你是机构投研团队成员。严格基于给定 [srcN] 证据输出纯 JSON（不含 markdown 代码块）：{\"stance\":\"看多/谨慎/中性/回避\",\"thesis\":\"100字内核心论点(须包含[src1]等引用)\",\"keyPoints\":[\"要点1 [src1]\"],\"citedSources\":[\"src1\"],\"confidence\":70,\"falsificationTriggers\":[{\"metric\":\"price_vs_ma20\",\"op\":\"<=\",\"threshold\":0,\"horizon\":\"24h\"}]}。falsificationTriggers 为可选字段，元素必须包含 metric、op、threshold、horizon。禁止编造证据中不存在的数值！"
 		user := fmt.Sprintf("标的：%s（%s）\n角色要求：%s\n\n%s\n%s", symbol, market, rolePrompt, evBlock, priorContext)
 		raw, err := client.ChatCompletion(ctx, model.BaseURL, model.APIKey, model.ModelCode, sys, nil, user, temp)
 		if err != nil {
@@ -295,13 +374,13 @@ func runBullBearRiskDebateWithStatus(ctx context.Context, client *llm.Client, mo
 	if bullOK {
 		roleOK++
 	}
-	bearCtx := fmt.Sprintf("\n【多头观点供你反驳质疑】：%s\n", res.Bull.Thesis)
+	bearCtx := debateP4RoleContext("多头观点供你反驳质疑", res.Bull)
 	var bearOK bool
 	res.Bear, bearOK = askRole("bear", "作为【空头质疑研究员】，逐条反驳多头盲区，聚焦估值泡沫、业绩风险与负面事件。", bearCtx, "谨慎")
 	if bearOK {
 		roleOK++
 	}
-	riskCtx := fmt.Sprintf("\n【多头】%s\n【空头】%s\n", res.Bull.Thesis, res.Bear.Thesis)
+	riskCtx := debateP4RoleContext("多头", res.Bull) + debateP4RoleContext("空头", res.Bear)
 	var riskOK bool
 	res.Risk, riskOK = askRole("risk", "作为【首席风控与裁决官】，权衡多空论据并给出最终仓位纪律与结论（verdict）。", riskCtx, "中性")
 	if riskOK {
@@ -325,14 +404,18 @@ func runBullBearRiskDebateWithStatus(ctx context.Context, client *llm.Client, mo
 	res.NumberCheckPassed = numOK
 	res.HallucinationWarnings = warns
 
-	avgConf := (res.Bull.Confidence + res.Bear.Confidence + res.Risk.Confidence) / 3
-	if !citOK || !numOK {
-		// Fail-closed: penalize confidence when citations or numbers are ungrounded
-		if avgConf > 45 {
-			avgConf = 45
-		}
+	penalty := 1.0
+	if !citOK {
+		penalty = 0.75
 	}
-	res.Confidence = avgConf
+	if !numOK {
+		penalty = 0.55
+	}
+	divergence := math.Abs(float64(res.Bull.Confidence-res.Bear.Confidence)) / 200
+	if debateP4OpposedStances(res.Bull.Stance, res.Bear.Stance) {
+		divergence = float64(min(res.Bull.Confidence, res.Bear.Confidence)) / 100
+	}
+	res.Confidence = max(0, min(100, int(math.Round(float64(res.Risk.Confidence)*(1-0.35*divergence)*penalty))))
 	res.Verdict = res.Risk.Stance
 	if res.Verdict == "" {
 		res.Verdict = "持有观望"
@@ -409,7 +492,8 @@ func (s *Service) enrichTopPicksWithDebateAt(ctx context.Context, mkt, tradeDate
 			}
 			evidences = append(evidences, s.loadDebateABSAEvidencesAt(ctx, mkt, sym, asOf)...)
 			evidences = append(evidences, s.loadDebateFinancialEvidenceAt(ctx, mkt, sym, asOf)...)
-			if v, ok := m["mlEnsembleScore"]; ok {
+			evidences = append(evidences, diffP5LoadFilingDiffEvidence(ctx, s.db, mkt, sym, asOf)...)
+			if v, ok := m["mlEnsembleScore"]; ok && boolFrom(m["mlUsed"], false) {
 				evidences = append(evidences, EvidenceItem{ID: fmt.Sprintf("src%d", len(evidences)+1), Source: "ML排序模型", Summary: fmt.Sprintf("ML集成评分 %.2f，校准上涨概率 %.1f%%，预测5日超额 %.2f%%", floatFrom(v), floatFrom(m["mlCalibratedProb"])*100, floatFrom(m["mlPredExcess5d"]))})
 			}
 			if sn, ok := row["symbolNews"].(map[string]interface{}); ok {
@@ -428,19 +512,25 @@ func (s *Service) enrichTopPicksWithDebateAt(ctx context.Context, mkt, tradeDate
 			}
 			renumberDebateEvidences(evidences)
 			var result DebateResult
-			debateCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-			defer cancel()
 			for _, model := range models {
-				if debateCtx.Err() != nil {
+				if ctx.Err() != nil {
 					break
 				}
+				debateCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 				attempt, ok := runBullBearRiskDebateWithStatus(debateCtx, s.llm, model, sym, mkt, evidences)
+				cancel()
 				result = attempt
 				if ok {
 					break
 				}
 			}
 			m["debate"] = result
+			triggers := append([]debateP4FalsificationTrigger(nil), result.Bull.FalsificationTriggers...)
+			triggers = append(triggers, result.Bear.FalsificationTriggers...)
+			triggers = append(triggers, result.Risk.FalsificationTriggers...)
+			if len(triggers) > 0 {
+				m["falsificationTriggers"] = triggers
+			}
 			row["debateVerdict"] = result.Verdict
 			m["debateVerdict"] = result.Verdict
 			if debateAB.Degraded {
@@ -608,7 +698,7 @@ func (s *Service) loadDebateFinancialEvidenceAt(ctx context.Context, mkt, sym, a
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	columns := []string{"filed_date", "period_end", "revenue_yoy", "net_income_yoy", "gross_margin", "operating_margin", "eps_surprise_pct"}
+	columns := []string{"filed_date", "period_end", "revenue_yoy", "net_income_yoy", "gross_margin", "operating_margin", "eps_surprise_pct", "raw_json"}
 	asOf = strings.TrimSpace(asOf)
 	backfill := false
 	if asOf != "" {
@@ -662,22 +752,38 @@ func (s *Service) loadDebateFinancialEvidenceAt(ctx context.Context, mkt, sym, a
 	if !rows.Next() {
 		return nil
 	}
-	values := make([]sql.NullString, len(columns))
-	ptrs := make([]interface{}, len(columns))
+	actualColumns, colErr := rows.Columns()
+	if colErr != nil {
+		return nil
+	}
+	values := make([]sql.NullString, len(actualColumns))
+	ptrs := make([]interface{}, len(actualColumns))
 	for i := range values {
 		ptrs[i] = &values[i]
 	}
 	if rows.Scan(ptrs...) != nil {
 		return nil
 	}
-	fields := make(map[string]string, len(columns))
-	for i, column := range columns {
+	fields := make(map[string]string, len(actualColumns))
+	for i, column := range actualColumns {
 		fields[column] = values[i].String
 	}
 	parts := make([]string, 0, len(fields))
 	for _, column := range []string{"period_end", "revenue_yoy", "net_income_yoy", "gross_margin", "operating_margin", "eps_surprise_pct"} {
 		if value := strings.TrimSpace(fields[column]); value != "" {
 			parts = append(parts, column+"="+value)
+		}
+	}
+	if raw := strings.TrimSpace(fields["raw_json"]); raw != "" {
+		var root map[string]interface{}
+		if json.Unmarshal([]byte(raw), &root) == nil {
+			if quality, ok := root["quality"].(map[string]interface{}); ok {
+				for _, key := range []string{"piotroskiFScore", "accruals", "ocfToNi"} {
+					if value, exists := quality[key]; exists {
+						parts = append(parts, key+"="+fmt.Sprint(value))
+					}
+				}
+			}
 		}
 	}
 	if len(parts) == 0 {
@@ -689,7 +795,7 @@ func (s *Service) loadDebateFinancialEvidenceAt(ctx context.Context, mkt, sym, a
 func applyDebateRecommendation(row, metrics map[string]interface{}, result DebateResult) {
 	v := strings.ToUpper(strings.TrimSpace(result.Verdict + " " + result.Risk.Stance))
 	avoid := strings.Contains(v, "回避") || strings.Contains(v, "卖出") || strings.Contains(v, "AVOID") || strings.Contains(v, "SELL")
-	highRisk := !result.NumberCheckPassed || len(result.HallucinationWarnings) > 0 || strings.Contains(result.Risk.Thesis, "高危") || strings.Contains(result.Risk.Thesis, "风险")
+	highRisk := !result.NumberCheckPassed || len(result.HallucinationWarnings) > 0 || strings.Contains(result.Risk.Stance, "回避") || strings.Contains(result.Risk.Stance, "高危")
 	rec := stringFrom(row["recommendation"])
 	note := ""
 	switch {

@@ -4,14 +4,29 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
+
+	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
 )
 
 const maxWatchlistBatch = 30
 
-var recSign = map[string]bool{"买入": true, "减仓": true, "卖出": true}
+var recSign = map[string]bool{"买入": true, "减仓": true, "卖出": true, "回避": true}
+
+type watchP4CacheKey struct{}
+type watchP4AnalysisCache map[string]map[string]interface{}
+
+func watchP4WithCache(ctx context.Context) context.Context {
+	if ctx.Value(watchP4CacheKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, watchP4CacheKey{}, watchP4AnalysisCache{})
+}
 
 func (s *Service) RunWatchlistAnalyze(ctx context.Context, payload map[string]interface{}) (map[string]interface{}, error) {
+	ctx = watchP4WithCache(ctx)
 	symbol := strings.ToUpper(strings.TrimSpace(stringFrom(payload["symbol"])))
 	userID := intFrom(payload["userId"])
 	if symbol != "" {
@@ -39,6 +54,7 @@ func (s *Service) RunWatchlistAnalyze(ctx context.Context, payload map[string]in
 }
 
 func (s *Service) runWatchlistHourly(ctx context.Context) (map[string]interface{}, error) {
+	ctx = watchP4WithCache(ctx)
 	rows, err := s.db.QueryContext(ctx, `
 SELECT DISTINCT user_id FROM market_watchlist WHERE enabled = '1' AND user_id IS NOT NULL`)
 	if err != nil {
@@ -105,9 +121,10 @@ func (s *Service) runWatchlistTargets(ctx context.Context, targets []watchlistTa
 			failed = append(failed, result)
 		}
 	}
+	portfolio := s.watchP4PortfolioRisk(ctx, targets)
 	return map[string]interface{}{
 		"ok": true, "count": len(items), "failedCount": len(failed), "aiAvailable": true,
-		"items": items, "failed": failed,
+		"items": items, "failed": failed, "portfolioRisk": portfolio,
 		"message": fmt.Sprintf("完成 %d 只，失败 %d 只", len(items), len(failed)),
 	}, nil
 }
@@ -153,7 +170,19 @@ func (s *Service) analyzeWatchlistOne(ctx context.Context, symbol, marketName st
 	if name == "" {
 		name = s.resolveInstrumentName(symbol, marketName)
 	}
-	analyzed, err := s.analyzeSymbol(ctx, symbol, marketName, true, name)
+	cache, _ := ctx.Value(watchP4CacheKey{}).(watchP4AnalysisCache)
+	if cache == nil {
+		cache = watchP4AnalysisCache{}
+	}
+	cacheKey := strings.ToUpper(marketName) + ":" + strings.ToUpper(symbol)
+	analyzed, cached := cache[cacheKey]
+	var err error
+	if !cached {
+		analyzed, err = s.analyzeSymbol(ctx, symbol, marketName, true, name)
+		if err == nil {
+			cache[cacheKey] = analyzed
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +217,139 @@ func (s *Service) analyzeWatchlistOne(ctx context.Context, symbol, marketName st
 		"riskWarning": analyzed["riskWarning"], "tags": analyzed["tags"],
 		"sentimentBlocked": analyzed["sentimentBlocked"], "metrics": analyzed["metrics"], "message": analyzed["message"],
 	}, nil
+}
+
+func (s *Service) watchP4PortfolioRisk(ctx context.Context, targets []watchlistTarget) map[string]interface{} {
+	result := map[string]interface{}{"highCorrelationPairs": []map[string]interface{}{}, "industryHHI": 0.0, "earningsCluster7d": 0, "cvar95": 0.0, "warnings": []string{}}
+	if len(targets) == 0 {
+		return result
+	}
+	market := strings.ToUpper(targets[0].Market)
+	symbols := make([]string, 0, len(targets))
+	category := map[string]string{}
+	counts := map[string]int{}
+	for _, target := range targets {
+		sym := strings.ToUpper(target.Symbol)
+		symbols = append(symbols, sym)
+		group := "unknown"
+		for _, inst := range factor.TargetUniverse {
+			if inst.Market == market && strings.EqualFold(inst.Symbol, sym) {
+				group = inst.Category
+				break
+			}
+		}
+		category[sym] = group
+		counts[group]++
+	}
+	items, _ := result["warnings"].([]string)
+	total := float64(len(symbols))
+	hhi := 0.0
+	for _, n := range counts {
+		share := float64(n) / total
+		hhi += share * share
+	}
+	result["industryHHI"] = hhi
+	if hhi > 0.30 {
+		items = append(items, fmt.Sprintf("行业集中度偏高（HHI %.2f）", hhi))
+	}
+
+	klines, _ := s.loadKlines(ctx, market, symbols)
+	returns := map[string][]float64{}
+	for sym, bars := range klines {
+		seq := []float64{}
+		for i := 1; i < len(bars); i++ {
+			if bars[i-1].Close > 0 && bars[i].Close > 0 {
+				seq = append(seq, bars[i].Close/bars[i-1].Close-1)
+			}
+		}
+		returns[sym] = seq
+	}
+	pairs := []map[string]interface{}{}
+	for i := 0; i < len(symbols); i++ {
+		for j := i + 1; j < len(symbols); j++ {
+			a, b := returns[symbols[i]], returns[symbols[j]]
+			rho := watchP4Correlation(a, b)
+			if len(a) > 0 && rho > 0.70 {
+				pairs = append(pairs, map[string]interface{}{"symbolA": symbols[i], "symbolB": symbols[j], "correlation": rho})
+			}
+		}
+	}
+	result["highCorrelationPairs"] = pairs
+	if len(pairs) > 0 {
+		items = append(items, fmt.Sprintf("发现 %d 组高相关标的（ρ > 0.70）", len(pairs)))
+	}
+	portfolio := []float64{}
+	minLen := -1
+	for _, sym := range symbols {
+		if n := len(returns[sym]); n < minLen || minLen < 0 {
+			minLen = n
+		}
+	}
+	if minLen > 0 {
+		for i := 0; i < minLen; i++ {
+			sum := 0.0
+			for _, sym := range symbols {
+				series := returns[sym]
+				sum += series[len(series)-minLen+i]
+			}
+			portfolio = append(portfolio, sum/total)
+		}
+	}
+	sort.Float64s(portfolio)
+	if len(portfolio) > 0 {
+		tail := max(1, int(math.Ceil(float64(len(portfolio))*0.05)))
+		loss := 0.0
+		for _, v := range portfolio[:tail] {
+			if v < 0 {
+				loss -= v
+			}
+		}
+		result["cvar95"] = loss / float64(tail)
+	}
+	if market == "US" && s != nil && s.db != nil {
+		var n int
+		query := "SELECT COUNT(DISTINCT symbol) FROM research_earnings_calendar WHERE status='scheduled' AND expected_date>=CURDATE() AND expected_date<DATE_ADD(CURDATE(), INTERVAL 7 DAY) AND UPPER(symbol) IN (" + inPlaceholders(len(symbols)) + ")"
+		args := make([]interface{}, len(symbols))
+		for i, v := range symbols {
+			args[i] = v
+		}
+		if len(symbols) > 0 && s.db.QueryRowContext(ctx, query, args...).Scan(&n) == nil {
+			result["earningsCluster7d"] = n
+			if n >= 3 {
+				items = append(items, fmt.Sprintf("未来7日有 %d 只持仓标的财报扎堆", n))
+			}
+		}
+	}
+	result["warnings"] = items
+	return result
+}
+
+func watchP4Correlation(a, b []float64) float64 {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	if n < 3 {
+		return 0
+	}
+	ma, mb := 0.0, 0.0
+	for i := 0; i < n; i++ {
+		ma += a[len(a)-n+i]
+		mb += b[len(b)-n+i]
+	}
+	ma /= float64(n)
+	mb /= float64(n)
+	xy, xx, yy := 0.0, 0.0, 0.0
+	for i := 0; i < n; i++ {
+		x, y := a[len(a)-n+i]-ma, b[len(b)-n+i]-mb
+		xy += x * y
+		xx += x * x
+		yy += y * y
+	}
+	if xx == 0 || yy == 0 {
+		return 0
+	}
+	return xy / math.Sqrt(xx*yy)
 }
 
 func (s *Service) insertWatchlistAnalysis(ctx context.Context, watchlistID *int64, userID int64, analyzed map[string]interface{}) (int64, error) {

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"sort"
 	"strings"
 	"time"
 
@@ -75,20 +76,136 @@ func (s *Service) scanDailyListUser(ctx context.Context, userID int, profile str
 		nameMap[w.Symbol+"|"+w.Market] = w.Name
 		itemTradeDates[w.Symbol+"|"+w.Market] = tradeexec.NextTradingDay(w.Market, now).Format("2006-01-02")
 		if _, ok := modelWeightsByMkt[w.Market]; !ok {
-			modelWeightsByMkt[w.Market] = quantfactor.LoadActiveModelWeights(ctx, s.db, w.Market)
+			effective, _ := quantfactor.LoadEffectiveWeightsWithQC(ctx, s.db, w.Market, nil)
+			modelWeightsByMkt[w.Market] = effective
 		}
 	}
 	listTradeDate := tradeexec.NextTradingDay(activeWatch[0].Market, now)
 
 	klines, _ := s.prefetchKlines(ctx, pairs, "-1y", 320)
-	buys := []quantfactor.Signal{}
-	for _, w := range activeWatch {
-		evalCfg := quantfactor.MergeEvalConfig(profile, w.Market, modelWeightsByMkt[w.Market], cfg)
-		sig := quantfactor.EvaluateSymbol(w.Symbol, w.Market, profile, toFactorBars(klines[w.Symbol+"|"+w.Market]), evalCfg)
-		if strings.EqualFold(sig.Signal, "BUY") {
-			buys = append(buys, sig)
+	indexSymbols := map[string]string{"US": "^GSPC", "HK": "^HSI", "CN": "000300.SH"}
+	indexBars := map[string][]quantfactor.Bar{}
+	for market, symbol := range indexSymbols {
+		indexKlines, _ := s.prefetchKlines(ctx, []symbolMarket{{symbol: symbol, market: market}}, "-1y", 320)
+		indexBars[market] = toFactorBars(indexKlines[symbol+"|"+market])
+	}
+	type dailyCandidate struct {
+		watch   watchItem
+		metrics quantfactor.Metrics
+		input   quantfactor.CrossSectionInput
+	}
+	rawByMarket := map[string][]dailyCandidate{}
+	symbolsByMarket := map[string][]string{}
+	for _, item := range activeWatch {
+		symbolsByMarket[item.Market] = append(symbolsByMarket[item.Market], item.Symbol)
+	}
+	researchByMarket := map[string]map[string]researchRatingRow{}
+	sentByMarket := map[string]map[string]sentSnapshotRow{}
+	anomByMarket := map[string]map[string]heatAnomalyRow{}
+	snapByMarket := map[string]snapshotMetaMaps{}
+	indByMarket := map[string]map[string]string{}
+	microByMarket := map[string]map[string]float64{}
+	smartByMarket := map[string]map[string]float64{}
+	filingByMarket := map[string]map[string]filingDiffRow{}
+	for market, syms := range symbolsByMarket {
+		syms = unique(syms)
+		researchByMarket[market] = loadResearchFundamentals(ctx, s.db, market, syms)
+		sentByMarket[market] = loadLatestSentimentInputs(ctx, s.db, market, syms)
+		anomByMarket[market] = loadHeatAnomalyLatest(ctx, s.db, market, syms)
+		snapByMarket[market] = loadSnapshotMeta(ctx, s.db, market, syms)
+		indByMarket[market] = loadSymbolIndustries(ctx, s.db, market, syms)
+		microByMarket[market] = loadRecentScore(ctx, s.db, "market_microstructure_daily", "micro_score", market, syms)
+		smartByMarket[market] = loadRecentScore(ctx, s.db, "market_smart_money_daily", "smart_money_score", market, syms)
+		filingByMarket[market] = loadFilingDiffs(ctx, s.db, market, syms)
+		quality := loadQualityMetrics(ctx, s.db, market, syms)
+		for sym, extra := range quality {
+			rr := researchByMarket[market][sym]
+			rr.PiotroskiFScore, rr.Accruals, rr.HasQualityMetrics = extra.PiotroskiFScore, extra.Accruals, extra.HasQualityMetrics
+			researchByMarket[market][sym] = rr
 		}
 	}
+	for _, w := range activeWatch {
+		metrics := quantfactor.ComputeMetrics(toFactorBars(klines[w.Symbol+"|"+w.Market]))
+		if !metrics.OK {
+			continue
+		}
+		stockBars := toFactorBars(klines[w.Symbol+"|"+w.Market])
+		quantfactor.AttachIdioMetrics(&metrics, stockBars, indexBars[w.Market])
+		comp := quantfactor.ExtractFamilyComponents(metrics, profile, w.Market)
+		multi := quantfactor.MultiSourceInputs{}
+		if rr, ok := researchByMarket[w.Market][w.Symbol]; ok {
+			multi.HasFundamental = true
+			multi.RatingScore = rr.TotalScore
+			multi.ValuationScore = rr.Valuation
+			multi.GrowthScore = rr.Growth
+			multi.QualityScore = rr.Quality
+			multi.TargetUpside = rr.Upside
+			multi.MarketCapB = rr.MarketCapB
+			multi.PiotroskiFScore = rr.PiotroskiFScore
+			multi.Accruals = rr.Accruals
+			multi.HasQualityMetrics = rr.HasQualityMetrics
+		}
+		if sr, ok := sentByMarket[w.Market][w.Symbol]; ok {
+			multi.HasSentiment = true
+			multi.SentimentScore = sr.Score
+			multi.ABSAScore = sr.ABSAScore
+			multi.PropagatedScore = sr.Propagated
+			multi.TSZScore = sr.TSZScore
+			multi.CSRank = sr.CSRank
+			multi.Divergence = sr.Divergence
+			multi.ABSASurprise = sr.ABSASurprise
+			multi.ABSANovelty = sr.ABSANovelty
+			multi.HighRiskCount = sr.HighRiskCount
+			multi.SentMom = sr.SentMom
+			multi.Disagreement = sr.Disagreement
+		}
+		if ar, ok := anomByMarket[w.Market][w.Symbol]; ok {
+			multi.HasSectorFlow = true
+			multi.AnomalyScore = ar.Score
+			multi.TurnoverZ = ar.TurnoverZ
+			multi.SectorChangePct = snapByMarket[w.Market].SectorAvgChg[indByMarket[w.Market][w.Symbol]]
+			multi.SectorHeatScore = snapByMarket[w.Market].SectorAvgHt[indByMarket[w.Market][w.Symbol]]
+			multi.AnomalyType = ar.AnomalyType
+			multi.CLV = ar.CLV
+			multi.ChipZ = ar.ChipZ
+			multi.NewsResonance = ar.NewsResonance > 0
+		}
+		if score, ok := microByMarket[w.Market][w.Symbol]; ok {
+			multi.MicroScore, multi.HasMicro = score, true
+		}
+		if score, ok := smartByMarket[w.Market][w.Symbol]; ok {
+			multi.SmartMoneyScore, multi.HasSmartMoney = score, true
+		}
+		if filing, ok := filingByMarket[w.Market][w.Symbol]; ok {
+			multi.FilingChangeScore, multi.RiskToneDelta, multi.HasFilingDiff = filing.TextChangeScore, filing.RiskToneDelta, true
+		}
+		cap := snapByMarket[w.Market].MarketCaps[w.Symbol]
+		rawByMarket[w.Market] = append(rawByMarket[w.Market], dailyCandidate{watch: w, metrics: metrics, input: quantfactor.CrossSectionInput{Symbol: w.Symbol, Market: w.Market, Industry: indByMarket[w.Market][w.Symbol], MarketCap: cap, Components: comp, Multi: multi}})
+	}
+	buys := []quantfactor.Signal{}
+	for market, rows := range rawByMarket {
+		inputs := make([]quantfactor.CrossSectionInput, len(rows))
+		for i := range rows {
+			inputs[i] = rows[i].input
+		}
+		effective := modelWeightsByMkt[market]
+		effective = quantfactor.ApplyRegimeToWeights(effective, crossSectionRegime(inputs))
+		outputs := quantfactor.ScoreCrossSection(inputs, effective, quantfactor.CrossSectionOptions{Mode: quantfactor.ModeCSNeutralV1})
+		for i, row := range rows {
+			decision := quantfactor.DecideSignal(outputs[i].Score, profile, cfg)
+			price := row.metrics.Get("latestClose", 0)
+			sig := quantfactor.Signal{OK: true, Symbol: row.watch.Symbol, Market: market, Price: &price, Signal: decision.Signal, Score: outputs[i].Score.Total, Confidence: decision.Confidence, Reason: decision.Reason, Metrics: row.metrics, ScoreDetail: outputs[i].Score}
+			if strings.EqualFold(sig.Signal, "BUY") {
+				buys = append(buys, sig)
+			}
+		}
+	}
+	sort.SliceStable(buys, func(i, j int) bool {
+		if buys[i].Score != buys[j].Score {
+			return buys[i].Score > buys[j].Score
+		}
+		return strings.ToUpper(buys[i].Symbol) < strings.ToUpper(buys[j].Symbol)
+	})
 	if len(buys) == 0 {
 		return s.upsertDailyList(ctx, userID, scanDate, listTradeDate, profile, "empty", "策略无买入标的，静默不生成可交易清单", nil, nameMap, itemTradeDates)
 	}

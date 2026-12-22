@@ -94,6 +94,13 @@ func toFloat(v interface{}) (float64, bool) {
 }
 
 func beijingNow() string {
-	loc, _ := time.LoadLocation("Asia/Shanghai")
+	return beijingTimeNow(time.LoadLocation)
+}
+
+func beijingTimeNow(load func(string) (*time.Location, error)) string {
+	loc, err := load("Asia/Shanghai")
+	if err != nil {
+		loc = time.FixedZone("CST", 8*3600)
+	}
 	return time.Now().In(loc).Format("2006-01-02 15:04:05")
 }

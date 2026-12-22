@@ -17,9 +17,11 @@ except ImportError:  # pragma: no cover - 运行时 Docker / CI 必装，仅作�
 try:
     from scipy.stats import norm as _scipy_norm
     from scipy.stats import spearmanr as _scipy_spearmanr
+    from scipy.stats import t as _scipy_t
 except ImportError:  # pragma: no cover
     _scipy_norm = None  # type: ignore[assignment]
     _scipy_spearmanr = None  # type: ignore[assignment]
+    _scipy_t = None  # type: ignore[assignment]
 
 try:
     from sklearn.isotonic import IsotonicRegression
@@ -115,8 +117,16 @@ def compute_fold_feature_gates(
                     # 单一全训练截面按 Spearman rho 的近似 t 分布检验。
                     n_eff = int(valid.sum())
                     t_stat = mu * math.sqrt(max(n_eff - 2, 0) / max(1.0 - mu * mu, 1e-12))
-                if mu < -0.03 and t_stat < -1.5:
-                    gates[j] = 0.25
+                weak = abs(mu) < 0.01 and abs(t_stat) < 0.8
+                unstable = False
+                if groups is not None and len(daily_ics) >= 6:
+                    half = len(daily_ics) // 2
+                    first, second = daily_ics[:half], daily_ics[half:]
+                    m1, m2 = sum(first) / len(first), sum(second) / len(second)
+                    pooled = math.sqrt((sum((v-m1)**2 for v in first) + sum((v-m2)**2 for v in second)) / max(1, len(daily_ics)-2))
+                    unstable = m1 * m2 < 0 and pooled > 1e-12 and abs(m1-m2) / (pooled * math.sqrt(1/len(first)+1/len(second))) >= 2.0
+                if weak or unstable:
+                    gates[j] = 0.5
         return gates
     except Exception:
         try:
@@ -328,9 +338,17 @@ def deflated_sharpe_ratio(
 
     n_trials = max(1, int(n_trials))
     mu = sum(vals) / t
-    var = sum((v - mu) ** 2 for v in vals) / t
+    centered = [v - mu for v in vals]
+    hac_lags = min(max(0, int(math.sqrt(t))), max(0, t - 1))
+    gamma0 = sum(v * v for v in centered) / t
+    var = gamma0
+    for lag in range(1, hac_lags + 1):
+        gamma = sum(centered[i] * centered[i-lag] for i in range(lag, t)) / t
+        var += 2.0 * (1.0 - lag / (hac_lags + 1.0)) * gamma
+    var = max(var, gamma0 / max(1.0, annualization))
+    t_eff = max(2.0, min(float(t), t * gamma0 / max(var, 1e-18)))
     sd = math.sqrt(max(var, 0.0))
-    ann_scale = math.sqrt(max(annualization, 1.0))
+    ann_scale = math.sqrt(max(annualization, 1e-12))
 
     if sd <= 1e-12:
         if mu > 1e-12:
@@ -359,7 +377,7 @@ def deflated_sharpe_ratio(
     # 非正态样本 Sharpe 标准误：sqrt((1 - g3*SR + (g4-1)/4*SR^2) / (T - 1))
     numer = 1.0 - gamma3 * sr_period + ((gamma4 - 1.0) / 4.0) * (sr_period ** 2)
     numer = max(numer, 0.05)
-    se_sr = math.sqrt(numer / max(t - 1, 1))
+    se_sr = math.sqrt(numer / max(t_eff - 1, 1))
 
     if n_trials <= 1:
         sr0_period = 0.0
@@ -368,7 +386,7 @@ def deflated_sharpe_ratio(
         z1 = normal_ppf(1.0 - 1.0 / n_trials)
         z2 = normal_ppf(1.0 - 1.0 / (n_trials * math.e))
         # 原假定 H0: SR=0 下独立试验 Sharpe 标准差为 1/sqrt(T-1)
-        sr0_period = ((1.0 - euler) * z1 + euler * z2) / math.sqrt(max(t - 1, 1))
+        sr0_period = ((1.0 - euler) * z1 + euler * z2) / math.sqrt(max(t_eff - 1, 1))
 
     z_stat = (sr_period - sr0_period) / max(se_sr, 1e-12)
     dsr = normal_cdf(z_stat)
@@ -433,20 +451,28 @@ def cross_sectional_rank_ic(preds: Sequence[float], targets: Sequence[float]) ->
     return _pearson(rx, ry)
 
 
-def paired_t_test(differences: Sequence[float]) -> Tuple[Optional[float], Optional[float]]:
-    """Two-sided paired t test for a sequence of paired differences."""
+def paired_t_test(differences: Sequence[float], max_lag: Optional[int] = None) -> Tuple[Optional[float], Optional[float]]:
+    """Two-sided paired mean test with Newey-West HAC standard error."""
     vals = [safe_float(v, math.nan) for v in differences]
     vals = [v for v in vals if math.isfinite(v)]
     if len(vals) < 2:
         return None, None
     mean = sum(vals) / len(vals)
     variance = sum((v - mean) ** 2 for v in vals) / (len(vals) - 1)
-    se = math.sqrt(max(variance, 0.0) / len(vals))
+    n = len(vals)
+    lag = min(max_lag if max_lag is not None else int(math.sqrt(n)), n - 1)
+    lrv = variance
+    centered = [v - mean for v in vals]
+    for k in range(1, lag + 1):
+        cov = sum(centered[i] * centered[i-k] for i in range(k, n)) / n
+        lrv += 2.0 * (1.0 - k / (lag + 1.0)) * cov
+    se = math.sqrt(max(lrv, 0.0) / n)
     if se <= 1e-12:
         stat = 0.0 if abs(mean) <= 1e-12 else (99.0 if mean > 0 else -99.0)
         return stat, (1.0 if stat == 0.0 else 0.0)
     stat = mean / se
-    return round(stat, 4), round(min(max(2.0 * (1.0 - normal_cdf(abs(stat))), 0.0), 1.0), 6)
+    p_value = float(2.0 * _scipy_t.sf(abs(stat), max(1, n - 1))) if _scipy_t is not None else 2.0 * (1.0 - normal_cdf(abs(stat)))
+    return round(stat, 4), round(min(max(p_value, 0.0), 1.0), 6)
 
 
 def _avg_ranks(vals: Sequence[float]) -> List[float]:
@@ -568,6 +594,40 @@ def compute_feature_psi(
     }
 
 
+def weighted_psi(baseline: Dict[str, Sequence[float]], current: Dict[str, Sequence[float]],
+                 importance: Optional[Dict[str, float]] = None) -> float:
+    """Feature-importance-weighted PSI, with uniform weights as a safe fallback."""
+    names = sorted(set(baseline) & set(current))
+    if not names:
+        return 0.0
+    weights = [max(0.0, safe_float((importance or {}).get(name), 1.0)) for name in names]
+    total = sum(weights)
+    if total <= 1e-12:
+        weights, total = [1.0] * len(names), float(len(names))
+    return round(sum(w * compute_psi(baseline[name], current[name]) for name, w in zip(names, weights)) / total, 4)
+
+
+def missing_rate_drift(baseline_missing: Dict[str, float], current_missing: Dict[str, float]) -> float:
+    """最大特征缺失率变化，缺失键按 0 处理。"""
+    names = set(baseline_missing) | set(current_missing)
+    if not names:
+        return 0.0
+    return round(max(abs(safe_float(current_missing.get(name), 0.0) -
+                         safe_float(baseline_missing.get(name), 0.0)) for name in names), 4)
+
+
+def rolling_ic_cusum(values: Sequence[float], threshold: float = 0.5, drift: float = 0.0) -> Dict[str, Any]:
+    """One-sided negative RankIC CUSUM for persistent concept decay."""
+    clean = [safe_float(v, math.nan) for v in values]
+    clean = [v for v in clean if math.isfinite(v)]
+    score = 0.0
+    peak = 0.0
+    for value in clean:
+        score = max(0.0, score + drift - value)
+        peak = max(peak, score)
+    return {"concept_drift": bool(peak >= max(0.0, threshold)), "cusum": round(peak, 6), "n": len(clean)}
+
+
 def _default_sigmoid_probs(raw_scores: Sequence[float]) -> List[float]:
     vals = [safe_float(v, 0.0) for v in raw_scores]
     if not vals:
@@ -596,7 +656,8 @@ def brier_score(y_binary: Sequence[int], probs: Sequence[float]) -> Optional[flo
     return round(safe_float(val, 0.25), 5)
 
 
-def fit_calibrator(raw_scores: Sequence[float], y_binary: Sequence[int], method: str = "auto") -> Dict[str, Any]:
+def fit_calibrator(raw_scores: Sequence[float], y_binary: Sequence[int], method: str = "auto",
+                   trade_dates: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
     """训练 Isotonic 或 Platt 概率校准器，返回纯 Python 可序列化字典。"""
     clean = [
         (safe_float(s, 0.0), 1 if int(y) > 0 else 0)
@@ -619,7 +680,8 @@ def fit_calibrator(raw_scores: Sequence[float], y_binary: Sequence[int], method:
     use_isotonic = (
         method in ("auto", "isotonic")
         and IsotonicRegression is not None
-        and len(clean) >= 60
+        and len(clean) >= 500
+        and trade_dates is not None and len(set(map(str, trade_dates))) >= 30
         and pos >= 12
         and neg >= 12
     )
@@ -652,7 +714,7 @@ def fit_calibrator(raw_scores: Sequence[float], y_binary: Sequence[int], method:
 
 def apply_calibrator(calibrator: Dict[str, Any], raw_scores: Sequence[float]) -> List[float]:
     """应用概率校准器将原始模型分映射到校准概率 [0.01, 0.99]。"""
-    if not raw_scores:
+    if raw_scores is None or len(raw_scores) == 0:
         return []
     method = str((calibrator or {}).get("method") or "none")
     mu = safe_float((calibrator or {}).get("mean"), 0.0)
@@ -702,6 +764,8 @@ def apply_calibrator(calibrator: Dict[str, Any], raw_scores: Sequence[float]) ->
 def evaluate_calibration_oos(
     raw_scores: Sequence[float],
     y_binary: Sequence[int],
+    trade_dates: Optional[Sequence[Any]] = None,
+    purge_days: int = 0,
 ) -> Dict[str, Any]:
     """用前半拟合、后半验证的 OOS 方式（以及自适应降级）评估校准后 Brier Score。"""
     clean = [
@@ -721,7 +785,25 @@ def evaluate_calibration_oos(
             "method": "none",
         }
 
+    # Keep whole trade dates together and leave a purge gap between calibration
+    # fit and validation whenever date labels are available.
     split = max(12, int(n * 0.6))
+    if trade_dates is not None and len(trade_dates) == len(raw_scores):
+        clean_dates = [str(d) for s, y, d in zip(raw_scores, y_binary, trade_dates)
+                       if math.isfinite(safe_float(s, math.nan))]
+        unique = sorted(set(clean_dates))
+        boundary = max(1, int(len(unique) * 0.6))
+        gap = max(0, int(purge_days))
+        train_dates = set(unique[:max(1, boundary-gap)])
+        eval_dates = set(unique[min(len(unique), boundary+gap):])
+        fit_indices = [i for i, d in enumerate(clean_dates) if d in train_dates]
+        eval_indices = [i for i, d in enumerate(clean_dates) if d in eval_dates]
+        if len(fit_indices) >= 12 and len(eval_indices) >= 6:
+            clean_train = [clean[i] for i in fit_indices]
+            clean_eval = [clean[i] for i in eval_indices]
+            split = len(clean_train)
+            clean = clean_train + clean_eval
+    split = min(split, n - 6)
     if split >= n - 6:
         split = n // 2
     train_x = [x for x, _ in clean[:split]]
@@ -738,7 +820,8 @@ def evaluate_calibration_oos(
     best_cal: Optional[Dict[str, Any]] = None
     best_brier: Optional[float] = None
     for cand_method in ("isotonic", "platt"):
-        cal = fit_calibrator(train_x, train_y, method=cand_method)
+        train_dates_for_fit = None
+        cal = fit_calibrator(train_x, train_y, method=cand_method, trade_dates=train_dates_for_fit)
         if cal.get("method") == "none":
             continue
         probs = apply_calibrator(cal, eval_x)
@@ -765,3 +848,63 @@ def evaluate_calibration_oos(
         "calibrator": prod_cal,
         "method": str(prod_cal.get("method") or chosen_method),
     }
+
+
+def conformal_interval(actual: Sequence[float], predicted: Sequence[float],
+                       coverage: float = 0.80) -> Dict[str, Any]:
+    """Split conformal symmetric interval from finite calibration residuals."""
+    residuals = sorted(abs(safe_float(a, math.nan) - safe_float(p, math.nan))
+                       for a, p in zip(actual, predicted)
+                       if math.isfinite(safe_float(a, math.nan)) and math.isfinite(safe_float(p, math.nan)))
+    if not residuals:
+        return {"coverage": coverage, "radius": 0.0, "n": 0}
+    q = min(1.0, max(0.0, safe_float(coverage, 0.8)))
+    idx = min(len(residuals)-1, max(0, math.ceil((len(residuals)+1)*q)-1))
+    return {"coverage": q, "radius": residuals[idx], "n": len(residuals)}
+
+
+def evaluate_quantile_monotonicity(predictions: Sequence[float], targets: Sequence[float],
+                                   groups: Optional[Sequence[Any]] = None,
+                                   n_quantiles: Optional[int] = None,
+                                   bootstrap_samples: int = 300, seed: int = 17) -> Dict[str, Any]:
+    """Quantile returns, top-bottom spread, HAC t-stat, Spearman rho and block bootstrap p."""
+    pairs = [(safe_float(p, math.nan), safe_float(y, math.nan), str(groups[i]) if groups is not None and i < len(groups) else str(i))
+             for i, (p, y) in enumerate(zip(predictions, targets))
+             if math.isfinite(safe_float(p, math.nan)) and math.isfinite(safe_float(y, math.nan))]
+    if len(pairs) < 5:
+        return {"quantile_means": [], "top_bottom_spread": 0.0, "nw_t": 0.0, "spearman": None, "bootstrap_p": 1.0}
+    q = int(n_quantiles or (10 if len(pairs) >= 30 else 5))
+    ordered = sorted(pairs, key=lambda row: row[0])
+    buckets = [[] for _ in range(q)]
+    for rank, item in enumerate(ordered):
+        buckets[min(q-1, rank*q//len(ordered))].append(item)
+    means = [sum(x[1] for x in b)/len(b) if b else 0.0 for b in buckets]
+    daily_spreads = []
+    by_group: Dict[str, List[List[Tuple[float,float,str]]]] = {}
+    for item in pairs:
+        by_group.setdefault(item[2], [[] for _ in range(q)])
+    for day, day_buckets in by_group.items():
+        day_rows = [r for r in pairs if r[2] == day]
+        if len(day_rows) < q: continue
+        for rank, item in enumerate(sorted(day_rows, key=lambda row: row[0])):
+            day_buckets[min(q-1, rank*q//len(day_rows))].append(item)
+        if day_buckets[0] and day_buckets[-1]:
+            daily_spreads.append(sum(r[1] for r in day_buckets[-1])/len(day_buckets[-1]) - sum(r[1] for r in day_buckets[0])/len(day_buckets[0]))
+    spread = means[-1] - means[0]
+    t_stat, _ = paired_t_test(daily_spreads) if len(daily_spreads) >= 2 else (0.0, 1.0)
+    rho = cross_sectional_rank_ic([r[0] for r in pairs], [r[1] for r in pairs])
+    # Resample whole date blocks, preserving within-date dependence.
+    import random
+    rng = random.Random(seed)
+    blocks = list(by_group.values()) if groups is not None else [[r] for r in pairs]
+    exceed = 0
+    for _ in range(max(1, bootstrap_samples)):
+        sampled = [rng.choice(blocks) for _ in blocks]
+        flat = [item for block in sampled for bucket in block for item in bucket]
+        if flat:
+            p_sorted = sorted(flat, key=lambda row: row[0])
+            k = max(1, len(p_sorted)//q)
+            bs = sum(r[1] for r in p_sorted[-k:])/k - sum(r[1] for r in p_sorted[:k])/k
+            exceed += int(abs(bs) >= abs(spread))
+    return {"quantile_means": means, "top_bottom_spread": spread, "nw_t": t_stat or 0.0,
+            "spearman": rho, "bootstrap_p": (exceed+1)/(max(1, bootstrap_samples)+1)}

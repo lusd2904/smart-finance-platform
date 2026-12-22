@@ -8,6 +8,8 @@ import (
 	"math"
 	"sort"
 	"strings"
+
+	"github.com/lusd2904/smart-finance-platform/services/klineread"
 )
 
 type InstrumentQuery struct {
@@ -810,66 +812,30 @@ func (d *DB) loadDailyBarsForPairs(ctx context.Context, pairs []struct{ Symbol, 
 	if len(pairs) == 0 {
 		return out, nil
 	}
-	symSet := map[string]struct{}{}
-	mktSet := map[string]struct{}{}
-	for _, p := range pairs {
-		sym := strings.ToUpper(strings.TrimSpace(p.Symbol))
-		mkt := normWatchlistMarket(p.Market)
-		if sym != "" {
-			symSet[sym] = struct{}{}
-			if mkt == "US" && strings.HasSuffix(sym, ".US") {
-				symSet[strings.TrimSuffix(sym, ".US")] = struct{}{}
-			}
-		}
-		if mkt != "" {
-			mktSet[mkt] = struct{}{}
+	byMarket := map[string][]string{}
+	for _, pair := range pairs {
+		mkt := normWatchlistMarket(pair.Market)
+		sym := strings.ToUpper(strings.TrimSpace(pair.Symbol))
+		if sym != "" && mkt != "" {
+			byMarket[mkt] = append(byMarket[mkt], sym)
 		}
 	}
-	syms := make([]string, 0, len(symSet))
-	for s := range symSet {
-		syms = append(syms, s)
-	}
-	mkts := make([]string, 0, len(mktSet))
-	for m := range mktSet {
-		mkts = append(mkts, m)
-	}
-	if len(syms) == 0 || len(mkts) == 0 {
-		return out, nil
-	}
-
-	symPH := strings.TrimSuffix(strings.Repeat("?,", len(syms)), ",")
-	mktPH := strings.TrimSuffix(strings.Repeat("?,", len(mkts)), ",")
-	args := make([]interface{}, 0, len(syms)+len(mkts)+1)
-	for _, s := range syms {
-		args = append(args, s)
-	}
-	for _, m := range mkts {
-		args = append(args, m)
-	}
-	q := `SELECT symbol, market, trade_date, close_price
-FROM market_price_history_daily
-WHERE symbol IN (` + symPH + `) AND market IN (` + mktPH + `) AND close_price > 0`
-	if minDate != "" {
-		q += ` AND trade_date >= ?`
-		args = append(args, minDate)
-	}
-	q += ` ORDER BY trade_date ASC`
-
-	rows, err := d.sql.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var sym, mkt, td string
-		var closePx float64
-		if err := rows.Scan(&sym, &mkt, &td, &closePx); err != nil {
+	reader := klineread.NewSQL(d.sql)
+	for mkt, symbols := range byMarket {
+		barsBySymbol, err := reader.QueryDailyMany(ctx, mkt, symbols, minDate, 2000)
+		if err != nil {
 			return nil, err
 		}
-		key := strings.ToUpper(strings.TrimSpace(sym)) + "|" + normWatchlistMarket(mkt)
-		out[key] = append(out[key], DailyPriceBar{Date: td, Close: closePx})
+		for symbol, bars := range barsBySymbol {
+			key := strings.ToUpper(strings.TrimSpace(symbol)) + "|" + mkt
+			for _, bar := range bars {
+				if bar.Close != nil && *bar.Close > 0 {
+					out[key] = append(out[key], DailyPriceBar{Date: bar.Date, Close: *bar.Close})
+				}
+			}
+		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // WatchlistBacktest evaluates historical watchlist AI recommendations against T+1 and T+5 daily closes.
@@ -1017,6 +983,43 @@ func computeCorrelationMatrix(n int, returnsByIdx []map[string]float64) [][]inte
 	return mat
 }
 
+func correlationSummary(matrix [][]interface{}, symbols, names []string) (float64, []map[string]interface{}) {
+	if len(matrix) == 0 {
+		return 0, []map[string]interface{}{}
+	}
+	var pairSum float64
+	var pairCount int
+	crowded := []map[string]interface{}{}
+	for i := range matrix {
+		for j := i + 1; j < len(matrix); j++ {
+			corr, ok := matrix[i][j].(float64)
+			if !ok {
+				continue
+			}
+			pairSum += corr
+			pairCount++
+			if corr > 0.75 {
+				crowded = append(crowded, map[string]interface{}{"symbol1": symbols[i], "name1": names[i], "symbol2": symbols[j], "name2": names[j], "correlation": corr})
+			}
+		}
+	}
+	if pairCount == 0 {
+		return float64(len(matrix)), crowded
+	}
+	meanCorr := pairSum / float64(pairCount)
+	if meanCorr < 0 {
+		meanCorr = 0
+	}
+	nEff := float64(len(matrix)) / (1 + float64(len(matrix)-1)*meanCorr)
+	if nEff < 1 {
+		nEff = 1
+	}
+	if nEff > float64(len(matrix)) {
+		nEff = float64(len(matrix))
+	}
+	return roundFloat(nEff, 2), crowded
+}
+
 // WatchlistCorrelation computes the Pearson return correlation matrix over daily klines for user's watchlist.
 func (d *DB) WatchlistCorrelation(ctx context.Context, userID int64, days, limit int) (map[string]interface{}, error) {
 	if days <= 0 {
@@ -1081,11 +1084,14 @@ func (d *DB) WatchlistCorrelation(ctx context.Context, userID int64, days, limit
 		returnsByIdx[i] = dailyReturnsMap(bars)
 	}
 	matrix := computeCorrelationMatrix(len(pairs), returnsByIdx)
+	nEff, crowdedPairs := correlationSummary(matrix, symbols, names)
 	return map[string]interface{}{
-		"symbols": symbols,
-		"names":   names,
-		"matrix":  matrix,
-		"days":    days,
-		"message": fmt.Sprintf("近 %d 日收益率相关性矩阵（%d 只标的）", days, len(symbols)),
+		"symbols":      symbols,
+		"names":        names,
+		"matrix":       matrix,
+		"days":         days,
+		"nEff":         nEff,
+		"crowdedPairs": crowdedPairs,
+		"message":      fmt.Sprintf("近 %d 日收益率相关性矩阵（%d 只标的）", days, len(symbols)),
 	}, nil
 }

@@ -20,6 +20,10 @@ func (s *Service) CollectMarketHeat(ctx context.Context, market, tradeDate strin
 	if !heat.IsWeekday(session) {
 		return map[string]interface{}{"skipped": true, "market": mkt, "tradeDate": session, "reason": "non_trading_day"}, nil
 	}
+	day, _ := time.ParseInLocation("2006-01-02", session, beijingLoc())
+	if s.isMarketHolidayDB(ctx, mkt, day) {
+		return map[string]interface{}{"skipped": true, "market": mkt, "tradeDate": session, "reason": "market_holiday"}, nil
+	}
 	weights := s.heatWeights(ctx)
 	candidates, extras := heat.FetchPublicUniverse(mkt)
 	s.fillIndexChangeFromDaily(ctx, mkt, session, &extras)
@@ -145,20 +149,19 @@ ON DUPLICATE KEY UPDATE
 	if _, err := tx.ExecContext(ctx, `DELETE FROM market_top50_snapshot WHERE market=? AND trade_date=?`, result.Market, result.TradeDate); err != nil {
 		return fmt.Errorf("clear top50: %w", err)
 	}
-	for _, item := range result.Top50 {
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO market_top50_snapshot (
-  market, trade_date, rank_no, symbol, name, market_cap, turnover, change_pct, last,
-  change_amount, turnover_rate, volume_ratio, amplitude, pe, main_net_inflow,
-  currency, as_of_time, create_time
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			result.Market, result.TradeDate, item.RankNo, item.Symbol, item.Name,
-			nullFloat(item.MarketCap), nullFloat(item.Turnover), nullFloat(item.ChangePct),
-			nullFloat(item.Last), nullFloat(item.ChangeAmount), nullFloat(item.TurnoverRate),
-			nullFloat(item.VolumeRatio), nullFloat(item.Amplitude), nullFloat(item.PE),
-			nullFloat(item.MainNetInflow), item.Currency, asOf, asOf,
-		); err != nil {
-			return fmt.Errorf("insert top50 %s: %w", item.Symbol, err)
+	if len(result.Top50) > 0 {
+		var q strings.Builder
+		q.WriteString("INSERT INTO market_top50_snapshot (market, trade_date, rank_no, symbol, name, market_cap, turnover, change_pct, last, change_amount, turnover_rate, volume_ratio, amplitude, pe, main_net_inflow, currency, as_of_time, create_time) VALUES ")
+		args := make([]any, 0, len(result.Top50)*18)
+		for i, item := range result.Top50 {
+			if i > 0 {
+				q.WriteByte(',')
+			}
+			q.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+			args = append(args, result.Market, result.TradeDate, item.RankNo, item.Symbol, item.Name, nullFloat(item.MarketCap), nullFloat(item.Turnover), nullFloat(item.ChangePct), nullFloat(item.Last), nullFloat(item.ChangeAmount), nullFloat(item.TurnoverRate), nullFloat(item.VolumeRatio), nullFloat(item.Amplitude), nullFloat(item.PE), nullFloat(item.MainNetInflow), item.Currency, asOf, asOf)
+		}
+		if _, err := tx.ExecContext(ctx, q.String(), args...); err != nil {
+			return fmt.Errorf("insert top50: %w", err)
 		}
 	}
 	return tx.Commit()
@@ -183,7 +186,7 @@ func (s *Service) fillIndexChangeFromDaily(ctx context.Context, market, tradeDat
 
 func (s *Service) latestTwoCloses(ctx context.Context, symbol, market, tradeDate string) (last, prev float64, ok bool) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT close_price FROM market_price_history_daily
+SELECT trade_date, close_price FROM market_price_history_daily
 WHERE symbol=? AND market=? AND trade_date<=? AND close_price IS NOT NULL AND close_price>0
 ORDER BY trade_date DESC LIMIT 2`, symbol, market, tradeDate)
 	if err != nil {
@@ -191,14 +194,17 @@ ORDER BY trade_date DESC LIMIT 2`, symbol, market, tradeDate)
 	}
 	defer rows.Close()
 	var closes []float64
+	var dates []string
 	for rows.Next() {
 		var close sql.NullFloat64
-		if err := rows.Scan(&close); err != nil || !close.Valid {
+		var date string
+		if err := rows.Scan(&date, &close); err != nil || !close.Valid {
 			continue
 		}
+		dates = append(dates, date)
 		closes = append(closes, close.Float64)
 	}
-	if len(closes) < 2 {
+	if len(closes) < 2 || dates[0] != tradeDate {
 		return 0, 0, false
 	}
 	return closes[0], closes[1], true

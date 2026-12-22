@@ -375,6 +375,7 @@ defineExpose({ reload: load })
 }
 .trend-t { color: #8b8d98; }
 .trend-s { text-align: center; font-variant-numeric: tabular-nums; }
+.trend-s.tone-up { color: #e5484d; font-weight: 700; }
 .actions {
   display: grid;
   grid-template-columns: 1fr 1fr;

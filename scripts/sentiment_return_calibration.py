@@ -55,6 +55,92 @@ def _read_table(conn: Any, table: str, sqlite_mode: bool, cutoff: date | None = 
     return rows
 
 
+def _read_relevant_prices(
+    conn: Any, sqlite_mode: bool, impacts: list[dict[str, Any]],
+    industry_rows: list[dict[str, Any]], cutoff: date, as_of: date, batch_size: int = 400,
+) -> list[dict[str, Any]]:
+    """Fetch event symbols and their same-market industry peers in bounded batches."""
+    if not _table_exists(conn, "market_price_history_daily", sqlite_mode):
+        return []
+    peers_by_industry: dict[tuple[str, str], set[str]] = defaultdict(set)
+    industry_by_symbol: dict[tuple[str, str], str] = {}
+    for row in industry_rows:
+        market, symbol = str(row.get("market") or ""), str(row.get("symbol") or "")
+        industry = str(row.get("industry") or row.get("sub_industry") or "").strip()
+        if market and symbol and industry:
+            industry_by_symbol[(market, symbol)] = industry
+            peers_by_industry[(market, industry)].add(symbol)
+    wanted: set[tuple[str, str]] = set()
+    for row in impacts:
+        market, symbol = str(row.get("market") or ""), str(row.get("symbol") or "")
+        if not market or not symbol:
+            continue
+        wanted.add((market, symbol))
+        industry = industry_by_symbol.get((market, symbol))
+        if industry:
+            wanted.update((market, peer) for peer in peers_by_industry[(market, industry)])
+    if not wanted:
+        return []
+    placeholder = "?" if sqlite_mode else "%s"
+    factor_available = _table_exists(conn, "market_adj_factor", sqlite_mode)
+    all_rows: list[dict[str, Any]] = []
+    cur = conn.cursor()
+    for market in sorted({market for market, _ in wanted}):
+        symbols = sorted(symbol for mkt, symbol in wanted if mkt == market)
+        for start in range(0, len(symbols), batch_size):
+            batch = symbols[start:start + batch_size]
+            marks = ",".join([placeholder] * len(batch))
+            query = (
+                f"SELECT * FROM market_price_history_daily WHERE market={placeholder} "
+                f"AND symbol IN ({marks}) AND trade_date >= {placeholder} AND trade_date <= {placeholder}"
+            )
+            cur.execute(query, (market, *batch, cutoff.isoformat(), as_of.isoformat()))
+            all_rows.extend(_dict_rows(cur))
+    if not factor_available:
+        return all_rows
+    raw_keys = {
+        (str(row.get("market") or ""), str(row.get("symbol") or ""))
+        for row in all_rows if "|" not in str(row.get("source") or "")
+    }
+    factors: dict[tuple[str, str, date], float] = {}
+    cur = conn.cursor()
+    for market in sorted({m for m, _ in raw_keys}):
+        symbols = sorted(s for m, s in raw_keys if m == market)
+        for start in range(0, len(symbols), batch_size):
+            batch = symbols[start:start + batch_size]
+            marks = ",".join([placeholder] * len(batch))
+            cur.execute(
+                f"SELECT market,symbol,trade_date,total_adj_factor FROM market_adj_factor "
+                f"WHERE market={placeholder} AND symbol IN ({marks}) AND trade_date <= {placeholder}",
+                (market, *batch, as_of.isoformat()),
+            )
+            for row in _dict_rows(cur):
+                day = _normal_date(row.get("trade_date"))
+                factor = _finite_number(row.get("total_adj_factor"))
+                if day is not None and factor is not None and factor > 0:
+                    factors[(str(row["market"]), str(row["symbol"]), day)] = factor
+    latest: dict[tuple[str, str], tuple[date, float]] = {}
+    for (market, symbol, day), factor in factors.items():
+        key = (market, symbol)
+        if key not in latest or day > latest[key][0]:
+            latest[key] = (day, factor)
+    for row in all_rows:
+        if "|" in str(row.get("source") or ""):
+            continue
+        market, symbol = str(row.get("market") or ""), str(row.get("symbol") or "")
+        day = _normal_date(row.get("trade_date"))
+        factor = factors.get((market, symbol, day)) if day else None
+        latest_factor = latest.get((market, symbol), (None, None))[1]
+        if factor is None or latest_factor is None or latest_factor <= 0:
+            continue
+        multiplier = factor / latest_factor
+        for column in ("open_price", "close_price"):
+            value = _finite_number(row.get(column))
+            if value is not None:
+                row[column] = value * multiplier
+    return all_rows
+
+
 def _normal_date(value: Any) -> date | None:
     if value is None:
         return None
@@ -215,8 +301,8 @@ def run_calibration(conn: Any, sqlite_mode: bool, as_of: date, lookback_days: in
     cutoff = as_of - timedelta(days=lookback_days)
     impacts = _read_table(conn, "sentiment_entity_impact", sqlite_mode, cutoff)
     # If revoked exists it was filtered above. Schemas predating revocation contain no such state.
-    prices = _read_table(conn, "market_price_history_daily", sqlite_mode, cutoff)
     industries = _read_table(conn, "market_symbol_industry", sqlite_mode)
+    prices = _read_relevant_prices(conn, sqlite_mode, impacts, industries, cutoff, as_of)
     returns = collect_event_returns(impacts, prices, industries, as_of)
     return calibrate_groups(returns, as_of.isoformat(), min_samples=min_samples)
 
@@ -246,13 +332,21 @@ def write_results(conn: Any, sqlite_mode: bool, results: list[dict[str, Any]], n
 
 
 def rollout_config(results: list[dict[str, Any]]) -> dict[str, Any]:
-    weights = {f"{row['market']}:{row['event_type']}": {
-        "weight": row["recommended_weight"],
-        "half_life_hours": row["recommended_half_life_hours"],
-        "calibrated": bool(row["calibrated"]),
-        "sample_count": row["sample_count"],
-    } for row in results}
-    return {"module": "sentiment_weights", "as_of": results[0]["as_of"] if results else None, "config": weights}
+    markets: dict[str, dict[str, Any]] = {}
+    config: dict[str, Any] = {}
+    for row in results:
+        market, event = str(row["market"]), str(row["event_type"])
+        value = float(row["recommended_weight"])
+        half_life = float(row["recommended_half_life_hours"])
+        markets.setdefault(market, {"event_types": {}, "half_life_hours": {}})
+        markets[market]["event_types"][event] = value
+        markets[market]["half_life_hours"][event] = half_life
+        config[f"{market}:{event}"] = {
+            "weight": value, "half_life_hours": half_life,
+            "calibrated": bool(row["calibrated"]), "sample_count": row["sample_count"],
+        }
+    return {"default": 0.7, "markets": markets, "config": config, "module": "sentiment_weights",
+            "as_of": results[0]["as_of"] if results else None}
 
 
 def markdown_report(results: list[dict[str, Any]]) -> str:

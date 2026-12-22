@@ -16,8 +16,8 @@ import ml_stats  # noqa: E402
 
 class TestMLStatsAndRanker(unittest.TestCase):
     def test_model_version_matches_point_in_time_23_feature_schema(self):
-        self.assertEqual(ml_ranker.MODEL_VERSION, "p14-v1")
-        self.assertEqual(len(ml_ranker.FEATURE_NAMES), 23)
+        self.assertEqual(ml_ranker.MODEL_VERSION, "p16-v1")
+        self.assertEqual(len(ml_ranker.FEATURE_NAMES), 44)
         self.assertEqual(set(ml_ranker.FEATURE_LABELS), set(ml_ranker.FEATURE_NAMES))
 
     def test_purged_embargoed_walk_forward_zero_leakage(self):
@@ -109,7 +109,7 @@ class TestMLStatsAndRanker(unittest.TestCase):
     def test_end_to_end_ridge_lgbm_shap_additive(self):
         import random
 
-        self.assertEqual(len(ml_ranker.FEATURE_NAMES), 23)
+        self.assertEqual(len(ml_ranker.FEATURE_NAMES), 44)
         self.assertEqual(set(ml_ranker.FEATURE_LABELS), set(ml_ranker.FEATURE_NAMES))
         rng = random.Random(20261206)
         panels = []
@@ -138,7 +138,7 @@ class TestMLStatsAndRanker(unittest.TestCase):
 
         res = ml_ranker.train_and_evaluate_panel("US", 5, panels, purge_days=5, embargo_days=2)
         self.assertGreaterEqual(len(res["evals"]), 3)  # ridge, lgbm_ranker, ensemble
-        self.assertEqual({e[2] for e in res["evals"]}, {"ridge", "lgbm_ranker", "ensemble"})
+        self.assertEqual({e[2] for e in res["evals"]}, {"ridge", "lgbm_ranker", "lgbm_regressor", "ensemble"})
         for evaluation in res["evals"]:
             self.assertEqual(set(json.loads(evaluation[19])), set(ml_ranker.FEATURE_NAMES))
         ens_eval = [e for e in res["evals"] if e[2] == "ensemble"][0]
@@ -494,9 +494,14 @@ class TestPointInTimeFundamentals(unittest.TestCase):
                     self.assertEqual(row["raw_features"]["fundamental_score"], 95.0 if td >= effective else 40.0)
 
     def test_financials_respect_45_and_90_day_lags(self):
-        for kind, period_end, effective in (("quarterly", "2026-03-31", "2026-05-15"), ("H1", "2026-06-30", "2026-08-14"), ("annual", "2025-12-31", "2026-03-31")):
+        periods = (("quarterly", "2026-03-31"), ("H1", "2026-06-30"), ("annual", "2025-12-31"))
+        lags = {"US": {"quarterly": 45, "H1": 62, "annual": 90},
+                "HK": {"quarterly": 45, "H1": 62, "annual": 120},
+                "CN": {"quarterly": 31, "H1": 62, "annual": 120}}
+        for kind, period_end in periods:
             for market in ("US", "HK", "CN"):
                 with self.subTest(kind=kind, market=market):
+                    effective = (dt.date.fromisoformat(period_end) + dt.timedelta(days=lags[market][kind])).isoformat()
                     panels = self._load_panels(market=market, financials=[
                         {"symbol": "AAA", "market": market, "period_end": period_end, "period_type": kind, "revenue_yoy": 15.0, "gross_margin": 45.0, "eps_surprise_pct": -12.0},
                         {"symbol": "AAA", "market": "OTHER", "period_end": "2025-01-01", "period_type": "quarterly", "revenue_yoy": 999.0},

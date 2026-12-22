@@ -15,6 +15,10 @@
           <el-option label="谷歌新闻" value="google_news" />
           <el-option label="金十数据" value="jin10" />
           <el-option label="X" value="x_monitor" />
+          <el-option label="SEC公告" value="sec_edgar" />
+          <el-option label="港交所披露易" value="hkex" />
+          <el-option label="巨潮资讯" value="cninfo" />
+          <el-option label="财联社" value="cls" />
         </el-select>
       </el-form-item>
       <el-form-item v-if="!isPhone" label="标题" prop="title">
@@ -222,7 +226,10 @@ function sourceLabel(source) {
     eastmoney: '东方财富',
     sina: '新浪财经',
     ths: '同花顺',
-    cls: '财联社/同花顺',
+    cls: '财联社',
+    sec_edgar: 'SEC公告',
+    hkex: '港交所披露易',
+    cninfo: '巨潮资讯',
     wallstreetcn: '华尔街见闻',
     google_news: '谷歌新闻',
     jin10: '金十数据',

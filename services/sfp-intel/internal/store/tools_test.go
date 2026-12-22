@@ -75,6 +75,26 @@ func TestNewToolUnavailableInputsFailClosed(t *testing.T) {
 	}
 }
 
+func TestInferToolMarket(t *testing.T) {
+	cases := []struct{ symbol, market, want string }{{"AAPL", "", "US"}, {"0700.HK", "", "HK"}, {"1234", "", "HK"}, {"600519", "", "CN"}, {"830001.BJ", "", "CN"}, {"AAPL", "HK", "HK"}}
+	for _, tc := range cases {
+		if got := inferToolMarket(tc.symbol, tc.market); got != tc.want {
+			t.Errorf("inferToolMarket(%q,%q)=%s want %s", tc.symbol, tc.market, got, tc.want)
+		}
+	}
+}
+
+func TestAdvancedToolsDegradeWithoutDatabase(t *testing.T) {
+	st := &Store{}
+	ctx := context.Background()
+	if got := st.ToolEventClusters(ctx, "US", "", true, 24, 10); len(got["items"].([]map[string]interface{})) != 0 {
+		t.Fatalf("expected empty legacy fallback, got %#v", got)
+	}
+	if got := st.ToolModelEvalFactorQC(ctx, "US"); got["modelEvaluations"] == nil || got["factorQC"] == nil {
+		t.Fatalf("expected initialized fallback payload, got %#v", got)
+	}
+}
+
 func TestToolFinancialsMarketIsolationAndLegacyFallback(t *testing.T) {
 	// 1) 新 schema：research_company_rating 必须带 AND market=? 隔离，区分不同市场同码标的
 	conn := &toolStubConnector{

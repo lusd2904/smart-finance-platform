@@ -302,17 +302,17 @@ ORDER BY COALESCE(pub_time, create_time) DESC LIMIT ?`, b.maxAgeDays, liveMaxPub
 		b.inflight[n.ID] = true
 		cur.IDs = append(cur.IDs, n.ID)
 		cur.MinAt = n.EffectiveTime
+		cur.ClusterRows = append(cur.ClusterRows, unanalyzedNews{
+			NewsID: n.ID, Source: n.Source, Title: n.Title, Content: llm.TruncateRunes(n.Content, 800),
+			URL: n.URL, PubAt: n.PubAt, EffectiveTime: n.EffectiveTime, TimeSource: n.TimeSource,
+			CreateAt: n.CreateAt, PubTime: formatBeijing(n.EffectiveTime),
+		})
 		if key := newsDedupKey(n.Title); key != "" {
 			if dedup.SeenOrAdd(n.Title) {
 				continue // 批内重复/近重复标题：只记 ID，不重复发给模型
 			}
 		}
 		cur.News = append(cur.News, llm.NewsItem{Source: n.Source, Title: n.Title, Content: llm.TruncateRunes(n.Content, 800), PubTime: formatBeijing(n.EffectiveTime)})
-		cur.ClusterRows = append(cur.ClusterRows, unanalyzedNews{
-			NewsID: n.ID, Source: n.Source, Title: n.Title, Content: llm.TruncateRunes(n.Content, 800),
-			URL: n.URL, PubAt: n.PubAt, EffectiveTime: n.EffectiveTime, TimeSource: n.TimeSource,
-			CreateAt: n.CreateAt, PubTime: formatBeijing(n.EffectiveTime),
-		})
 	}
 	flush()
 	// the last batch is usually partial because of the LIMIT; keep it only when it is the only one

@@ -54,6 +54,7 @@ func (s *Server) AlgoMLPredictions(w http.ResponseWriter, r *http.Request) {
 IFNULL(p.industry,'') AS industry, p.model_version AS modelVersion,
 p.ridge_score AS ridgeScore, p.lgbm_score AS lgbmScore, p.ensemble_score AS ensembleScore,
 p.pred_excess_pct AS predExcessPct, p.raw_prob AS rawProb, p.calibrated_prob AS calibratedProb,
+ p.pred_uncertainty AS predUncertainty, p.pred_ci_low AS predCiLow, p.pred_ci_high AS predCiHigh,
 IFNULL(p.calibration_method,'') AS calibrationMethod, p.shap_base AS shapBase,
 IFNULL(p.shap_json,'{}') AS shapJson, IFNULL(p.psi_status,'ok') AS psiStatus, IFNULL(p.universe_version,'') AS universeVersion, IFNULL(p.cost_model_version,'') AS costModelVersion, p.shadow_mode AS shadowMode,
 DATE_FORMAT(DATE_ADD(p.update_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS updateTime`
@@ -80,7 +81,8 @@ WHERE p.symbol=? AND (?='' OR p.market=?) AND (?=0 OR p.horizon=?)
 ORDER BY p.horizon ASC LIMIT 10`
 		rows, err = algoRows(r, s.DB.SQL(), query, sym, mkt, mkt, hFilter, hFilter, sym, mkt, mkt, hFilter, hFilter)
 		if algoUnknownColumn(err) {
-			legacyCols := strings.Replace(cols, ", IFNULL(p.universe_version,'') AS universeVersion, IFNULL(p.cost_model_version,'') AS costModelVersion, p.shadow_mode AS shadowMode", "", 1)
+			legacyCols := strings.Replace(cols, " p.pred_uncertainty AS predUncertainty, p.pred_ci_low AS predCiLow, p.pred_ci_high AS predCiHigh,\n", "", 1)
+			legacyCols = strings.Replace(legacyCols, ", IFNULL(p.universe_version,'') AS universeVersion, IFNULL(p.cost_model_version,'') AS costModelVersion, p.shadow_mode AS shadowMode", "", 1)
 			legacyQuery := strings.Replace(query, cols, legacyCols, 1)
 			rows, err = algoRows(r, s.DB.SQL(), legacyQuery, sym, mkt, mkt, hFilter, hFilter, sym, mkt, mkt, hFilter, hFilter)
 		}
@@ -98,7 +100,8 @@ WHERE (?='' OR p.market=?) AND p.horizon=?
 ORDER BY p.ensemble_score DESC LIMIT ?`
 		rows, err = algoRows(r, s.DB.SQL(), query, mkt, mkt, h, mkt, mkt, h, limit)
 		if algoUnknownColumn(err) {
-			legacyCols := strings.Replace(cols, ", IFNULL(p.universe_version,'') AS universeVersion, IFNULL(p.cost_model_version,'') AS costModelVersion, p.shadow_mode AS shadowMode", "", 1)
+			legacyCols := strings.Replace(cols, " p.pred_uncertainty AS predUncertainty, p.pred_ci_low AS predCiLow, p.pred_ci_high AS predCiHigh,\n", "", 1)
+			legacyCols = strings.Replace(legacyCols, ", IFNULL(p.universe_version,'') AS universeVersion, IFNULL(p.cost_model_version,'') AS costModelVersion, p.shadow_mode AS shadowMode", "", 1)
 			legacyQuery := strings.Replace(query, cols, legacyCols, 1)
 			rows, err = algoRows(r, s.DB.SQL(), legacyQuery, mkt, mkt, h, mkt, mkt, h, limit)
 		}
@@ -139,6 +142,7 @@ e.coverage_ratio AS coverageRatio, e.pit_verified AS pitVerified, e.net_top5_exc
 e.win_rate AS winRate, e.max_drawdown AS maxDrawdown, e.turnover_rate AS turnoverRate, e.fill_rate AS fillRate, e.capacity_est AS capacityEst,
 IFNULL(e.sensitivity_json,'{}') AS sensitivityJson, IFNULL(e.regime_metrics_json,'{}') AS regimeMetricsJson,
 e.gate_passed AS gatePassed, IFNULL(e.gate_reason,'') AS gateReason,
+e.mono_spearman AS monoSpearman, e.top_bottom_spread AS topBottomSpread, e.concept_drift AS conceptDrift, e.weighted_psi AS weightedPsi,
 DATE_FORMAT(DATE_ADD(e.update_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS updateTime
 FROM algo_ml_model_eval e
 JOIN (
@@ -148,10 +152,11 @@ JOIN (
   GROUP BY market, horizon, model_name
 ) l ON l.market=e.market AND l.horizon=e.horizon AND l.model_name=e.model_name AND l.max_as_of=e.as_of
 WHERE (?='' OR e.market=?) AND (?=0 OR e.horizon=?)
-ORDER BY e.market, e.horizon, FIELD(e.model_name,'ensemble','lgbm_ranker','ridge')`
+ORDER BY e.market, e.horizon, FIELD(e.model_name,'ensemble','lgbm_regressor','lgbm_ranker','ridge')`
 	rows, err := algoRows(r, s.DB.SQL(), query, mkt, mkt, hFilter, hFilter, mkt, mkt, hFilter, hFilter)
 	if algoUnknownColumn(err) {
-		legacyQuery := strings.Replace(query, ",\nIFNULL(e.model_version,'') AS modelVersion, IFNULL(e.universe_version,'') AS universeVersion, IFNULL(e.cost_model_version,'') AS costModelVersion,\ne.coverage_ratio AS coverageRatio, e.pit_verified AS pitVerified, e.net_top5_excess AS netTop5Excess, e.net_top10_excess AS netTop10Excess,\ne.win_rate AS winRate, e.max_drawdown AS maxDrawdown, e.turnover_rate AS turnoverRate, e.fill_rate AS fillRate, e.capacity_est AS capacityEst,\nIFNULL(e.sensitivity_json,'{}') AS sensitivityJson, IFNULL(e.regime_metrics_json,'{}') AS regimeMetricsJson", "", 1)
+		legacyQuery := strings.Replace(query, "e.mono_spearman AS monoSpearman, e.top_bottom_spread AS topBottomSpread, e.concept_drift AS conceptDrift, e.weighted_psi AS weightedPsi,\n", "", 1)
+		legacyQuery = strings.Replace(legacyQuery, ",\nIFNULL(e.model_version,'') AS modelVersion, IFNULL(e.universe_version,'') AS universeVersion, IFNULL(e.cost_model_version,'') AS costModelVersion,\ne.coverage_ratio AS coverageRatio, e.pit_verified AS pitVerified, e.net_top5_excess AS netTop5Excess, e.net_top10_excess AS netTop10Excess,\ne.win_rate AS winRate, e.max_drawdown AS maxDrawdown, e.turnover_rate AS turnoverRate, e.fill_rate AS fillRate, e.capacity_est AS capacityEst,\nIFNULL(e.sensitivity_json,'{}') AS sensitivityJson, IFNULL(e.regime_metrics_json,'{}') AS regimeMetricsJson", "", 1)
 		rows, err = algoRows(r, s.DB.SQL(), legacyQuery, mkt, mkt, hFilter, hFilter, mkt, mkt, hFilter, hFilter)
 	}
 	if err != nil {
@@ -161,6 +166,10 @@ ORDER BY e.market, e.horizon, FIELD(e.model_name,'ensemble','lgbm_ranker','ridge
 	}
 	for _, row := range rows {
 		row["gatePassed"] = asBool(row["gatePassed"])
+		if row["conceptDrift"] != nil {
+			row["conceptDrift"] = asBool(row["conceptDrift"])
+		}
+		row["shadowMode"] = !asBool(row["gatePassed"])
 		if row["pitVerified"] != nil {
 			row["pitVerified"] = asBool(row["pitVerified"])
 		}

@@ -1,6 +1,11 @@
 <template>
   <div class="m-page sg">
     <PageBar fallback="/app/picks">信号</PageBar>
+    <section v-if="highImpactMacro.length || macroDefenseActive || triggeredFalsifications.length || smartMoney || microstructure" class="sg-phase5">
+      <div v-if="highImpactMacro.length || macroDefenseActive" class="sg-phase5__macro"><b>宏观防御{{ macroDefenseActive ? '已启用' : '' }}</b> · {{ highImpactMacro[0]?.title || highImpactMacro[0]?.name || highImpactMacro[0]?.event || '高影响事件' }} {{ highImpactMacro[0]?.eventDate || highImpactMacro[0]?.event_date || highImpactMacro[0]?.eventTime || highImpactMacro[0]?.date || '' }} · {{ highImpactMacro[0]?.impactLevel || highImpactMacro[0]?.impact_level || '--' }}</div>
+      <div v-if="smartMoney || microstructure" class="sg-phase5__scores"><span>聪明钱 {{ smartMoney?.smartMoneyScore ?? smartMoney?.smart_money_score ?? smartMoney?.score ?? '--' }} · LHB净买 {{ smartMoney?.lhbInstNetBuy ?? smartMoney?.lhb_inst_net_buy ?? '--' }} · 内部人买入 {{ smartMoney?.insiderBuyUsd30d ?? smartMoney?.insider_buy_usd30d ?? smartMoney?.insider_buy_usd_30d ?? '--' }} · 南向5日 {{ smartMoney?.southboundChg5d ?? smartMoney?.southbound_chg5d ?? smartMoney?.southbound_chg_5d ?? '--' }} · 融资余额5日 {{ smartMoney?.marginBalanceChg5d ?? smartMoney?.margin_balance_chg5d ?? '--' }}</span><span>微观 {{ microstructure?.microScore ?? microstructure?.micro_score ?? '--' }} · 开收盘背离 {{ microstructure?.openCloseDiv ?? microstructure?.open_close_div ?? '--' }} · VWAP偏离 {{ microstructure?.vwapDevPct ?? microstructure?.vwap_dev_pct ?? '--' }}</span></div>
+      <div v-for="item in triggeredFalsifications.slice(0, 2)" :key="item.id || item.symbol + item.rule" class="sg-phase5__alert">逻辑证伪 · {{ item.symbol || item.name || '' }} {{ item.message || item.reason || item.rule || '触发预警' }}</div>
+    </section>
     <div class="m-underline-tabs">
       <button v-for="t in tabs" :key="t.key" type="button" :class="{ 'is-on': tab === t.key }" @click="tab = t.key">{{ t.label }}</button>
     </div>
@@ -9,6 +14,8 @@
         <div class="m-chip-row">
           <button v-for="h in [1, 5, 20]" :key="h" type="button" class="m-chip" :class="{ 'is-on': horizon === h }" @click="horizon = h">{{ h }}日</button>
         </div>
+      <div v-if="mlEval.length" class="sg-status">ML 门控 · {{ mlStatus }}</div>
+      <section v-if="highRiskEvents.length" class="sg-risk"><b>ABSA 高危事件</b><button v-for="event in highRiskEvents.slice(0, 5)" :key="event.clusterId || event.id" type="button" @click="open(event)">{{ event.repTitle || event.summary || event.eventType }} · {{ event.market || event.entityImpacts?.[0]?.market || '多市场' }}</button></section>
         <div v-for="g in btGroups" :key="g.ver" class="sg__grp">
           <div class="sg__h">{{ g.ver.startsWith('v2-') ? `新版 (${g.ver})` : (g.ver === 'v2' ? '新版 10-28 起' : `旧版 (${g.ver})`) }}</div>
           <div v-for="r in g.rows" :key="r.market + r.recommendation" class="sg__row">
@@ -53,6 +60,8 @@ import PullRefresh from '@/app/components/PullRefresh.vue'
 import EmptyState from '@/app/components/EmptyState.vue'
 import Skeleton from '@/app/components/Skeleton.vue'
 import { getAlgoBacktest, getAlgoEvents, getAlgoHeatAnomaly, getAlgoRatingChanges } from '@/api/market'
+import { getAlgoEventClusters, getAlgoMlEval } from '../utils/phase4Api'
+import { getSmartMoneySignals, getMicrostructureSignals, getMacroCalendar, getPickFalsification } from '@/api/market/phase5Signals'
 import { unwrapList } from '@/app/utils/payload'
 
 const route = useRoute()
@@ -101,24 +110,55 @@ const btGroups = computed(() => {
 const currentCount = computed(() => ({ bt: btGroups.value.length, ev: events.value.length, an: anomalies.value.length, rt: ratings.value.length }[tab.value]))
 
 function open(r) {
-  if (!r.symbol) return
-  router.push({ path: `/app/symbol/${encodeURIComponent(r.symbol)}`, query: { market: r.market || 'US' } })
+  const symbol = r.symbol || r.primarySymbol || r.entityImpacts?.[0]?.symbol
+  if (!symbol) return
+  const market = r.market || r.entityImpacts?.[0]?.market || 'US'
+  router.push({ path: `/app/symbol/${encodeURIComponent(symbol)}`, query: { market } })
 }
 function openResearch(r) {
-  router.push({ path: `/app/research/${encodeURIComponent(r.symbol)}` })
+  const market = r.market || 'US'
+  const indexCode = ({ HK: 'HK_CORE', CN: 'CN_CORE', US: 'SP500' })[market] || 'SP500'
+  router.push({ path: `/app/research/${encodeURIComponent(r.symbol)}`, query: { market, indexCode } })
 }
 
 async function load() {
   loading.value = true
-  const [a, b, c, d] = await Promise.allSettled([getAlgoBacktest(), getAlgoEvents(), getAlgoHeatAnomaly(), getAlgoRatingChanges()])
+  const [a, b, c, d, e, f, g, h, i, j] = await Promise.allSettled([getAlgoBacktest(), getAlgoEvents(), getAlgoHeatAnomaly(), getAlgoRatingChanges(), getAlgoEventClusters({ hours: 48, highRiskOnly: true, limit: 30 }), getAlgoMlEval(), getMacroCalendar({ highImpactOnly: 1, limit: 10 }), getPickFalsification({ days: 5, limit: 20, onlyTriggered: 1 }), getSmartMoneySignals({ limit: 20 }), getMicrostructureSignals({ limit: 20 })])
   const pick = (x) => (x.status === 'fulfilled' ? unwrapList(x.value) : [])
   backtest.value = pick(a)
   events.value = pick(b)
   anomalies.value = pick(c)
   ratings.value = pick(d)
+  highRiskEvents.value = pick(e)
+  mlEval.value = pick(f)
+  if (!mlEval.value.length && f.status === 'fulfilled') {
+    const evalRow = f.value?.data ?? f.value
+    if (evalRow && typeof evalRow === 'object' && ('gatePassed' in evalRow || 'conceptDrift' in evalRow)) mlEval.value = [evalRow]
+  }
+  const macroData = g.status === 'fulfilled' ? (g.value?.data ?? g.value) : {}
+  const defenseActive = macroData.defenseActive ?? macroData.defense_active
+  macroDefenseActive.value = defenseActive === true || defenseActive === 1 || defenseActive === '1'
+  highImpactMacro.value = (macroData.items || pick(g)).filter((item) => item.highImpact !== false && (item.highImpact || ['high', 'critical'].includes(String(item.impact || item.impactLevel || '').toLowerCase()) || Number(item.impactLevel) >= 3))
+  triggeredFalsifications.value = pick(h).filter((item) => item.triggered === true || item.triggered === 1 || item.triggered === '1')
+  smartMoney.value = pick(i)[0] || null
+  microstructure.value = pick(j)[0] || null
   loading.value = false
   refreshing.value = false
 }
+const highRiskEvents = ref([])
+const mlEval = ref([])
+const highImpactMacro = ref([])
+const macroDefenseActive = ref(false)
+const triggeredFalsifications = ref([])
+const smartMoney = ref(null)
+const microstructure = ref(null)
+const mlStatus = computed(() => {
+  const row = mlEval.value[0]
+  if (!row) return '数据不可用，规则信号继续展示'
+  if (row.gatePassed === false || row.conceptDrift === true) return '异常拦截：门控未通过或检测到概念漂移'
+  if (row.enabled === false || row.degraded || row.gated) return '已门控或降级，使用规则信号'
+  return row.status || '正常'
+})
 async function refresh() {
   refreshing.value = true
   await load()
@@ -137,4 +177,11 @@ onMounted(load)
 .sg__row--2 .top { display: flex; gap: 10px; }
 .sg__row--2 .sub { margin-top: 4px; color: var(--m-muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .m-chip-row { padding: 10px 16px 0; }
+.sg-status { margin: 8px 16px; padding: 9px 11px; border-radius: 9px; background: #eff6ff; color: #1d4ed8; font-size: 12px; }
+.sg-risk { margin: 10px 12px; padding: 10px; border-radius: 12px; background: #fff7ed; color: #9a3412; font-size: 12px; }
+.sg-risk button { display: block; width: 100%; padding: 8px 0; border: 0; border-bottom: 1px solid #fed7aa; background: transparent; color: inherit; text-align: left; }
+.sg-phase5 { display: grid; gap: 7px; margin: 8px 12px; padding: 10px; border-radius: 12px; background: var(--m-card); border: 1px solid var(--m-line); font-size: 12px; }
+.sg-phase5__macro { padding: 8px; border-radius: 8px; background: #fff7e6; color: #8a5b14; }
+.sg-phase5__scores { display: flex; justify-content: space-between; gap: 8px; color: var(--m-muted); }
+.sg-phase5__alert { color: #b42318; }
 </style>

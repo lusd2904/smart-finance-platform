@@ -384,15 +384,15 @@ func (s *Store) openAnalysisByNewsIDs(ctx context.Context, ids []int64, minCT, m
 	}
 	since := minCT
 	if since.IsZero() {
-		since = time.Now().Add(-48 * time.Hour)
+		since = time.Now().Add(-30 * 24 * time.Hour)
 	} else {
-		since = since.Add(-2 * time.Hour)
+		since = since.Add(-14 * 24 * time.Hour)
 	}
 	until := maxCT
 	if until.IsZero() {
-		until = time.Now().Add(10 * time.Minute)
+		until = time.Now().Add(24 * time.Hour)
 	} else {
-		until = until.Add(2 * time.Hour)
+		until = until.Add(14 * 24 * time.Hour)
 	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT analysis_id, create_time, news_count, COALESCE(news_ids,''), COALESCE(summary,''),
@@ -400,7 +400,7 @@ SELECT analysis_id, create_time, news_count, COALESCE(news_ids,''), COALESCE(sum
        COALESCE(risk_events,''), COALESCE(model_name,'')
 FROM sentiment_analysis
 WHERE status='0' AND create_time >= ? AND create_time <= ?
-ORDER BY create_time DESC LIMIT 400`, since.UTC(), until.UTC())
+ORDER BY create_time DESC LIMIT 2000`, since.UTC(), until.UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -461,14 +461,19 @@ FROM algo_news_event WHERE day >= ? AND (?='' OR market=?) ORDER BY day DESC, ra
 }
 
 type OpenSymbol struct {
-	Symbol    string   `json:"symbol"`
-	Market    string   `json:"market"`
-	Name      string   `json:"name"`
-	Score     *float64 `json:"score"`
-	NewsCount int      `json:"newsCount"`
-	LastTitle string   `json:"lastTitle"`
-	AsOf      string   `json:"asOf"`
-	UpdatedAt string   `json:"updatedAt"`
+	Symbol          string   `json:"symbol"`
+	Market          string   `json:"market"`
+	Name            string   `json:"name"`
+	Score           *float64 `json:"score"`
+	NewsCount       int      `json:"newsCount"`
+	LastTitle       string   `json:"lastTitle"`
+	AsOf            string   `json:"asOf"`
+	UpdatedAt       string   `json:"updatedAt"`
+	ABSAScore       *float64 `json:"absa_score,omitempty"`
+	DominantEvent   string   `json:"dominant_event,omitempty"`
+	PropagatedScore *float64 `json:"propagated_score,omitempty"`
+	Divergence      *float64 `json:"divergence,omitempty"`
+	HighRiskCount   *int64   `json:"high_risk_count,omitempty"`
 }
 
 // OpenSymbols: latest-day per-symbol sentiment (PK symbol,as_of). If syms empty, top N by news_count for market.
@@ -526,6 +531,21 @@ WHERE (?='' OR UPPER(s.market)=?) ORDER BY s.news_count DESC LIMIT ?`
 		o.Score = nf(sc)
 		if ut.Valid {
 			o.UpdatedAt = BJ(ut.Time)
+		}
+		var absa, propagated, divergence sql.NullFloat64
+		var dominant sql.NullString
+		var high sql.NullInt64
+		if s.db.QueryRowContext(ctx, "SELECT absa_score,dominant_event,propagated_score,divergence,high_risk_count FROM algo_symbol_sentiment WHERE symbol=? AND UPPER(market)=? AND as_of=?", o.Symbol, strings.ToUpper(o.Market), o.AsOf).Scan(&absa, &dominant, &propagated, &divergence, &high) == nil {
+			o.ABSAScore = nf(absa)
+			o.PropagatedScore = nf(propagated)
+			o.Divergence = nf(divergence)
+			if dominant.Valid {
+				o.DominantEvent = dominant.String
+			}
+			if high.Valid {
+				x := high.Int64
+				o.HighRiskCount = &x
+			}
 		}
 		out = append(out, o)
 	}

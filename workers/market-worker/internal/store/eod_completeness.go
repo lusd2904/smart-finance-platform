@@ -2,12 +2,14 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,9 +32,12 @@ var cnHolidays = map[string]bool{
 	"2026-04-04": true, "2026-04-05": true, "2026-04-06": true,
 	"2026-05-01": true, "2026-05-02": true, "2026-05-03": true, "2026-05-04": true, "2026-05-05": true,
 	"2026-06-19": true, "2026-06-20": true, "2026-06-21": true,
+	"2026-09-25": true,
 	"2026-10-01": true, "2026-10-02": true, "2026-10-03": true, "2026-10-04": true,
 	"2026-10-05": true, "2026-10-06": true, "2026-10-07": true, "2026-10-08": true,
-	"2027-01-01": true,
+	"2027-01-01": true, "2027-01-02": true, "2027-01-03": true, "2027-02-06": true, "2027-02-07": true, "2027-02-08": true, "2027-02-09": true, "2027-02-10": true, "2027-02-11": true, "2027-02-12": true,
+	"2027-04-05": true, "2027-05-03": true, "2027-05-04": true, "2027-05-05": true, "2027-06-09": true, "2027-09-15": true,
+	"2027-10-01": true, "2027-10-02": true, "2027-10-03": true, "2027-10-04": true, "2027-10-05": true, "2027-10-06": true, "2027-10-07": true,
 }
 
 // hkHolidays: HKEX full-day closures (2025-2027).
@@ -77,6 +82,32 @@ func isMarketHoliday(market string, day time.Time) bool {
 	}
 }
 
+var holidayCache sync.Map
+
+func (s *Service) isMarketHolidayDB(ctx context.Context, market string, day time.Time) bool {
+	market = strings.ToUpper(strings.TrimSpace(market))
+	date := day.Format("2006-01-02")
+	key := market + "|" + date
+	if s == nil || s.db == nil {
+		return isMarketHoliday(market, day)
+	}
+	if cached, ok := holidayCache.Load(key); ok {
+		return cached.(bool)
+	}
+	var found int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM market_holiday WHERE market=? AND holiday_date=? LIMIT 1`, market, date).Scan(&found)
+	if err == nil {
+		holidayCache.Store(key, true)
+		return true
+	}
+	if err == sql.ErrNoRows {
+		fallback := isMarketHoliday(market, day)
+		holidayCache.Store(key, fallback)
+		return fallback
+	}
+	return isMarketHoliday(market, day)
+}
+
 type EODCoverage struct {
 	Session string  `json:"session"`
 	Got     int     `json:"got"`
@@ -87,17 +118,16 @@ type EODCoverage struct {
 }
 
 // eodCompleteness: Got = enabled symbols with a bar on the session date;
-// Active = enabled symbols with any bar in the 10 days before/at the session
+// Active = enabled symbols with a bar on one of the last five actual trading dates
 // (warrants/units that never trade would otherwise make 90% unreachable).
 func (s *Service) eodCompleteness(ctx context.Context, mkt string, session time.Time) EODCoverage {
 	sess := session.Format("2006-01-02")
-	from := session.AddDate(0, 0, -10).Format("2006-01-02")
 	cov := EODCoverage{Session: sess, At: time.Now().UTC().Format(time.RFC3339)}
 	_ = s.db.QueryRowContext(ctx, `
 SELECT COUNT(DISTINCT CASE WHEN d.trade_date=? THEN d.symbol END), COUNT(DISTINCT d.symbol)
 FROM market_price_history_daily d
 JOIN market_instrument i ON i.symbol=d.symbol AND i.market=d.market AND i.enabled='1'
-WHERE d.market=? AND d.trade_date>=? AND d.trade_date<=?`, sess, mkt, from, sess).Scan(&cov.Got, &cov.Active)
+WHERE d.market=? AND d.trade_date IN (SELECT trade_date FROM (SELECT DISTINCT trade_date FROM market_price_history_daily WHERE market=? AND trade_date<=? ORDER BY trade_date DESC LIMIT 5) x)`, sess, mkt, mkt, sess).Scan(&cov.Got, &cov.Active)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM market_instrument WHERE enabled='1' AND market=?`, mkt).Scan(&cov.Enabled)
 	if cov.Active > 0 {
 		cov.Ratio = float64(cov.Got) / float64(cov.Active)
@@ -113,7 +143,7 @@ func (s *Service) reportEODCompleteness(ctx context.Context, mkt string, session
 	if s.rdb != nil {
 		_ = s.rdb.Set(ctx, "sfp:market:eod_completeness:"+mkt, raw, 7*24*time.Hour).Err()
 	}
-	if session.Weekday() == time.Saturday || session.Weekday() == time.Sunday || isMarketHoliday(mkt, session) {
+	if session.Weekday() == time.Saturday || session.Weekday() == time.Sunday || s.isMarketHolidayDB(ctx, mkt, session) {
 		slog.Info("eod completeness skipped on holiday or weekend", "market", mkt, "session", cov.Session)
 		return
 	}

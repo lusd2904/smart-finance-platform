@@ -54,7 +54,7 @@ func TestFetchSectorsFallsBackToDelayHostOnPush2Failure(t *testing.T) {
 	})
 
 	svc := &Service{Client: http.DefaultClient}
-	sectors := svc.fetchSectors("industry", 10)
+	sectors := svc.fetchSectors(t.Context(), "industry", 10)
 	if len(sectors) != 1 {
 		t.Fatalf("got %d sectors, want 1 after delay fallback: %v", len(sectors), sectors)
 	}
@@ -89,7 +89,7 @@ func TestFetchSectorsFallsBackToDelayHostOnEmptyDiff(t *testing.T) {
 	})
 
 	svc := &Service{Client: http.DefaultClient}
-	sectors := svc.fetchSectors("industry", 5)
+	sectors := svc.fetchSectors(t.Context(), "industry", 5)
 	if len(sectors) != 1 {
 		t.Fatalf("got %d sectors, want 1 after empty-diff fallback", len(sectors))
 	}
@@ -119,7 +119,7 @@ func TestFetchSectorsKeepsPush2WhenPopulated(t *testing.T) {
 	})
 
 	svc := &Service{Client: http.DefaultClient}
-	sectors := svc.fetchSectors("industry", 5)
+	sectors := svc.fetchSectors(t.Context(), "industry", 5)
 	if len(sectors) != 1 {
 		t.Fatalf("got %d sectors, want 1 from push2", len(sectors))
 	}

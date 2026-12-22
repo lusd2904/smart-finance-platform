@@ -82,9 +82,8 @@
 </template>
 
 <script setup name="QuantScanRunsIndex">
-import { listScanRuns, getScanRunDetail } from '@/api/quant'
+import { listScanRuns, getScanRunDetail, exportFactorSnapshots } from '@/api/quant'
 
-const { proxy } = getCurrentInstance()
 const loading = ref(false)
 const list = ref([])
 const summary = ref({})
@@ -93,7 +92,14 @@ const details = ref({})
 const detailLoading = ref({})
 
 function handleExport() {
-  proxy.$download.zip('/quant/factor/snapshots/export', 'factor_snapshots.csv')
+  exportFactorSnapshots().then(blob => {
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'factor_snapshots.csv'
+    a.click()
+    URL.revokeObjectURL(url)
+  })
 }
 function statusLabel(s) {
   return { completed: '已完成', running: '运行中', failed: '失败', skipped: '已跳过' }[s] || s || '--'

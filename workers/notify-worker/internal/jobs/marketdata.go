@@ -347,10 +347,10 @@ func (s *Service) loadKlines(ctx context.Context, marketName string, symbols []s
 		converted := make([]factor.Bar, 0, len(bars))
 		for _, b := range bars {
 			converted = append(converted, factor.Bar{
-				Date: b.Date, Open: b.Open, High: b.High, Low: b.Low, Close: b.Close, Volume: b.Volume,
+				Date: b.Date, Open: b.Open, High: b.High, Low: b.Low, Close: b.Close, Volume: b.Volume, Turnover: b.Turnover,
 			})
 		}
-		out[sym] = converted
+		out[pickSymbolKey(marketName, sym)] = converted
 	}
 	return out, nil
 }
@@ -434,7 +434,7 @@ ORDER BY as_of ASC`
 				return nil, err
 			}
 			if score.Valid {
-				out[sym] = score.Float64 // last as_of wins
+				out[pickSymbolKey(mkt, sym)] = score.Float64 // last as_of wins
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -700,8 +700,9 @@ GROUP BY symbol`
 				_ = rows.Close()
 				return nil, err
 			}
-			if ratio.Valid && ratio.Float64 > out[sym] {
-				out[sym] = ratio.Float64
+			key := pickSymbolKey(mkt, sym)
+			if ratio.Valid && ratio.Float64 > out[key] {
+				out[key] = ratio.Float64
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -855,7 +856,7 @@ func (s *Service) scoreSymbolRow(ctx context.Context, symbol, name, marketName s
 		symSent = nil
 	}
 	factorTotal := res.Score.Total
-	sent100 := resolveSymbolSentiment100(symSent, symbol)
+	sent100 := resolveSymbolSentiment100(symSent, pickSymbolKey(marketName, symbol))
 	pickScore := market.CombinePickScore(&factorTotal, &sent100, opened)
 	exp := market.ExposureScale(heatScore, idxChg, opened)
 	reco, stance := market.RecoFromSignalThreshold(decision.Signal, pickScore, market.BuyThresholdForExposure(exp))

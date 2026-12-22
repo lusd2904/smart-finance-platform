@@ -498,7 +498,7 @@ FROM market_symbol_detail_snapshot WHERE market=? AND symbol=?`, market, symbol)
 		var rating, concl sql.NullString
 		var score, tp sql.NullFloat64
 		var ne sql.NullTime
-		if err := s.db.QueryRowContext(ctx, `SELECT rating,total_score,conclusion,target_price,next_earnings FROM research_company_rating WHERE symbol=? ORDER BY batch_id DESC, version_no DESC LIMIT 1`, symbol).
+		if err := s.db.QueryRowContext(ctx, `SELECT rating,total_score,conclusion,target_price,next_earnings FROM research_company_rating WHERE market=? AND symbol=? ORDER BY batch_id DESC, version_no DESC LIMIT 1`, market, symbol).
 			Scan(&rating, &score, &concl, &tp, &ne); err == nil {
 			r := map[string]interface{}{"rating": rating.String, "totalScore": score.Float64, "conclusion": truncateStr(concl.String, 400)}
 			if tp.Valid {
@@ -609,6 +609,7 @@ func (s *Service) digestOne(ctx context.Context, market, symbol, sess, reason st
 	if !ok {
 		return nil, 0, modelName, fmt.Errorf("ai: %s", aiErr)
 	}
+	s.applyHighRiskEventVeto(row, s.loadSymbolABSAEvents(ctx, market, symbol, 24))
 	raw := dumpJSON(map[string]interface{}{
 		"recommendation": row["recommendation"], "stance": row["stance"], "confidence": row["confidence"],
 		"summary": row["summary"], "indicatorReview": row["indicatorReview"], "newsReview": row["newsReview"],
@@ -646,6 +647,7 @@ func digestPlanAfter(market, sess string) time.Time {
 }
 
 func (s *Service) digestAutoPlan(ctx context.Context, logger *slog.Logger) {
+	_, _ = s.db.ExecContext(ctx, `UPDATE symbol_ai_digest_task SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END, last_error='stale running task reclaimed', finished_at=NOW() WHERE status='running' AND (started_at IS NULL OR started_at < NOW() - INTERVAL 15 MINUTE)`)
 	_, _ = s.db.ExecContext(ctx, `UPDATE symbol_ai_digest_task SET status='expired' WHERE status='pending' AND created_at < DATE_SUB(NOW(), INTERVAL 36 HOUR)`)
 	for _, m := range []string{"CN", "HK", "US"} {
 		var sess sql.NullString

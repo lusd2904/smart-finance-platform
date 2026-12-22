@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -22,13 +23,39 @@ var pickBench = map[string][2]string{"US": {"^GSPC", "标普500"}, "HK": {"HSI",
 
 type perfCacheEntry struct {
 	at   time.Time
-	data map[string]interface{}
+	data json.RawMessage
 }
 
 var (
 	perfMu    sync.Mutex
 	perfCache = map[string]perfCacheEntry{}
 )
+
+func cachePerfResult(key string, data map[string]interface{}) {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	perfMu.Lock()
+	defer perfMu.Unlock()
+	for cachedKey, entry := range perfCache {
+		if now.Sub(entry.at) >= 60*time.Second {
+			delete(perfCache, cachedKey)
+		}
+	}
+	if len(perfCache) >= 200 {
+		oldestKey := ""
+		var oldest time.Time
+		for cachedKey, entry := range perfCache {
+			if oldestKey == "" || entry.at.Before(oldest) {
+				oldestKey, oldest = cachedKey, entry.at
+			}
+		}
+		delete(perfCache, oldestKey)
+	}
+	perfCache[key] = perfCacheEntry{at: now, data: raw}
+}
 
 type perfBar struct {
 	d        string
@@ -119,7 +146,7 @@ func perfItemsForRuns(runs []pickRun, items []perfItem) []perfItem {
 	out := []perfItem{}
 	for _, r := range runs {
 		for _, it := range grouped[runKey(r.PickID, r.Market)] {
-			it.TradeDate, it.Mkt = r.TradeDate, r.Market
+			it.TradeDate, it.Mkt, it.Session = r.TradeDate, r.Market, r.Session
 			out = append(out, it)
 		}
 	}
@@ -291,10 +318,19 @@ func scanPerfBarRows(rows *sql.Rows, withOHLC bool) ([]perfBarRow, error, error)
 		} else if err := rows.Scan(&r.symbol, &r.market, &r.bar.d, &r.bar.c, &source); err != nil {
 			return nil, err, nil
 		}
-		r.bar.adjusted = strings.Contains(strings.ToLower(source), "|qfq")
+		r.bar.adjusted = perfSourceAdjusted(source)
 		out = append(out, r)
 	}
 	return out, nil, rows.Err()
+}
+
+func perfSourceAdjusted(source string) bool {
+	return strings.Contains(source, "|")
+}
+
+func perfBSESymbol(symbol string) bool {
+	symbol = strings.TrimSpace(symbol)
+	return strings.HasPrefix(symbol, "4") || strings.HasPrefix(symbol, "8") || strings.HasPrefix(symbol, "92")
 }
 
 func (d *DB) perfBars(ctx context.Context, symbols []string, from string, marketHints ...map[string][]string) (map[string][]perfBar, error) {
@@ -311,11 +347,25 @@ func (d *DB) perfBars(ctx context.Context, symbols []string, from string, market
 		chunk := symbols[i:j]
 		ph := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
 		args := []interface{}{}
+		where := `symbol IN (` + ph + `)`
 		for _, s := range chunk {
 			args = append(args, s)
 		}
+		pairs := []string{}
+		for _, s := range chunk {
+			for _, m := range hints[strings.ToUpper(strings.TrimSpace(s))] {
+				pairs = append(pairs, `(symbol=? AND market=?)`)
+				args = append(args, s, strings.ToUpper(strings.TrimSpace(m)))
+			}
+		}
+		if len(pairs) > 0 {
+			where = `(` + strings.Join(pairs, ` OR `) + `)`
+			args = args[len(chunk):]
+		} else {
+			args = args[:len(chunk)]
+		}
 		args = append(args, from)
-		query := `FROM market_price_history_daily WHERE symbol IN (` + ph + `) AND trade_date >= ? AND close_price > 0`
+		query := `FROM market_price_history_daily WHERE ` + where + ` AND trade_date >= ? AND close_price > 0`
 		rows, err := d.sql.QueryContext(ctx, `SELECT symbol, market, trade_date, open_price, high_price, low_price, close_price, volume, IFNULL(source,'') `+query, args...)
 		useLegacy := err != nil
 		var records []perfBarRow
@@ -468,7 +518,12 @@ func (d *DB) StockPickPerformance(ctx context.Context, market, tradeDate string,
 	perfMu.Lock()
 	if e, ok := perfCache[key]; ok && time.Since(e.at) < 60*time.Second {
 		perfMu.Unlock()
-		return e.data, nil
+		var data map[string]interface{}
+		if json.Unmarshal(e.data, &data) == nil {
+			return data, nil
+		}
+	} else {
+		delete(perfCache, key)
 	}
 	perfMu.Unlock()
 
@@ -679,12 +734,7 @@ func (d *DB) StockPickPerformance(ctx context.Context, market, tradeDate string,
 		"runs": runsOut, "benchmarks": benchOut, "items": list, "summary": so, "history": hl,
 		"note": "收益=推荐日收盘→最新收盘；超额=同期减去该市场指数（美股标普500/港股恒指/A股上证）。全市场按有效因子动态前复权，已前复权行情不重复处理；缺少因子时使用原价，疑似除权的标的单独标注、不计入统计。",
 	}
-	perfMu.Lock()
-	if len(perfCache) > 200 {
-		perfCache = map[string]perfCacheEntry{}
-	}
-	perfCache[key] = perfCacheEntry{time.Now(), data}
-	perfMu.Unlock()
+	cachePerfResult(key, data)
 	return data, nil
 }
 
@@ -728,13 +778,18 @@ func perfCompute(it perfItem, bars map[string][]perfBar) perfCalc {
 	row["baseDate"], row["baseClose"], row["lastDate"], row["lastClose"] = base.d, r2v(base.c), last.d, r2v(last.c)
 	row["days"] = len(b) - 1 - bi
 	if it.Mkt != "US" {
+		listingIdx := 0
 		for k := bi + 1; k < len(b); k++ {
 			ratio := b[k].c / b[k-1].c
 			hi, lo := 1.7, 0.6
 			if it.Mkt == "CN" { // A股涨跌停 ±20% 内，超出即视为除权
 				hi, lo = 1.22, 0.78
 			}
-			if ratio > hi || ratio < lo {
+			if it.Mkt == "CN" && perfBSESymbol(it.Symbol) {
+				hi, lo = 1.32, 0.68
+			}
+			newListingExempt := it.Mkt == "CN" && perfBSESymbol(it.Symbol) && k-listingIdx < 5
+			if !newListingExempt && (ratio > hi || ratio < lo) {
 				row["flag"] = "疑似除权"
 				return perfCalc{row: row}
 			}

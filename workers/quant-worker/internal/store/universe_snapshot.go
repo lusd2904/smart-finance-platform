@@ -87,3 +87,62 @@ ORDER BY symbol`, mkt, mkt, asOfDate)
 	}
 	return out
 }
+
+// LoadUniverseActiveMask aligns recorded universe membership with panel dates.
+func LoadUniverseActiveMask(ctx context.Context, db *sql.DB, market string, dates, symbols []string) [][]bool {
+	mask := make([][]bool, len(dates))
+	for i := range dates {
+		mask[i] = make([]bool, len(symbols))
+		for j := range symbols {
+			mask[i][j] = true
+		}
+	}
+	if db == nil || len(dates) == 0 || len(symbols) == 0 {
+		return mask
+	}
+	args := []any{strings.ToUpper(strings.TrimSpace(market)), dates[len(dates)-1]}
+	for _, sym := range symbols {
+		args = append(args, sym)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT as_of_date, symbol, active FROM quant_universe_snapshot
+WHERE market = ? AND as_of_date <= ? AND symbol IN (`+strings.TrimSuffix(strings.Repeat("?,", len(symbols)), ",")+`)
+ORDER BY as_of_date ASC, symbol ASC`, args...)
+	if err != nil {
+		return mask
+	}
+	defer rows.Close()
+	type event struct {
+		date, symbol string
+		active       bool
+	}
+	events := make([]event, 0)
+	for rows.Next() {
+		var e event
+		if rows.Scan(&e.date, &e.symbol, &e.active) == nil {
+			events = append(events, e)
+		}
+	}
+	if len(events) == 0 {
+		return mask
+	}
+	state, known := map[string]bool{}, map[string]bool{}
+	lastSnapshotDate := ""
+	idx := 0
+	for i, dt := range dates {
+		for idx < len(events) && events[idx].date <= dt {
+			if events[idx].date != lastSnapshotDate {
+				for _, sym := range symbols {
+					state[sym], known[sym] = false, true
+				}
+				lastSnapshotDate = events[idx].date
+			}
+			state[events[idx].symbol] = events[idx].active
+			idx++
+		}
+		mask[i] = make([]bool, len(symbols))
+		for j, sym := range symbols {
+			mask[i][j] = known[sym] && state[sym]
+		}
+	}
+	return mask
+}

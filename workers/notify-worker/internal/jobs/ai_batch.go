@@ -12,6 +12,14 @@ import (
 )
 
 func (s *Service) RunAIBatch(ctx context.Context, payload map[string]interface{}) (map[string]interface{}, error) {
+	userID := intFrom(payload["userId"])
+	batchID := intFrom(payload["batchId"])
+	completed := false
+	defer func() {
+		if !completed && batchID > 0 {
+			_, _ = s.db.ExecContext(context.Background(), `UPDATE plat_ai_batch_run SET status='0', summary='任务异常退出' WHERE batch_id=? AND status='0'`, batchID)
+		}
+	}()
 	marketName := strings.ToUpper(stringFrom(payload["market"]))
 	if marketName == "" {
 		marketName = "US"
@@ -31,9 +39,7 @@ func (s *Service) RunAIBatch(ctx context.Context, payload map[string]interface{}
 	if cycle == "" {
 		cycle = strings.ReplaceAll(uuid.New().String(), "-", "")[:16]
 	}
-	batchID := intFrom(payload["batchId"])
 	if batchID <= 0 {
-		userID := intFrom(payload["userId"])
 		res, err := s.db.ExecContext(ctx, `
 INSERT INTO plat_ai_batch_run (user_id, cycle_id, symbols_count, success_count, status, summary, create_time)
 VALUES (?, ?, ?, 0, '0', '任务执行中', ?)`, userID, cycle, len(symbols), nowBeijing())
@@ -78,8 +84,9 @@ UPDATE plat_ai_batch_run SET success_count = ?, status = '1', summary = ? WHERE 
 	if err != nil {
 		return nil, err
 	}
+	completed = true
 	_, _ = s.RunUserNotice(ctx, map[string]interface{}{
-		"user_id": 1, "title": "批量AI研判完成",
+		"userId": userID, "user_id": userID, "title": "批量AI研判完成",
 		"content": fmt.Sprintf("批次 %s 成功 %d/%d", cycle, success, len(symbols)),
 		"level":   "success", "category": "ai",
 	})

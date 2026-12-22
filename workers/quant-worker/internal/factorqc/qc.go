@@ -30,19 +30,22 @@ type OHLCVBar struct {
 }
 
 type Panel struct {
-	Dates       []string
-	Symbols     []string
-	Industry    []string    // optional per-symbol industry for P5 OLS neutralization
-	MarketCap   []float64   // optional per-symbol market cap
-	Open        [][]float64 // optional [date][symbol], NaN if missing
-	High        [][]float64
-	Low         [][]float64
-	Close       [][]float64 // [date][symbol], NaN if missing
-	Volume      [][]float64
-	Turnover    [][]float64
-	Fundamental [][]float64 // optional [date][symbol] multi-source fundamental factor
-	Sentiment   [][]float64 // optional [date][symbol] multi-source sentiment factor
-	SectorFlow  [][]float64 // optional [date][symbol] multi-source sector flow factor
+	Dates        []string
+	Symbols      []string
+	Industry     []string    // optional per-symbol industry for P5 OLS neutralization
+	MarketCap    []float64   // optional legacy per-symbol market cap
+	MarketCaps   [][]float64 // optional point-in-time [date][symbol] market cap
+	ActiveMask   [][]bool    // optional point-in-time [date][symbol] universe membership
+	Open         [][]float64 // optional [date][symbol], NaN if missing
+	High         [][]float64
+	Low          [][]float64
+	Close        [][]float64 // [date][symbol], NaN if missing
+	Volume       [][]float64
+	Turnover     [][]float64
+	Fundamental  [][]float64                       // optional [date][symbol] multi-source fundamental factor
+	Sentiment    [][]float64                       // optional [date][symbol] multi-source sentiment factor
+	SectorFlow   [][]float64                       // optional [date][symbol] multi-source sector flow factor
+	MultiSources [][]quantfactor.MultiSourceInputs // optional lossless [date][symbol] source inputs
 }
 
 type HorizonRow struct {
@@ -61,6 +64,7 @@ type HorizonRow struct {
 	OK              bool               `json:"ok"`
 	QCStatus        string             `json:"qcStatus,omitempty"`
 	WeightMult      *float64           `json:"weightMult,omitempty"`
+	EWMAICIR        *float64           `json:"ewmaIcIr,omitempty"`
 	RollingICMean   *float64           `json:"rollingIcMean,omitempty"`
 	FailStreak      int                `json:"failStreak,omitempty"`
 	StatusReason    string             `json:"statusReason,omitempty"`
@@ -400,22 +404,26 @@ func computeCorePanels(p Panel, market string, customWeights map[string]float64)
 			if j < len(p.Industry) {
 				ind = p.Industry[j]
 			}
-			var mcap float64
-			if j < len(p.MarketCap) && !math.IsNaN(p.MarketCap[j]) && p.MarketCap[j] > 0 {
-				mcap = p.MarketCap[j]
+			if r < len(p.ActiveMask) && j < len(p.ActiveMask[r]) && !p.ActiveMask[r][j] {
+				continue
 			}
+			mcap := marketCapAt(p, r, j)
 			var multi quantfactor.MultiSourceInputs
-			if fv, ok := panelCell(p.Fundamental, r, j); ok {
-				multi.HasFundamental = true
-				multi.RatingScore = 57.5 + fv*0.65
-			}
-			if sv, ok := panelCell(p.Sentiment, r, j); ok {
-				multi.HasSentiment = true
-				multi.SentimentScore = sv * 2.0
-			}
-			if sfv, ok := panelCell(p.SectorFlow, r, j); ok {
-				multi.HasSectorFlow = true
-				multi.AnomalyScore = sfv * 1.6
+			if r < len(p.MultiSources) && j < len(p.MultiSources[r]) {
+				multi = p.MultiSources[r][j]
+			} else {
+				if fv, ok := panelCell(p.Fundamental, r, j); ok {
+					multi.HasFundamental = true
+					multi.RatingScore = 57.5 + fv*0.65
+				}
+				if sv, ok := panelCell(p.Sentiment, r, j); ok {
+					multi.HasSentiment = true
+					multi.SentimentScore = sv * 2.0
+				}
+				if sfv, ok := panelCell(p.SectorFlow, r, j); ok {
+					multi.HasSectorFlow = true
+					multi.AnomalyScore = sfv * 1.6
+				}
 			}
 			csIn = append(csIn, quantfactor.CrossSectionInput{
 				Symbol:     p.Symbols[j],
@@ -439,6 +447,37 @@ func computeCorePanels(p Panel, market string, customWeights map[string]float64)
 		}
 	}
 	return panels
+}
+
+func marketCapAt(p Panel, dateIndex, symbolIndex int) float64 {
+	if dateIndex >= 0 && dateIndex < len(p.MarketCaps) && symbolIndex >= 0 && symbolIndex < len(p.MarketCaps[dateIndex]) {
+		v := p.MarketCaps[dateIndex][symbolIndex]
+		if v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			return v
+		}
+	}
+	if symbolIndex >= 0 && symbolIndex < len(p.MarketCap) {
+		v := p.MarketCap[symbolIndex]
+		if v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			return v
+		}
+	}
+	return 0
+}
+
+func maskedClose(p Panel) [][]float64 {
+	out := make([][]float64, len(p.Close))
+	for i := range p.Close {
+		out[i] = append([]float64(nil), p.Close[i]...)
+		if i < len(p.ActiveMask) {
+			for j := range out[i] {
+				if j >= len(p.ActiveMask[i]) || !p.ActiveMask[i][j] {
+					out[i][j] = math.NaN()
+				}
+			}
+		}
+	}
+	return out
 }
 
 func panelCell(mat [][]float64, r, c int) (float64, bool) {
@@ -747,7 +786,7 @@ func ComputeReportWithWeights(p Panel, market string, weights map[string]float64
 	corePanels := computeCorePanels(p, market, weights)
 	for _, meta := range coreFamilySpecs {
 		fac := corePanels[meta.Key]
-		for _, row := range EvaluateFactor(fac, p.Close, Periods) {
+		for _, row := range EvaluateFactor(maskActive(p, fac), maskedClose(p), Periods) {
 			items = append(items, Item{
 				FactorKey: meta.Key, FactorLabel: meta.Label, Family: meta.Family,
 				HorizonRow: row,
@@ -756,7 +795,7 @@ func ComputeReportWithWeights(p Panel, market string, weights map[string]float64
 	}
 	for _, spec := range singleFactorSpecs() {
 		fac := spec.Func(p)
-		for _, row := range EvaluateFactor(fac, p.Close, Periods) {
+		for _, row := range EvaluateFactor(maskActive(p, fac), maskedClose(p), Periods) {
 			items = append(items, Item{
 				FactorKey: spec.Key, FactorLabel: spec.Label, Family: spec.Family,
 				HorizonRow: row,

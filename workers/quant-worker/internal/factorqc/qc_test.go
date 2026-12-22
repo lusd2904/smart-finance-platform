@@ -224,8 +224,8 @@ func TestEvaluatePruningStateMachine(t *testing.T) {
 	if out[0].QCStatus != QCStatusActive || out[0].WeightMult == nil || *out[0].WeightMult <= 1.0 {
 		t.Fatalf("expected boosted active fam_trend, got %+v", out[0].HorizonRow)
 	}
-	if out[1].QCStatus != QCStatusPruned || out[1].FailStreak != 3 || out[1].WeightMult == nil || *out[1].WeightMult != 0 {
-		t.Fatalf("expected pruned fam_momentum on 3-streak failure, got %+v", out[1].HorizonRow)
+	if out[1].QCStatus != QCStatusDecayed || out[1].FailStreak != 2 || out[1].WeightMult == nil || *out[1].WeightMult >= 1 {
+		t.Fatalf("expected overlapping weak observations to remain decayed, got %+v", out[1].HorizonRow)
 	}
 	if out[2].QCStatus != QCStatusDecayed || out[2].FailStreak != 1 || out[2].WeightMult == nil || *out[2].WeightMult >= 1.0 {
 		t.Fatalf("expected decayed fam_reversion on single failure, got %+v", out[2].HorizonRow)

@@ -23,12 +23,26 @@ export const SOURCE_LABEL = {
   eastmoney: '东方财富',
   sina: '新浪财经',
   ths: '同花顺',
-  cls: '财联社/同花顺',
+  cls: '财联社',
+  sec_edgar: 'SEC公告',
+  hkex: '香港交易所披露易',
+  cninfo: '巨潮资讯',
   wallstreetcn: '华尔街见闻',
   google_news: '谷歌新闻',
   jin10: '金十数据',
   x_monitor: 'X/Twitter 监控',
   x_morning_report: 'X 早报'
+}
+
+export const ABSA_EVENT_LABEL = {
+  earnings_beat: '业绩超预期', earnings_miss: '业绩不及预期', guidance_up: '上调指引',
+  guidance_down: '下调指引', regulatory_probe: '监管调查', litigation: '诉讼仲裁',
+  delisting_risk: '退市风险', shareholder_reduce: '股东减持', buyback: '回购增持',
+  ma: '并购重组', policy: '政策变化', supply_chain: '供应链事件', rumor: '传闻', general: '综合事件'
+}
+
+export function eventLabel(eventType) {
+  return ABSA_EVENT_LABEL[eventType] || eventType || '综合事件'
 }
 
 export function sourceLabel(source) {

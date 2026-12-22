@@ -98,6 +98,7 @@
             <el-form-item label="卖出阈值"><el-input-number v-model="p.config.sellThreshold" :min="0" :max="100" /></el-form-item>
             <el-form-item v-for="fam in families" :key="fam.key" :label="fam.label">
               <el-slider v-model="p.config.weights[fam.key]" :min="0" :max="1" :step="0.05" show-input />
+              <div v-if="fam.description" class="weight-hint">{{ fam.description }}</div>
             </el-form-item>
           </el-form>
           <div class="muted">更新：{{ p.updateTime || '--' }}</div>
@@ -130,6 +131,9 @@ const families = [
   { key: 'reversion', label: '回归' },
   { key: 'volatility', label: '波动' },
   { key: 'liquidity', label: '流动性' }
+  ,{ key: 'fundamental', label: '基本面', description: '财务质量、估值与研究评级等基本面输入。' }
+  ,{ key: 'sentiment', label: '舆情', description: '事件情绪、预期差与信源可信度等舆情输入。' }
+  ,{ key: 'sectorFlow', label: '板块资金', description: '行业轮动、资金扩散度与板块相对强弱输入。' }
 ]
 
 function normalizeConfig(cfg) {

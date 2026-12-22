@@ -42,7 +42,7 @@ class TestFeatureGates(unittest.TestCase):
                 ys.append(y)
                 dates.append(f"2026-01-{day + 1:02d}")
         gates = ml_stats.compute_fold_feature_gates(xs, ys, dates)
-        self.assertEqual(gates, [0.0, 0.25, 1.0, 1.0])
+        self.assertEqual(gates, [0.0, 1.0, 1.0, 1.0])
 
     def test_invalid_input_is_safe(self):
         self.assertEqual(ml_stats.compute_fold_feature_gates([], []), [])
@@ -59,7 +59,7 @@ class TestFoldGateLeakage(unittest.TestCase):
         for day in range(51):
             rows = []
             for stock in range(12):
-                x = [float(((stock * (j + 3) + day * (j + 1)) % 17) - 8) for j in range(23)]
+                x = [float(((stock * (j + 3) + day * (j + 1)) % 17) - 8) for j in range(len(ml_ranker.FEATURE_NAMES))]
                 target = sum((j + 1) * x[j] for j in range(5)) / 8.0 + stock * 0.03
                 if day < 50:
                     if flip_test and day in range(29, 35):
@@ -75,7 +75,8 @@ class TestFoldGateLeakage(unittest.TestCase):
     def test_test_labels_do_not_change_first_fold_gates_alpha_or_weights(self):
         if ml_ranker.Ridge is None:
             self.skipTest("scikit-learn unavailable")
-        with mock.patch.object(ml_ranker, "_fit_lgbm_ranker", return_value=None):
+        with mock.patch.object(ml_ranker, "_fit_lgbm_ranker", return_value=None), \
+             mock.patch.object(ml_ranker, "_fit_lgbm_regressor", return_value=None):
             a = ml_ranker.train_and_evaluate_panel("US", 5, self.panels(False), purge_days=2, embargo_days=1)
             b = ml_ranker.train_and_evaluate_panel("US", 5, self.panels(True), purge_days=2, embargo_days=1)
         self.assertTrue(a["evals"] and b["evals"])

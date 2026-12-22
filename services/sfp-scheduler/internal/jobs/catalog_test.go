@@ -15,6 +15,7 @@ func TestResolveEnabledProductionJobs(t *testing.T) {
 		queue   QueueName
 		payload map[string]any
 	}{
+		{100, "module_task.sentiment_task.collect_and_analyze_job", "sentiment_collect", QueueLLM, map[string]any{"analyze": true}},
 		{101, "module_task.market_task.sync_market_job", "market_sync", QueueMarket, map[string]any{"years": 10}},
 		{103, "module_task.market_task.refresh_finance_briefings_job", "finance_briefings", QueueMarket, map[string]any{}},
 		{104, "module_task.market_task.refresh_symbol_content_job", "symbol_content", QueueMarket, map[string]any{}},
@@ -23,9 +24,11 @@ func TestResolveEnabledProductionJobs(t *testing.T) {
 		{114, "module_task.market_task.collect_market_heat_hk_job", "market_heat_collect", QueueMarket, map[string]any{"market": "HK", "tradeDate": nil}},
 		{115, "module_task.market_task.collect_market_heat_us_job", "market_heat_collect", QueueMarket, map[string]any{"market": "US", "tradeDate": nil}},
 		{117, "module_task.trade_task.run_feishu_push_job", "feishu_push", QueueLLM, map[string]any{}},
+		{119, "module_task.market_task.run_stock_pick_job", "stock_pick_run", QueueLLM, map[string]any{"trigger": "schedule"}},
 		{121, "module_task.market_task.eod_kline_sync_cn_job", "eod_kline_sync", QueueMarket, map[string]any{"market": "CN"}},
 		{122, "module_task.market_task.eod_kline_sync_hk_job", "eod_kline_sync", QueueMarket, map[string]any{"market": "HK"}},
 		{123, "module_task.market_task.eod_kline_sync_us_job", "eod_kline_sync", QueueMarket, map[string]any{"market": "US"}},
+		{124, "module_task.quant_task.run_reconcile_unknown_orders_job", "reconcile_unknown_orders", QueueQuant, map[string]any{}},
 	}
 	seen := map[int]bool{}
 	for _, tc := range cases {
@@ -111,11 +114,14 @@ func TestResolveGoNativeAliasesMatchPythonPaths(t *testing.T) {
 
 func TestResolveEnabledProductionJobsGoKeys(t *testing.T) {
 	goKeys := map[int]string{
+		100: "sentiment_collect",
 		101: "market_sync",
 		103: "finance_briefings",
 		104: "symbol_content",
 		107: "indicator_refresh",
 		117: "feishu_push",
+		119: "stock_pick_run",
+		124: "reconcile_unknown_orders",
 	}
 	kwargs := map[int]string{
 		113: `{"market":"CN"}`,
@@ -238,5 +244,21 @@ func TestResolveStockPickKwargsPassthrough(t *testing.T) {
 	}
 	if emptySpec.Payload["trigger"] != "schedule" || len(emptySpec.Payload) != 1 {
 		t.Fatalf("empty stock_pick_run payload=%+v", emptySpec.Payload)
+	}
+}
+func TestResolveSentimentCollectPreservesKwargs(t *testing.T) {
+	kwargs := `{"includeFilings":true,"analyze":false,"markets":["US","HK"]}`
+	for _, target := range []string{"module_task.sentiment_task.collect_and_analyze_job", "sentiment_collect"} {
+		spec, err := Resolve(target, "", kwargs)
+		if err != nil {
+			t.Fatalf("%s: %v", target, err)
+		}
+		if spec.Payload["includeFilings"] != true || spec.Payload["analyze"] != false || spec.Payload["markets"] == nil {
+			t.Fatalf("%s lost kwargs: %+v", target, spec.Payload)
+		}
+	}
+	defaultSpec, err := Resolve("sentiment_collect", "", `{"includeFilings":true}`)
+	if err != nil || defaultSpec.Payload["analyze"] != true || defaultSpec.Payload["includeFilings"] != true {
+		t.Fatalf("default sentiment payload=%+v err=%v", defaultSpec.Payload, err)
 	}
 }

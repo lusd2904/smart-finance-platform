@@ -45,7 +45,8 @@ func NormalizeSentiment(raw *float64) float64 {
 	if raw == nil {
 		return 50
 	}
-	return ClampScore(&[]float64{(*raw + 10) * 5}[0], 50)
+	normalized := (*raw + 10) * 5
+	return ClampScore(&normalized, 50)
 }
 
 func IsIndexSymbol(symbol, category string) bool {
@@ -65,7 +66,10 @@ func MergeCandidates(top50, featured []Candidate, cap int) []Candidate {
 	}
 	seen := map[string]bool{}
 	out := []Candidate{}
-	for _, row := range append(top50, featured...) {
+	rows := make([]Candidate, 0, len(top50)+len(featured))
+	rows = append(rows, top50...)
+	rows = append(rows, featured...)
+	for _, row := range rows {
 		symbol := strings.TrimSpace(row.Symbol)
 		mkt := strings.ToUpper(strings.TrimSpace(row.Market))
 		if mkt == "" {
@@ -96,7 +100,8 @@ func NormalizeSymbolSentiment(raw *float64) float64 {
 	if raw == nil {
 		return 50
 	}
-	return ClampScore(&[]float64{(*raw + 100) / 2}[0], 50)
+	normalized := (*raw + 100) / 2
+	return ClampScore(&normalized, 50)
 }
 
 // ExposureScale maps market heat + index into a 0.55..1.0 risk scale.
@@ -108,7 +113,8 @@ func ExposureScale(heatScore, indexChange *float64, indexOpen bool) float64 {
 	heat := ClampScore(heatScore, 50)
 	idx := 50.0
 	if indexChange != nil {
-		idx = ClampScore(&[]float64{50 + *indexChange*8}[0], 50)
+		idxValue := 50 + *indexChange*8
+		idx = ClampScore(&idxValue, 50)
 	}
 	avg := 0.6*heat + 0.4*idx
 	s := (avg - 20) / 50
@@ -157,7 +163,8 @@ func CombinePickScoreLegacy(factorTotal *float64, sentimentRaw, heatScore, index
 	heat := ClampScore(heatScore, 50)
 	idx := 50.0
 	if indexChange != nil {
-		idx = ClampScore(&[]float64{50 + *indexChange*8}[0], 50)
+		idxValue := 50 + *indexChange*8
+		idx = ClampScore(&idxValue, 50)
 	}
 	return round2(0.55*factor + 0.20*sent + 0.15*heat + 0.10*idx)
 }

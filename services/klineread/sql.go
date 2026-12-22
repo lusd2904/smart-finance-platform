@@ -9,10 +9,14 @@ import (
 )
 
 const (
-	dailySelectCols           = `trade_date, open_price, high_price, low_price, close_price, volume`
-	dailySelectWithSourceCols = `trade_date, open_price, high_price, low_price, close_price, volume, IFNULL(source,'')`
-	minuteSelectCols          = `bar_time, open_price, high_price, low_price, close_price, volume`
-	minuteSelectFormatted     = `DATE_FORMAT(bar_time, '%Y-%m-%d %H:%i') AS bar_time_fmt, open_price, high_price, low_price, close_price, volume`
+	dailySelectCols             = `trade_date, open_price, high_price, low_price, close_price, volume, IFNULL(turnover,0) AS turnover`
+	dailySelectColsLegacy       = `trade_date, open_price, high_price, low_price, close_price, volume`
+	dailySelectWithSourceCols   = `trade_date, open_price, high_price, low_price, close_price, volume, IFNULL(turnover,0) AS turnover, IFNULL(source,'')`
+	dailySelectWithSourceLegacy = `trade_date, open_price, high_price, low_price, close_price, volume, IFNULL(source,'')`
+	minuteSelectCols            = `bar_time, open_price, high_price, low_price, close_price, volume, IFNULL(turnover,0) AS turnover`
+	minuteSelectColsLegacy      = `bar_time, open_price, high_price, low_price, close_price, volume`
+	minuteSelectFormatted       = `DATE_FORMAT(bar_time, '%Y-%m-%d %H:%i') AS bar_time_fmt, open_price, high_price, low_price, close_price, volume, IFNULL(turnover,0) AS turnover`
+	minuteSelectFormattedLegacy = `DATE_FORMAT(bar_time, '%Y-%m-%d %H:%i') AS bar_time_fmt, open_price, high_price, low_price, close_price, volume`
 )
 
 // SQLStore reads daily/minute bars from MySQL. Empty results are not an error.
@@ -90,6 +94,21 @@ LIMIT ?
 	}
 	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {
+		if limit > 0 {
+			query = fmt.Sprintf(`SELECT %s FROM (
+SELECT %s FROM market_price_history_daily
+WHERE symbol=? AND market=? AND trade_date>=? AND trade_date<=?
+ORDER BY trade_date DESC
+LIMIT ?
+) t ORDER BY trade_date`, dailySelectColsLegacy+`, src_col`, dailySelectColsLegacy+`, IFNULL(source,'') AS src_col`)
+		} else {
+			query = fmt.Sprintf(`SELECT %s FROM market_price_history_daily
+WHERE symbol=? AND market=? AND trade_date>=? AND trade_date<=?
+ORDER BY trade_date`, dailySelectWithSourceLegacy)
+		}
+		rows, err = s.DB.QueryContext(ctx, query, args...)
+	}
+	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
@@ -135,6 +154,21 @@ LIMIT ?
 		args = append(args, limit)
 	}
 	rows, err := s.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		if limit > 0 {
+			query = fmt.Sprintf(`SELECT %s FROM (
+SELECT %s FROM market_price_history_minute
+WHERE symbol=? AND market=? AND bar_time>=? AND bar_time<=?
+ORDER BY bar_time DESC
+LIMIT ?
+) t ORDER BY bar_time`, minuteSelectFormattedLegacy, minuteSelectColsLegacy)
+		} else {
+			query = fmt.Sprintf(`SELECT %s FROM market_price_history_minute
+WHERE symbol=? AND market=? AND bar_time>=? AND bar_time<=?
+ORDER BY bar_time`, minuteSelectFormattedLegacy)
+		}
+		rows, err = s.DB.QueryContext(ctx, query, args...)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -204,20 +238,32 @@ func (s *SQLStore) queryDailyChunk(ctx context.Context, market string, symbols [
 	query, args := dailyBatchLimitedSQL(mkt, cands, startDate, endDate, lim)
 	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {
+		query, args = dailyBatchLimitedSQLLegacy(mkt, cands, startDate, endDate, lim)
+		rows, err = s.DB.QueryContext(ctx, query, args...)
+	}
+	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
 	byCand := map[string][]Bar{}
 	byCandAdj := map[string][]bool{}
+	cols, _ := rows.Columns()
+	hasTurnover := len(cols) >= 9
 	for rows.Next() {
 		var sym, src string
 		var raw interface{}
-		var open, high, low, close, volume sql.NullFloat64
-		if err := rows.Scan(&sym, &raw, &open, &high, &low, &close, &volume, &src); err != nil {
-			return nil, err
+		var open, high, low, close, volume, turnover sql.NullFloat64
+		var scanErr error
+		if hasTurnover {
+			scanErr = rows.Scan(&sym, &raw, &open, &high, &low, &close, &volume, &turnover, &src)
+		} else {
+			scanErr = rows.Scan(&sym, &raw, &open, &high, &low, &close, &volume, &src)
 		}
-		byCand[sym] = append(byCand[sym], nullBar(coerceDate(raw), open, high, low, close, volume))
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		byCand[sym] = append(byCand[sym], nullBarWithTurnover(coerceDate(raw), open, high, low, close, volume, turnover))
 		byCandAdj[sym] = append(byCandAdj[sym], strings.Contains(src, "|"))
 	}
 	if err := rows.Err(); err != nil {
@@ -273,6 +319,20 @@ ORDER BY symbol, trade_date`, dailySelectWithSourceCols, strings.Join(ph, ","))
 	return query, args
 }
 
+func dailyBatchSQLLegacy(market string, candidates []string, startDate, endDate string) (string, []interface{}) {
+	ph := make([]string, len(candidates))
+	args := make([]interface{}, 0, len(candidates)+3)
+	args = append(args, market)
+	for i, c := range candidates {
+		ph[i] = "?"
+		args = append(args, c)
+	}
+	args = append(args, startDate, endDate)
+	return fmt.Sprintf(`SELECT symbol, %s FROM market_price_history_daily
+WHERE market=? AND symbol IN (%s) AND trade_date>=? AND trade_date<=?
+ORDER BY symbol, trade_date`, dailySelectWithSourceLegacy, strings.Join(ph, ",")), args
+}
+
 func dailyBatchLimitedSQL(market string, candidates []string, startDate, endDate string, limit int) (string, []interface{}) {
 	if limit <= 0 {
 		return dailyBatchSQL(market, candidates, startDate, endDate)
@@ -292,6 +352,26 @@ WHERE market=? AND symbol IN (%s) AND trade_date>=? AND trade_date<=?
 ) t WHERE rn <= ?
 ORDER BY symbol, trade_date`, dailySelectCols+", src_col", dailySelectCols+", IFNULL(source,'') AS src_col", strings.Join(ph, ","))
 	return query, args
+}
+
+func dailyBatchLimitedSQLLegacy(market string, candidates []string, startDate, endDate string, limit int) (string, []interface{}) {
+	if limit <= 0 {
+		return dailyBatchSQLLegacy(market, candidates, startDate, endDate)
+	}
+	ph := make([]string, len(candidates))
+	args := make([]interface{}, 0, len(candidates)+4)
+	args = append(args, market)
+	for i, c := range candidates {
+		ph[i] = "?"
+		args = append(args, c)
+	}
+	args = append(args, startDate, endDate, limit)
+	return fmt.Sprintf(`SELECT symbol, %s FROM (
+SELECT symbol, %s, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
+FROM market_price_history_daily
+WHERE market=? AND symbol IN (%s) AND trade_date>=? AND trade_date<=?
+) t WHERE rn <= ?
+ORDER BY symbol, trade_date`, dailySelectColsLegacy+`, src_col`, dailySelectColsLegacy+`, IFNULL(source,'') AS src_col`, strings.Join(ph, ",")), args
 }
 
 func (s *SQLStore) LatestDailyDate(ctx context.Context, market, symbol string) (string, error) {
@@ -324,15 +404,23 @@ ORDER BY trade_date DESC LIMIT 1`, cand, mkt).Scan(&tradeDate)
 func scanDailyRowsWithSource(rows *sql.Rows) ([]Bar, []bool, error) {
 	out := make([]Bar, 0)
 	adjFlags := make([]bool, 0)
+	cols, _ := rows.Columns()
+	hasTurnover := len(cols) >= 8
 	for rows.Next() {
 		var raw interface{}
-		var open, high, low, close, volume sql.NullFloat64
+		var open, high, low, close, volume, turnover sql.NullFloat64
 		var src string
-		if err := rows.Scan(&raw, &open, &high, &low, &close, &volume, &src); err != nil {
+		var err error
+		if hasTurnover {
+			err = rows.Scan(&raw, &open, &high, &low, &close, &volume, &turnover, &src)
+		} else {
+			err = rows.Scan(&raw, &open, &high, &low, &close, &volume, &src)
+		}
+		if err != nil {
 			return nil, nil, err
 		}
 		tradeDate := coerceDate(raw)
-		out = append(out, nullBar(tradeDate, open, high, low, close, volume))
+		out = append(out, nullBarWithTurnover(tradeDate, open, high, low, close, volume, turnover))
 		adjFlags = append(adjFlags, strings.Contains(src, "|"))
 	}
 	return out, adjFlags, rows.Err()
@@ -340,13 +428,21 @@ func scanDailyRowsWithSource(rows *sql.Rows) ([]Bar, []bool, error) {
 
 func scanMinuteRows(rows *sql.Rows) ([]Bar, error) {
 	out := make([]Bar, 0)
+	cols, _ := rows.Columns()
+	hasTurnover := len(cols) >= 7
 	for rows.Next() {
 		var raw interface{}
-		var open, high, low, close, volume sql.NullFloat64
-		if err := rows.Scan(&raw, &open, &high, &low, &close, &volume); err != nil {
+		var open, high, low, close, volume, turnover sql.NullFloat64
+		var err error
+		if hasTurnover {
+			err = rows.Scan(&raw, &open, &high, &low, &close, &volume, &turnover)
+		} else {
+			err = rows.Scan(&raw, &open, &high, &low, &close, &volume)
+		}
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, nullBar(coerceMinute(raw), open, high, low, close, volume))
+		out = append(out, nullBarWithTurnover(coerceMinute(raw), open, high, low, close, volume, turnover))
 	}
 	return out, rows.Err()
 }
@@ -399,7 +495,7 @@ func coerceMinute(v interface{}) string {
 	}
 }
 
-func nullBar(date string, open, high, low, close, volume sql.NullFloat64) Bar {
+func nullBarWithTurnover(date string, open, high, low, close, volume, turnover sql.NullFloat64) Bar {
 	b := Bar{Date: date}
 	if open.Valid {
 		b.Open = &open.Float64
@@ -415,6 +511,9 @@ func nullBar(date string, open, high, low, close, volume sql.NullFloat64) Bar {
 	}
 	if volume.Valid {
 		b.Volume = &volume.Float64
+	}
+	if turnover.Valid {
+		b.Turnover = &turnover.Float64
 	}
 	return b
 }

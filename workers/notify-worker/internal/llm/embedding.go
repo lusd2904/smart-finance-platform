@@ -18,6 +18,7 @@ import (
 
 var (
 	securitySymbolRe   = regexp.MustCompile(`(?:\$([A-Za-z]{1,5})\b|\b([A-Za-z]{1,5})\.(US)\b|\b([0-9]{4,5})\.(HK)\b|\b([0-9]{6})\.(SH|SZ|BJ)\b|\b(US|HK|CN):([A-Za-z0-9]{1,6})\b)`)
+	standaloneUSCodeRe = regexp.MustCompile(`\b(?:AMD|ARM|IBM|TSM|NIO|GM|MU|GE|UBS)\b`)
 	leadingSourceTagRe = regexp.MustCompile(`^(?:\[[^\]]{1,48}\]|【[^】]{1,48}】)\s*`)
 	asciiWordRe        = regexp.MustCompile(`[a-z0-9]{2,16}`)
 )
@@ -28,7 +29,7 @@ var bilingualEntityAliases = []struct {
 }{
 	{[]string{"英伟达", "NVIDIA"}, "US:NVDA"}, {[]string{"苹果", "APPLE"}, "US:AAPL"},
 	{[]string{"特斯拉", "TESLA"}, "US:TSLA"}, {[]string{"微软", "MICROSOFT"}, "US:MSFT"},
-	{[]string{"腾讯", "TENCENT"}, "HK:0700"}, {[]string{"阿里巴巴", "阿里", "ALIBABA", "BABA", "9988"}, "DUAL:BABA_9988"},
+	{[]string{"腾讯", "TENCENT"}, "HK:0700"}, {[]string{"阿里巴巴", "阿里", "ALIBABA", "BABA"}, "DUAL:BABA_9988"},
 	{[]string{"台积电", "TSMC"}, "US:TSM"}, {[]string{"宁德时代", "CATL"}, "CN:300750"},
 	{[]string{"比亚迪", "BYD"}, "DUAL:BYD"}, {[]string{"茅台", "MOUTAI"}, "CN:600519"},
 	{[]string{"美团", "MEITUAN"}, "HK:3690"},
@@ -44,6 +45,13 @@ type DirectoryInstrument struct {
 // EntityAnchorDirectory is immutable after construction and safe for concurrent reads.
 type EntityAnchorDirectory struct {
 	aliases map[string][]string
+	trie    []anchorTrieNode
+}
+
+type anchorTrieNode struct {
+	next    map[rune]int
+	fail    int
+	outputs []string
 }
 
 var directoryGenericAliases = map[string]struct{}{
@@ -130,7 +138,7 @@ func isASCIIName(s string) bool {
 }
 
 func NewEntityAnchorDirectory(insts []DirectoryInstrument) *EntityAnchorDirectory {
-	d := &EntityAnchorDirectory{aliases: map[string][]string{}}
+	d := &EntityAnchorDirectory{aliases: map[string][]string{}, trie: []anchorTrieNode{{next: map[rune]int{}}}}
 	for _, inst := range insts {
 		m := normalizeDirectoryMarket(inst.Market)
 		if m == "" {
@@ -156,8 +164,45 @@ func NewEntityAnchorDirectory(insts []DirectoryInstrument) *EntityAnchorDirector
 		}
 		sort.Strings(uniq)
 		d.aliases[key] = uniq
+		state := 0
+		for _, r := range key {
+			next, ok := d.trie[state].next[r]
+			if !ok {
+				next = len(d.trie)
+				d.trie[state].next[r] = next
+				d.trie = append(d.trie, anchorTrieNode{next: map[rune]int{}})
+			}
+			state = next
+		}
+		d.trie[state].outputs = append(d.trie[state].outputs, key)
 	}
+	d.buildFailureLinks()
 	return d
+}
+
+func (d *EntityAnchorDirectory) buildFailureLinks() {
+	queue := make([]int, 0, len(d.trie))
+	for _, child := range d.trie[0].next {
+		queue = append(queue, child)
+	}
+	for head := 0; head < len(queue); head++ {
+		state := queue[head]
+		for r, child := range d.trie[state].next {
+			queue = append(queue, child)
+			fail := d.trie[state].fail
+			for fail != 0 {
+				if next, ok := d.trie[fail].next[r]; ok {
+					fail = next
+					break
+				}
+				fail = d.trie[fail].fail
+			}
+			if next, ok := d.trie[fail].next[r]; ok && next != child {
+				d.trie[child].fail = next
+			}
+			d.trie[child].outputs = append(d.trie[child].outputs, d.trie[d.trie[child].fail].outputs...)
+		}
+	}
 }
 
 func ExtractEntityAnchorsWithDir(text string, dir *EntityAnchorDirectory) []string {
@@ -167,11 +212,32 @@ func ExtractEntityAnchorsWithDir(text string, dir *EntityAnchorDirectory) []stri
 	}
 	if dir != nil {
 		upper := strings.ToUpper(text)
-		for alias, values := range dir.aliases {
-			if containsDirectoryAlias(upper, alias) {
-				for _, v := range values {
-					anchors[v] = struct{}{}
+		state := 0
+		matched := map[string]bool{}
+		upperRunes := []rune(upper)
+		for pos, r := range upperRunes {
+			for state != 0 {
+				if _, ok := dir.trie[state].next[r]; ok {
+					break
 				}
+				state = dir.trie[state].fail
+			}
+			if next, ok := dir.trie[state].next[r]; ok {
+				state = next
+			}
+			for _, alias := range dir.trie[state].outputs {
+				start := pos + 1 - len([]rune(alias))
+				if directoryAliasBoundaryAt(upperRunes, start, pos+1, alias) {
+					matched[alias] = true
+				}
+			}
+		}
+		for alias := range matched {
+			if !directoryAliasAllowed(upper, alias) {
+				continue
+			}
+			for _, v := range dir.aliases[alias] {
+				anchors[v] = struct{}{}
 			}
 		}
 	}
@@ -183,23 +249,24 @@ func ExtractEntityAnchorsWithDir(text string, dir *EntityAnchorDirectory) []stri
 	return out
 }
 
-func containsDirectoryAlias(upper, alias string) bool {
+func directoryAliasBoundaryAt(text []rune, start, end int, alias string) bool {
 	if !isASCIIName(alias) {
-		return strings.Contains(upper, alias)
+		return true
 	}
-	for start := 0; start < len(upper); {
-		idx := strings.Index(upper[start:], alias)
-		if idx < 0 {
-			return false
-		}
-		pos := start + idx
-		end := pos + len(alias)
-		leftOK := pos == 0 || (!isASCIIAlnum(upper[pos-1]) && upper[pos-1] != '_')
-		rightOK := end == len(upper) || (!isASCIIAlnum(upper[end]) && upper[end] != '_')
-		if leftOK && rightOK {
+	leftOK := start == 0 || (text[start-1] <= unicode.MaxASCII && !isASCIIAlnum(byte(text[start-1])) && text[start-1] != '_')
+	rightOK := end == len(text) || (text[end] <= unicode.MaxASCII && !isASCIIAlnum(byte(text[end])) && text[end] != '_')
+	return leftOK && rightOK
+}
+
+func directoryAliasAllowed(text, alias string) bool {
+	ambiguous := map[string]bool{"苹果": true, "小米": true, "长城": true, "平安": true}
+	if !ambiguous[alias] {
+		return true
+	}
+	for _, term := range []string{"股票", "公司", "集团", "股份", "财报", "业绩", "股价", "公告", "收购", "营收", "利润", "上市", "银行", "汽车", "科技"} {
+		if strings.Contains(text, term) {
 			return true
 		}
-		start = pos + 1
 	}
 	return false
 }
@@ -247,6 +314,9 @@ func ExtractEntityAnchors(text string) []string {
 func extractEntityAnchorsBase(text string) []string {
 	upper := strings.ToUpper(text)
 	anchors := map[string]struct{}{}
+	for _, code := range standaloneUSCodeRe.FindAllString(upper, -1) {
+		anchors["US:"+code] = struct{}{}
+	}
 	for _, match := range securitySymbolRe.FindAllStringSubmatch(upper, -1) {
 		switch {
 		case match[1] != "":
@@ -271,7 +341,7 @@ func extractEntityAnchorsBase(text string) []string {
 	}
 	for _, entry := range bilingualEntityAliases {
 		for _, alias := range entry.aliases {
-			if containsAlias(upper, strings.ToUpper(alias)) {
+			if containsAlias(upper, strings.ToUpper(alias)) && directoryAliasAllowed(upper, strings.ToUpper(alias)) {
 				anchors[entry.anchor] = struct{}{}
 				break
 			}

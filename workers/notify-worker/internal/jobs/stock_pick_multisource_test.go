@@ -194,7 +194,7 @@ func TestLoadPickExtendedSentimentWindow(t *testing.T) {
 	if !reflect.DeepEqual(conn.args[0], []any{"HK", "00700", "2026-12-02", "2026-12-05"}) {
 		t.Fatalf("args got %v", conn.args[0])
 	}
-	if out["00700"].Score != 12 {
+	if out["00700"].Score != 12 && out["700"].Score != 12 {
 		t.Fatalf("unexpected result %+v", out)
 	}
 

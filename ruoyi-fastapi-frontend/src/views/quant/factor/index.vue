@@ -47,6 +47,7 @@
           <div v-if="snapshotHint" class="snap-hint">{{ snapshotHint }}</div>
 
           <div v-if="computeResult">
+            <el-alert v-if="computeResult.prunedFactors?.length" type="warning" show-icon :closable="false" class="pruned-alert" :title="`本次计算淘汰因子：${computeResult.prunedFactors.join('、')}`" />
             <div class="score-banner">
               <div class="score-label">综合打分</div>
               <div class="score-num" :style="{ color: scoreColor(totalScore) }">{{ totalScore }}</div>
@@ -112,6 +113,9 @@
               <el-option label="已淘汰" value="pruned" />
               <el-option label="样本不足" value="insufficient" />
             </el-select>
+            <el-select v-model="qcHorizon" size="small" style="width: 92px" @change="loadQc">
+              <el-option v-for="h in [1, 5, 10, 20]" :key="h" :label="`${h}D`" :value="h" />
+            </el-select>
             <el-select v-model="qcMarket" size="small" style="width: 90px" @change="loadQc">
               <el-option label="美股" value="US" />
               <el-option label="港股" value="HK" />
@@ -131,7 +135,7 @@
         </span>
       </div>
       <div v-show="qcTrends.dates && qcTrends.dates.length" ref="qcTrendRef" class="qc-trend-chart"></div>
-      <el-table :data="filteredQcRows" size="small" v-loading="qcLoading">
+      <el-table :data="filteredQcRows" size="small" v-loading="qcLoading" @row-click="openQcDetail" row-class-name="qc-click-row">
         <el-table-column prop="factorLabel" label="因子" min-width="140" />
         <el-table-column label="分组" width="118" align="center">
           <template #default="scope">
@@ -189,13 +193,23 @@
       </el-table>
       <el-empty v-if="!filteredQcRows.length && !qcLoading" description="暂无符合条件的因子质检记录，请点击右上角生成 IC/IR 报告" :image-size="70" />
     </el-card>
+    <el-dialog v-model="qcDetailVisible" :title="qcDetail?.factorLabel || qcDetail?.factorKey || '因子质检详情'" width="min(760px, 94vw)">
+      <div ref="qcDetailChartRef" class="qc-detail-chart"></div>
+      <el-table :data="qcDetailHistory" size="small" max-height="260">
+        <el-table-column prop="date" label="日期" width="120" />
+        <el-table-column prop="rankIc" :label="`RankIC(${qcHorizon}D)`" width="120" />
+        <el-table-column prop="status" label="剪枝状态" min-width="140" />
+        <el-table-column prop="weightMult" label="权重乘子" width="110" />
+      </el-table>
+    </el-dialog>
   </div>
 </template>
 
 <script setup name="QuantFactor">
 import { useEChart } from '@/composables/useEChart';
-import { getFactorSchema, computeFactor, listFactorSnapshots, runDailyFactorScan, getReadmodelOverview, getFactorQc, getFactorQcHistory, runFactorQc } from '@/api/quant';
+import { getFactorSchema, computeFactor, listFactorSnapshots, exportFactorSnapshots, runDailyFactorScan, getReadmodelOverview, getFactorQc, getFactorQcHistory, runFactorQc } from '@/api/quant';
 import { listInstrument } from '@/api/market';
+import { getFactorQcHistoryByKey } from '@/api/market/phase4Insights';
 
 const { proxy } = getCurrentInstance();
 
@@ -212,6 +226,7 @@ const scanLoading = ref(false);
 const snapshotHint = ref('');
 const qcRows = ref([]);
 const qcMarket = ref('US');
+const qcHorizon = ref(5);
 const qcHint = ref('');
 const qcLoading = ref(false);
 const qcFamilyFilter = ref('');
@@ -223,6 +238,11 @@ const radarRef = ref(null);
 const { setOption: setRadarOption, dispose: disposeRadar } = useEChart(radarRef);
 const qcTrendRef = ref(null);
 const { setOption: setQcTrendOption, dispose: disposeQcTrend } = useEChart(qcTrendRef);
+const qcDetailVisible = ref(false);
+const qcDetail = ref(null);
+const qcDetailHistory = ref([]);
+const qcDetailChartRef = ref(null);
+const { setOption: setQcDetailOption, dispose: disposeQcDetail } = useEChart(qcDetailChartRef);
 
 function famColor(idx) { return FAM_COLORS[idx % FAM_COLORS.length]; }
 
@@ -391,7 +411,7 @@ function renderQcTrend() {
     legend: { type: 'scroll', bottom: 0, textStyle: { fontSize: 11 } },
     grid: { left: 48, right: 20, top: 24, bottom: 38 },
     xAxis: { type: 'category', data: dates },
-    yAxis: { type: 'value', name: 'RankIC(5D)', axisLabel: { fontSize: 11 } },
+    yAxis: { type: 'value', name: `RankIC(${qcHorizon.value}D)`, axisLabel: { fontSize: 11 } },
     series: shown.map(s => ({
       name: s.factorLabel || s.factorKey,
       type: 'line',
@@ -403,7 +423,7 @@ function renderQcTrend() {
 }
 
 function loadQc() {
-  Promise.allSettled([getFactorQc(qcMarket.value), getFactorQcHistory(qcMarket.value, 5)]).then(([qcRes, histRes]) => {
+  Promise.allSettled([getFactorQc(qcMarket.value), getFactorQcHistory(qcMarket.value, qcHorizon.value)]).then(([qcRes, histRes]) => {
     if (qcRes.status === 'fulfilled') {
       applyQcPayload(qcRes.value.data);
     }
@@ -412,6 +432,29 @@ function loadQc() {
       nextTick(renderQcTrend);
     }
   });
+}
+
+async function openQcDetail(row) {
+  qcDetail.value = row;
+  qcDetailVisible.value = true;
+  qcDetailHistory.value = [];
+  const q = { market: qcMarket.value, horizon: qcHorizon.value, factorKey: row.factorKey || row.key };
+  try {
+    const res = await getFactorQcHistoryByKey(q);
+    const data = res?.data || {};
+    const dates = data.dates || [];
+    const series = data.series || [];
+    const target = series.find(s => s.factorKey === q.factorKey) || series[0];
+    qcDetailHistory.value = (data.items || dates.map((date, i) => ({ date, rankIc: target?.values?.[i], status: target?.statuses?.[i], weightMult: target?.mults?.[i] }))).map(item => ({
+      date: item.date || item.tradeDate || item.asOf || '--', rankIc: item.rankIc ?? item.value ?? '--',
+      status: item.status ?? item.qcStatus ?? '--', weightMult: item.weightMult ?? item.mult ?? '--'
+    }));
+    const qs = row.quantiles || {};
+    setQcDetailOption({ tooltip: { trigger: 'axis' }, grid: { left: 42, right: 16, top: 20, bottom: 28 },
+      xAxis: { type: 'category', data: ['Q1', 'Q2', 'Q3', 'Q4', 'Q5'] }, yAxis: { type: 'value' },
+      series: [{ type: 'bar', data: ['q1','q2','q3','q4','q5'].map(k => Number(qs[k] ?? 0)),
+        itemStyle: { color: params => params.dataIndex > 0 && params.value < Number(qs[['q1','q2','q3','q4','q5'][params.dataIndex - 1]] ?? -Infinity) ? '#e6a23c' : '#409eff' } }] });
+  } catch { qcDetailHistory.value = []; }
 }
 
 async function handleQc() {
@@ -506,7 +549,9 @@ function loadSnapshots() {
 }
 
 function handleExport() {
-  proxy.$download.zip('/quant/factor/snapshots/export', 'factor_snapshots.csv')
+  exportFactorSnapshots().then(blob => {
+    const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = 'factor_snapshots.csv'; a.click(); URL.revokeObjectURL(url)
+  })
 }
 
 async function handleScan() {
@@ -585,6 +630,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   disposeRadar();
   disposeQcTrend();
+  disposeQcDetail();
 });
 </script>
 
@@ -625,4 +671,7 @@ onBeforeUnmount(() => {
   .qc-trend-chart { width: 100%; height: 220px; margin-bottom: 14px; }
   .qc-sig { color: var(--stat-up, #dc2626); font-weight: 600; }
 }
+.qc-detail-chart { width: 100%; height: 260px; }
+.pruned-alert { margin-bottom: 12px; }
+:deep(.qc-click-row) { cursor: pointer; }
 </style>

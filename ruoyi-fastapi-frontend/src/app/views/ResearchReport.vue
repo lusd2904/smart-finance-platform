@@ -56,6 +56,7 @@
           <span>EPS {{ fmt(item.epsActual) }}</span>
           <span :class="tone(item.epsSurprisePct)">预期差 {{ pctPoints(item.epsSurprisePct) }}</span>
           <small>{{ item.source || '' }}</small>
+          <small v-if="item.filed_date || item.filedDate">披露日期 {{ item.filed_date || item.filedDate }}</small>
         </div>
       </section>
 
@@ -122,7 +123,10 @@ const researchMarket = computed(() => {
 })
 const currencyLabel = computed(() => ({ HK: 'HKD', CN: 'CNY', US: 'USD' })[researchMarket.value] || '')
 const normalizedResearch = computed(() => normalizeResearchDetail(data.value || {}))
-const financials = computed(() => normalizedResearch.value.financials)
+const financials = computed(() => normalizedResearch.value.financials.map((item, index) => ({
+  ...item,
+  filed_date: data.value?.financials?.[index]?.filed_date || data.value?.financials?.[index]?.filedDate || ''
+})))
 const debate = computed(() => normalizedResearch.value.debate)
 const hasDebate = computed(() => Boolean(data.value && data.value.debate))
 const debateSides = computed(() => [
@@ -187,7 +191,7 @@ const algoLine = ref('')
 async function loadAlgo() {
   const parts = []
   try {
-    const r = unwrapList(await getAlgoSymbolSentiment({ symbol: symbol.value }))[0]
+    const r = unwrapList(await getAlgoSymbolSentiment({ symbol: symbol.value, market: researchMarket.value }))[0]
     if (r && Number(r.newsCount) > 0) parts.push(`舆情 ${r.score > 0 ? '+' : ''}${Math.round(r.score)} · ${r.newsCount}条/72h`)
   } catch { /* ignore */ }
   try {
@@ -203,7 +207,8 @@ async function load() {
   loading.value = true
   error.value = false
   try {
-    const q = route.query.batchId ? { batchId: route.query.batchId } : undefined
+    const fallbackIndexCode = ({ HK: 'HK_CORE', CN: 'CSI300', US: 'SP500' })[String(route.query.market || '').toUpperCase()]
+    const q = { ...(route.query.batchId ? { batchId: route.query.batchId } : {}), indexCode: route.query.indexCode || fallbackIndexCode }
     const res = await getResearchDetail(symbol.value, q)
     data.value = res.data
     window.scrollTo(0, 0)
@@ -222,7 +227,7 @@ function goSymbol() {
   router.push({ path: '/app/symbol/' + encodeURIComponent(symbol.value), query: { market: researchMarket.value } })
 }
 
-watch(() => [route.params.symbol, route.query.batchId], () => {
+watch(() => [route.params.symbol, route.query.batchId, route.query.indexCode, route.query.market], () => {
   if (route.name === 'AppResearchReport') load()
 }, { immediate: true })
 </script>

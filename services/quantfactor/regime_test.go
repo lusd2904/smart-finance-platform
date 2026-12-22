@@ -44,8 +44,8 @@ func TestDetectRegimeTransitionsAndWeights(t *testing.T) {
 		chopCloses[i] = 118.0 + swing
 	}
 	stChop := DetectRegime(RegimeInput{IndexCloses: chopCloses, BreadthRatio: 0.50, HasBreadth: true})
-	if stChop.Regime != RegimeHighVolChop || stChop.ExposureMultiplier != 0.70 {
-		t.Fatalf("expected high_vol_chop (0.70), got %+v", stChop)
+	if stChop.Regime != RegimeHighVolChop || stChop.ExposureMultiplier < 0.30 || stChop.ExposureMultiplier >= 1.0 {
+		t.Fatalf("expected continuous exposure inside [0.30,1) for high-vol chop, got %+v", stChop)
 	}
 
 	// 验证 ApplyRegimeToWeights 在熊市降低动量、提升防御，且总和维持 1.0

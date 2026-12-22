@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import sqlite3
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-EVENTS = ("announcement", "earnings", "regulatory", "litigation", "supply_chain", "rumor", "product", "general")
+EVENTS = ("earnings_beat", "earnings_miss", "guidance_up", "guidance_down", "regulatory_probe", "litigation", "delisting_risk", "shareholder_reduce", "buyback", "ma", "policy", "supply_chain", "rumor", "general")
 SENTIMENTS = ("positive", "negative", "neutral")
 
 
@@ -147,9 +149,41 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines+["",f"门槛：`{json.dumps(report['thresholds'], ensure_ascii=False)}`",""])
 
 
+def write_report(conn: Any, sqlite_mode: bool, report: dict[str, Any]) -> None:
+    """Replace summary rows for this dataset/model/prompt key idempotently."""
+    dataset, model, prompt = str(report["dataset_version"]), str(report["model_name"]), str(report["prompt_version"])
+    placeholder = "?" if sqlite_mode else "%s"
+    cur = conn.cursor()
+    cur.execute(
+        f"DELETE FROM sentiment_eval_run WHERE dataset_version={placeholder} AND model_name={placeholder} AND prompt_version={placeholder}",
+        (dataset, model, prompt),
+    )
+    sql = """INSERT INTO sentiment_eval_run
+      (dataset_version,model_name,prompt_version,market,sample_count,entity_precision,entity_recall,
+       event_macro_f1,sentiment_macro_f1,high_risk_precision,high_risk_recall,gate_passed,metrics_json)
+      VALUES (""" + ",".join([placeholder] * 13) + ")"
+    for market, metrics in report["markets"].items():
+        cur.execute(sql, (dataset, model, prompt, market, metrics["sample_count"], metrics["entity_precision"], metrics["entity_recall"], metrics["event_macro_f1"], metrics["sentiment_macro_f1"], metrics["high_risk_precision"], metrics["high_risk_recall"], int(metrics["gate_passed"]), json.dumps(metrics, ensure_ascii=False, allow_nan=False)))
+    conn.commit()
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap=argparse.ArgumentParser(description=__doc__); ap.add_argument("dataset"); ap.add_argument("predictions"); ap.add_argument("--dataset-version",default=None); ap.add_argument("--model-name",default="unknown"); ap.add_argument("--prompt-version",default="unknown"); ap.add_argument("--train-ratio",type=float,default=.7); ap.add_argument("--validation-ratio",type=float,default=.15); ap.add_argument("--json-out",default="sentiment-eval.json"); ap.add_argument("--markdown-out",default="sentiment-eval.md"); ap.add_argument("--entity-precision",type=float,default=.99); ap.add_argument("--high-risk-precision",type=float,default=.95); ap.add_argument("--high-risk-recall",type=float,default=.85); args=ap.parse_args(argv)
+    ap=argparse.ArgumentParser(description=__doc__); ap.add_argument("dataset"); ap.add_argument("predictions"); ap.add_argument("--dataset-version",default=None); ap.add_argument("--model-name",default="unknown"); ap.add_argument("--prompt-version",default="unknown"); ap.add_argument("--train-ratio",type=float,default=.7); ap.add_argument("--validation-ratio",type=float,default=.15); ap.add_argument("--json-out",default="sentiment-eval.json"); ap.add_argument("--markdown-out",default="sentiment-eval.md"); ap.add_argument("--entity-precision",type=float,default=.99); ap.add_argument("--high-risk-precision",type=float,default=.95); ap.add_argument("--high-risk-recall",type=float,default=.85); ap.add_argument("--write-db",action="store_true"); ap.add_argument("--sqlite-db"); ap.add_argument("--host",default=os.getenv("DB_HOST")); ap.add_argument("--port",type=int,default=int(os.getenv("DB_PORT","3306"))); ap.add_argument("--user",default=os.getenv("DB_USER")); ap.add_argument("--password",default=os.getenv("DB_PASSWORD")); ap.add_argument("--database",default=os.getenv("DB_NAME")); args=ap.parse_args(argv)
     samples=load_jsonl(args.dataset); preds={x["id"]:x for x in load_jsonl(args.predictions)}; splits=time_split(samples,args.train_ratio,args.validation_ratio); report=evaluate(splits["test"],preds,{"entity_precision":args.entity_precision,"high_risk_precision":args.high_risk_precision,"high_risk_recall":args.high_risk_recall}); report["split_counts"]={k:len(v) for k,v in splits.items()}; report["dataset_version"]=args.dataset_version or Path(args.dataset).stem; report["model_name"]=args.model_name; report["prompt_version"]=args.prompt_version
-    Path(args.json_out).write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n",encoding="utf-8"); Path(args.markdown_out).write_text(render_markdown(report),encoding="utf-8"); print(f"评测完成: {args.json_out}, {args.markdown_out}"); return 0
+    conn = None
+    try:
+        if args.write_db:
+            if args.sqlite_db:
+                conn = sqlite3.connect(args.sqlite_db)
+            elif args.host and args.database:
+                import pymysql
+                conn = pymysql.connect(host=args.host,port=args.port,user=args.user,password=args.password,database=args.database,charset="utf8mb4")
+            else:
+                ap.error("--write-db 需要 --sqlite-db 或 DB_HOST/DB_NAME")
+            write_report(conn, isinstance(conn, sqlite3.Connection), report)
+        Path(args.json_out).write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n",encoding="utf-8"); Path(args.markdown_out).write_text(render_markdown(report),encoding="utf-8"); print(f"评测完成: {args.json_out}, {args.markdown_out}"); return 0
+
+    finally:
+        if conn is not None: conn.close()
 
 if __name__ == "__main__": raise SystemExit(main())

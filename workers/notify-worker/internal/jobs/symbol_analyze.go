@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 
 	mktscore "github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
@@ -93,7 +94,7 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 	} else {
 		aiError = "未启用 AI"
 	}
-	s.applyHighRiskEventVeto(row, s.loadSymbolABSAEvents(ctx, marketName, symbol, 24))
+	s.applyHighRiskEventVeto(row, filterSymbolEventsByAge(absaEvents, 24))
 	message := "分析成功"
 	if useAI && !aiOK && stringFrom(row["source"]) != "ai" {
 		message = fmt.Sprintf("分析失败: %s", aiError)
@@ -199,7 +200,7 @@ func (s *Service) loadSymbolMLPrediction(ctx context.Context, marketName, symbol
 		ph[i] = "?"
 		args = append(args, candidate)
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT horizon, trade_date, ensemble_score, calibrated_prob, pred_excess_pct FROM algo_ml_prediction WHERE market = ? AND symbol IN ("+strings.Join(ph, ",")+") AND horizon IN (5,10) ORDER BY trade_date DESC", args...)
+	rows, err := s.db.QueryContext(ctx, "SELECT horizon, trade_date, ensemble_score, calibrated_prob, pred_excess_pct FROM algo_ml_prediction WHERE market = ? AND symbol IN ("+strings.Join(ph, ",")+") AND horizon IN (5,10) AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 14 DAY) ORDER BY trade_date DESC", args...)
 	if isMissingColumnErr(err) || isMissingPickTableErr(err) || err != nil {
 		return out
 	}
@@ -217,6 +218,44 @@ func (s *Service) loadSymbolMLPrediction(ctx context.Context, marketName, symbol
 		}
 		out[key] = map[string]interface{}{"tradeDate": tradeDate, "ensembleScore": nullFloat(score), "calibratedProb": nullFloat(prob), "predExcessPct": nullFloat(excess)}
 	}
+	_ = rows.Close()
+	if len(out) == 0 {
+		return out
+	}
+	// Older schemas and lightweight DB mocks may not expose the auxiliary eval
+	// table. Preserve prediction loading in that case, but reject explicit gate
+	// failures and drift when an evaluation row is available.
+	var evalDate, psi string
+	var gate int
+	if err := s.db.QueryRowContext(ctx, "SELECT as_of, IFNULL(psi_status,'ok'), IFNULL(gate_passed,0) FROM algo_ml_model_eval WHERE market=? AND horizon=5 AND model_name='ensemble' ORDER BY as_of DESC LIMIT 1", marketName).Scan(&evalDate, &psi, &gate); err == nil && (gate != 1 || strings.EqualFold(psi, "drift") || evalDate < nowBeijing().AddDate(0, 0, -14).Format("2006-01-02")) {
+		return map[string]interface{}{}
+	}
+	return out
+}
+
+func filterSymbolEventsByAge(events []map[string]interface{}, hours int) []map[string]interface{} {
+	if hours <= 0 {
+		return events
+	}
+	cutoff := nowBeijing().Add(-time.Duration(hours) * time.Hour)
+	out := make([]map[string]interface{}, 0, len(events))
+	for _, event := range events {
+		var at time.Time
+		switch v := event["eventTime"].(type) {
+		case time.Time:
+			at = v
+		case string:
+			for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05", "2006-01-02"} {
+				if parsed, err := time.ParseInLocation(layout, v, time.Local); err == nil {
+					at = parsed
+					break
+				}
+			}
+		}
+		if at.IsZero() || !at.Before(cutoff) {
+			out = append(out, event)
+		}
+	}
 	return out
 }
 
@@ -232,7 +271,7 @@ func (s *Service) applyHighRiskEventVeto(row map[string]interface{}, events []ma
 		if !boolFrom(ev["highRisk"], false) || floatFrom(ev["sentiment"]) >= 0 {
 			continue
 		}
-		row["recommendation"], row["stance"] = "观望", "谨慎"
+		row["recommendation"], row["stance"] = "观望", "偏空"
 		row["operationAdvice"] = "暂缓买入，规避突发高危事件"
 		row["sentimentBlocked"] = true
 		note := "[高危事件否决] 近24h触发" + strings.TrimSpace(stringFrom(ev["summary"]))
@@ -265,6 +304,7 @@ func flattenPickAnalysis(data map[string]interface{}) map[string]interface{} {
 		"summary": data["summary"], "indicatorReview": data["indicatorReview"],
 		"sentimentReview": data["sentimentReview"], "operationAdvice": data["operationAdvice"],
 		"riskWarning": data["riskWarning"], "tags": data["tags"], "source": data["source"],
+		"absaEvents": data["absaEvents"], "mlPrediction": data["mlPrediction"], "symbolNews": data["symbolNews"], "newsReview": data["newsReview"], "sentimentBlocked": data["sentimentBlocked"],
 		"metrics": data["metrics"], "finalDecision": recommendation, "finalConfidence": confidence,
 		"trend": stance, "advice": data["operationAdvice"], "message": data["message"],
 		"aiOk": data["aiOk"], "aiError": data["aiError"], "modelName": data["modelName"],

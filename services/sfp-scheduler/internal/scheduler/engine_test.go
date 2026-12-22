@@ -75,10 +75,11 @@ func (f *fakeLocker) Release(context.Context) error {
 }
 
 type memRedisOps struct {
-	mu     sync.Mutex
-	kv     map[string]string
-	hashes map[string]map[string]bool
-	lists  map[string][]string
+	mu       sync.Mutex
+	kv       map[string]string
+	hashes   map[string]map[string]bool
+	lists    map[string][]string
+	setNXErr error
 }
 
 func newMemRedisOps() *memRedisOps {
@@ -92,6 +93,9 @@ func newMemRedisOps() *memRedisOps {
 func (m *memRedisOps) SetNX(_ context.Context, key, val string, _ time.Duration) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.setNXErr != nil {
+		return false, m.setNXErr
+	}
 	if _, ok := m.kv[key]; ok {
 		return false, nil
 	}
@@ -202,9 +206,13 @@ type fakeEnqueuer struct {
 	onCtx func(ctx context.Context)
 	jobs  []queue.Job
 	mu    sync.Mutex
+	err   error
 }
 
 func (f *fakeEnqueuer) Enqueue(ctx context.Context, spec jobs.Spec) (queue.Job, error) {
+	if f.err != nil {
+		return queue.Job{}, f.err
+	}
 	if f.onCtx != nil {
 		f.onCtx(ctx)
 	}
@@ -414,7 +422,7 @@ func TestEngineConcurrent1DedupPreventsDuplicateEnqueue(t *testing.T) {
 	}
 	eng.setLeader(true)
 
-	sched, err := cron.Parse("* * * * * ?", time.UTC)
+	sched, err := cron.Parse("0 0 12 * * ?", time.UTC)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -575,5 +583,70 @@ func TestAsInt64RejectsMalformedAndClearJobsWorks(t *testing.T) {
 	eng.clearJobs()
 	if eng.JobCount() != 0 {
 		t.Fatalf("clearJobs failed: count=%d", eng.JobCount())
+	}
+}
+func TestEnqueueJobReturnsConcurrentClaimError(t *testing.T) {
+	wantErr := errors.New("redis unavailable")
+	ops := newMemRedisOps()
+	ops.setNXErr = wantErr
+	eng := &Engine{ops: ops, enqueuer: &fakeEnqueuer{}, workerID: "worker", logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	job := &scheduledJob{row: store.JobRow{JobID: 42, Concurrent: "1"}, spec: jobs.Spec{JobType: "sentiment_collect"}}
+	if err := eng.enqueueJob(context.Background(), job, "test"); !errors.Is(err, wantErr) {
+		t.Fatalf("enqueueJob error=%v want %v", err, wantErr)
+	}
+}
+
+func TestFireDuePolicyOneUsesIndependentRetryBudget(t *testing.T) {
+	sched, err := cron.Parse("0 0 12 * * ?", time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	enq := &fakeEnqueuer{err: errors.New("queue unavailable")}
+	eng := &Engine{
+		enqueuer: enq,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		jobs: map[int64]*scheduledJob{1: {
+			row:      store.JobRow{JobID: 1, Concurrent: "0", MisfirePolicy: "1"},
+			schedule: sched,
+			next:     now.Add(-time.Second),
+		}},
+	}
+	eng.setLeader(true)
+	eng.fireDue(context.Background(), now)
+	deadline := eng.jobs[1].retryUntil
+	if deadline.IsZero() || !deadline.Equal(now.Add(policy1RetryBudget)) {
+		t.Fatalf("retry deadline=%v want %v", deadline, now.Add(policy1RetryBudget))
+	}
+
+	retryNow := now.Add(4 * time.Minute)
+	eng.jobs[1].next = retryNow.Add(-time.Second)
+	eng.fireDue(context.Background(), retryNow)
+	if !eng.jobs[1].retryUntil.Equal(deadline) || !eng.jobs[1].next.Equal(retryNow.Add(enqueueRetryDelay)) {
+		t.Fatalf("retry state after 4m: deadline=%v next=%v", eng.jobs[1].retryUntil, eng.jobs[1].next)
+	}
+
+	expiredNow := now.Add(6 * time.Minute)
+	eng.jobs[1].next = expiredNow.Add(-time.Second)
+	eng.fireDue(context.Background(), expiredNow)
+	if !eng.jobs[1].next.After(expiredNow) {
+		t.Fatalf("expired retry budget should leave the regular schedule next=%v now=%v", eng.jobs[1].next, expiredNow)
+	}
+}
+
+func TestSameScheduleIncludesConcurrent(t *testing.T) {
+	base := store.JobRow{CronExpression: "0 * * * *", Concurrent: "0"}
+	changed := base
+	changed.Concurrent = "1"
+	if sameSchedule(base, changed) {
+		t.Fatal("concurrent change must invalidate cached schedule")
+	}
+}
+
+func TestRunOnceReturnsEnqueueError(t *testing.T) {
+	wantErr := errors.New("queue unavailable")
+	eng := &Engine{store: &fakeJobStore{rows: []store.JobRow{{JobID: 7, InvokeTarget: "sentiment_collect"}}}, enqueuer: &fakeEnqueuer{err: wantErr}, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), loc: time.UTC, jobs: map[int64]*scheduledJob{}}
+	if err := eng.RunOnce(context.Background(), 7); !errors.Is(err, wantErr) {
+		t.Fatalf("RunOnce error=%v want %v", err, wantErr)
 	}
 }

@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"fmt"
+	"log"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
 )
@@ -26,7 +27,12 @@ func (r *Runner) Run(ctx context.Context, jobType string, payload map[string]int
 	}
 	switch jobType {
 	case "sentiment_analyze":
-		return r.Store.RunSentimentAnalysis(ctx)
+		ticket, err := r.Store.EnqueueSentimentAnalysis(ctx)
+		if err != nil {
+			log.Printf("WARN sentiment_analyze queue unavailable; request rejected for retry: %v", err)
+			return nil, fmt.Errorf("sentiment analysis queue unavailable: %w", err)
+		}
+		return map[string]interface{}{"queued": true, "jobId": ticket.JobID}, nil
 	case "sentiment_collect":
 		return map[string]interface{}{
 			"inserted": 0, "message": "采集由 X-monitor ingest / 外部源写入；Go 定时任务仅触发分析",

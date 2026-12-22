@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 )
 
 // splitCliffScan: 最近 N 个交易日内前收/开 ≥1.8 倍或 ≤1/1.8 的断崖（候选，非证据）。
@@ -54,7 +56,9 @@ func fetchYahooDaily(ctx context.Context, sym string) (map[string]float64, []spl
 		if err == nil {
 			break
 		}
-		time.Sleep(time.Duration(2+attempt*3) * time.Second)
+		if err := ctxutil.Sleep(ctx, time.Duration(2+attempt*3)*time.Second); err != nil {
+			return nil, nil, err
+		}
 	}
 	if err != nil {
 		return nil, nil, err

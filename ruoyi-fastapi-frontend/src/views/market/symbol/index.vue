@@ -43,6 +43,12 @@
       </el-row>
     </el-card>
 
+    <el-card shadow="never" class="panel mb16">
+      <template #header><div class="panel-header"><span class="panel-title">聪明钱 · 分钟微观结构 · 财报文本变化度</span><el-button size="small" :loading="phase5Loading" @click="loadPhase5Signals">{{ phase5Loaded ? '刷新信号' : '加载信号' }}</el-button></div></template>
+      <div v-if="phase5Loaded && !smartMoney && !microstructure && !filingDiff" class="muted">暂无可用信号数据</div>
+      <el-row v-else-if="phase5Loaded" :gutter="12"><el-col :xs="24" :md="8"><div class="phase5-signal"><b>聪明钱</b><span>龙虎榜净买入 {{ fmt(signalValue(smartMoney, 'lhbInstNetBuy')) }}</span><span>内部人买入30日 {{ fmt(signalValue(smartMoney, 'insiderBuyUsd30d')) }}</span><span>南向5日变化 {{ fmt(signalValue(smartMoney, 'southboundChg5d')) }} · 评分 {{ fmt(signalValue(smartMoney, 'smartMoneyScore')) }}</span></div></el-col><el-col :xs="24" :md="8"><div class="phase5-signal"><b>分钟微观结构</b><span>评分 {{ fmt(signalValue(microstructure, 'microScore')) }}</span><span>开收盘背离 {{ fmt(signalValue(microstructure, 'openCloseDiv')) }}</span><span>VWAP 偏离 {{ fmt(signalValue(microstructure, 'vwapDevPct')) }}</span></div></el-col><el-col :xs="24" :md="8"><div class="phase5-signal"><b>财报文本变化度</b><span>变化分 {{ fmt(field(filingDiff, 'textChangeScore')) }}</span><span>相似度 {{ fmt(field(filingDiff, 'cosineSimilarity')) }} · 风险语调 {{ fmt(field(filingDiff, 'riskToneDelta')) }}</span></div></el-col></el-row>
+    </el-card>
+
     <!-- 技术快照 -->
     <el-card shadow="never" class="panel mb16">
       <template #header><span class="panel-title">技术快照</span></template>
@@ -70,6 +76,19 @@
         </el-tag>
         <span v-if="symbolSentiment.lastTitle" class="sym-sent-title">最新：{{ symbolSentiment.lastTitle }}</span>
       </div>
+      <el-descriptions :column="isPhone ? 2 : 4" size="small" border class="mt12">
+        <el-descriptions-item label="ABSA 分">{{ fmt(symbolSentiment.absaScore) }}</el-descriptions-item>
+        <el-descriptions-item label="ABSA Surprise">{{ fmt(symbolSentiment.absaSurprise) }}</el-descriptions-item>
+        <el-descriptions-item label="新颖度">{{ fmt(symbolSentiment.absaNovelty) }}</el-descriptions-item>
+        <el-descriptions-item label="传播分">{{ fmt(symbolSentiment.propagatedScore) }}</el-descriptions-item>
+        <el-descriptions-item label="时序 Z">{{ fmt(symbolSentiment.tsZscore) }}</el-descriptions-item>
+        <el-descriptions-item label="横截面排名">{{ fmt(symbolSentiment.csRank) }}</el-descriptions-item>
+        <el-descriptions-item label="情绪背离">{{ fmt(symbolSentiment.divergence) }}</el-descriptions-item>
+        <el-descriptions-item label="高风险事件">{{ symbolSentiment.highRiskCount ?? '--' }}</el-descriptions-item>
+        <el-descriptions-item label="情绪动量">{{ fmt(symbolSentiment.sentMom) }}</el-descriptions-item>
+        <el-descriptions-item label="情绪加速度">{{ fmt(symbolSentiment.sentAcc) }}</el-descriptions-item>
+        <el-descriptions-item label="观点分歧">{{ fmt(symbolSentiment.disagreement) }}</el-descriptions-item>
+      </el-descriptions>
       <div v-if="symbolSentiment.events && symbolSentiment.events.length" class="sym-events">
         <div class="sym-event-row" v-for="(ev, idx) in symbolSentiment.events" :key="(ev.day || '') + idx">
           <el-tag size="small" type="warning" effect="plain">
@@ -79,6 +98,21 @@
         </div>
       </div>
     </el-card>
+
+    <el-row :gutter="12" class="mb16">
+      <el-col :xs="24" :md="12">
+        <el-card v-if="eventClusters.length" shadow="never" class="panel">
+          <template #header><span class="panel-title">48h ABSA 事件簇</span></template>
+          <el-timeline><el-timeline-item v-for="(event, idx) in eventClusters" :key="event.clusterId || event.eventId || idx" :timestamp="event.lastSeenAt || event.eventTime || event.occurredAt || event.createdAt || ''">{{ event.repTitle || event.multiSourceSummary || event.eventType || '事件簇' }} <span class="muted">{{ event.verificationState || '--' }} · {{ event.lifecycleStage || '--' }} · Burst {{ fmt(event.burstZscore) }}</span></el-timeline-item></el-timeline>
+        </el-card>
+      </el-col>
+      <el-col :xs="24" :md="12">
+        <el-card v-if="entityLinkage.length" shadow="never" class="panel">
+          <template #header><span class="panel-title">产业链联动</span></template>
+          <div v-for="(link, idx) in entityLinkage" :key="link.dstSymbol || link.entityId || idx" class="sym-event-row">{{ link.dstMarket || '--' }}:{{ link.dstSymbol || '--' }} · {{ link.relationType || '关联' }} <span class="muted">权重 {{ fmt(link.effectiveWeight ?? link.weight) }} · {{ link.pathHops ?? '--' }} 跳 · 同步 {{ fmt(link.syncCorr) }} · 领先滞后 {{ fmt(link.leadLagCorr) }}</span></div>
+        </el-card>
+      </el-col>
+    </el-row>
 
     <!-- K线 -->
     <el-card shadow="never" class="panel mb16" v-loading="allLoading">
@@ -107,13 +141,14 @@
             <el-tag v-if="activeMlPred" size="small" :type="psiTagType(activeMlPred.psiStatus)" effect="plain" style="margin-right: 8px">
               PSI {{ psiText(activeMlPred.psiStatus) }}
             </el-tag>
-            <el-radio-group v-model="mlHorizon" size="small">
+            <el-radio-group v-model="mlHorizon" size="small" @change="loadMlGate">
               <el-radio-button :label="5">5日</el-radio-button>
               <el-radio-button :label="10">10日</el-radio-button>
             </el-radio-group>
           </div>
         </div>
       </template>
+      <el-alert v-if="mlGate" class="mb16" :closable="false" :type="mlGate.gatePassed === false ? 'warning' : 'success'" :title="`ML 门控：${mlGate.gatePassed === false ? '未通过' : '通过'}${mlGate.shadowMode ? ' · Shadow Mode，仅影子评估' : ''}${mlGate.gateReason ? ' · ' + mlGate.gateReason : ''}`" />
       <template v-if="activeMlPred">
         <el-row :gutter="12" class="quote-grid mb16">
           <el-col :xs="12" :sm="8" :md="4"><div class="q-item"><span>ML 融合分</span><b>{{ fmt(activeMlPred.ensembleScore) }}</b></div></el-col>
@@ -259,8 +294,9 @@
 <script setup name="MarketSymbolIndex">
 import echarts from '@/utils/echarts'
 import { sanitizeHttpUrl } from '@/utils/validate'
-import { listInstrument, getSymbolOverview, symbolAiAnalyze, getSymbolContent, getLatestAi, pollMarketJob, getAlgoMlPredictions } from '@/api/market'
+import { listInstrument, getSymbolOverview, symbolAiAnalyze, getSymbolContent, getLatestAi, pollMarketJob, getAlgoMlPredictions, getAlgoEventClusters, getAlgoEntityGraphLinkage, getAlgoMlEval } from '@/api/market'
 import ShapWaterfallChart from '@/components/ShapWaterfallChart/index.vue'
+import { getSmartMoneySignals, getMicrostructureSignals, getFilingDiff, field } from '@/api/market/phase5Signals'
 import { getQuotesHub } from '@/composables/useMarketQuotesWs'
 import { useIsPhone } from '@/composables/useIsPhone'
 
@@ -278,6 +314,14 @@ const overview = ref({})
 const quote = ref({})
 const tech = ref({})
 const symbolSentiment = ref(null)
+const eventClusters = ref([])
+const entityLinkage = ref([])
+const mlGate = ref(null)
+const phase5Loaded = ref(false)
+const phase5Loading = ref(false)
+const smartMoney = ref(null)
+const microstructure = ref(null)
+const filingDiff = ref(null)
 const latestAi = ref(null)
 const mlHorizon = ref(5)
 const mlLoading = ref(false)
@@ -391,6 +435,11 @@ function onSymbolChange(val) {
   symbol.value = s
   market.value = m || 'US'
   contentList.value = []
+  smartMoney.value = null
+  microstructure.value = null
+  filingDiff.value = null
+  phase5Loaded.value = false
+  phase5Loading.value = false
   router.replace({ path: '/market/symbol', query: { symbol: s, market: m || 'US' } })
   loadAll()
 }
@@ -448,7 +497,9 @@ function applyAll(data) {
 
 function loadAll() {
   coreLoading.value = true
+  loadPhase5Signals()
   loadMlPredictions()
+  loadAlgoContext()
   getSymbolOverview(symbol.value, { market: market.value, include: 'core' })
     .then(res => {
       applyCore(res.data || {})
@@ -462,6 +513,38 @@ function loadAll() {
       coreLoading.value = false
       allLoading.value = false
     })
+}
+async function loadAlgoContext() {
+  const query = { symbol: symbol.value, market: market.value, hours: 48 }
+  const results = await Promise.allSettled([getAlgoEventClusters(query), getAlgoEntityGraphLinkage(query), getAlgoMlEval({ market: market.value, horizon: mlHorizon.value })])
+  const dataOf = (result) => result.status === 'fulfilled' ? result.value?.data : null
+  const clusters = dataOf(results[0]); eventClusters.value = Array.isArray(clusters?.items) ? clusters.items : Array.isArray(clusters) ? clusters : []
+  const linkage = dataOf(results[1]); entityLinkage.value = Array.isArray(linkage?.items) ? linkage.items : Array.isArray(linkage) ? linkage : []
+  const gates = dataOf(results[2]); mlGate.value = (Array.isArray(gates) ? gates : gates?.items || [gates]).find(row => row && (!row.symbol || row.symbol === symbol.value)) || null
+}
+async function loadMlGate() {
+  try {
+    const res = await getAlgoMlEval({ market: market.value, horizon: mlHorizon.value })
+    const data = res?.data
+    const rows = Array.isArray(data) ? data : data?.items || (data ? [data] : [])
+    mlGate.value = rows.find(row => row && (!row.symbol || String(row.symbol).toUpperCase() === String(symbol.value).toUpperCase())) || null
+  } catch { mlGate.value = null }
+}
+function signalRecord(res, symbolCode) {
+  const data = res?.data ?? res
+  const list = Array.isArray(data) ? data : data?.items || data?.rows || data?.signals || (data && typeof data === 'object' ? [data] : [])
+  return list.find((row) => !row.symbol || String(row.symbol).toUpperCase() === String(symbolCode).toUpperCase()) || null
+}
+function signalValue(row, ...keys) { return keys.map((key) => field(row, key)).find((value) => value != null) }
+async function loadPhase5Signals() {
+  phase5Loading.value = true
+  const params = { symbol: symbol.value, market: market.value }
+  const results = await Promise.allSettled([getSmartMoneySignals(params), getMicrostructureSignals(params), getFilingDiff(params)])
+  smartMoney.value = results[0].status === 'fulfilled' ? signalRecord(results[0].value, symbol.value) : null
+  microstructure.value = results[1].status === 'fulfilled' ? signalRecord(results[1].value, symbol.value) : null
+  filingDiff.value = results[2].status === 'fulfilled' ? signalRecord(results[2].value, symbol.value) : null
+  phase5Loaded.value = true
+  phase5Loading.value = false
 }
 
 function applyLatestAi(data) {

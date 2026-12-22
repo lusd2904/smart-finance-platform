@@ -119,7 +119,7 @@ func TestClusterAndAnalyzeEventsCrossLingualSummaryFeedsABSA(t *testing.T) {
 	if !strings.Contains(stored.summary, "sec_edgar") || !strings.Contains(stored.summary, "eastmoney") || !strings.Contains(stored.anchors, "US:NVDA") {
 		t.Fatalf("phase2 fields not merged: %+v", stored)
 	}
-	if !strings.Contains(prompt, "eastmoney") || !strings.Contains(prompt, "sec_edgar") || !strings.Contains(prompt, "多源事件摘要") {
+	if !strings.Contains(prompt, "eastmoney") || !strings.Contains(prompt, "sec_edgar") || !strings.Contains(prompt, "多源摘要") {
 		t.Fatalf("ABSA prompt missing multi-source context: %s", prompt)
 	}
 }

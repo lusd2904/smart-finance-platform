@@ -32,7 +32,7 @@ type Spec struct {
 }
 
 // EnabledProductionIDs are the sys_job ids currently enabled on cursor-1.
-var EnabledProductionIDs = []int{101, 103, 104, 107, 113, 114, 115, 117, 121, 122, 123}
+var EnabledProductionIDs = []int{100, 101, 103, 104, 107, 113, 114, 115, 117, 119, 121, 122, 123, 124}
 
 func GroupFor(jobType string) QueueName {
 	return jobspec.GroupFor(jobType)
@@ -67,9 +67,9 @@ func Resolve(invokeTarget, jobArgs, jobKwargs string) (Spec, error) {
 func resolveTarget(target string, args []string, kwargs map[string]any) (Spec, bool) {
 	switch target {
 	case "module_task.sentiment_task.collect_and_analyze_job":
-		return Spec{JobType: "sentiment_collect", Payload: map[string]any{"analyze": true}}, true
+		return sentimentCollectSpec(kwargs, true), true
 	case "module_task.sentiment_task.collect_only_job":
-		return Spec{JobType: "sentiment_collect", Payload: map[string]any{"analyze": false}}, true
+		return sentimentCollectSpec(kwargs, false), true
 	case "module_task.market_task.sync_market_job":
 		return Spec{JobType: "market_sync", Payload: map[string]any{"years": 10}}, true
 	case "module_task.market_task.sync_klines_slow_job":
@@ -145,11 +145,7 @@ func resolveGoKey(target string, args []string, kwargs map[string]any) (Spec, bo
 	}
 	switch target {
 	case "sentiment_collect":
-		analyze := true
-		if raw, ok := kwargs["analyze"]; ok {
-			analyze = boolFrom(raw, true)
-		}
-		return Spec{JobType: target, Payload: map[string]any{"analyze": analyze}}, true
+		return sentimentCollectSpec(kwargs, true), true
 	case "market_sync":
 		return Spec{JobType: target, Payload: map[string]any{"years": 10}}, true
 	case "klines_slow":
@@ -195,6 +191,19 @@ func resolveGoKey(target string, args []string, kwargs map[string]any) (Spec, bo
 		}
 		return Spec{JobType: target, Payload: payload}, true
 	}
+}
+
+func sentimentCollectSpec(kwargs map[string]any, defaultAnalyze bool) Spec {
+	payload := make(map[string]any, len(kwargs)+1)
+	for key, value := range kwargs {
+		payload[key] = cloneJSONValue(value)
+	}
+	if raw, ok := payload["analyze"]; ok {
+		payload["analyze"] = boolFrom(raw, defaultAnalyze)
+	} else {
+		payload["analyze"] = defaultAnalyze
+	}
+	return Spec{JobType: "sentiment_collect", Payload: payload}
 }
 
 func heatSpec(market string) Spec {

@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 
 	"fmt"
@@ -34,7 +35,7 @@ func isPickUnknownColumn(err error) bool {
 // inclusive asOf..asOf+2d window. Missing legacy tables/columns degrade to empty.
 func (s *Service) loadUpcomingEarningsRiskSymbols(ctx context.Context, mkt string, symbols []string, asOf string) map[string]string {
 	out := map[string]string{}
-	if s == nil || s.db == nil || len(symbols) == 0 {
+	if s == nil || s.db == nil || len(symbols) == 0 || !strings.EqualFold(strings.TrimSpace(mkt), "US") {
 		return out
 	}
 	d, err := time.Parse(pickAsOfLayout, strings.TrimSpace(asOf))
@@ -175,7 +176,7 @@ func (s *Service) loadFundamentalRecallSymbols(ctx context.Context, mkt, tradeDa
 		return nil
 	}
 	// Filter publication and ingestion times before ranking, then qualify the latest row.
-	rating := "SELECT r.symbol, IFNULL(h.name,'') FROM (SELECT symbol,total_score,target_upside, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY create_time DESC,id DESC) rn FROM research_company_rating WHERE market = ? AND create_time < DATE_ADD(?, INTERVAL 1 DAY) AND (analyzed_at IS NULL OR analyzed_at < DATE_ADD(?, INTERVAL 1 DAY))) r LEFT JOIN market_heat_snapshot h ON h.market = ? AND h.symbol=r.symbol AND h.trade_date=? WHERE r.rn=1 AND (r.total_score>=70 OR r.target_upside>=15) AND UPPER(IFNULL(h.name,'')) NOT LIKE '%ST%' ORDER BY r.total_score DESC,r.symbol LIMIT ?"
+	rating := "SELECT r.symbol, IFNULL(h.name,'') FROM (SELECT symbol,total_score,target_upside, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY create_time DESC,id DESC) rn FROM research_company_rating WHERE market = ? AND create_time < DATE_ADD(?, INTERVAL 1 DAY) AND (analyzed_at IS NULL OR analyzed_at < DATE_ADD(?, INTERVAL 1 DAY))) r LEFT JOIN market_heat_snapshot h ON h.market = ? AND h.symbol=r.symbol AND h.trade_date=? WHERE r.rn=1 AND ((r.total_score <= 30 AND r.total_score >= 21) OR r.total_score >= 70 OR (ABS(r.target_upside) <= 3 AND r.target_upside >= 0.15) OR r.target_upside >= 15) AND UPPER(IFNULL(h.name,'')) NOT LIKE '%ST%' ORDER BY r.total_score DESC,r.symbol LIMIT ?"
 	financial := "SELECT f.symbol, IFNULL(h.name,'') FROM (SELECT symbol,eps_surprise_pct,revenue_yoy,ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY period_end DESC,id DESC) rn FROM research_company_financials WHERE market = ? AND period_end<=? AND filed_date<=? AND create_time < DATE_ADD(?, INTERVAL 1 DAY) AND update_time < DATE_ADD(?, INTERVAL 1 DAY)) f LEFT JOIN market_heat_snapshot h ON h.market = ? AND h.symbol=f.symbol AND h.trade_date=? WHERE f.rn=1 AND (f.eps_surprise_pct>0 OR f.revenue_yoy>=20) AND UPPER(IFNULL(h.name,'')) NOT LIKE '%ST%' ORDER BY IFNULL(f.eps_surprise_pct,0)+IFNULL(f.revenue_yoy,0) DESC,f.symbol LIMIT ?"
 	specs := []struct {
 		query string
@@ -294,18 +295,236 @@ type pickResearchRow struct {
 	MarketCapB float64
 }
 
+func pickP4NormalizeResearchRow(total, valuation, growth, financial, moat, upside, marketCapB float64) pickResearchRow {
+	if total <= 30 {
+		total *= 100.0 / 30.0
+	}
+	if valuation <= 5 {
+		valuation *= 20
+	}
+	if growth <= 5 {
+		growth *= 20
+	}
+	if financial <= 5 {
+		financial *= 20
+	}
+	if moat <= 5 {
+		moat *= 20
+	}
+	quality := moat
+	if financial > 0 && moat > 0 {
+		quality = (financial + moat) / 2
+	} else if financial > 0 {
+		quality = financial
+	}
+	if math.Abs(upside) <= 3 {
+		upside *= 100
+	}
+	return pickResearchRow{TotalScore: total, Valuation: valuation, Growth: growth, Quality: quality, Upside: upside, MarketCapB: marketCapB}
+}
+
+func pickP4HasMultiSourceWeights(weights map[string]float64) bool {
+	for _, key := range []string{"fundamental", "sentiment", "sectorFlow", "fund", "rating", "sent", "news", "sector", "flow", "sector_flow", "sectorflow", "fundamental_score", "sentiment_score"} {
+		if _, ok := weights[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 type pickExtSentRow struct {
-	Score      float64
-	TSZScore   float64
-	CSRank     float64
-	Divergence float64
-	ABSAScore  float64
-	Propagated float64
+	Score         float64
+	SentMom       float64
+	TSZScore      float64
+	CSRank        float64
+	Divergence    float64
+	ABSAScore     float64
+	Propagated    float64
+	ABSASurprise  float64
+	ABSANovelty   float64
+	HighRiskCount int
 }
 
 type pickHeatAnomRow struct {
 	Score     float64
 	TurnoverZ float64
+}
+
+type pickP5Signals struct {
+	SentMom, SentAcc, Disagreement                                float64
+	AnomalyType                                                   string
+	CLV, ChipZ                                                    float64
+	NewsResonance                                                 bool
+	PiotroskiFScore, Accruals                                     float64
+	HasQualityMetrics                                             bool
+	MicroScore, SmartMoneyScore, FilingChangeScore, RiskToneDelta float64
+	OpenCloseDiv, VWAPDevPct, InsiderBuyCount30d                  float64
+	HasMicro, HasSmartMoney, HasFilingDiff                        bool
+}
+
+func (s *Service) pickP5LoadSignals(ctx context.Context, mkt string, symbols []string, tradeDate string) map[string]pickP5Signals {
+	out := map[string]pickP5Signals{}
+	if s == nil || s.db == nil || len(symbols) == 0 {
+		return out
+	}
+	args := func() []any {
+		a := []any{mkt}
+		for _, sym := range symbols {
+			a = append(a, sym)
+		}
+		return a
+	}
+	in := inPlaceholders(len(symbols))
+	sentArgs := append(args(), tradeDate, tradeDate)
+	rows, err := s.db.QueryContext(ctx, "SELECT symbol,IFNULL(sent_mom,0),IFNULL(sent_acc,0),IFNULL(disagreement,0) FROM (SELECT symbol,sent_mom,sent_acc,disagreement,ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY as_of DESC) rn FROM algo_symbol_sentiment WHERE market=? AND symbol IN ("+in+") AND as_of<DATE_ADD(?,INTERVAL 1 DAY) AND as_of>=DATE_SUB(?,INTERVAL 3 DAY)) t WHERE rn=1", sentArgs...)
+	if err == nil {
+		for rows.Next() {
+			var sym string
+			var x pickP5Signals
+			if rows.Scan(&sym, &x.SentMom, &x.SentAcc, &x.Disagreement) == nil {
+				out[pickSymbolKey(mkt, sym)] = x
+			}
+		}
+		rows.Close()
+	}
+	rows, err = s.db.QueryContext(ctx, "SELECT symbol,IFNULL(anomaly_type,''),IFNULL(clv,0),IFNULL(chip_z,0),IFNULL(news_resonance,0) FROM (SELECT symbol,anomaly_type,clv,chip_z,news_resonance,ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY trade_date DESC) rn FROM algo_heat_anomaly WHERE market=? AND symbol IN ("+in+") AND trade_date<=?) t WHERE rn=1", append(args(), tradeDate)...)
+	if err == nil {
+		for rows.Next() {
+			var sym string
+			var x pickP5Signals
+			var nr int
+			if rows.Scan(&sym, &x.AnomalyType, &x.CLV, &x.ChipZ, &nr) == nil {
+				x.NewsResonance = nr > 0
+				k := pickSymbolKey(mkt, sym)
+				v := out[k]
+				v.AnomalyType = x.AnomalyType
+				v.CLV = x.CLV
+				v.ChipZ = x.ChipZ
+				v.NewsResonance = x.NewsResonance
+				out[k] = v
+			}
+		}
+		rows.Close()
+	}
+	rows, err = s.db.QueryContext(ctx, "SELECT symbol,IFNULL(raw_json,'') FROM (SELECT symbol,raw_json,ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY period_end DESC,id DESC) rn FROM research_company_financials WHERE market=? AND symbol IN ("+in+") AND period_end<=? AND filed_date<=?) t WHERE rn=1", append(args(), tradeDate, tradeDate)...)
+	if err == nil {
+		for rows.Next() {
+			var sym, raw string
+			if rows.Scan(&sym, &raw) == nil {
+				var doc map[string]any
+				if json.Unmarshal([]byte(raw), &doc) == nil {
+					if q, ok := doc["quality"].(map[string]any); ok {
+						k := pickSymbolKey(mkt, sym)
+						v := out[k]
+						v.PiotroskiFScore = floatFrom(q["piotroskiFScore"])
+						v.Accruals = floatFrom(q["accruals"])
+						v.HasQualityMetrics = true
+						out[k] = v
+					}
+				}
+			}
+		}
+		rows.Close()
+	}
+	rows, err = s.db.QueryContext(ctx, "SELECT symbol,IFNULL(micro_score,0),IFNULL(open_close_div,0),IFNULL(vwap_dev_pct,0) FROM (SELECT symbol,micro_score,open_close_div,vwap_dev_pct,ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY trade_date DESC) rn FROM market_microstructure_daily WHERE market=? AND symbol IN ("+in+") AND trade_date<=? AND trade_date>=DATE_SUB(?,INTERVAL 5 DAY)) t WHERE rn=1", append(args(), tradeDate, tradeDate)...)
+	if err == nil {
+		for rows.Next() {
+			var sym string
+			var score, oc, vwap float64
+			if rows.Scan(&sym, &score, &oc, &vwap) == nil {
+				k := pickSymbolKey(mkt, sym)
+				v := out[k]
+				v.MicroScore = score
+				v.OpenCloseDiv = oc
+				v.VWAPDevPct = vwap
+				v.HasMicro = true
+				out[k] = v
+			}
+		}
+		rows.Close()
+	}
+	rows, err = s.db.QueryContext(ctx, "SELECT symbol,IFNULL(smart_money_score,0),IFNULL(insider_buy_count_30d,0) FROM (SELECT symbol,smart_money_score,insider_buy_count_30d,ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY trade_date DESC) rn FROM market_smart_money_daily WHERE market=? AND symbol IN ("+in+") AND trade_date<=? AND trade_date>=DATE_SUB(?,INTERVAL 5 DAY)) t WHERE rn=1", append(args(), tradeDate, tradeDate)...)
+	if err == nil {
+		for rows.Next() {
+			var sym string
+			var score, count float64
+			if rows.Scan(&sym, &score, &count) == nil {
+				k := pickSymbolKey(mkt, sym)
+				v := out[k]
+				v.SmartMoneyScore = score
+				v.InsiderBuyCount30d = count
+				v.HasSmartMoney = true
+				out[k] = v
+			}
+		}
+		rows.Close()
+	}
+	missingSmartMoney := make([]string, 0)
+	for _, sym := range symbols {
+		if !out[pickSymbolKey(mkt, sym)].HasSmartMoney {
+			missingSmartMoney = append(missingSmartMoney, sym)
+		}
+	}
+	if len(missingSmartMoney) > 0 {
+		rows, err = s.db.QueryContext(ctx, "SELECT IFNULL(smart_money_score,0),IFNULL(insider_buy_count_30d,0) FROM market_smart_money_daily WHERE market=? AND symbol='MARKET' AND trade_date<=? AND trade_date>=DATE_SUB(?,INTERVAL 5 DAY) ORDER BY trade_date DESC LIMIT 1", mkt, tradeDate, tradeDate)
+		if err == nil {
+			var score, count float64
+			if rows.Next() && rows.Scan(&score, &count) == nil {
+				for _, sym := range missingSmartMoney {
+					k := pickSymbolKey(mkt, sym)
+					v := out[k]
+					v.SmartMoneyScore, v.InsiderBuyCount30d, v.HasSmartMoney = score, count, true
+					out[k] = v
+				}
+			}
+			rows.Close()
+		}
+	}
+	rows, err = s.db.QueryContext(ctx, "SELECT symbol,IFNULL(text_change_score,0),IFNULL(risk_tone_delta,0) FROM (SELECT symbol,text_change_score,risk_tone_delta,ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY filed_date DESC) rn FROM research_filing_diff WHERE market=? AND symbol IN ("+in+") AND filed_date<=?) t WHERE rn=1", append(args(), tradeDate)...)
+	if err == nil {
+		for rows.Next() {
+			var sym string
+			var score, delta float64
+			if rows.Scan(&sym, &score, &delta) == nil {
+				k := pickSymbolKey(mkt, sym)
+				v := out[k]
+				v.FilingChangeScore = score
+				v.RiskToneDelta = delta
+				v.HasFilingDiff = true
+				out[k] = v
+			}
+		}
+		rows.Close()
+	}
+	return out
+}
+
+func pickP5MacroDefense(ctx context.Context, db *sql.DB, mkt, tradeDate string) ([]string, float64) {
+	if db == nil {
+		return nil, 1
+	}
+	if _, err := time.Parse(pickAsOfLayout, tradeDate); err != nil {
+		return nil, 1
+	}
+	rows, err := db.QueryContext(ctx, "SELECT title FROM market_macro_event WHERE event_date>=DATE_SUB(CURDATE(),INTERVAL 1 DAY) AND event_date<=DATE_ADD(CURDATE(),INTERVAL 1 DAY) AND impact_level='high' AND (market=? OR market='ALL') ORDER BY event_date", mkt)
+	if err != nil {
+		return nil, 1
+	}
+	defer rows.Close()
+	events := []string{}
+	for rows.Next() {
+		var name string
+		if rows.Scan(&name) == nil {
+			events = append(events, name)
+		}
+	}
+	if rows.Err() != nil {
+		return nil, 1
+	}
+	if len(events) == 0 {
+		return events, 1
+	}
+	return events, 0.85
 }
 
 func inPlaceholders(n int) string {
@@ -451,6 +670,9 @@ func resolvePickMultiWeights(ctx context.Context, db *sql.DB, mkt string, pm Pic
 	}
 	base := factor.DefaultMultiSourceWeights(mkt)
 	if len(pm.Weights) > 0 {
+		if pickP4HasMultiSourceWeights(pm.Weights) {
+			return factor.LoadEffectiveWeightsWithQC(ctx, db, mkt, factor.NormalizeAllWeights(pm.Weights))
+		}
 		merged := make(map[string]float64, len(base))
 		for k, v := range base {
 			merged[k] = v
@@ -486,7 +708,7 @@ WHERE market = ? AND symbol IN (`+inPlaceholders(len(symbols))+`)`, args...)
 	for rows.Next() {
 		var sym, ind string
 		if rows.Scan(&sym, &ind) == nil && strings.TrimSpace(ind) != "" {
-			out[sym] = strings.TrimSpace(ind)
+			out[pickSymbolKey(mkt, sym)] = strings.TrimSpace(ind)
 		}
 	}
 	return out
@@ -549,23 +771,15 @@ FROM (SELECT symbol,total_score,score_valuation,score_growth,score_financial,sco
 		if rows.Scan(&sym, &tot, &val, &gro, &fin, &moat, &upside, &mcapB) != nil {
 			continue
 		}
-		if _, exists := out[sym]; exists {
+		if _, exists := out[pickSymbolKey(mkt, sym)]; exists {
 			continue
 		}
-		qual := moat
-		if fin > 0 && moat > 0 {
-			qual = (fin + moat) / 2.0
-		} else if fin > 0 {
-			qual = fin
-		}
-		out[sym] = pickResearchRow{
-			TotalScore: tot, Valuation: val, Growth: gro, Quality: qual, Upside: upside, MarketCapB: mcapB,
-		}
+		out[pickSymbolKey(mkt, sym)] = pickP4NormalizeResearchRow(tot, val, gro, fin, moat, upside, mcapB)
 	}
 	_ = rows.Close()
 	missing := make([]string, 0, len(symbols))
 	for _, sym := range symbols {
-		if _, ok := out[sym]; !ok {
+		if _, ok := out[pickSymbolKey(mkt, sym)]; !ok {
 			missing = append(missing, sym)
 		}
 	}
@@ -582,15 +796,25 @@ FROM (SELECT symbol,total_score,score_valuation,score_growth,score_financial,sco
 			return out
 		}
 		upper := asOfDay
-		if strings.TrimSpace(asOf) != "" {
-			upper = upper.AddDate(0, 0, -45)
+		if isPickBackfill(asOf, pickMarketToday(mkt)) {
+			upper = asOfDay.AddDate(0, 0, -45)
 		}
 		lower := asOfDay.AddDate(0, 0, -400)
 		fargs := []any{mkt, lower.Format("2006-01-02"), upper.Format("2006-01-02")}
 		for _, sym := range missing {
 			fargs = append(fargs, sym)
 		}
-		fr, fe := s.db.QueryContext(ctx, "SELECT symbol, IFNULL(revenue_yoy,0), IFNULL(net_income_yoy,0), IFNULL(gross_margin,0), IFNULL(operating_margin,0), IFNULL(free_cash_flow,0), IFNULL(total_equity,0), IFNULL(total_assets,0) FROM (SELECT symbol, revenue_yoy, net_income_yoy, gross_margin, operating_margin, free_cash_flow, total_equity, total_assets, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY period_end DESC) AS rn FROM research_company_financials WHERE market=? AND period_end>=? AND period_end<=? AND (revenue_yoy IS NOT NULL OR net_income_yoy IS NOT NULL OR gross_margin IS NOT NULL OR operating_margin IS NOT NULL) AND symbol IN ("+inPlaceholders(len(missing))+")) t WHERE t.rn=1", fargs...)
+		query := "SELECT symbol, IFNULL(revenue_yoy,0), IFNULL(net_income_yoy,0), IFNULL(gross_margin,0), IFNULL(operating_margin,0), IFNULL(free_cash_flow,0), IFNULL(total_equity,0), IFNULL(total_assets,0) FROM (SELECT symbol, revenue_yoy, net_income_yoy, gross_margin, operating_margin, free_cash_flow, total_equity, total_assets, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY period_end DESC) AS rn FROM research_company_financials WHERE market=? AND period_end>=? AND period_end<=? AND (revenue_yoy IS NOT NULL OR net_income_yoy IS NOT NULL OR gross_margin IS NOT NULL OR operating_margin IS NOT NULL) AND symbol IN (" + inPlaceholders(len(missing)) + ")) t WHERE t.rn=1"
+		fr, fe := s.db.QueryContext(ctx, query, fargs...)
+		if isPickUnknownColumn(fe) {
+			upper = asOfDay.AddDate(0, 0, -45)
+			fallbackArgs := []any{mkt, lower.Format("2006-01-02"), upper.Format("2006-01-02")}
+			for _, sym := range missing {
+				fallbackArgs = append(fallbackArgs, sym)
+			}
+			fallbackQuery := "SELECT symbol,IFNULL(revenue_yoy,0),IFNULL(net_income_yoy,0),IFNULL(gross_margin,0),IFNULL(operating_margin,0),0,0,0 FROM (SELECT symbol,revenue_yoy,net_income_yoy,gross_margin,operating_margin,ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY period_end DESC) AS rn FROM research_company_financials WHERE market=? AND period_end>=? AND period_end<=? AND (revenue_yoy IS NOT NULL OR net_income_yoy IS NOT NULL OR gross_margin IS NOT NULL OR operating_margin IS NOT NULL) AND symbol IN (" + inPlaceholders(len(missing)) + ")) t WHERE t.rn=1"
+			fr, fe = s.db.QueryContext(ctx, fallbackQuery, fallbackArgs...)
+		}
 		if fe == nil {
 			defer fr.Close()
 			for fr.Next() {
@@ -599,7 +823,7 @@ FROM (SELECT symbol,total_score,score_valuation,score_growth,score_financial,sco
 				if fr.Scan(&sym, &ry, &ny, &gm, &om, &fc, &eq, &assets) != nil {
 					continue
 				}
-				if _, ok := out[sym]; ok {
+				if _, ok := out[pickSymbolKey(mkt, sym)]; ok {
 					continue
 				}
 				growth := math.Max(0, math.Min(100, 50+ry*2))
@@ -616,7 +840,7 @@ FROM (SELECT symbol,total_score,score_valuation,score_growth,score_financial,sco
 					total += 2
 				}
 				total = math.Max(0, math.Min(100, total))
-				out[sym] = pickResearchRow{TotalScore: total, Growth: math.Max(0, math.Min(100, growth)), Quality: quality}
+				out[pickSymbolKey(mkt, sym)] = pickResearchRow{TotalScore: total, Growth: math.Max(0, math.Min(100, growth)), Quality: quality}
 			}
 		}
 	}
@@ -636,16 +860,33 @@ func (s *Service) loadPickExtendedSentiment(ctx context.Context, mkt string, sym
 	args := pickMarketSymbolArgs(mkt, symbols)
 	clause, wargs := win.sqlClause("as_of")
 	args = append(args, wargs...)
-	rows, err := s.db.QueryContext(ctx, `
-SELECT symbol, IFNULL(score,0), IFNULL(ts_zscore,0), IFNULL(cs_rank,0),
-       IFNULL(divergence,0), IFNULL(absa_score,0), IFNULL(propagated_score,0)
+	query := `
+SELECT symbol, IFNULL(score,0), IFNULL(sent_mom,0), IFNULL(ts_zscore,0), IFNULL(cs_rank,0),
+       IFNULL(divergence,0), IFNULL(absa_score,0), IFNULL(propagated_score,0), IFNULL(absa_surprise,0), IFNULL(absa_novelty,0), IFNULL(high_risk_count,0)
 FROM (
-  SELECT symbol, score, ts_zscore, cs_rank, divergence, absa_score, propagated_score,
+  SELECT symbol, score, sent_mom, ts_zscore, cs_rank, divergence, absa_score, propagated_score, absa_surprise, absa_novelty, high_risk_count,
          ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY as_of DESC) AS rn
   FROM algo_symbol_sentiment
-  WHERE market = ? AND symbol IN (`+inPlaceholders(len(symbols))+`)`+clause+`
+  WHERE market = ? AND symbol IN (` + inPlaceholders(len(symbols)) + `)` + clause + `
 ) t
-WHERE t.rn = 1`, args...)
+WHERE t.rn = 1`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	legacySchema := false
+	if err == nil {
+		// Some older deployments expose the original seven-column shape
+		// without returning an unknown-column error.
+		if cols, colsErr := rows.Columns(); colsErr == nil {
+			legacySchema = len(cols) == 7
+		}
+	}
+	if isPickUnknownColumn(err) {
+		legacySchema = true
+		query = strings.ReplaceAll(query, "IFNULL(sent_mom,0), ", "")
+		query = strings.ReplaceAll(query, "sent_mom, ", "")
+		query = strings.ReplaceAll(query, ", IFNULL(absa_surprise,0), IFNULL(absa_novelty,0), IFNULL(high_risk_count,0)", "")
+		query = strings.ReplaceAll(query, ", absa_surprise, absa_novelty, high_risk_count", "")
+		rows, err = s.db.QueryContext(ctx, query, args...)
+	}
 	if err != nil {
 		return out
 	}
@@ -653,8 +894,15 @@ WHERE t.rn = 1`, args...)
 	for rows.Next() {
 		var sym string
 		var r pickExtSentRow
-		if rows.Scan(&sym, &r.Score, &r.TSZScore, &r.CSRank, &r.Divergence, &r.ABSAScore, &r.Propagated) == nil {
-			if _, exists := out[sym]; !exists {
+		var scanErr error
+		if legacySchema {
+			scanErr = rows.Scan(&sym, &r.Score, &r.TSZScore, &r.CSRank, &r.Divergence, &r.ABSAScore, &r.Propagated)
+		} else {
+			scanErr = rows.Scan(&sym, &r.Score, &r.SentMom, &r.TSZScore, &r.CSRank, &r.Divergence, &r.ABSAScore, &r.Propagated, &r.ABSASurprise, &r.ABSANovelty, &r.HighRiskCount)
+		}
+		if scanErr == nil {
+			if _, exists := out[pickSymbolKey(mkt, sym)]; !exists {
+				out[pickSymbolKey(mkt, sym)] = r
 				out[sym] = r
 			}
 		}
@@ -692,8 +940,8 @@ WHERE t.rn = 1`, args...)
 		var sym string
 		var r pickHeatAnomRow
 		if rows.Scan(&sym, &r.Score, &r.TurnoverZ) == nil {
-			if _, exists := out[sym]; !exists {
-				out[sym] = r
+			if _, exists := out[pickSymbolKey(mkt, sym)]; !exists {
+				out[pickSymbolKey(mkt, sym)] = r
 			}
 		}
 	}
@@ -728,4 +976,24 @@ func computeSectorSnapAverages(snaps map[string]snapRow) (map[string]float64, ma
 		}
 	}
 	return avgChg, avgHeat
+}
+
+func (s *Service) loadPickSectorOverlay(ctx context.Context, mkt, tradeDate string, snaps map[string]snapRow, regime factor.RegimeState) map[string]float64 {
+	out := map[string]float64{}
+	if s == nil || s.db == nil {
+		return out
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT sector_name,IFNULL(turn_weighted_chg,0),IFNULL(breadth_diffusion,0),IFNULL(mom_accel,0) FROM market_sector_daily WHERE market=? AND trade_date=?`, mkt, tradeDate)
+	if err != nil {
+		return out
+	} // old installations may not have the Phase 4 table.
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		var change, breadth, momentum float64
+		if rows.Scan(&name, &change, &breadth, &momentum) == nil {
+			out[strings.TrimSpace(name)] = pickP4SectorOverlay(name, change, 0, breadth, momentum, regime)
+		}
+	}
+	return out
 }

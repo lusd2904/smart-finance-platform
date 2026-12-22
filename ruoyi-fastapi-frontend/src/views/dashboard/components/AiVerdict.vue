@@ -22,9 +22,9 @@
           </div>
         </el-col>
       </el-row>
-      <div class="risk-block" v-if="latest.riskEvents">
+      <div class="risk-block" v-if="riskEvents.length">
         <div class="risk-title">风险提示</div>
-        <div class="risk-text">{{ latest.riskEvents }}</div>
+        <ul class="risk-list"><li v-for="(event, index) in riskEvents" :key="index">{{ event }}</li></ul>
       </div>
     </template>
     <el-empty v-else description="暂无舆情分析，可先采集资讯再执行分析" :image-size="90">
@@ -42,6 +42,16 @@ const router = useRouter()
 // 手机端研判摘要默认折叠为 6 行，点击展开/收起（桌面端不受影响）
 const summaryOpen = ref(false)
 const latest = computed(() => ((props.section && props.section.data) || {}).latestAnalysis || {})
+const riskEvents = computed(() => {
+  const value = latest.value.riskEvents
+  if (Array.isArray(value)) return value.map(item => typeof item === 'string' ? item : (item?.message || item?.text || JSON.stringify(item))).filter(Boolean)
+  if (typeof value !== 'string' || !value.trim()) return []
+  try {
+    const parsed = JSON.parse(value)
+    if (Array.isArray(parsed)) return parsed.map(item => typeof item === 'string' ? item : (item?.message || item?.text || JSON.stringify(item))).filter(Boolean)
+  } catch { /* plain text */ }
+  return [value]
+})
 
 const marketScores = computed(() => {
   const a = latest.value || {}
@@ -157,6 +167,7 @@ function go(path) {
   background: var(--risk-bg, #fff7ed);
   border: 1px solid var(--risk-border, #fed7aa);
 }
+.risk-list { margin: 0; padding-left: 20px; font-size: 13px; color: var(--risk-text, #9a3412); line-height: 1.6; }
 
 .risk-title {
   font-size: 13px;

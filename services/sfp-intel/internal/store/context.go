@@ -196,6 +196,49 @@ func ComputeDailyKlineStats(bars []DailyCloseBar) map[string]interface{} {
 	}
 	out["ma5"] = avgClose(5)
 	out["ma20"] = avgClose(20)
+	out["ma60"] = avgClose(60)
+	if n >= 15 {
+		gain, loss := 0.0, 0.0
+		for i := n - 14; i < n; i++ {
+			delta := bars[i].Close - bars[i-1].Close
+			if delta > 0 {
+				gain += delta
+			} else {
+				loss -= delta
+			}
+		}
+		if loss == 0 {
+			out["rsi14"] = 100.0
+		} else {
+			out["rsi14"] = round2(100 - 100/(1+gain/loss))
+		}
+	}
+	if n >= 2 {
+		start := n - 20
+		if start < 1 {
+			start = 1
+		}
+		returns := make([]float64, 0, n-start)
+		for i := start; i < n; i++ {
+			if bars[i-1].Close > 0 && bars[i].Close > 0 {
+				returns = append(returns, math.Log(bars[i].Close/bars[i-1].Close))
+			}
+		}
+		if len(returns) > 1 {
+			mean := 0.0
+			for _, v := range returns {
+				mean += v
+			}
+			mean /= float64(len(returns))
+			variance := 0.0
+			for _, v := range returns {
+				d := v - mean
+				variance += d * d
+			}
+			variance /= float64(len(returns) - 1)
+			out["annVol20"] = round2(math.Sqrt(variance*252) * 100)
+		}
+	}
 
 	highLow := func(win int) (float64, float64) {
 		start := n - win
@@ -406,17 +449,19 @@ ORDER BY sort_order, create_time LIMIT 20`, userID); err == nil {
 		out["watchlist"] = watchlist
 	}
 
-	var sentTime, stance, summary sql.NullString
+	var sentTime sql.NullTime
+	var summary sql.NullString
 	var usScore, hkScore, aScore sql.NullFloat64
 	if err := s.db.QueryRowContext(ctx, `
-SELECT DATE_FORMAT(create_time,'%Y-%m-%d %H:%i'), IFNULL(stance,''), IFNULL(summary,''), us_score, hk_score, a_score
+SELECT create_time, IFNULL(summary,''), us_score, hk_score, a_score
 FROM sentiment_analysis
-WHERE status='0'
-ORDER BY analysis_id DESC LIMIT 1`).Scan(&sentTime, &stance, &summary, &usScore, &hkScore, &aScore); err == nil {
+WHERE status='0' AND COALESCE(title,'') NOT LIKE '补分析%'
+ORDER BY create_time DESC LIMIT 1`).Scan(&sentTime, &summary, &usScore, &hkScore, &aScore); err == nil {
 		sent := map[string]interface{}{
-			"time":    sentTime.String,
-			"stance":  stance.String,
 			"summary": summary.String,
+		}
+		if sentTime.Valid {
+			sent["time"] = BJ(sentTime.Time)
 		}
 		if usScore.Valid {
 			sent["usScore"] = usScore.Float64
@@ -427,6 +472,7 @@ ORDER BY analysis_id DESC LIMIT 1`).Scan(&sentTime, &stance, &summary, &usScore,
 		if aScore.Valid {
 			sent["aScore"] = aScore.Float64
 		}
+		sent["stance"] = strings.Join([]string{directionFromScore(usScore.Float64), directionFromScore(hkScore.Float64), directionFromScore(aScore.Float64)}, "/")
 		out["sentiment"] = sent
 	}
 
@@ -463,4 +509,14 @@ ORDER BY trade_date DESC LIMIT 1`, mkt).Scan(&td, &hs, &adv, &dec, &flat, &idxCh
 	}
 	out["marketHeat"] = heatList
 	return out
+}
+
+func directionFromScore(score float64) string {
+	if score > 0 {
+		return "利多"
+	}
+	if score < 0 {
+		return "利空"
+	}
+	return "中性"
 }

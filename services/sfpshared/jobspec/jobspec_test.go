@@ -33,6 +33,14 @@ func TestPermanentErrorChain(t *testing.T) {
 	}
 }
 
+func TestSlowLLMJobTypesIncludeLongRunningJobs(t *testing.T) {
+	for _, jobType := range []string{"stock_pick_run", "learner_run", "research_reanalyze", "ai_batch"} {
+		if !SlowLLMJobTypes[jobType] {
+			t.Errorf("%s must be marked as a slow LLM job", jobType)
+		}
+	}
+}
+
 func TestRoutingAndIndexHelpers(t *testing.T) {
 	if got := GroupFor("eod_kline_sync"); got != QueueMarket {
 		t.Fatalf("eod_kline_sync group=%q", got)
@@ -57,5 +65,16 @@ func TestRoutingAndIndexHelpers(t *testing.T) {
 	}
 	if len(AllTypes()) != len(JobGroups) || len(CopyGroups()) != len(JobGroups) {
 		t.Fatal("unexpected AllTypes/CopyGroups lengths")
+	}
+}
+
+func TestPhaseFiveJobsRouteToExpectedQueues(t *testing.T) {
+	for _, jobType := range []string{"sector_backfill", "microstructure_compute", "smart_money_sync", "macro_calendar_sync"} {
+		if got := GroupFor(jobType); got != QueueMarket || !KnownType(jobType) {
+			t.Errorf("%s: got queue %q, known=%t; want market, true", jobType, got, KnownType(jobType))
+		}
+	}
+	if got := GroupFor("falsification_watch"); got != QueueLLM || !KnownType("falsification_watch") {
+		t.Errorf("falsification_watch: got queue %q, known=%t; want llm, true", got, KnownType("falsification_watch"))
 	}
 }

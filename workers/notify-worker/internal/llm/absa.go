@@ -14,23 +14,26 @@ import (
 )
 
 type ABSAClusterInput struct {
-	ClusterID      int64
-	SourceCount    int
-	NewsCount      int
-	Sources        []string
-	CascadePerHour float64
-	RepSource      string
-	RepTitle       string
-	RepContent     string
-	PubTime        string
+	ClusterID          int64
+	SourceCount        int
+	NewsCount          int
+	Sources            []string
+	CascadePerHour     float64
+	RepSource          string
+	RepTitle           string
+	RepContent         string
+	MultiSourceSummary string
+	PubTime            string
 }
 
 type ABSAEntityImpact struct {
-	Symbol    string  `json:"symbol"`
-	Market    string  `json:"market"`
-	Role      string  `json:"role"`
-	Sentiment float64 `json:"sentiment"`
-	Summary   string  `json:"summary"`
+	Symbol     string  `json:"symbol"`
+	Market     string  `json:"market"`
+	Role       string  `json:"role"`
+	Sentiment  float64 `json:"sentiment"`
+	Summary    string  `json:"summary"`
+	Salience   string  `json:"salience"`
+	Confidence float64 `json:"confidence"`
 }
 
 type ABSAResult struct {
@@ -119,14 +122,14 @@ const absaSystemPrompt = `你是一名机构级多资产事件驱动研究分析
   "novelty": 0.0到1.0的数字（一手官方公告/首次突发=1.0，常见传闻/旧闻重提<=0.4）,
   "surprise": -2.0到2.0的数字（相对市场一致预期的超预期程度；+2大幅超预期，-2重大黑天鹅/不及预期，0符合预期或中性）,
   "sentiment": -1.0到1.0的数字,
-  "summary": "80字以内核心事件与预期差摘要",
+	"summary": "80字以内核心事件与预期差摘要",
   "entity_impacts": [
     {
       "symbol": "股票代码如 NVDA / 0700.HK / 600519.SH / 002475.SZ",
       "market": "US|HK|CN",
       "role": "direct|upstream|downstream|competitor",
       "sentiment": -1.0到1.0的数字（注意同一事件对竞品可能反向影响）,
-      "summary": "30字以内对该实体的影响理由"
+	"summary": "30字以内对该实体的影响理由", "salience": "primary|secondary|incidental", "confidence": 0到1
     }
   ]
 }
@@ -146,7 +149,11 @@ func buildABSAUserPrompt(in ABSAClusterInput) string {
 	b.WriteString(sanitizeUntrusted(TruncateRunes(in.RepTitle, 300), nonce))
 	if content := strings.TrimSpace(in.RepContent); content != "" && content != strings.TrimSpace(in.RepTitle) {
 		b.WriteString("\n正文：")
-		b.WriteString(sanitizeUntrusted(TruncateRunes(content, 1200), nonce))
+		b.WriteString(sanitizeUntrusted(TruncateRunes(content, 800), nonce))
+	}
+	if summary := strings.TrimSpace(in.MultiSourceSummary); summary != "" {
+		b.WriteString("\n多源摘要：")
+		b.WriteString(sanitizeUntrusted(TruncateRunes(summary, 1000), nonce))
 	}
 	b.WriteString("\n")
 	b.WriteString(endMark)
@@ -238,6 +245,8 @@ func parseABSAJSON(text string) (*ABSAResult, error) {
 		}
 	}
 	var out ABSAResult
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(cleaned), &fields)
 	err := json.Unmarshal([]byte(cleaned), &out)
 	if err != nil {
 		repaired := RepairJSON(cleaned)
@@ -248,6 +257,9 @@ func parseABSAJSON(text string) (*ABSAResult, error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("ABSA JSON parse failed: %w", err)
+	}
+	if _, ok := fields["novelty"]; !ok {
+		out.Novelty = 0.7
 	}
 	return normalizeABSAResult(&out), nil
 }
@@ -262,9 +274,6 @@ func normalizeABSAResult(out *ABSAResult) *ABSAResult {
 	}
 	out.EventType = et
 	out.Novelty = clampFloat(out.Novelty, 0, 1)
-	if out.Novelty == 0 {
-		out.Novelty = 0.7
-	}
 	out.Surprise = clampFloat(out.Surprise, -2, 2)
 	out.Sentiment = clampFloat(out.Sentiment, -1, 1)
 	out.Summary = TruncateRunes(strings.TrimSpace(out.Summary), 240)
@@ -279,6 +288,14 @@ func normalizeABSAResult(out *ABSAResult) *ABSAResult {
 		if !validRoles[role] {
 			role = "direct"
 		}
+		salience := strings.ToLower(strings.TrimSpace(imp.Salience))
+		if salience != "primary" && salience != "secondary" && salience != "incidental" {
+			salience = "secondary"
+		}
+		if role == "competitor" {
+			salience = "incidental"
+		}
+		imp.Confidence = clampFloat(imp.Confidence, 0, 1)
 		mkt := strings.ToUpper(strings.TrimSpace(imp.Market))
 		if mkt != "US" && mkt != "HK" && mkt != "CN" {
 			// Preserve explicitly invalid markets for fail-closed catalog rejection.
@@ -286,7 +303,7 @@ func normalizeABSAResult(out *ABSAResult) *ABSAResult {
 				key := mkt + "|" + sym + "|" + role
 				if !seen[key] {
 					seen[key] = true
-					cleaned = append(cleaned, ABSAEntityImpact{Symbol: sym, Market: mkt, Role: role, Sentiment: clampFloat(imp.Sentiment, -1, 1), Summary: TruncateRunes(strings.TrimSpace(imp.Summary), 200)})
+					cleaned = append(cleaned, ABSAEntityImpact{Symbol: sym, Market: mkt, Role: role, Sentiment: clampFloat(imp.Sentiment, -1, 1), Summary: TruncateRunes(strings.TrimSpace(imp.Summary), 200), Salience: salience, Confidence: imp.Confidence})
 				}
 				continue
 			}
@@ -303,6 +320,7 @@ func normalizeABSAResult(out *ABSAResult) *ABSAResult {
 			Role:      role,
 			Sentiment: clampFloat(imp.Sentiment, -1, 1),
 			Summary:   TruncateRunes(strings.TrimSpace(imp.Summary), 200),
+			Salience:  salience, Confidence: imp.Confidence,
 		})
 	}
 	out.EntityImpacts = cleaned
@@ -350,8 +368,9 @@ var (
 	hkexPrefixRe   = regexp.MustCompile(`\[HKEX\s+([0-9]{4,5}\.HK)`)
 	cninfoPrefixRe = regexp.MustCompile(`\[巨潮\s+([0-9]{6}\.(?:SH|SZ|BJ))`)
 	lbPrefixRe     = regexp.MustCompile(`^\[([A-Z0-9]{1,8}(?:\.(?:HK|SH|SZ|BJ|US))?)\]`)
-	dollarTickerRe = regexp.MustCompile(`\$([A-Z]{2,5})\b`)
+	dollarTickerRe = regexp.MustCompile(`\$([A-Z]{1,5})\b`)
 	aCodeParenRe   = regexp.MustCompile(`[（(]([036][0-9]{5}(?:\.(?:SH|SZ))?)[)）]`)
+	bjCodeRe       = regexp.MustCompile(`\b((?:4|8|92)[0-9]{4,5})(?:\.BJ)?\b`)
 )
 
 func extractFallbackEntities(source, title, content string) []struct{ Symbol, Market string } {
@@ -360,13 +379,17 @@ func extractFallbackEntities(source, title, content string) []struct{ Symbol, Ma
 	var out []struct{ Symbol, Market string }
 	add := func(sym, mkt string) {
 		sym = strings.ToUpper(strings.TrimSpace(sym))
-		if sym == "" || seen[sym] {
+		if sym == "" {
 			return
 		}
-		seen[sym] = true
 		if mkt == "" {
 			mkt = inferMarketFromSymbol(sym)
 		}
+		key := strings.ToUpper(mkt) + "|" + CanonicalizeSymbol(sym, mkt)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
 		out = append(out, struct{ Symbol, Market string }{Symbol: sym, Market: mkt})
 	}
 	for _, m := range hkexPrefixRe.FindAllStringSubmatch(combined, 4) {
@@ -394,6 +417,20 @@ func extractFallbackEntities(source, title, content string) []struct{ Symbol, Ma
 			}
 		}
 		add(code, "CN")
+	}
+	for _, m := range bjCodeRe.FindAllStringSubmatch(combined, 4) {
+		add(m[1], "CN")
+	}
+	for _, anchor := range ExtractEntityAnchors(combined) {
+		parts := strings.SplitN(anchor, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		market, symbol := parts[0], parts[1]
+		if market == "DUAL" {
+			continue
+		}
+		add(symbol, market)
 	}
 	return out
 }

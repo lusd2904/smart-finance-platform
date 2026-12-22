@@ -21,6 +21,7 @@
           <el-option label="买入" value="buy" />
           <el-option label="关注" value="watch" />
         </el-select>
+        <el-switch v-model="firstOnly" active-text="合并首次" inactive-text="逐次" @change="load" />
         <el-button @click="exportCsv">导出 CSV</el-button>
         <el-button icon="Refresh" :loading="loading" @click="load">刷新</el-button>
       </div>
@@ -29,6 +30,9 @@
         <span>平均收益 <b class="mono" :class="cls(sum.avgReturn)">{{ pct(sum.avgReturn) }}</b></span>
         <span>胜率 <b class="mono">{{ Math.round(sum.winRate || 0) }}%</b></span>
         <span>平均超额 <b class="mono" :class="cls(sum.avgExcess)">{{ pct(sum.avgExcess) }}</b></span>
+        <span>平均净收益 <b class="mono" :class="cls(sum.avgNetReturn)">{{ pct(sum.avgNetReturn) }}</b></span>
+        <span>净胜率 <b class="mono">{{ sum.netWinRate == null ? '--' : Math.round(sum.netWinRate) + '%' }}</b></span>
+        <span>平均净超额 <b class="mono" :class="cls(sum.avgNetExcess)">{{ pct(sum.avgNetExcess) }}</b></span>
         <span>跑赢指数 <b class="mono">{{ Math.round(sum.excessWinRate || 0) }}%</b></span>
         <span v-if="sum.excluded" class="rk-muted">疑似除权/无行情 {{ sum.excluded }} 只未计入</span>
       </div>
@@ -59,6 +63,9 @@
         <el-table-column prop="returnPct" label="涨跌幅" width="110" align="right" sortable :sort-method="byNum('returnPct')">
           <template #default="{ row }"><b class="mono" :class="cls(row.returnPct)">{{ pct(row.returnPct) }}</b></template>
         </el-table-column>
+        <el-table-column prop="netReturnPct" label="净收益" width="100" align="right" sortable :sort-method="byNum('netReturnPct')"><template #default="{ row }"><span class="mono" :class="cls(row.netReturnPct)">{{ pct(row.netReturnPct) }}</span></template></el-table-column>
+        <el-table-column prop="netExcessPct" label="净超额" width="100" align="right" sortable :sort-method="byNum('netExcessPct')"><template #default="{ row }"><span class="mono" :class="cls(row.netExcessPct)">{{ pct(row.netExcessPct) }}</span></template></el-table-column>
+        <el-table-column prop="execEntryPrice" label="执行入场价" width="115" align="right"><template #default="{ row }"><span class="mono">{{ fmt(row.execEntryPrice) }}</span></template></el-table-column>
         <el-table-column prop="days" label="持有天数" width="100" align="right" sortable :sort-method="byNum('days')" />
         <el-table-column prop="excessPct" label="超额(对指数)" width="125" align="right" sortable :sort-method="byNum('excessPct')">
           <template #default="{ row }"><span class="mono" :class="cls(row.excessPct)">{{ pct(row.excessPct) }}</span></template>
@@ -97,6 +104,7 @@ const note = ref('')
 const loading = ref(false)
 const keyword = ref('')
 const remarkFilter = ref('')
+const firstOnly = ref(true)
 const historyOpen = ref(false)
 const historyRow = ref(null)
 const historyItems = ref([])
@@ -145,7 +153,7 @@ async function load() {
   const my = ++seq
   loading.value = true
   try {
-    const res = await getStockPickRanking({ market: market.value || undefined, days: days.value })
+    const res = await getStockPickRanking({ market: market.value || undefined, days: days.value, firstOnly: firstOnly.value })
     if (my !== seq) return
     const d = res.data || {}
     rows.value = d.items || []

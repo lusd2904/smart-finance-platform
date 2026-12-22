@@ -22,8 +22,8 @@ import (
 const (
 	tencentCNAdjEndpoint = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 	tencentHKAdjEndpoint = "https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get"
-	defaultAdjSyncMax    = 120
-	defaultAdjSyncYears  = 3
+	defaultAdjSyncMax    = 500
+	defaultAdjSyncYears  = 5
 )
 
 var digitsOnlyRe = regexp.MustCompile(`^\d+$`)
@@ -49,8 +49,11 @@ func tencentCodeForAdj(symbol, market string) string {
 		if strings.HasPrefix(code, "4") || strings.HasPrefix(code, "8") || strings.HasPrefix(code, "92") {
 			return "bj" + code
 		}
-		if strings.HasPrefix(code, "6") || strings.HasPrefix(code, "9") {
+		if strings.HasPrefix(code, "5") || strings.HasPrefix(code, "11") || strings.HasPrefix(code, "6") || strings.HasPrefix(code, "9") {
 			return "sh" + code
+		}
+		if strings.HasPrefix(code, "12") || strings.HasPrefix(code, "15") || strings.HasPrefix(code, "16") {
+			return "sz" + code
 		}
 		return "sz" + code
 	}
@@ -108,7 +111,8 @@ func buildSparseAdjRows(market, sym string, rawClose, qfqClose map[string]float6
 		if totalFactors[i] > 0 && totalFactors[i+1] > 0 {
 			// step = ratio(later) / ratio(earlier); >1 on forward split/bonus (e.g. 2:1 -> old factor 0.5, step=2).
 			step := totalFactors[i+1] / totalFactors[i]
-			if isLikelySplitStep(step) {
+			noise := math.Max(1e-4, 2*0.01/rawClose[dates[i+1]])
+			if isLikelySplitStep(step) && math.Abs(step-1) > noise {
 				splitFactors[i] = math.Round((splitFactors[i+1]/step)*1e6) / 1e6
 			}
 		}
@@ -119,7 +123,11 @@ func buildSparseAdjRows(market, sym string, rawClose, qfqClose map[string]float6
 	for i, d := range dates {
 		tf := totalFactors[i]
 		sf := splitFactors[i]
-		if i == 0 || i == n-1 || math.Abs(tf-prevT) > 1e-4 || math.Abs(sf-prevS) > 1e-4 {
+		threshold := 1e-4
+		if raw := rawClose[d]; raw > 0 {
+			threshold = math.Max(threshold, 2*0.01/raw)
+		}
+		if i == 0 || i == n-1 || math.Abs(tf-prevT) > threshold || math.Abs(sf-prevS) > threshold {
 			out = append(out, adjFactorRow{
 				Market:         market,
 				Symbol:         sym,
@@ -289,8 +297,9 @@ FROM market_price_history_daily
 WHERE market=? AND trade_date >= DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 45 DAY), '%Y-%m-%d')
   AND symbol NOT LIKE '^%'
 GROUP BY symbol
-ORDER BY SUM(IF(IFNULL(turnover,0)>0, turnover, IFNULL(close_price,0)*IFNULL(volume,0))) DESC
-LIMIT ?`, market, maxSymbols)
+ORDER BY EXISTS(SELECT 1 FROM market_split_event e WHERE e.market=? AND e.symbol=market_price_history_daily.symbol AND e.status IN ('pending','applied')) DESC,
+         SUM(IF(IFNULL(turnover,0)>0, turnover, IFNULL(close_price,0)*IFNULL(volume,0))) DESC
+LIMIT ?`, market, market, maxSymbols)
 	if err == nil {
 		for rows.Next() {
 			var sym string
@@ -375,6 +384,17 @@ func (s *Service) syncMarketAdjFactorsWithOpts(
 			syncedSymbols++
 			rowsWritten += len(adjRows)
 			continue
+		}
+		if len(adjRows) > 0 {
+			var prevSplit, prevTotal sql.NullFloat64
+			err := s.db.QueryRowContext(ctx, `SELECT split_factor,total_adj_factor FROM market_adj_factor WHERE market=? AND symbol=? AND trade_date<? ORDER BY trade_date DESC LIMIT 1`, mkt, sym, adjRows[0].TradeDate).Scan(&prevSplit, &prevTotal)
+			if err == nil && prevSplit.Valid && prevTotal.Valid && adjRows[0].SplitFactor > 0 && adjRows[0].TotalAdjFactor > 0 {
+				splitScale, totalScale := prevSplit.Float64/adjRows[0].SplitFactor, prevTotal.Float64/adjRows[0].TotalAdjFactor
+				for i := range adjRows {
+					adjRows[i].SplitFactor *= splitScale
+					adjRows[i].TotalAdjFactor *= totalScale
+				}
+			}
 		}
 		n, err := s.upsertAdjFactorRows(ctx, "tencent_qfq", adjRows)
 		if err != nil {

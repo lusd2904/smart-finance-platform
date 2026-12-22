@@ -65,11 +65,11 @@ export function getFactorQc(market = 'US') {
   })
 }
 
-export function getFactorQcHistory(market = 'US', horizon = 5) {
+export function getFactorQcHistory(market = 'US', horizon = 5, factorKey) {
   return request({
     url: '/quant/factor/qc/history',
     method: 'get',
-    params: { market, horizon }
+    params: { market, horizon, factorKey: factorKey || undefined }
   })
 }
 

@@ -243,11 +243,22 @@
                   {{ imp.symbol }}
                 </el-button>
                 <span class="impact-score">{{ fmtSignedNum(imp.sentiment) }}</span>
+                <el-tag v-if="imp.role" size="small" effect="plain">{{ imp.role }}</el-tag>
+                <span v-if="imp.salience != null" class="impact-score">{{ salienceLabel(imp.salience) }}</span>
                 <el-tag v-if="imp.highRisk" size="small" type="danger" effect="plain">高危</el-tag>
               </span>
             </div>
             <span v-else style="color: #909399">待ABSA解析</span>
           </template>
+        </el-table-column>
+        <el-table-column label="新颖度/级联速度" width="150" align="right">
+          <template #default="{ row }">{{ fmtMetric(row.novelty) }} / {{ fmtMetric(row.cascadeVelocity) }}</template>
+        </el-table-column>
+        <el-table-column label="ABSA / 核验" width="150">
+          <template #default="{ row }">{{ row.absaStatus || '--' }} · {{ row.verificationState || '--' }}</template>
+        </el-table-column>
+        <el-table-column label="生命周期 / Burst Z" width="160">
+          <template #default="{ row }">{{ row.lifecycleStage || '--' }} · {{ fmtMetric(row.burstZscore) }}</template>
         </el-table-column>
         <el-table-column prop="lastSeenAt" label="更新时间" width="145" />
       </el-table>
@@ -273,7 +284,13 @@
           <template #default="{ row }">{{ candidateMetric(row, 'returnCorr', 'return_corr', 3) }}</template>
         </el-table-column>
         <el-table-column label="建议权重" width="100" align="right">
-          <template #default="{ row }">{{ candidateMetric(row, 'suggestedWeight', 'suggested_weight', 3) }}</template>
+          <template #default="{ row }"><el-input-number v-model="row.reviewWeight" :min="-1" :max="1" :step="0.05" :precision="3" size="small" controls-position="right" /></template>
+        </el-table-column>
+        <el-table-column label="证据 / 审核备注" min-width="220">
+          <template #default="{ row }">
+            <div class="candidate-evidence">{{ evidenceText(row.evidence) }}</div>
+            <el-input v-model="row.reviewNote" size="small" placeholder="填写审核备注" maxlength="200" />
+          </template>
         </el-table-column>
         <el-table-column label="操作" width="150" fixed="right">
           <template #default="{ row }">
@@ -285,18 +302,65 @@
       <el-empty v-if="!entityGraphCandidates.length && !entityGraphCandidatesLoading" description="暂无待审核图谱候选" :image-size="80" />
     </el-drawer>
 
-    <!-- 近期美股研究评级变动 -->
-    <el-card v-if="ratingChanges.length" shadow="never" class="panel-card" style="margin-top: 16px">
+    <el-row :gutter="16" class="insight-panels">
+      <el-col :xs="24" :xl="8">
+        <el-card shadow="never" class="panel-card">
+          <template #header><div class="panel-header"><span class="panel-title">突发个股热度榜</span></div></template>
+          <el-table :data="impactRows" size="small" v-loading="impactLoading">
+            <el-table-column prop="symbol" label="标的" width="100" />
+            <el-table-column prop="market" label="市场" width="70" />
+            <el-table-column label="事件" min-width="160"><template #default="{ row }">{{ row.repTitle || row.multiSourceSummary || clusterEventLabel(row.eventType) }}</template></el-table-column>
+            <el-table-column prop="burstZscore" label="Burst Z" width="90" />
+            <el-table-column prop="confidence" label="置信度" width="85"><template #default="{ row }">{{ fmtMetric(row.confidence) }}</template></el-table-column>
+          </el-table>
+          <el-empty v-if="!impactRows.length && !impactLoading" description="暂无突发热度数据" :image-size="48" />
+        </el-card>
+      </el-col>
+      <el-col :xs="24" :xl="8">
+        <el-card shadow="never" class="panel-card">
+          <template #header><div class="panel-header"><span class="panel-title">事件收益校准（参数与事后 CAR）</span></div></template>
+          <el-table :data="calibrationRows" size="small" v-loading="calibrationLoading">
+            <el-table-column prop="market" label="市场" width="65" />
+            <el-table-column label="事件" min-width="100"><template #default="{ row }">{{ clusterEventLabel(row.eventType) }}</template></el-table-column>
+            <el-table-column prop="recommendedWeight" label="权重" width="70" />
+            <el-table-column prop="recommendedHalfLifeHours" label="半衰期(h)" width="86" />
+            <el-table-column prop="sampleCount" label="样本" width="65" />
+            <el-table-column prop="avgExcess1d" label="CAR 1D" width="80" />
+            <el-table-column prop="avgExcess5d" label="CAR 5D" width="80" />
+            <el-table-column prop="avgExcess10d" label="CAR 10D" width="85" />
+          </el-table>
+          <el-empty v-if="!calibrationRows.length && !calibrationLoading" description="暂无校准记录" :image-size="48" />
+        </el-card>
+      </el-col>
+      <el-col :xs="24" :xl="8">
+        <el-card shadow="never" class="panel-card">
+          <template #header><div class="panel-header"><span class="panel-title">已生效产业链图谱</span></div></template>
+          <el-table :data="activeGraphRows" size="small" v-loading="graphLoading">
+            <el-table-column label="关系" min-width="160"><template #default="{ row }">{{ candidateSymbol(row, 'src') }} → {{ candidateSymbol(row, 'dst') }}</template></el-table-column>
+            <el-table-column label="类型" width="75"><template #default="{ row }">{{ relationTypeLabel(row.relationType || row.relation_type) }}</template></el-table-column>
+            <el-table-column prop="weight" label="权重" width="75" />
+            <el-table-column prop="note" label="备注" min-width="100" show-overflow-tooltip />
+          </el-table>
+          <el-empty v-if="!activeGraphRows.length && !graphLoading" description="暂无已生效关系" :image-size="48" />
+        </el-card>
+      </el-col>
+    </el-row>
+
+    <!-- 评级变动 -->
+    <el-card shadow="never" class="panel-card" style="margin-top: 16px">
       <template #header>
         <div class="panel-header">
-          <span class="panel-title">近期美股评级变动</span>
+          <span class="panel-title">近期评级变动</span>
+          <el-select v-model="ratingMarket" size="small" clearable placeholder="全部市场" style="width: 110px" @change="getRatingChangesData">
+            <el-option label="美股" value="US"/><el-option label="港股" value="HK"/><el-option label="A股" value="CN"/>
+          </el-select>
           <span class="panel-sub">最新 {{ ratingChanges.length }} 条 · 财报/重分析版本对比</span>
         </div>
       </template>
       <el-table :data="ratingChanges" size="small">
         <el-table-column label="标的" width="100">
           <template #default="{ row }">
-            <el-button link type="primary" @click="goSymbol(row.symbol)">{{ row.symbol }}</el-button>
+            <el-button link type="primary" @click="goSymbol(row.symbol, row.market)">{{ row.symbol }}</el-button>
           </template>
         </el-table-column>
         <el-table-column label="版本" width="70" align="center">
@@ -317,6 +381,7 @@
         </el-table-column>
         <el-table-column prop="changeTime" label="变动时间" width="150" />
       </el-table>
+      <el-empty v-if="!ratingChanges.length" description="暂无评级变动" :image-size="48" />
     </el-card>
   </div>
 </template>
@@ -328,6 +393,7 @@ import { getStats, getTrend, listAnalysis, collectNews, runAnalysis } from '@/ap
 import { getAlgoSentimentCorr, getAlgoRatingChanges, getAlgoEventClusters, getAlgoEntityGraphCandidates, reviewAlgoEntityGraphCandidate } from '@/api/market';
 import { formatBeijingTime, formatBeijingTimeShort } from '@/utils/beijingTime';
 import { useIsPhone } from '@/composables/useIsPhone';
+import { getAlgoEventCalibration, getAlgoEntityGraph } from '@/api/market/phase4Insights';
 
 const { proxy } = getCurrentInstance();
 const router = useRouter();
@@ -347,6 +413,13 @@ const rateLimitMessage = ref('');
 const sentimentCorrRows = ref([]);
 const corrLoading = ref(false);
 const ratingChanges = ref([]);
+const ratingMarket = ref('');
+const impactRows = ref([]);
+const impactLoading = ref(false);
+const calibrationRows = ref([]);
+const calibrationLoading = ref(false);
+const activeGraphRows = ref([]);
+const graphLoading = ref(false);
 const eventClusters = ref([]);
 const clusterLoading = ref(false);
 const clusterHighRiskOnly = ref(false);
@@ -358,13 +431,13 @@ const entityGraphCandidatesLoading = ref(false);
 const candidateReviewingId = ref(null);
 const pendingNum = ref(0);
 const clusterEventOptions = [
-  { value: 'earnings', label: '财报业绩' },
-  { value: 'guidance', label: '业绩指引' },
-  { value: 'regulatory', label: '监管政策' },
-  { value: 'mna', label: '并购重组' },
-  { value: 'product', label: '产品技术' },
-  { value: 'macro', label: '宏观利率' },
-  { value: 'general', label: '综合事件' }
+  { value: 'earnings_beat', label: '财报超预期' }, { value: 'earnings_miss', label: '财报不及预期' },
+  { value: 'guidance_up', label: '指引上调' }, { value: 'guidance_down', label: '指引下调' },
+  { value: 'regulatory_probe', label: '监管调查' }, { value: 'litigation', label: '诉讼风险' },
+  { value: 'delisting_risk', label: '退市风险' }, { value: 'shareholder_reduce', label: '股东减持' },
+  { value: 'buyback', label: '股份回购' }, { value: 'ma', label: '并购重组' },
+  { value: 'policy', label: '政策影响' }, { value: 'supply_chain', label: '供应链' },
+  { value: 'rumor', label: '市场传闻' }, { value: 'general', label: '综合' }
 ];
 let retryTimer = null;
 
@@ -568,8 +641,9 @@ async function getSentimentCorrData() {
 
 async function getRatingChangesData() {
   try {
-    const res = await getAlgoRatingChanges();
-    ratingChanges.value = Array.isArray(res?.data) ? res.data.slice(0, 10) : [];
+    const res = await getAlgoRatingChanges(ratingMarket.value ? { market: ratingMarket.value } : {});
+    const rows = Array.isArray(res?.data) ? res.data : (res?.data?.items || res?.data?.rows || []);
+    ratingChanges.value = rows.slice(0, 20);
   } catch {
     ratingChanges.value = [];
   }
@@ -577,13 +651,10 @@ async function getRatingChangesData() {
 
 function clusterEventLabel(t) {
   const m = {
-    earnings: '财报业绩',
-    guidance: '业绩指引',
-    regulatory: '监管政策',
-    mna: '并购重组',
-    product: '产品技术',
-    macro: '宏观利率',
-    general: '综合事件'
+    earnings_beat: '财报超预期', earnings_miss: '财报不及预期', guidance_up: '指引上调',
+    guidance_down: '指引下调', regulatory_probe: '监管调查', litigation: '诉讼风险',
+    delisting_risk: '退市风险', shareholder_reduce: '股东减持', buyback: '股份回购',
+    ma: '并购重组', policy: '政策影响', supply_chain: '供应链', rumor: '市场传闻', general: '综合'
   };
   return m[t] || (t || '综合');
 }
@@ -592,6 +663,22 @@ function fmtSignedNum(v) {
   if (v == null || Number.isNaN(Number(v))) return '--';
   const n = Number(v);
   return (n > 0 ? '+' : '') + n.toFixed(2);
+}
+
+function fmtMetric(value) {
+  return value == null || value === '' || !Number.isFinite(Number(value)) ? '--' : Number(value).toFixed(2);
+}
+
+function salienceLabel(value) {
+  const labels = { primary: '显著 核心', secondary: '显著 关联', incidental: '显著 提及' };
+  if (typeof value === 'string' && labels[value]) return labels[value];
+  return value == null || value === '' ? '' : `显著 ${fmtMetric(value)}`;
+}
+
+function evidenceText(value) {
+  if (!value) return '暂无证据摘要';
+  if (Array.isArray(value)) return value.map(v => typeof v === 'string' ? v : (v.title || v.url || JSON.stringify(v))).join('；');
+  return typeof value === 'string' ? value : JSON.stringify(value);
 }
 
 function safeClusterUrl(raw) {
@@ -631,6 +718,10 @@ async function loadEntityGraphCandidates() {
       ? payload
       : (payload?.rows || payload?.items || payload?.candidates || payload?.records || res?.rows || []);
     entityGraphCandidates.value = Array.isArray(rows) ? rows : [];
+    entityGraphCandidates.value.forEach(row => {
+      if (row.reviewWeight == null) row.reviewWeight = Number(row.weight ?? row.suggestedWeight ?? row.suggested_weight ?? 0);
+      if (row.reviewNote == null) row.reviewNote = '';
+    });
     const count = payload?.pendingNum ?? payload?.pending_num ?? payload?.total ?? res?.pendingNum ?? res?.total;
     pendingNum.value = count == null ? entityGraphCandidates.value.length : Number(count) || 0;
   } catch {
@@ -650,7 +741,9 @@ async function reviewEntityGraphCandidate(row, action) {
   if (!row?.id || candidateReviewingId.value != null) return;
   candidateReviewingId.value = row.id;
   try {
-    await reviewAlgoEntityGraphCandidate({ id: row.id, action });
+    const weight = Number(row.reviewWeight ?? row.suggestedWeight ?? row.suggested_weight ?? 0)
+    if (action === 'approve' && (!Number.isFinite(weight) || weight === 0 || weight < -1 || weight > 1)) { proxy.$modal.msgWarning('审批权重必须在 -1 到 1 之间且不能为 0'); return }
+    await reviewAlgoEntityGraphCandidate({ id: row.id, action, weight, note: String(row.reviewNote || '').trim() });
     proxy.$modal.msgSuccess(action === 'approve' ? '已批准入图' : '已驳回候选');
     await loadEntityGraphCandidates();
   } catch (err) {
@@ -674,12 +767,26 @@ async function getEventClustersData() {
     if (clusterMarket.value) params.market = clusterMarket.value;
     if (clusterHighRiskOnly.value) params.highRiskOnly = 1;
     const res = await getAlgoEventClusters(params);
-    eventClusters.value = Array.isArray(res?.data) ? res.data : [];
+    eventClusters.value = Array.isArray(res?.data?.items) ? res.data.items : Array.isArray(res?.data) ? res.data : [];
   } catch {
     eventClusters.value = [];
   } finally {
     clusterLoading.value = false;
   }
+}
+
+async function loadInsightPanels() {
+  impactLoading.value = true; calibrationLoading.value = true; graphLoading.value = true;
+  const [impact, calibration, graph] = await Promise.allSettled([
+    getAlgoEventClusters({ limit: 100 }),
+    getAlgoEventCalibration({ limit: 50 }),
+    getAlgoEntityGraph({ enabledOnly: 1, limit: 100 })
+  ]);
+  const rowsOf = value => { const d = value?.data; return Array.isArray(d) ? d : (d?.items || d?.rows || d?.records || d?.rankings || d?.edges || []); };
+  impactRows.value = impact.status === 'fulfilled' ? rowsOf(impact.value).sort((a, b) => Number(b.burstZscore || 0) - Number(a.burstZscore || 0)).slice(0, 20) : [];
+  calibrationRows.value = calibration.status === 'fulfilled' ? rowsOf(calibration.value) : [];
+  activeGraphRows.value = graph.status === 'fulfilled' ? rowsOf(graph.value) : [];
+  impactLoading.value = false; calibrationLoading.value = false; graphLoading.value = false;
 }
 
 function goSymbol(sym, mkt = 'US') {
@@ -696,6 +803,7 @@ function refreshAll() {
   getEventClustersData();
   loadEntityGraphCandidates();
   getRatingChangesData();
+  loadInsightPanels();
   indexStripRef.value && indexStripRef.value.loadQuotes();
 }
 
@@ -718,6 +826,7 @@ onBeforeUnmount(() => {
 <style lang="scss" scoped>
 @use "@/assets/styles/mobile-mixins.scss" as m;
 .sentiment-dashboard {
+  .candidate-evidence { max-height: 56px; overflow: auto; margin-bottom: 5px; color: var(--el-text-color-secondary); font-size: 12px; white-space: pre-wrap; }
   .mb16 {
     margin-bottom: 16px;
   }

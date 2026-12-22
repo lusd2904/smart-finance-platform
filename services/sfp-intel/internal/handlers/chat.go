@@ -13,6 +13,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -204,7 +205,7 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.Store != nil {
-		if mentions := extractMentionedSymbols(req.Message); len(mentions) > 0 {
+		if mentions := extractMentionedSymbolsWithStore(s.Store, req.Message); len(mentions) > 0 {
 			var ctxItems []map[string]interface{}
 			for _, m := range mentions {
 				if item := s.Store.LoadSymbolOneshotContext(ctx, m.Symbol, m.Market); len(item) > 0 {
@@ -1129,11 +1130,99 @@ func extractMentionedSymbols(text string) []mentionedSymbol {
 		if len(out) >= 2 {
 			break
 		}
-		if strings.Contains(lowerText, strings.ToLower(ent.alias)) {
+		if aliasOccurs(lowerText, strings.ToLower(ent.alias)) {
 			add(ent.symbol, ent.market)
 		}
 	}
 	return out
+}
+
+type dynamicMentionAlias struct{ name, symbol, market string }
+
+var mentionAliasCache struct {
+	sync.Mutex
+	expires time.Time
+	values  []dynamicMentionAlias
+}
+
+func extractMentionedSymbolsWithStore(st *store.Store, text string) []mentionedSymbol {
+	out := extractMentionedSymbols(text)
+	if st == nil || st.DB() == nil {
+		return out
+	}
+	mentionAliasCache.Lock()
+	if time.Now().After(mentionAliasCache.expires) {
+		rows, err := st.DB().QueryContext(context.Background(), "SELECT name,symbol,market FROM market_instrument WHERE name IS NOT NULL AND name<>'' LIMIT 5000")
+		if err == nil {
+			var values []dynamicMentionAlias
+			for rows.Next() {
+				var a dynamicMentionAlias
+				if rows.Scan(&a.name, &a.symbol, &a.market) == nil {
+					values = append(values, a)
+				}
+			}
+			_ = rows.Close()
+			mentionAliasCache.values = values
+			mentionAliasCache.expires = time.Now().Add(5 * time.Minute)
+		}
+	}
+	aliases := append([]dynamicMentionAlias(nil), mentionAliasCache.values...)
+	mentionAliasCache.Unlock()
+	lower := strings.ToLower(text)
+	for _, a := range aliases {
+		if len(out) >= 2 {
+			break
+		}
+		if strings.TrimSpace(a.name) == "" || !aliasOccurs(lower, strings.ToLower(strings.TrimSpace(a.name))) {
+			continue
+		}
+		sym := strings.ToUpper(strings.TrimSpace(a.symbol))
+		m := strings.ToUpper(strings.TrimSpace(a.market))
+		if sym == "" || m == "" {
+			continue
+		}
+		duplicate := false
+		for _, prev := range out {
+			if prev.Market == m && strings.EqualFold(prev.Symbol, sym) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			out = append(out, mentionedSymbol{Symbol: sym, Market: m})
+		}
+	}
+	return out
+}
+
+func aliasOccurs(text, alias string) bool {
+	if alias == "" {
+		return false
+	}
+	asciiWord := true
+	for _, r := range alias {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') {
+			asciiWord = false
+			break
+		}
+	}
+	if !asciiWord {
+		return strings.Contains(text, alias)
+	}
+	for from := 0; from < len(text); {
+		i := strings.Index(text[from:], alias)
+		if i < 0 {
+			return false
+		}
+		start := from + i
+		end := start + len(alias)
+		word := func(b byte) bool { return b >= 'a' && b <= 'z' || b >= '0' && b <= '9' }
+		if (start == 0 || !word(text[start-1])) && (end == len(text) || !word(text[end])) {
+			return true
+		}
+		from = end
+	}
+	return false
 }
 
 func formatChatSymbolContext(items []map[string]interface{}, openTag, closeTag string) string {

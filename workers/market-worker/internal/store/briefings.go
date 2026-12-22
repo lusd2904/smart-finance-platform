@@ -45,6 +45,8 @@ var externalNewsQueries = map[string]string{
 
 var marketBenchmarks = map[string][][2]string{
 	"US": {{"^GSPC", "S&P500"}, {"^IXIC", "Nasdaq"}, {"^DJI", "Dow"}},
+	"CN": {{"000001.SH", "上证指数"}, {"399001.SZ", "深证成指"}, {"399006.SZ", "创业板指"}},
+	"HK": {{"HSI", "恒生指数"}, {"HSCEI", "国企指数"}, {"HSTECH", "恒生科技指数"}},
 }
 
 var marketKeywords = map[string][]string{
@@ -171,16 +173,15 @@ func (s *Service) buildInternalBriefings(ctx context.Context, market string, now
 func (s *Service) buildRecommendationBriefings(ctx context.Context, now time.Time) ([]briefingRow, error) {
 	var runID int64
 	err := s.db.QueryRowContext(ctx, `
-SELECT run_id FROM quant_strategy_run ORDER BY create_time DESC LIMIT 1`).Scan(&runID)
+SELECT pick_id FROM market_stock_pick WHERE status IN ('ok','partial') ORDER BY COALESCE(run_time,create_time) DESC LIMIT 1`).Scan(&runID)
 	if err != nil {
 		return nil, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT s.symbol, s.score, s.confidence, s.signal, s.reason, COALESCE(i.market, 'US') AS market
-FROM quant_strategy_signal s
-LEFT JOIN market_instrument i ON i.symbol = s.symbol
-WHERE s.run_id = ? AND s.signal = 'BUY'
-ORDER BY s.score DESC
+SELECT i.symbol, COALESCE(i.pick_score,0), COALESCE(i.confidence,0), COALESCE(i.signal,''), COALESCE(i.summary,''), i.market
+FROM market_stock_pick_item i
+WHERE i.pick_id = ? AND UPPER(COALESCE(i.signal,'')) IN ('BUY','B')
+ORDER BY i.rank_no, i.pick_score DESC
 LIMIT 3`, runID)
 	if err != nil {
 		return nil, err
@@ -312,10 +313,6 @@ LIMIT 40`)
 		if !matchesMarketKeyword(text, keywords) {
 			continue
 		}
-		dup, _ := s.briefingDuplicate(ctx, market, title, since)
-		if dup {
-			continue
-		}
 		var link *string
 		if sourceURL.Valid && strings.TrimSpace(sourceURL.String) != "" {
 			u := strings.TrimSpace(sourceURL.String)
@@ -331,7 +328,35 @@ LIMIT 40`)
 			break
 		}
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return items, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(items)), ",")
+	args := []any{market, since}
+	for _, item := range items {
+		args = append(args, item.Headline)
+	}
+	dups := map[string]bool{}
+	checkRows, err := s.db.QueryContext(ctx, "SELECT headline FROM finance_briefing WHERE market=? AND generated_at>=? AND headline IN ("+placeholders+")", args...)
+	if err == nil {
+		defer checkRows.Close()
+		for checkRows.Next() {
+			var headline string
+			if checkRows.Scan(&headline) == nil {
+				dups[headline] = true
+			}
+		}
+	}
+	filtered := items[:0]
+	for _, item := range items {
+		if !dups[item.Headline] {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered, nil
 }
 
 const insertBriefingsSQL = `

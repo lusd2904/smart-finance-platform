@@ -141,7 +141,7 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 	// universe
 	type inst struct{ Symbol, Name string }
 	universe := []inst{}
-	rs, err := db.QueryContext(ctx, `SELECT symbol, MAX(name) FROM market_instrument WHERE market=? AND enabled=1 AND category NOT IN ('index','etf') GROUP BY symbol`, market)
+	rs, err := db.QueryContext(ctx, `SELECT symbol, MAX(name) FROM market_instrument WHERE market=? AND enabled='1' AND (category IS NULL OR category NOT IN ('index','etf')) GROUP BY symbol`, market)
 	if err != nil {
 		return nil, err
 	}
@@ -180,6 +180,36 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 	quotes := fetchQuotes(ctx, append(codes, idxCodes...))
 	if len(quotes) < len(codes)/3 {
 		return nil, fmt.Errorf("tencent quotes too few: %d/%d", len(quotes), len(codes))
+	}
+	if market == "CN" {
+		stale := make([]string, 0)
+		for code, inst := range codeToSym {
+			q, ok := quotes[code]
+			if !ok || q.PrevClose <= 0 {
+				continue
+			}
+			st := stats[inst.Symbol]
+			if len(st.Bars) == 0 {
+				continue
+			}
+			last := st.Bars[len(st.Bars)-1].Close
+			if last > 0 && math.Abs(q.PrevClose-last)/last > 0.01 {
+				stale = append(stale, inst.Symbol)
+			}
+		}
+		if len(stale) > 0 {
+			for _, symbol := range stale {
+				_, _ = db.ExecContext(ctx, `DELETE FROM market_heat_symbol_stats WHERE market=? AND symbol=?`, market, symbol)
+			}
+			if refreshed, err := refreshStats(ctx, db, market, true, symCodes); err != nil {
+				if statsErr == nil {
+					statsErr = err
+				}
+			} else {
+				statsRefreshed = statsRefreshed || refreshed
+				stats = loadStats(ctx, db, market)
+			}
+		}
 	}
 
 	// trade date = most common quote date among stocks
@@ -236,6 +266,8 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 		}
 		if q.Amount != nil {
 			r.Turnover = *q.Amount
+		} else if market == "US" {
+			r.Turnover = q.Last * q.Volume
 		}
 		if market == "CN" {
 			if q.LimitUp > 0 && q.Last >= q.LimitUp-0.005 {
@@ -259,12 +291,15 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 	}
 
 	summary := buildSummary(ctx, db, market, mc, tradeDate, snapTime, progress, opt.Final, rows, quotes, stats)
+	sectorDailies := enrichSectorDailies(ctx, db, market, tradeDate, rows)
+	attachSectorFacts(summary, sectorDailies)
 	// Publish the numbers first (meta + treemap) so the page shows the new
 	// snapshot time immediately; the LLM write-up (can take minutes when the
 	// model endpoint is slow) is attached afterwards in a second write.
 	if err := saveMeta(ctx, db, market, tradeDate, snapTime, opt.Final, summary, "", "", false); err != nil {
 		return nil, err
 	}
+	persistSectorDailies(ctx, db, market, tradeDate, sectorDailies, opt.Final)
 	tmSectors := 0
 	if tm := buildTreemap(market, mc.Currency, tradeDate, snapTime, rows, inds); len(tm.Sectors) > 0 {
 		if err := saveTreemap(ctx, db, tm); err == nil {
@@ -566,6 +601,9 @@ heat_score=VALUES(heat_score), summary_json=VALUES(summary_json), analysis_text=
 analysis_time=VALUES(analysis_time), update_time=NOW()`,
 			market, tradeDate, st, fin, s.Breadth.Total, s.Breadth.Advance, s.Breadth.Decline, s.Breadth.Flat, s.Breadth.LimitUp, s.Breadth.LimitDown,
 			s.Turnover.Total, nf(s.Turnover.Avg5), s.Heat.Score, string(js), analysis, source, st)
+		if err == nil && final {
+			_, _ = db.ExecContext(ctx, `UPDATE market_heat_daily SET heat_score=?,heat_summary=?,update_time=NOW() WHERE market=? AND trade_date=?`, s.Heat.Score, legacyHeatSummary(s.Heat), market, tradeDate)
+		}
 		return err
 	}
 	_, err = db.ExecContext(ctx, `INSERT INTO market_heat_snapshot_meta (market, trade_date, snap_time, is_final, total, advance, decline, flat, limit_up, limit_down,
@@ -576,5 +614,22 @@ flat=VALUES(flat), limit_up=VALUES(limit_up), limit_down=VALUES(limit_down), tur
 heat_score=VALUES(heat_score), summary_json=VALUES(summary_json), update_time=NOW()`,
 		market, tradeDate, st, fin, s.Breadth.Total, s.Breadth.Advance, s.Breadth.Decline, s.Breadth.Flat, s.Breadth.LimitUp, s.Breadth.LimitDown,
 		s.Turnover.Total, nf(s.Turnover.Avg5), s.Heat.Score, string(js))
+	if err == nil && final {
+		_, _ = db.ExecContext(ctx, `UPDATE market_heat_daily SET heat_score=?,heat_summary=?,update_time=NOW() WHERE market=? AND trade_date=?`, s.Heat.Score, legacyHeatSummary(s.Heat), market, tradeDate)
+	}
 	return err
+}
+
+func legacyHeatSummary(heat HeatFact) string {
+	data, err := json.Marshal(struct {
+		Score      float64            `json:"score"`
+		Components map[string]float64 `json:"components"`
+		Regime     string             `json:"regime,omitempty"`
+		ZScore     *float64           `json:"zscore,omitempty"`
+		Pctile     *float64           `json:"pctile,omitempty"`
+	}{heat.Score, heat.Components, heat.Regime, heat.ZScore, heat.Pctile})
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }

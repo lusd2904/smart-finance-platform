@@ -153,7 +153,7 @@ func (s *Server) HeatSnapshotList(w http.ResponseWriter, r *http.Request) {
 	}
 	query := `SELECT symbol, name, IFNULL(industry,''), last, prev_close, change_pct, turnover, volume, turnover_rate, volume_ratio, amplitude,
 market_cap, pe, pb, chg_5d, chg_20d, from_52w_high, up_days, heat_score, limit_flag, currency, DATE_FORMAT(snap_time,'%Y-%m-%d %H:%i:%s')
-FROM market_heat_snapshot WHERE ` + clause + ` ORDER BY (` + col + ` IS NULL), ` + col + ` ` + dir + `, symbol LIMIT ? OFFSET ?`
+FROM market_heat_snapshot WHERE ` + clause + ` ORDER BY ` + col + ` ` + dir + `, symbol LIMIT ? OFFSET ?`
 	args = append(args, pageSize, (pageNum-1)*pageSize)
 	rs, err := db.QueryContext(r.Context(), query, args...)
 	if err != nil {

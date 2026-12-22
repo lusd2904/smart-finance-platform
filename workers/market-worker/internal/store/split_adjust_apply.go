@@ -317,7 +317,7 @@ SELECT ?,id,symbol,trade_date,open_price,high_price,low_price,close_price,volume
 	}
 	uargs := append([]any{f, f, f, f, f}, args...)
 	res, err := tx.ExecContext(ctx, `UPDATE market_price_history_daily SET open_price=open_price/?, high_price=high_price/?, low_price=low_price/?, close_price=close_price/?,
- volume=volume*?, source=IF(source LIKE '%|%', source, LEFT(CONCAT(IFNULL(source,''),'|qfq'),32)) WHERE `+where, uargs...)
+ volume=volume*?, source=IF(source LIKE '%|%', source, CONCAT(LEFT(IFNULL(source,''),28),'|qfq')) WHERE `+where, uargs...)
 	if err != nil {
 		return 0, err
 	}

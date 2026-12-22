@@ -81,20 +81,19 @@ func TestDailyListPortfolioBearExposureAppliedOnce(t *testing.T) {
 	repo := &Repo{mock: &portfolioOverlayMock{industries: map[string]string{}, barsBySym: map[string][]factor.Bar{"^GSPC": mkBarsFromRets(rets), "AAA": mkBarsFromRets(rets)}}}
 	res := ApplyPortfolioRiskOverlay(context.Background(), repo,
 		[]map[string]interface{}{{"symbol": "AAA", "market": "US", "signal": "BUY", "confidence": 90}}, nil, 100000, 50000, 0, tradeexec.NewFxRates(), 1)
-	if !res.Applied || res.ExposureMultiplier != 0.45 {
-		t.Fatalf("expected applied bear overlay at 0.45, got applied=%v multiplier=%v", res.Applied, res.ExposureMultiplier)
+	if !res.Applied || res.ExposureMultiplier != 0.31 {
+		t.Fatalf("expected applied continuous bear overlay at 0.31, got applied=%v multiplier=%v", res.Applied, res.ExposureMultiplier)
 	}
 	target := res.FilteredCands[0]["portfolioTargetUSD"].(float64)
-	if math.Abs(target-22500) > 0.01 {
-		t.Fatalf("expected single-scaled allocation $22500, got $%.2f", target)
+	if math.Abs(target-31000) > 0.01 {
+		t.Fatalf("expected single-scaled allocation $31000, got $%.2f", target)
 	}
 }
 
 func TestDailyListOpenEndToEndBearSingleScaleWithSideOnly(t *testing.T) {
 	repo, broker := dailyPortfolioFixture()
-	// SizeDailyListOrderWithLot 上限 $8000（80 股）；设 AvailableCash=10000，熊市 expMult=0.45 单次缩放后为 $4500（45 股）
-	// 若未接通或按 Side/Signal 漏过会下单 80 股；若二次缩放会误缩成 20 股
-	broker.account = tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", AvailableCash: 10000, NetAssets: 100000}}}
+	// Bear exposure caps gross room at 31% of net assets; available cash alone must not bypass it.
+	broker.account = tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", AvailableCash: 10000, NetAssets: 10000}}}
 	rets := make([]float64, 45)
 	for i := range rets {
 		rets[i] = -0.008 - float64(i%2)*0.004
@@ -108,8 +107,8 @@ func TestDailyListOpenEndToEndBearSingleScaleWithSideOnly(t *testing.T) {
 	if len(out) != 1 || len(broker.submits) != 1 {
 		t.Fatalf("expected 1 submitted order, outcomes=%+v submits=%d", out, len(broker.submits))
 	}
-	if broker.submits[0].Quantity != 45 {
-		t.Fatalf("expected single-scaled bear order quantity=45 ($4500/$100), got %v", broker.submits[0].Quantity)
+	if broker.submits[0].Quantity != 15 {
+		t.Fatalf("expected bear order to respect the 15%% per-symbol cap, got %v", broker.submits[0].Quantity)
 	}
 }
 

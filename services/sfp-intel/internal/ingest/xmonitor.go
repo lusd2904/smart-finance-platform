@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -150,7 +151,7 @@ func MapXMonitorItem(raw map[string]interface{}) *MappedNews {
 	}
 	var uniq string
 	if url != "" {
-		sum := md5.Sum([]byte(url))
+		sum := md5.Sum([]byte(NormalizeXURL(url)))
 		uniq = hex.EncodeToString(sum[:])
 	} else {
 		sum := md5.Sum([]byte("x_monitor:" + text))
@@ -202,6 +203,32 @@ func clipRunes(s string, max int) string {
 }
 
 func URLHash(url string) string {
+	url = NormalizeXURL(url)
 	sum := md5.Sum([]byte(url))
 	return hex.EncodeToString(sum[:])
+}
+
+func NormalizeXURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return strings.TrimSpace(raw)
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "twitter.com" {
+		host = "x.com"
+	}
+	if host == "www.twitter.com" || host == "www.x.com" {
+		host = "x.com"
+	}
+	u.Host = host
+	q := u.Query()
+	for key := range q {
+		low := strings.ToLower(key)
+		if low == "s" || low == "t" || strings.HasPrefix(low, "utm_") {
+			q.Del(key)
+		}
+	}
+	u.RawQuery = q.Encode()
+	u.Fragment = ""
+	return u.String()
 }

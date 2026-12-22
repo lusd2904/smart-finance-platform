@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -123,11 +124,16 @@ func TestParseTHSWallstreetJin10Google(t *testing.T) {
 	jin := parseJin10([]byte(`{
 		"data":[
 			{"id":"a1","time":"2026-09-10 17:04:33","data":{"content":"思科合作","title":""}},
+			{"id":"a2","time":"2026-09-10 17:04:09","data":{"content":"美联储会议","title":"利率预期变化"}},
 			{"id":"vip","time":"2026-09-10 17:04:09","data":{"content":"","title":"","vip_title":"VIP"}}
 		]
 	}`))
-	if len(jin) != 1 || jin[0].Title != "思科合作" {
+	if len(jin) != 2 || jin[0].Title != "思科合作" || jin[0].URL != "https://flash.jin10.com/detail/a1" || jin[1].URL != "https://flash.jin10.com/detail/a2" {
 		t.Fatalf("jin10 should skip empty VIP rows: %+v", jin)
+	}
+	missingID := parseJin10([]byte(`{"data":[{"data":{"title":"无详情链接公告","content":"摘要"}}]}`))
+	if len(missingID) != 1 || missingID[0].URL != "" {
+		t.Fatalf("jin10 without id must have empty URL: %+v", missingID)
 	}
 
 	rss := []byte(`<?xml version="1.0"?><rss><channel>
@@ -137,6 +143,17 @@ func TestParseTHSWallstreetJin10Google(t *testing.T) {
 	g := parseGoogleNewsRSS(rss, 5)
 	if len(g) != 1 || g[0].Source != "google_news" || g[0].Content != "摘要" {
 		t.Fatalf("google rss: %+v", g)
+	}
+}
+
+func TestDedupSkipsGenericRootURL(t *testing.T) {
+	items := dedupItems([]Item{
+		{Source: "jin10", Title: "one", URL: "https://www.jin10.com/", UniqHash: "one"},
+		{Source: "jin10", Title: "two", URL: "https://www.jin10.com/", UniqHash: "two"},
+		{Source: "jin10", Title: "query", URL: "https://www.jin10.com/?id=1", UniqHash: "query"},
+	})
+	if len(items) != 3 || items[0].URL != "" || items[1].URL != "" || items[2].URL == "" {
+		t.Fatalf("generic root URLs must not collapse stories: %+v", items)
 	}
 }
 
@@ -400,5 +417,31 @@ func TestClientDoRetryOn429And502NoRetryOn404AndCancel(t *testing.T) {
 	reqCancel, _ := http.NewRequestWithContext(cctx, http.MethodGet, srv.URL+"/cancel", nil)
 	if _, err := client.do(reqCancel); err == nil || hits != 1 || waits != 1 {
 		t.Fatalf("expected context cancel to abort retries, got err=%v hits=%d waits=%d", err, hits, waits)
+	}
+}
+
+func TestClientDoRetriesReplayablePost(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		body, _ := io.ReadAll(r.Body)
+		if string(body) != "column=szse" {
+			t.Errorf("POST body on attempt %d = %q", hits, body)
+		}
+		if hits == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	client := &Client{HTTP: srv.Client(), retryWait: func(context.Context, time.Duration) error { return nil }}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL, strings.NewReader("column=szse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := client.do(req)
+	if err != nil || string(body) != "ok" || hits != 2 {
+		t.Fatalf("replayable POST retry: body=%q err=%v hits=%d", body, err, hits)
 	}
 }

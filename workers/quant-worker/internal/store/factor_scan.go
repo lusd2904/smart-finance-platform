@@ -42,14 +42,35 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 	snapByMkt := map[string]snapshotMetaMaps{}
 	sentByMkt := map[string]map[string]sentSnapshotRow{}
 	anomByMkt := map[string]map[string]heatAnomalyRow{}
-	allSyms := make([]string, 0, len(universe))
-	for _, inst := range universe {
-		allSyms = append(allSyms, inst.Symbol)
-	}
-	researchMap := loadResearchFundamentals(ctx, s.db, unique(allSyms))
+	researchByMarket := map[string]map[string]researchRatingRow{}
+	microByMarket := map[string]map[string]float64{}
+	smartByMarket := map[string]map[string]float64{}
+	filingByMarket := map[string]map[string]filingDiffRow{}
+	profileWeights := quantfactor.MergeProfileConfig(profile, cfg)
 	for mkt, syms := range symsByMkt {
 		uSyms := unique(syms)
-		qcW, pruned := quantfactor.LoadEffectiveWeightsWithQC(ctx, s.db, mkt, nil)
+		researchByMarket[mkt] = loadResearchFundamentals(ctx, s.db, mkt, uSyms)
+		quality := loadQualityMetrics(ctx, s.db, mkt, uSyms)
+		for sym, extra := range quality {
+			rr := researchByMarket[mkt][sym]
+			rr.PiotroskiFScore, rr.Accruals, rr.HasQualityMetrics = extra.PiotroskiFScore, extra.Accruals, extra.HasQualityMetrics
+			researchByMarket[mkt][sym] = rr
+		}
+		microByMarket[mkt] = loadRecentScore(ctx, s.db, "market_microstructure_daily", "micro_score", mkt, uSyms)
+		smartByMarket[mkt] = loadRecentScore(ctx, s.db, "market_smart_money_daily", "smart_money_score", mkt, uSyms)
+		filingByMarket[mkt] = loadFilingDiffs(ctx, s.db, mkt, uSyms)
+		baseWeights := quantfactor.DefaultMultiSourceWeights(mkt)
+		techShare := 0.0
+		for _, key := range []string{"trend", "priceAction", "momentum", "breakout", "volumeFlow", "reversion", "volatility", "liquidity"} {
+			techShare += baseWeights[key]
+		}
+		for key, weight := range profileWeights {
+			if _, ok := baseWeights[key]; ok {
+				baseWeights[key] = weight * techShare
+			}
+		}
+		baseWeights = quantfactor.NormalizeAllWeights(baseWeights)
+		qcW, pruned := quantfactor.LoadEffectiveWeightsWithQC(ctx, s.db, mkt, baseWeights)
 		effWeightsByMkt[mkt] = qcW
 		prunedByMkt[mkt] = pruned
 		indByMkt[mkt] = loadSymbolIndustries(ctx, s.db, mkt, uSyms)
@@ -59,6 +80,12 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 	}
 
 	klines, skipped := s.prefetchKlines(ctx, items, "-1y", 320)
+	indexSymbols := map[string]string{"US": "^GSPC", "HK": "^HSI", "CN": "000300.SH"}
+	indexBars := map[string][]quantfactor.Bar{}
+	for market, symbol := range indexSymbols {
+		indexKlines, _ := s.prefetchKlines(ctx, []symbolMarket{{symbol: symbol, market: market}}, "-1y", 320)
+		indexBars[market] = toFactorBars(indexKlines[symbol+"|"+market])
+	}
 	skipSet := map[string]bool{}
 	for _, m := range skipped {
 		skipSet[m] = true
@@ -83,6 +110,7 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 			failed = append(failed, map[string]string{"symbol": inst.Symbol, "reason": m.Reason})
 			continue
 		}
+		quantfactor.AttachIdioMetrics(&m, bars, indexBars[inst.Market])
 		comp := quantfactor.ExtractFamilyComponents(m, profile, inst.Market)
 		snapMeta := snapByMkt[inst.Market]
 		ind := indByMkt[inst.Market][inst.Symbol]
@@ -90,7 +118,7 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 			ind = snapMeta.Industries[inst.Symbol]
 		}
 		var multi quantfactor.MultiSourceInputs
-		if rr, ok := researchMap[inst.Symbol]; ok {
+		if rr, ok := researchByMarket[inst.Market][inst.Symbol]; ok {
 			multi.HasFundamental = true
 			multi.RatingScore = rr.TotalScore
 			multi.ValuationScore = rr.Valuation
@@ -98,6 +126,9 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 			multi.QualityScore = rr.Quality
 			multi.TargetUpside = rr.Upside
 			multi.MarketCapB = rr.MarketCapB
+			multi.PiotroskiFScore = rr.PiotroskiFScore
+			multi.Accruals = rr.Accruals
+			multi.HasQualityMetrics = rr.HasQualityMetrics
 		}
 		if sr, ok := sentByMkt[inst.Market][inst.Symbol]; ok {
 			multi.HasSentiment = true
@@ -107,6 +138,20 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 			multi.CSRank = sr.CSRank
 			multi.Divergence = sr.Divergence
 			multi.PropagatedScore = sr.Propagated
+			multi.ABSASurprise = sr.ABSASurprise
+			multi.ABSANovelty = sr.ABSANovelty
+			multi.HighRiskCount = sr.HighRiskCount
+			multi.SentMom = sr.SentMom
+			multi.Disagreement = sr.Disagreement
+		}
+		if score, ok := microByMarket[inst.Market][inst.Symbol]; ok {
+			multi.MicroScore, multi.HasMicro = score, true
+		}
+		if score, ok := smartByMarket[inst.Market][inst.Symbol]; ok {
+			multi.SmartMoneyScore, multi.HasSmartMoney = score, true
+		}
+		if filing, ok := filingByMarket[inst.Market][inst.Symbol]; ok {
+			multi.FilingChangeScore, multi.RiskToneDelta, multi.HasFilingDiff = filing.TextChangeScore, filing.RiskToneDelta, true
 		}
 		ar, hasAnom := anomByMkt[inst.Market][inst.Symbol]
 		_, hasSnapHeat := snapMeta.HeatScores[inst.Symbol]
@@ -120,6 +165,10 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 			}
 			multi.AnomalyScore = ar.Score
 			multi.TurnoverZ = ar.TurnoverZ
+			multi.AnomalyType = ar.AnomalyType
+			multi.CLV = ar.CLV
+			multi.ChipZ = ar.ChipZ
+			multi.NewsResonance = ar.NewsResonance > 0
 		}
 		rawByMkt[inst.Market] = append(rawByMkt[inst.Market], rawCand{
 			inst:    inst,
@@ -136,7 +185,6 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 		})
 	}
 
-	_ = cfg // profile thresholds preserved; multi-source weights come from LoadEffectiveWeightsWithQC
 	snaps := []factorSnap{}
 	for _, mkt := range []string{"US", "HK", "CN"} {
 		cands := rawByMkt[mkt]
@@ -162,9 +210,9 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 	byMkt := map[string][]int{}
 	for i, sn := range snaps {
 		csRows[i] = quantfactor.CSRow{
-			Symbol: sn.symbol, Market: sn.market, Return20: sn.metrics.Get("return20", 0),
-			RSI14: sn.metrics.Get("rsi14", 0), VolumeRatio20: sn.metrics.Get("volumeRatio20", 0),
-			DistanceHigh20: sn.metrics.Get("distanceHigh20", 0), Alpha101: sn.metrics.Alpha101,
+			Symbol: sn.symbol, Market: sn.market, Return20: strictMetric(sn.metrics, "return20"),
+			RSI14: strictMetric(sn.metrics, "rsi14"), VolumeRatio20: strictMetric(sn.metrics, "volumeRatio20"),
+			DistanceHigh20: strictMetric(sn.metrics, "distanceHigh20"), Alpha101: sn.metrics.Alpha101,
 		}
 		byMkt[sn.market] = append(byMkt[sn.market], i)
 	}
@@ -226,6 +274,14 @@ func (s *Service) RunFactorScan(ctx context.Context, profile string) (map[string
 	}
 	_ = s.putScheduled(ctx, "overview", overview, overviewTTL)
 	return payload, nil
+}
+
+func strictMetric(m quantfactor.Metrics, key string) float64 {
+	value, ok := m.GetStrict(key)
+	if !ok {
+		return 0
+	}
+	return value
 }
 
 func (s *Service) persistFactorSnaps(ctx context.Context, snaps []factorSnap, cs []quantfactor.CSRow) error {

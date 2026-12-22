@@ -29,6 +29,12 @@ type pickMLPred struct {
 	HasCalibratedProb bool
 	CalibrationMethod string
 	PSIStatus         string
+	PredUncertainty   float64
+	HasUncertainty    bool
+	PredCILow         float64
+	HasCILow          bool
+	PredCIHigh        float64
+	HasCIHigh         bool
 }
 
 type pickMLEvalMeta struct {
@@ -57,9 +63,8 @@ type aiABState struct {
 	Reason      string
 }
 
-func (s *Service) loadPickMLPredictions(ctx context.Context, mkt, tradeDate string, symbols []string) (map[string]pickMLPred, pickMLEvalMeta) {
+func (s *Service) pickP4LoadMLPredictionsWithMeta(ctx context.Context, mkt, tradeDate string, symbols []string, meta pickMLEvalMeta) (map[string]pickMLPred, pickMLEvalMeta) {
 	out := map[string]pickMLPred{}
-	meta := s.loadPickMLEvalMeta(ctx, mkt, tradeDate)
 	if s == nil || s.db == nil {
 		return out, meta
 	}
@@ -76,21 +81,41 @@ func (s *Service) loadPickMLPredictions(ctx context.Context, mkt, tradeDate stri
 	for _, sym := range symbols {
 		args = append(args, sym)
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	query := `
 SELECT symbol, trade_date, IFNULL(model_version,''), ridge_score, lgbm_score, ensemble_score,
-       pred_excess_pct, calibrated_prob, IFNULL(calibration_method,''), IFNULL(psi_status,'ok')
+       pred_excess_pct, calibrated_prob, IFNULL(calibration_method,''), IFNULL(psi_status,'ok'),
+       pred_uncertainty, pred_ci_low, pred_ci_high
 FROM algo_ml_prediction
-WHERE market = ? AND horizon = 5`+whereDate+` AND symbol IN (`+inPlaceholders(len(symbols))+`)
-ORDER BY trade_date DESC`, args...)
+WHERE market = ? AND horizon = 5` + whereDate + ` AND symbol IN (` + inPlaceholders(len(symbols)) + `)
+ORDER BY trade_date DESC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	withIntervals := err == nil
+	if err == nil {
+		if cols, colsErr := rows.Columns(); colsErr == nil && len(cols) < 13 {
+			_ = rows.Close()
+			withIntervals = false
+			err = sql.ErrNoRows
+		}
+	}
+	if err != nil {
+		legacyQuery := strings.ReplaceAll(query, ",\n       pred_uncertainty, pred_ci_low, pred_ci_high", "")
+		rows, err = s.db.QueryContext(ctx, legacyQuery, args...)
+	}
 	if err != nil {
 		return out, meta
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var sym, td, ver, calMethod, psiSt string
-		var ridge, lgbm, predEx, calProb sql.NullFloat64
+		var ridge, lgbm, predEx, calProb, uncertainty, ciLow, ciHigh sql.NullFloat64
 		var ens float64
-		if err := rows.Scan(&sym, &td, &ver, &ridge, &lgbm, &ens, &predEx, &calProb, &calMethod, &psiSt); err != nil {
+		var scanErr error
+		if withIntervals {
+			scanErr = rows.Scan(&sym, &td, &ver, &ridge, &lgbm, &ens, &predEx, &calProb, &calMethod, &psiSt, &uncertainty, &ciLow, &ciHigh)
+		} else {
+			scanErr = rows.Scan(&sym, &td, &ver, &ridge, &lgbm, &ens, &predEx, &calProb, &calMethod, &psiSt)
+		}
+		if scanErr != nil {
 			continue
 		}
 		if _, exists := out[sym]; exists {
@@ -110,6 +135,8 @@ ORDER BY trade_date DESC`, args...)
 			HasCalibratedProb: calProb.Valid,
 			CalibrationMethod: calMethod,
 			PSIStatus:         psiSt,
+			PredUncertainty:   uncertainty.Float64, HasUncertainty: uncertainty.Valid && uncertainty.Float64 >= 0 && !math.IsNaN(uncertainty.Float64) && !math.IsInf(uncertainty.Float64, 0),
+			PredCILow: ciLow.Float64, HasCILow: ciLow.Valid, PredCIHigh: ciHigh.Float64, HasCIHigh: ciHigh.Valid,
 		}
 	}
 	// Load the latest 10-day ensemble prediction independently; missing/old schemas fail closed.
@@ -302,6 +329,44 @@ func (s *Service) loadPickRolloutConfig(ctx context.Context, mkt, module string)
 		}
 	}
 	return cfg
+}
+
+func pickP5BlendScoreWithML(mkt, regime string, rule float64, pred pickMLPred, rankIC float64, gate bool) (float64, float64, bool) {
+	score, weight, used := blendPickScoreWithMLV3(mkt, regime, rule, pred.EnsembleScore, pred.EnsembleScore10d, rankIC, pred.CalibratedProb, pred.Has10d, pred.Resonance, gate)
+	if !used {
+		return score, weight, used
+	}
+	if pred.HasUncertainty {
+		weight *= math.Max(0.4, math.Min(1.0, 1.0-0.35*pred.PredUncertainty))
+		weight = math.Round(weight*10000) / 10000
+		target := pred.EnsembleScore
+		if pred.Has10d && pred.EnsembleScore10d > 0 && pred.EnsembleScore10d <= 100 {
+			w5 := 0.60
+			switch strings.ToUpper(strings.TrimSpace(mkt)) {
+			case "US":
+				w5 = 0.62
+			case "HK":
+				w5 = 0.58
+			}
+			switch strings.ToLower(strings.TrimSpace(regime)) {
+			case "low_vol_trend":
+				w5 = math.Min(0.78, w5+0.12)
+			case "high_vol_chop":
+				w5 = 0.52
+			case "bear":
+				w5 = 0.58
+			}
+			target = w5*pred.EnsembleScore + (1-w5)*pred.EnsembleScore10d
+			if pred.Resonance {
+				target = math.Min(100, target+2)
+			}
+		}
+		score = math.Round(((1-weight)*rule+weight*target)*100) / 100
+	}
+	if pred.HasCILow && pred.PredCILow > 0 {
+		score = math.Min(100, score+1.5)
+	}
+	return score, weight, used
 }
 
 func blendPickScoreWithMLV2(rule, ml5, ml10, rankIC, calibrated float64, has10, resonance, gate bool) (float64, float64, bool) {

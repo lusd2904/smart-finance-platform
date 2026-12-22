@@ -65,6 +65,10 @@ var JobGroups = map[string]QueueName{
 	"earnings_calendar_sync": QueueMarket,
 	"symbol_detail_snapshot": QueueMarket,
 	"split_adjust":           QueueMarket,
+	"sector_backfill":        QueueMarket,
+	"microstructure_compute": QueueMarket,
+	"smart_money_sync":       QueueMarket,
+	"macro_calendar_sync":    QueueMarket,
 
 	// quant-worker queue
 	"factor_scan":              QueueQuant,
@@ -78,21 +82,22 @@ var JobGroups = map[string]QueueName{
 	"reconcile_unknown_orders": QueueQuant,
 
 	// notify-worker (llm) queue
-	"sentiment_collect":  QueueLLM,
-	"sentiment_analyze":  QueueLLM,
-	"watchlist_analyze":  QueueLLM,
-	"daily_review":       QueueLLM,
-	"req_send":           QueueLLM,
-	"req_summarize":      QueueLLM,
-	"feishu_push":        QueueLLM,
-	"stock_pick_run":     QueueLLM,
-	"market_review":      QueueLLM,
-	"ai_analyze":         QueueLLM,
-	"ai_batch":           QueueLLM,
-	"user_notice":        QueueLLM,
-	"learner_run":        QueueLLM,
-	"research_reanalyze": QueueLLM,
-	"symbol_ai_digest":   QueueLLM,
+	"sentiment_collect":   QueueLLM,
+	"sentiment_analyze":   QueueLLM,
+	"watchlist_analyze":   QueueLLM,
+	"daily_review":        QueueLLM,
+	"req_send":            QueueLLM,
+	"req_summarize":       QueueLLM,
+	"feishu_push":         QueueLLM,
+	"stock_pick_run":      QueueLLM,
+	"market_review":       QueueLLM,
+	"ai_analyze":          QueueLLM,
+	"ai_batch":            QueueLLM,
+	"user_notice":         QueueLLM,
+	"learner_run":         QueueLLM,
+	"research_reanalyze":  QueueLLM,
+	"symbol_ai_digest":    QueueLLM,
+	"falsification_watch": QueueLLM,
 }
 
 func QueueKey(q QueueName) string {
@@ -117,8 +122,10 @@ func SlowIndexKey(q QueueName) string {
 
 // SlowLLMJobTypes identifies slow jobs eligible for fast-lane bypass promotion.
 var SlowLLMJobTypes = map[string]bool{
-	"stock_pick_run": true,
-	"learner_run":    true,
+	"stock_pick_run":     true,
+	"learner_run":        true,
+	"research_reanalyze": true,
+	"ai_batch":           true,
 }
 
 func GroupFor(jobType string) QueueName {

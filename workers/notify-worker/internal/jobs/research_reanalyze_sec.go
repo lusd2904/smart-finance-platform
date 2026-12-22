@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
@@ -23,6 +24,10 @@ import (
 // ---------- SEC 新闻稿 ----------
 
 var rrPublicIRHTTP = httpx.NewSafePublicHTTPClient(25 * time.Second)
+var rrP4CIKCache = struct {
+	sync.RWMutex
+	values map[string]string
+}{values: map[string]string{}}
 
 func rrSecGet(ctx context.Context, url string) ([]byte, error) {
 	if err := ctxutil.Sleep(ctx, 150*time.Millisecond); err != nil {
@@ -72,9 +77,19 @@ func rrSecGet(ctx context.Context, url string) ([]byte, error) {
 }
 
 func rrCIK(ctx context.Context, db *sql.DB, sym string) (string, error) {
+	key := strings.ToUpper(strings.TrimSpace(sym))
+	rrP4CIKCache.RLock()
+	cached := rrP4CIKCache.values[key]
+	rrP4CIKCache.RUnlock()
+	if cached != "" {
+		return cached, nil
+	}
 	var cik sql.NullString
 	_ = db.QueryRowContext(ctx, `SELECT cik FROM research_earnings_calendar WHERE symbol=? AND cik IS NOT NULL AND cik<>'' LIMIT 1`, sym).Scan(&cik)
 	if cik.String != "" {
+		rrP4CIKCache.Lock()
+		rrP4CIKCache.values[key] = cik.String
+		rrP4CIKCache.Unlock()
 		return cik.String, nil
 	}
 	b, err := rrSecGet(ctx, "https://www.sec.gov/files/company_tickers.json")
@@ -91,7 +106,11 @@ func rrCIK(ctx context.Context, db *sql.DB, sym string) (string, error) {
 	want := strings.ReplaceAll(strings.ToUpper(sym), ".", "-")
 	for _, v := range raw {
 		if strings.ToUpper(v.Ticker) == want {
-			return fmt.Sprintf("%010d", v.CIK), nil
+			result := fmt.Sprintf("%010d", v.CIK)
+			rrP4CIKCache.Lock()
+			rrP4CIKCache.values[key] = result
+			rrP4CIKCache.Unlock()
+			return result, nil
 		}
 	}
 	return "", fmt.Errorf("SEC 无 %s 的 CIK", sym)
@@ -163,6 +182,8 @@ func rrLatestRelease(ctx context.Context, db *sql.DB, sym string) (rrHit, error)
 				return rrHit{r.Acc[i], r.Form[i], acpt}, nil
 			}
 		case "20-F", "40-F":
+			return rrHit{r.Acc[i], r.Form[i], acpt}, nil
+		case "10-Q", "10-K":
 			return rrHit{r.Acc[i], r.Form[i], acpt}, nil
 		}
 	}

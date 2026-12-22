@@ -16,9 +16,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 )
 
 const (
@@ -57,14 +59,14 @@ func earnGet(ctx context.Context, url string, hdr map[string]string) ([]byte, in
 		resp, err := earnHTTP.Do(req)
 		if err != nil {
 			lastErr = err
-			time.Sleep(time.Duration(attempt+1) * 2 * time.Second)
+			_ = ctxutil.Sleep(ctx, time.Duration(attempt+1)*2*time.Second)
 			continue
 		}
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 30<<20))
 		resp.Body.Close()
 		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("http %d", resp.StatusCode)
-			time.Sleep(time.Duration(attempt+1) * 3 * time.Second)
+			_ = ctxutil.Sleep(ctx, time.Duration(attempt+1)*3*time.Second)
 			continue
 		}
 		return b, resp.StatusCode, nil
@@ -73,7 +75,7 @@ func earnGet(ctx context.Context, url string, hdr map[string]string) ([]byte, in
 }
 
 func secGet(ctx context.Context, url string) ([]byte, error) {
-	time.Sleep(150 * time.Millisecond) // SEC 限速 10 req/s
+	_ = ctxutil.Sleep(ctx, 150*time.Millisecond) // SEC 限速 10 req/s
 	b, code, err := earnGet(ctx, url, map[string]string{"User-Agent": secUA(), "Accept-Encoding": "identity"})
 	if err != nil {
 		return nil, err
@@ -115,18 +117,31 @@ func (s *Service) researchUniverse(ctx context.Context) ([]researchSym, error) {
 			out[i].CIK = ciks[k]
 		}
 	}
-	return out, nil
+	unique := make([]researchSym, 0, len(out))
+	seen := make(map[string]bool, len(out))
+	for _, item := range out {
+		if !seen[strings.ToUpper(item.Symbol)] {
+			seen[strings.ToUpper(item.Symbol)] = true
+			unique = append(unique, item)
+		}
+	}
+	return unique, nil
 }
 
-var cikCache struct {
+var cikCache = struct {
+	sync.RWMutex
 	at time.Time
 	m  map[string]string
-}
+}{}
 
 func (s *Service) secTickerCIKs(ctx context.Context) (map[string]string, error) {
+	cikCache.RLock()
 	if cikCache.m != nil && time.Since(cikCache.at) < 12*time.Hour {
-		return cikCache.m, nil
+		cached := cikCache.m
+		cikCache.RUnlock()
+		return cached, nil
 	}
+	cikCache.RUnlock()
 	b, err := secGet(ctx, "https://www.sec.gov/files/company_tickers.json")
 	if err != nil {
 		return nil, err
@@ -145,7 +160,9 @@ func (s *Service) secTickerCIKs(ctx context.Context) (map[string]string, error) 
 			m[t] = fmt.Sprintf("%010d", v.CIK)
 		}
 	}
+	cikCache.Lock()
 	cikCache.m, cikCache.at = m, time.Now()
+	cikCache.Unlock()
 	return m, nil
 }
 
@@ -326,7 +343,7 @@ ON DUPLICATE KEY UPDATE
 			}
 			n++
 		}
-		time.Sleep(400 * time.Millisecond)
+		_ = ctxutil.Sleep(ctx, 400*time.Millisecond)
 	}
 	if fails > 0 && n == 0 {
 		return n, lastErr
@@ -351,16 +368,21 @@ func (s *Service) syncAVCalendar(ctx context.Context, uni []researchSym) (int, i
 	if err != nil {
 		return 0, 0, fmt.Errorf("av csv parse (%d rows) %.120s: %w", len(recs), string(b), err)
 	}
-	if len(recs) < 2 {
+	if len(recs) < 2 || len(recs[0]) == 0 {
 		return 0, 0, fmt.Errorf("av csv parse: %d rows %.120s", len(recs), string(b))
+	}
+	idx := map[string]int{}
+	for i, h := range recs[0] {
+		idx[strings.ToLower(strings.TrimSpace(h))] = i
+	}
+	for _, required := range []string{"symbol", "reportdate", "fiscaldateending", "estimate"} {
+		if _, ok := idx[required]; !ok {
+			return 0, 0, fmt.Errorf("av csv missing header %s", required)
+		}
 	}
 	want := map[string]bool{}
 	for _, u := range uni {
 		want[strings.ToUpper(u.Symbol)] = true
-	}
-	idx := map[string]int{}
-	for i, h := range recs[0] {
-		idx[h] = i
 	}
 	n := 0
 	for _, r := range recs[1:] {
@@ -371,8 +393,8 @@ func (s *Service) syncAVCalendar(ctx context.Context, uni []researchSym) (int, i
 		if !want[sym] {
 			continue
 		}
-		rep := r[idx["reportDate"]]
-		fde := r[idx["fiscalDateEnding"]]
+		rep := r[idx["reportdate"]]
+		fde := r[idx["fiscaldateending"]]
 		if len(rep) != 10 || len(fde) < 7 {
 			continue
 		}
@@ -490,9 +512,11 @@ func (s *Service) findRelease(ctx context.Context, cik string, since, cutoff tim
 		}
 		switch form {
 		case "8-K", "8-K/A":
-			if strings.Contains(items, "2.02") && form == "8-K" {
+			if strings.Contains(items, "2.02") {
 				hits = append(hits, h)
 			}
+		case "10-Q", "10-Q/A", "10-K", "10-K/A":
+			hits = append(hits, h)
 		case "6-K":
 			inWindow := expected.Valid && fd.Sub(expected.Time) >= -72*time.Hour && fd.Sub(expected.Time) <= 96*time.Hour
 			if inWindow || s.sixKLooksLikeEarnings(ctx, h.URL) {
@@ -620,12 +644,12 @@ WHERE status='scheduled' AND expected_date BETWEEN ? AND ?`, today.AddDate(0, 0,
 		if period == "" {
 			period = "F" + h.Date[:7]
 		}
-		filedAt := strings.Replace(strings.TrimSuffix(h.Accepted, ".000Z"), "T", " ", 1)
-		if len(filedAt) < 19 {
-			filedAt = h.Date + " 00:00:00"
+		filedAt := h.Date + " 00:00:00"
+		if accepted, err := time.Parse(time.RFC3339, h.Accepted); err == nil {
+			filedAt = accepted.UTC().Format("2006-01-02 15:04:05")
 		}
 		ft := "domestic"
-		if h.Form != "8-K" {
+		if h.Form == "6-K" || h.Form == "20-F" || h.Form == "40-F" {
 			ft = "foreign"
 		}
 		if _, err := s.db.ExecContext(ctx, `INSERT INTO research_earnings_calendar(symbol,fiscal_period,expected_date,source,cik,filer_type,form,accession_no,filed_at,release_url,status)

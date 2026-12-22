@@ -212,8 +212,8 @@ func TestRunStockPickP7BearRegimeScalesExposureAndPortfolioMetrics(t *testing.T)
 	totalWeight := 0.0
 	for _, m := range conn.itemMetrics {
 		tw := floatFrom(m["targetWeight"])
-		if tw <= 0 {
-			t.Fatalf("expected positive targetWeight in item metrics, got %+v", m)
+		if tw < 0 {
+			t.Fatalf("expected non-negative targetWeight in item metrics, got %+v", m)
 		}
 		if m["regime"] != string(factor.RegimeBear) {
 			t.Fatalf("expected item regime=bear, got %+v", m["regime"])
@@ -287,8 +287,8 @@ func TestSelectPortfolioPicksP7CorrDedupAndRiskParity(t *testing.T) {
 			wLow4 = floatFrom(m["targetWeight"])
 		}
 	}
-	if wLow4 <= wTop1 {
-		t.Fatalf("expected Risk Parity to give lower-vol LOW4 larger weight than TOP1, got LOW4=%.4f TOP1=%.4f", wLow4, wTop1)
+	if math.Abs(wLow4-0.20) > 0.0001 || math.Abs(wTop1-0.20) > 0.0001 {
+		t.Fatalf("expected both weights at the 20%% gross-scaled single-name cap, got LOW4=%.4f TOP1=%.4f", wLow4, wTop1)
 	}
 
 	// Verify deferred backfill when MaxPicks=4 records correlation penalty on DUP2

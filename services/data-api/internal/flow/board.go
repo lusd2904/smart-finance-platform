@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/cache"
@@ -32,9 +33,41 @@ var sectorFS = map[string]string{
 	"concept":  "m:90+t:3",
 }
 
+type boardCall struct {
+	done  chan struct{}
+	value map[string]interface{}
+}
+
+type boardGroup struct {
+	mu    sync.Mutex
+	calls map[string]*boardCall
+}
+
+func (g *boardGroup) do(key string, fn func() map[string]interface{}) map[string]interface{} {
+	g.mu.Lock()
+	if call := g.calls[key]; call != nil {
+		g.mu.Unlock()
+		<-call.done
+		return call.value
+	}
+	if g.calls == nil {
+		g.calls = make(map[string]*boardCall)
+	}
+	call := &boardCall{done: make(chan struct{})}
+	g.calls[key] = call
+	g.mu.Unlock()
+	call.value = fn()
+	g.mu.Lock()
+	delete(g.calls, key)
+	close(call.done)
+	g.mu.Unlock()
+	return call.value
+}
+
 type Service struct {
 	Cache  *cache.Cache
 	Client *http.Client
+	group  boardGroup
 }
 
 func New(cacheClient *cache.Cache) *Service {
@@ -62,64 +95,60 @@ func (s *Service) GetBoard(ctx context.Context, sectorKind string, limit int) ma
 			return cached
 		}
 	}
-	sectors := s.fetchSectors(kind, limit)
-	staleFallback := false
-	if len(sectors) == 0 && s.Cache != nil {
-		if stale, err := s.Cache.GetJSON(ctx, staleKey); err == nil && stale != nil && stale["sectors"] != nil {
-			stale["stale"] = true
-			return stale
+	return s.group.do(cacheKey, func() map[string]interface{} {
+		if s.Cache != nil {
+			if cached, err := s.Cache.GetJSON(ctx, cacheKey); err == nil && cached != nil && cached["sectors"] != nil {
+				return cached
+			}
 		}
-		staleFallback = true
-	} else if len(sectors) == 0 {
-		staleFallback = true
-	}
-	industry := []map[string]interface{}{}
-	concept := []map[string]interface{}{}
-	if kind == "concept" {
-		concept = sectors
-	} else {
-		industry = sectors
-	}
-	payload := map[string]interface{}{
-		"asOf":         timeutil.NowBeijing().Format("2006-01-02 15:04:05"),
-		"tradeDate":    time.Now().Format("2006-01-02"),
-		"sectorKind":   kind,
-		"sectors":      sectors,
-		"industry":     industry,
-		"concept":      concept,
-		"limitUp":      []interface{}{},
-		"limitUpCount": 0,
-		"lhb":          []interface{}{},
-		"calendar":     map[string]interface{}{"date": time.Now().Format("2006-01-02"), "macro": []interface{}{}, "earnings": []interface{}{}},
-		"sources":      map[string]interface{}{"sectors": "eastmoney", "limitUp": "eastmoney", "lhb": "eastmoney", "calendar": "nasdaq"},
-		"stale":        staleFallback,
-	}
-	if s.Cache != nil {
-		_ = s.Cache.SetJSON(ctx, cacheKey, payload, 90)
-		if len(sectors) > 0 {
-			_ = s.Cache.SetJSON(ctx, staleKey, payload, 3600)
+		sectors := s.fetchSectors(ctx, kind, limit)
+		staleFallback := len(sectors) == 0
+		if staleFallback && s.Cache != nil {
+			if stale, err := s.Cache.GetJSON(ctx, staleKey); err == nil && stale != nil && stale["sectors"] != nil {
+				stale["stale"] = true
+				return stale
+			}
 		}
-	}
-	return payload
+		industry := []map[string]interface{}{}
+		concept := []map[string]interface{}{}
+		if kind == "concept" {
+			concept = sectors
+		} else {
+			industry = sectors
+		}
+		beijingNow := timeutil.NowBeijing()
+		payload := map[string]interface{}{
+			"asOf": beijingNow.Format("2006-01-02 15:04:05"), "tradeDate": beijingNow.Format("2006-01-02"),
+			"sectorKind": kind, "sectors": sectors, "industry": industry, "concept": concept,
+			"sources": map[string]string{"sectors": "eastmoney"}, "stale": staleFallback,
+		}
+		if s.Cache != nil {
+			_ = s.Cache.SetJSON(ctx, cacheKey, payload, 90)
+			if len(sectors) > 0 {
+				_ = s.Cache.SetJSON(ctx, staleKey, payload, 3600)
+			}
+		}
+		return payload
+	})
 }
 
-func (s *Service) fetchSectors(kind string, limit int) []map[string]interface{} {
+func (s *Service) fetchSectors(ctx context.Context, kind string, limit int) []map[string]interface{} {
 	fs, ok := sectorFS[kind]
 	if !ok {
 		fs = sectorFS["industry"]
 	}
-	items := s.fetchSectorsFrom(eastmoneyPush2Base, fs, limit)
+	items := s.fetchSectorsFrom(ctx, eastmoneyPush2Base, fs, limit)
 	if len(items) == 0 {
-		items = s.fetchSectorsFrom(eastmoneyDelayBase, fs, limit)
+		items = s.fetchSectorsFrom(ctx, eastmoneyDelayBase, fs, limit)
 	}
 	return items
 }
 
-func (s *Service) fetchSectorsFrom(base, fs string, limit int) []map[string]interface{} {
+func (s *Service) fetchSectorsFrom(ctx context.Context, base, fs string, limit int) []map[string]interface{} {
 	url := fmt.Sprintf(
 		"%s/api/qt/clist/get?pn=1&pz=%d&po=1&np=1&fltt=2&invt=2&fid=f62&fs=%s&fields=f12,f14,f2,f3,f62,f184,f204,f205",
 		base, limit, fs)
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil
 	}

@@ -62,7 +62,9 @@ type lrnFakeConn struct{ d *lrnFakeDriver }
 
 func (c *lrnFakeConn) Prepare(string) (driver.Stmt, error) { return nil, nil }
 func (c *lrnFakeConn) Close() error                        { return nil }
-func (c *lrnFakeConn) Begin() (driver.Tx, error)           { return c.BeginTx(context.Background(), driver.TxOptions{}) }
+func (c *lrnFakeConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
 func (c *lrnFakeConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	return &lrnFakeTx{d: c.d}, nil
 }
@@ -76,8 +78,8 @@ func (c *lrnFakeConn) QueryContext(_ context.Context, query string, _ []driver.N
 	if strings.Contains(query, "FROM algo_model_versions a") {
 		actJSON := `{"weights":{"trend":0.26,"priceAction":0.12,"momentum":0.16,"breakout":0.14,"volumeFlow":0.11,"reversion":0.07,"volatility":0.09,"liquidity":0.05},"scoringRule":"legacy"}`
 		return &lrnRows{
-			cols: []string{"id", "prev_id", "params", "activated_at", "params", "bt_metrics"},
-			rows: [][]driver.Value{{int64(2), int64(1), []byte(actJSON), time.Now().Add(-30 * 24 * time.Hour), c.d.prevParams, c.d.prevBM}},
+			cols: []string{"id", "prev_id", "params", "activated_at", "params"},
+			rows: [][]driver.Value{{int64(2), int64(1), []byte(actJSON), time.Now().Add(-30 * 24 * time.Hour), c.d.prevParams}},
 		}, nil
 	}
 	return &lrnRows{cols: []string{"c"}}, nil
@@ -133,8 +135,8 @@ func TestRunLearnerReturnsErrorWhenAllMarketsFailAndMonitorSkipsInvalidPrevBM(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res["decision"] != "ok" || res["reason"] != "invalid previous bt_metrics" {
-		t.Fatalf("expected invalid previous bt_metrics skip, got %+v", res)
+	if res["decision"] != "ok" || res["days"] != 0 {
+		t.Fatalf("expected monitor to wait for shared replay days, got %+v", res)
 	}
 }
 

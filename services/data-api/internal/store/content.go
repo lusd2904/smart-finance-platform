@@ -54,7 +54,7 @@ func (d *DB) GetSymbolContent(ctx context.Context, symbol, market, contentType s
 	if refresh {
 		refreshErr = d.refreshSymbolContent(ctx, symbol, market, contentType)
 	} else {
-		items, _ := d.listCachedContent(ctx, symbol, contentType, limit)
+		items, _ := d.listCachedContent(ctx, symbol, market, contentType, limit)
 		if len(items) == 0 {
 			refreshErr = d.refreshSymbolContent(ctx, symbol, market, contentType)
 		}
@@ -62,7 +62,7 @@ func (d *DB) GetSymbolContent(ctx context.Context, symbol, market, contentType s
 	if refreshErr != nil {
 		// 上游（长桥）失败时降级：返回缓存（含已过期）或空列表 + 提示，不再 500
 		log.Printf("symbol content %s %s %s: upstream failed: %v", symbol, market, contentType, refreshErr)
-		items, _ := d.listCachedContentAny(ctx, symbol, contentType, limit)
+		items, _ := d.listCachedContentAny(ctx, symbol, market, contentType, limit)
 		if items == nil {
 			items = []map[string]interface{}{}
 		}
@@ -83,7 +83,7 @@ func (d *DB) GetSymbolContent(ctx context.Context, symbol, market, contentType s
 			"stale": true, "message": msg,
 		}, nil
 	}
-	items, err := d.listCachedContent(ctx, symbol, contentType, limit)
+	items, err := d.listCachedContent(ctx, symbol, market, contentType, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -93,12 +93,12 @@ func (d *DB) GetSymbolContent(ctx context.Context, symbol, market, contentType s
 	}, nil
 }
 
-func (d *DB) listCachedContent(ctx context.Context, symbol, contentType string, limit int) ([]map[string]interface{}, error) {
+func (d *DB) listCachedContent(ctx context.Context, symbol, market, contentType string, limit int) ([]map[string]interface{}, error) {
 	rows, err := d.sql.QueryContext(ctx, `
 SELECT title, summary, source_link, published_at, source_item_id
 FROM symbol_content_cache
-WHERE symbol = ? AND content_type = ? AND (expires_at IS NULL OR expires_at > NOW())
-ORDER BY published_at DESC LIMIT ?`, symbol, contentType, limit)
+WHERE symbol = ? AND market = ? AND content_type = ? AND (expires_at IS NULL OR expires_at > NOW())
+ORDER BY published_at DESC LIMIT ?`, symbol, market, contentType, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -119,12 +119,12 @@ ORDER BY published_at DESC LIMIT ?`, symbol, contentType, limit)
 	return items, rows.Err()
 }
 
-func (d *DB) listCachedContentAny(ctx context.Context, symbol, contentType string, limit int) ([]map[string]interface{}, error) {
+func (d *DB) listCachedContentAny(ctx context.Context, symbol, market, contentType string, limit int) ([]map[string]interface{}, error) {
 	rows, err := d.sql.QueryContext(ctx, `
 SELECT title, summary, source_link, published_at, source_item_id
 FROM symbol_content_cache
-WHERE symbol = ? AND content_type = ?
-ORDER BY published_at DESC LIMIT ?`, symbol, contentType, limit)
+WHERE symbol = ? AND market = ? AND content_type = ?
+ORDER BY published_at DESC LIMIT ?`, symbol, market, contentType, limit)
 	if err != nil {
 		return nil, err
 	}

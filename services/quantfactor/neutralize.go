@@ -77,11 +77,27 @@ type MultiSourceInputs struct {
 	ABSANovelty     float64
 	HighRiskCount   int
 
-	HasSectorFlow   bool
-	SectorChangePct float64
-	SectorHeatScore float64
-	AnomalyScore    float64
-	TurnoverZ       float64
+	HasSectorFlow     bool
+	SectorChangePct   float64
+	SectorHeatScore   float64
+	AnomalyScore      float64
+	TurnoverZ         float64
+	SentMom           float64
+	Disagreement      float64
+	AnomalyType       string
+	CLV               float64
+	ChipZ             float64
+	NewsResonance     bool
+	PiotroskiFScore   float64
+	Accruals          float64
+	HasQualityMetrics bool
+	MicroScore        float64
+	HasMicro          bool
+	SmartMoneyScore   float64
+	HasSmartMoney     bool
+	FilingChangeScore float64
+	RiskToneDelta     float64
+	HasFilingDiff     bool
 }
 
 // FactorQCState summarizes rolling QC effectiveness and automatic pruning status for a factor.
@@ -99,12 +115,20 @@ type FactorQCState struct {
 
 // CrossSectionInput is one security observation passed into ScoreCrossSection.
 type CrossSectionInput struct {
-	Symbol     string
-	Market     string
-	Industry   string
-	MarketCap  float64
-	Components FamilyScore
-	Multi      MultiSourceInputs
+	Symbol           string
+	Market           string
+	Industry         string
+	MarketCap        float64
+	Components       FamilyScore
+	Multi            MultiSourceInputs
+	PrecomputedMulti any
+}
+
+// MultiSourceFamilies carries precomputed channels so upstream QC can avoid an inverse mapping.
+type MultiSourceFamilies struct {
+	Fundamental *float64
+	Sentiment   *float64
+	SectorFlow  *float64
 }
 
 // CrossSectionOptions configures P5 cross-sectional neutralization & version fallback.
@@ -201,9 +225,10 @@ func CanonicalFactorKey(key string) (string, bool) {
 // Uncovered channels remain nil so downstream cross-sectional scoring never penalizes missing coverage.
 func ComputeMultiSourceFamilies(in MultiSourceInputs) (fundamental, sentiment, sectorFlow *float64) {
 	if in.HasFundamental {
-		f := smoothRamp(in.RatingScore, 30, 85, -35, 35)
+		f := smoothRamp(clamp(in.RatingScore, 0, 100), 30, 85, -35, 35)
 		subSum, subN := 0.0, 0
-		for _, sub := range []float64{in.ValuationScore, in.GrowthScore, in.QualityScore} {
+		for _, rawSub := range []float64{in.ValuationScore, in.GrowthScore, in.QualityScore} {
+			sub := clamp(rawSub, 0, 100)
 			if sub > 0 && !math.IsNaN(sub) && !math.IsInf(sub, 0) {
 				subSum += sub - 50.0
 				subN++
@@ -215,52 +240,54 @@ func ComputeMultiSourceFamilies(in MultiSourceInputs) (fundamental, sentiment, s
 		if in.TargetUpside != 0 && !math.IsNaN(in.TargetUpside) && !math.IsInf(in.TargetUpside, 0) {
 			f += smoothRamp(in.TargetUpside, -25, 45, -10, 10)
 		}
+		if in.HasQualityMetrics {
+			f += clamp((finite(in.PiotroskiFScore, 4.5)-4.5)*2.0, -8, 9)
+			if in.Accruals > 0.10 && isFinite(in.Accruals) {
+				f -= math.Min(12, (in.Accruals-0.10)*80)
+			}
+		}
+		if in.HasFilingDiff {
+			delta := finite(in.RiskToneDelta, 0)
+			// Positive deltas mean risk language increased and should lower the score.
+			filingAdjustment := clamp(-delta*0.25, -10, 4)
+			if delta >= 3 {
+				filingAdjustment -= math.Min(5, 2+(delta-3)*0.5)
+			}
+			if in.FilingChangeScore > 0 && delta >= 0 {
+				filingAdjustment -= math.Min(2, clamp(in.FilingChangeScore, 0, 100)*0.02)
+			}
+			f += clamp(filingAdjustment, -10, 4)
+		}
 		v := roundN(clamp(f, -50, 50), 2)
 		fundamental = &v
 	}
 
 	if in.HasSentiment {
-		normUnit := func(x float64) float64 {
-			if math.IsNaN(x) || math.IsInf(x, 0) {
-				return 0
-			}
-			if math.Abs(x) <= 1.2 {
-				return clamp(x*100.0, -100, 100)
-			}
-			return clamp(x, -100, 100)
+		absa100 := clamp(finite(in.ABSAScore, 0), -100, 100)
+		prop100 := clamp(finite(in.PropagatedScore, 0), -100, 100)
+		sentBase := clamp(finite(in.SentimentScore, 0), -100, 100)
+		// SentimentScore is an aggregate; prefer source-level scores when available to
+		// avoid counting the same ABSA/propagated information twice.
+		if absa100 != 0 || prop100 != 0 {
+			sentBase = 0
 		}
-		sentBase := clamp(in.SentimentScore, -100, 100) * 0.50
-		absa100 := normUnit(in.ABSAScore)
-		prop100 := normUnit(in.PropagatedScore)
-		s := sentBase*0.42 +
+		s := sentBase*0.21 +
 			absa100*0.50*0.28 +
 			clamp(in.TSZScore*12.0, -25, 25)*0.22 +
 			clamp(in.CSRank*35.0, -35, 35)*0.16 +
 			prop100*0.45*0.18 +
-			smoothRamp(in.Divergence, -2.5, 2.5, -6, 6)
-		if in.ABSANovelty > 0 || in.ABSASurprise != 0 {
-			direction := 0.0
-			surprise := in.ABSASurprise
-			if !isFinite(surprise) {
-				surprise = 0
-			}
-			if surprise > 0 {
-				direction = 1
-			} else if surprise < 0 {
-				direction = -1
-			} else if s > 0 {
-				direction = 1
-			} else if s < 0 {
-				direction = -1
-			}
-			novelty := in.ABSANovelty
-			if !isFinite(novelty) {
-				novelty = 0
-			}
-			s += direction * 12.0 * clamp(novelty, 0, 1)
+			divergenceAdjustment(in.TSZScore, in.Divergence)
+		if in.SentMom != 0 && isFinite(in.SentMom) {
+			s += clamp(in.SentMom*0.25, -6, 6)
 		}
-		if in.HighRiskCount > 0 && s > 35 {
-			s = 35
+		if in.Disagreement >= 0.45 && isFinite(in.Disagreement) {
+			s *= 1 - 0.3*clamp(in.Disagreement, 0, 1)
+		}
+		if in.ABSANovelty > 0 || in.ABSASurprise != 0 {
+			s += 12.0 * math.Tanh(finite(in.ABSASurprise, 0)/1.5) * clamp(finite(in.ABSANovelty, 0), 0, 1)
+		}
+		if in.HighRiskCount > 0 {
+			s = math.Min(s-15.0*float64(in.HighRiskCount), -5.0)
 		}
 		v := roundN(clamp(s, -50, 50), 2)
 		sentiment = &v
@@ -271,10 +298,89 @@ func ComputeMultiSourceFamilies(in MultiSourceInputs) (fundamental, sentiment, s
 			smoothRamp(in.SectorHeatScore, 20, 80, -10, 12) +
 			smoothRamp(in.AnomalyScore, -30, 80, -8, 12) +
 			smoothRamp(in.TurnoverZ, -1.5, 3.0, -6, 8)
+		switch in.AnomalyType {
+		case "stalling_distribution":
+			sf -= 8
+		case "panic_selloff":
+			sf -= 5
+		case "breakout_up":
+			sf += 4
+			if in.NewsResonance {
+				sf += 3
+			}
+		case "panic_absorption":
+			sf += 3
+		}
+		sf += clamp(finite(in.CLV, 0)*4, -4, 4) + clamp(finite(in.ChipZ, 0)*2.5, -5, 5)
+		if in.HasMicro {
+			sf += 0.25 * clamp(finite(in.MicroScore, 0), -50, 50)
+		}
+		if in.HasSmartMoney {
+			sf += 0.30 * clamp(finite(in.SmartMoneyScore, 0), -50, 50)
+		}
 		v := roundN(clamp(sf, -50, 50), 2)
 		sectorFlow = &v
 	}
 	return fundamental, sentiment, sectorFlow
+}
+
+func precomputedFamilies(v any) (fundamental, sentiment, sectorFlow *float64, ok bool) {
+	switch x := v.(type) {
+	case MultiSourceFamilies:
+		return x.Fundamental, x.Sentiment, x.SectorFlow, true
+	case *MultiSourceFamilies:
+		if x != nil {
+			return x.Fundamental, x.Sentiment, x.SectorFlow, true
+		}
+	case map[string]float64:
+		f, fok := x["fundamental"]
+		s, sok := x["sentiment"]
+		sf, sfok := x["sectorFlow"]
+		var fp, sp, sfp *float64
+		if fok {
+			fp = &f
+		}
+		if sok {
+			sp = &s
+		}
+		if sfok {
+			sfp = &sf
+		}
+		return fp, sp, sfp, true
+	case map[string]*float64:
+		return x["fundamental"], x["sentiment"], x["sectorFlow"], true
+	case map[string]any:
+		get := func(key string) *float64 {
+			if v, exists := x[key]; exists {
+				switch n := v.(type) {
+				case float64:
+					return &n
+				case *float64:
+					return n
+				}
+			}
+			return nil
+		}
+		return get("fundamental"), get("sentiment"), get("sectorFlow"), true
+	}
+	return nil, nil, nil, false
+}
+
+func divergenceAdjustment(sentZ, divergence float64) float64 {
+	if !isFinite(sentZ) || !isFinite(divergence) {
+		return 0
+	}
+	if divergence <= 0 {
+		return 1.5 * math.Tanh(-divergence/2.5)
+	}
+	retZ := sentZ - divergence
+	penalty := 2.0
+	if sentZ > 0 && retZ < 0 {
+		penalty = 5.0
+	} else if sentZ > 0 {
+		penalty = 1.25
+	}
+	return -penalty * math.Tanh(divergence/2.5)
 }
 
 // CombineWithMultiSource combines single-symbol 8 technical families with available
@@ -317,6 +423,35 @@ func CombineWithMultiSource(comp FamilyScore, multi MultiSourceInputs, weights m
 	if wSum > 0 {
 		sc.Total = roundN(clamp(50.0+weighted/wSum-comp.RiskPenalty, 0, 100), 2)
 	}
+	return sc
+}
+
+func combineWithPrecomputed(comp FamilyScore, multi MultiSourceInputs, pre any, weights map[string]float64) Score {
+	if pre == nil {
+		return CombineWithMultiSource(comp, multi, weights)
+	}
+	f, s, sf, ok := precomputedFamilies(pre)
+	if !ok {
+		return CombineWithMultiSource(comp, multi, weights)
+	}
+	eff := NormalizeAllWeights(weights)
+	sc := CombineFamilies(comp, extractCoreWeights(eff))
+	sc.Fundamental, sc.Sentiment, sc.SectorFlow = f, s, sf
+	weighted, wsum := 0.0, 0.0
+	for _, key := range AllFactorKeys {
+		if eff[key] <= 0 {
+			continue
+		}
+		v := extractFactorRawValue(comp, f, s, sf, key)
+		if isFinite(v) {
+			weighted += eff[key] * v
+			wsum += eff[key]
+		}
+	}
+	if wsum > 0 {
+		sc.Total = roundN(clamp(50+weighted/wsum-comp.RiskPenalty, 0, 100), 2)
+	}
+	sc.ScoringMode = ModeLegacy
 	return sc
 }
 
@@ -427,6 +562,10 @@ func WinsorizeMAD(xs []float64, k float64) []float64 {
 // NeutralizeOLS regresses cross-sectional values against standardized ln(marketCap)
 // and industry dummy variables via ridge-regularized OLS (λ=1e-6), returning residual alpha.
 func NeutralizeOLS(values []float64, industries []string, logCaps []float64) []float64 {
+	return neutralizeOLS(values, industries, logCaps, true)
+}
+
+func neutralizeOLS(values []float64, industries []string, logCaps []float64, includeIndustries bool) []float64 {
 	out := make([]float64, len(values))
 	copy(out, values)
 
@@ -463,11 +602,13 @@ func NeutralizeOLS(values []float64, industries []string, logCaps []float64) []f
 
 	// Collect industries with at least 2 occurrences; drop the largest industry as OLS reference.
 	indCounts := map[string]int{}
+	indByRow := make(map[int]string, n)
 	for _, i := range validIdx {
 		if i < len(industries) {
 			ind := normIndustry(industries[i])
 			if ind != "" {
 				indCounts[ind]++
+				indByRow[i] = ind
 			}
 		}
 	}
@@ -476,9 +617,22 @@ func NeutralizeOLS(values []float64, industries []string, logCaps []float64) []f
 		cnt  int
 	}
 	var cands []indCount
-	for name, cnt := range indCounts {
-		if cnt >= 2 {
-			cands = append(cands, indCount{name: name, cnt: cnt})
+	otherCount := 0
+	if includeIndustries {
+		for _, i := range validIdx {
+			ind := indByRow[i]
+			if ind == "" || indCounts[ind] == 1 {
+				otherCount++
+				indByRow[i] = "__OTHER__"
+			}
+		}
+		for name, cnt := range indCounts {
+			if cnt >= 2 {
+				cands = append(cands, indCount{name: name, cnt: cnt})
+			}
+		}
+		if otherCount > 0 {
+			cands = append(cands, indCount{name: "__OTHER__", cnt: otherCount})
 		}
 	}
 	sort.Slice(cands, func(a, b int) bool {
@@ -492,9 +646,24 @@ func NeutralizeOLS(values []float64, industries []string, logCaps []float64) []f
 		maxPredictors = 0
 	}
 	var activeInds []string
-	if len(cands) >= 2 && maxPredictors > 0 {
-		for idx := 1; idx < len(cands) && len(activeInds) < maxPredictors; idx++ {
-			activeInds = append(activeInds, cands[idx].name)
+	if includeIndustries && len(cands) >= 2 && maxPredictors > 0 {
+		ref := cands[0].name
+		if ref == "__OTHER__" {
+			for _, c := range cands[1:] {
+				if c.name != "__OTHER__" {
+					ref = c.name
+					break
+				}
+			}
+		}
+		for _, c := range cands {
+			if c.name == ref {
+				continue
+			}
+			if len(activeInds) >= maxPredictors {
+				break
+			}
+			activeInds = append(activeInds, c.name)
 		}
 	}
 	indCol := make(map[string]int, len(activeInds))
@@ -520,7 +689,7 @@ func NeutralizeOLS(values []float64, industries []string, logCaps []float64) []f
 			row[1] = (logCaps[idx] - capMean) / capStd
 		}
 		if idx < len(industries) {
-			if col, ok := indCol[normIndustry(industries[idx])]; ok {
+			if col, ok := indCol[indByRow[idx]]; ok {
 				row[col] = 1.0
 			}
 		}
@@ -732,8 +901,6 @@ func ScoreCrossSection(rows []CrossSectionInput, weights map[string]float64, opt
 		if len(weights) == 0 {
 			mktWeights = DefaultMultiSourceWeights(mkt)
 		}
-		coreOnlyW := extractCoreWeights(mktWeights)
-
 		rawScores := make([]Score, len(idxs))
 		fundPtrs := make([]*float64, len(idxs))
 		sentPtrs := make([]*float64, len(idxs))
@@ -742,8 +909,11 @@ func ScoreCrossSection(rows []CrossSectionInput, weights map[string]float64, opt
 
 		for pos, origIdx := range idxs {
 			r := rows[origIdx]
-			rawScores[pos] = CombineFamilies(r.Components, coreOnlyW)
 			f, s, sf := ComputeMultiSourceFamilies(r.Multi)
+			if pf, ps, pflow, ok := precomputedFamilies(r.PrecomputedMulti); ok {
+				f, s, sf = pf, ps, pflow
+			}
+			rawScores[pos] = combineWithPrecomputed(r.Components, r.Multi, r.PrecomputedMulti, mktWeights)
 			fundPtrs[pos] = f
 			sentPtrs[pos] = s
 			flowPtrs[pos] = sf
@@ -760,7 +930,7 @@ func ScoreCrossSection(rows []CrossSectionInput, weights map[string]float64, opt
 
 		if strings.EqualFold(mode, ModeLegacy) || len(idxs) < minCS {
 			for pos, origIdx := range idxs {
-				sc := rawScores[pos]
+				sc := combineWithPrecomputed(rows[origIdx].Components, rows[origIdx].Multi, rows[origIdx].PrecomputedMulti, mktWeights)
 				sc.Fundamental = fundPtrs[pos]
 				sc.Sentiment = sentPtrs[pos]
 				sc.SectorFlow = flowPtrs[pos]
@@ -807,12 +977,21 @@ func ScoreCrossSection(rows []CrossSectionInput, weights map[string]float64, opt
 			}
 			if validCnt >= 3 {
 				win := WinsorizeMAD(col, madK)
-				resid := NeutralizeOLS(win, industries, logCaps)
+				resid := win
+				if key != "sectorFlow" {
+					resid = NeutralizeOLS(win, industries, logCaps)
+				} else {
+					resid = neutralizeOLS(win, industries, logCaps, false)
+				}
 				stdCols[key] = CrossSectionStandardize(resid, opts.StdMethod)
 			} else {
-				stdCols[key] = col
+				stdCols[key] = make([]float64, len(col))
+				for i := range col {
+					stdCols[key][i] = math.NaN()
+				}
 			}
 		}
+		stdCols = lowdinFactorColumns(stdCols, AllFactorKeys, len(idxs))
 
 		totals := make([]float64, len(idxs))
 		for pos := range idxs {
@@ -856,8 +1035,29 @@ func ScoreCrossSection(rows []CrossSectionInput, weights map[string]float64, opt
 			sc.Fundamental = finiteRoundPtr(stdCols["fundamental"][pos])
 			sc.Sentiment = finiteRoundPtr(stdCols["sentiment"][pos])
 			sc.SectorFlow = finiteRoundPtr(stdCols["sectorFlow"][pos])
+			sc.Attribution = make(map[string]float64, len(AllFactorKeys))
+			attrWeight := 0.0
+			for _, key := range AllFactorKeys {
+				if isFinite(stdCols[key][pos]) && mktWeights[key] > 0 {
+					attrWeight += mktWeights[key]
+				}
+			}
+			for _, key := range AllFactorKeys {
+				v := stdCols[key][pos]
+				if isFinite(v) && mktWeights[key] > 0 {
+					sc.Attribution[key] = roundN(v*mktWeights[key]/math.Max(attrWeight, 1e-12), 4)
+				}
+			}
 			sc.ScoringMode = ModeCSNeutralV1
 			sc.Neutralized = true
+			if tr := stdCols["trend"][pos]; isFinite(tr) {
+				sc.TrendDirection = "flat"
+				if tr > 5 {
+					sc.TrendDirection = "up"
+				} else if tr < -5 {
+					sc.TrendDirection = "down"
+				}
+			}
 			if tStd > 1e-12 {
 				z := roundN((totals[pos]-tMean)/tStd, 4)
 				sc.CSZScore = &z
@@ -951,6 +1151,134 @@ func copyFloatMap(m map[string]float64) map[string]float64 {
 		out[k] = v
 	}
 	return out
+}
+
+// lowdinFactorColumns applies Z (Z'Z/N)^(-1/2) when a complete, well-conditioned
+// cross section is available. Missing multi-source channels remain NaN.
+func lowdinFactorColumns(cols map[string][]float64, keys []string, n int) map[string][]float64 {
+	if n < 20 || len(keys) == 0 {
+		return cols
+	}
+	complete := make([]int, 0, n)
+	for i := 0; i < n; i++ {
+		ok := true
+		for _, k := range keys {
+			if i >= len(cols[k]) || !isFinite(cols[k][i]) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			complete = append(complete, i)
+		}
+	}
+	if len(complete) < 20 {
+		return cols
+	}
+	d := len(keys)
+	g := make([][]float64, d)
+	for i := range g {
+		g[i] = make([]float64, d)
+	}
+	for _, row := range complete {
+		for i := 0; i < d; i++ {
+			for j := 0; j < d; j++ {
+				g[i][j] += cols[keys[i]][row] * cols[keys[j]][row] / float64(len(complete))
+			}
+		}
+	}
+	evals, evecs, ok := jacobiSymmetric(g)
+	if !ok {
+		return cols
+	}
+	minEig, maxEig := math.Inf(1), 0.0
+	for _, v := range evals {
+		if v <= 1e-8 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return cols
+		}
+		minEig = math.Min(minEig, v)
+		maxEig = math.Max(maxEig, v)
+	}
+	if maxEig/minEig > 1e6 {
+		return cols
+	}
+	inv := make([][]float64, d)
+	for i := range inv {
+		inv[i] = make([]float64, d)
+	}
+	for i := 0; i < d; i++ {
+		for j := 0; j < d; j++ {
+			for k := 0; k < d; k++ {
+				inv[i][j] += evecs[i][k] * (1 / math.Sqrt(evals[k])) * evecs[j][k]
+			}
+		}
+	}
+	out := make(map[string][]float64, len(cols))
+	for k, v := range cols {
+		out[k] = append([]float64(nil), v...)
+	}
+	for _, row := range complete {
+		for i, key := range keys {
+			v := 0.0
+			for j, key2 := range keys {
+				v += cols[key2][row] * inv[j][i]
+			}
+			out[key][row] = clamp(v, -50, 50)
+		}
+	}
+	return out
+}
+
+func jacobiSymmetric(a [][]float64) ([]float64, [][]float64, bool) {
+	n := len(a)
+	if n == 0 {
+		return nil, nil, false
+	}
+	v := make([][]float64, n)
+	for i := range v {
+		v[i] = make([]float64, n)
+		v[i][i] = 1
+	}
+	for iter := 0; iter < 100*n*n; iter++ {
+		p, q, max := 0, 1, 0.0
+		for i := 0; i < n; i++ {
+			for j := i + 1; j < n; j++ {
+				if math.Abs(a[i][j]) > max {
+					max = math.Abs(a[i][j])
+					p, q = i, j
+				}
+			}
+		}
+		if max < 1e-10 {
+			break
+		}
+		phi := 0.5 * math.Atan2(2*a[p][q], a[q][q]-a[p][p])
+		c, s := math.Cos(phi), math.Sin(phi)
+		app, aqq, apq := a[p][p], a[q][q], a[p][q]
+		a[p][p] = c*c*app - 2*s*c*apq + s*s*aqq
+		a[q][q] = s*s*app + 2*s*c*apq + c*c*aqq
+		a[p][q], a[q][p] = 0, 0
+		for k := 0; k < n; k++ {
+			if k != p && k != q {
+				akp, akq := a[k][p], a[k][q]
+				a[k][p] = c*akp - s*akq
+				a[p][k] = a[k][p]
+				a[k][q] = s*akp + c*akq
+				a[q][k] = a[k][q]
+			}
+			vkp, vkq := v[k][p], v[k][q]
+			v[k][p] = c*vkp - s*vkq
+			v[k][q] = s*vkp + c*vkq
+		}
+	}
+	e := make([]float64, n)
+	for i := range e {
+		e[i] = a[i][i]
+		if math.IsNaN(e[i]) || math.IsInf(e[i], 0) {
+			return nil, nil, false
+		}
+	}
+	return e, v, true
 }
 
 func normIndustry(s string) string {

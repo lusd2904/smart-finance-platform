@@ -339,6 +339,11 @@ func TestFetchConsultantPositionsAndContextPromptFormatting(t *testing.T) {
 }
 
 func TestExtractMentionedSymbolsAndFormatChatContext(t *testing.T) {
+	for _, text := range []string{"metadata", "pineapple"} {
+		if got := extractMentionedSymbols(text); len(got) != 0 {
+			t.Fatalf("unexpected substring alias in %q: %+v", text, got)
+		}
+	}
 	mentions := extractMentionedSymbols("帮我分析一下 $AAPL 和腾讯控股近期的走势，另外看看 600519")
 	if len(mentions) != 2 {
 		t.Fatalf("expected capped 2 mentions, got %+v", mentions)

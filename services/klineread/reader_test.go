@@ -33,6 +33,18 @@ func TestUpsertReadDailyRange(t *testing.T) {
 	}
 }
 
+func TestTurnoverPassesThroughValueBars(t *testing.T) {
+	turnover := 12345.0
+	bars := []Bar{{Date: "2026-12-20", Turnover: &turnover}}
+	values := ToValueBars(bars)
+	if len(values) != 1 || values[0].Turnover != turnover {
+		t.Fatalf("turnover not passed through: %+v", values)
+	}
+	if got := ToValueBars([]Bar{{}})[0].Turnover; got != 0 {
+		t.Fatalf("missing turnover should default to zero, got %v", got)
+	}
+}
+
 func TestUpsertReadMinuteRange(t *testing.T) {
 	mem := NewMemStore()
 	t1 := time.Date(2026, 9, 11, 9, 31, 0, 0, beijing)

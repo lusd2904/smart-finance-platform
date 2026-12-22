@@ -41,7 +41,7 @@ const splitLogDDL = `CREATE TABLE IF NOT EXISTS market_split_adj_log (
 
 const splitBakDDL = `CREATE TABLE IF NOT EXISTS market_split_adj_backup (
   run_id BIGINT NOT NULL, row_id BIGINT NOT NULL, symbol VARCHAR(32) NOT NULL, trade_date VARCHAR(10) NOT NULL,
-  open_price FLOAT NULL, high_price FLOAT NULL, low_price FLOAT NULL, close_price FLOAT NULL, volume FLOAT NULL,
+  open_price DOUBLE NULL, high_price DOUBLE NULL, low_price DOUBLE NULL, close_price DOUBLE NULL, volume DOUBLE NULL,
   source VARCHAR(32) NULL, backed_up_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (run_id, row_id), KEY ix_msab_sym (symbol), KEY ix_msab_time (backed_up_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci`

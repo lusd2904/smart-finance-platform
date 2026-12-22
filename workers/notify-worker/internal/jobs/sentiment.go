@@ -281,6 +281,10 @@ func (s *Service) RunSentimentAnalyze(ctx context.Context) (map[string]interface
 	dedupSkipped := 0
 	for _, row := range newsRows {
 		newsIDs = append(newsIDs, row.NewsID)
+		if sentP4IsLowEntropy(row.Title, row.Content) {
+			dedupSkipped++
+			continue
+		}
 		if dedup.SeenOrAdd(row.Title) {
 			dedupSkipped++
 			continue // 相似标题（多源转载/跨轮次延后转载）只发一次给模型，ID 仍一起标记已分析
@@ -290,12 +294,18 @@ func (s *Service) RunSentimentAnalyze(ctx context.Context) (map[string]interface
 		})
 	}
 	if len(llmNews) == 0 {
+		clusterStats, clusterErr := s.ClusterAndAnalyzeEvents(ctx, newsRows, candidates)
+		if clusterErr != nil {
+			return nil, clusterErr
+		}
 		if err := markNewsAnalyzedExec(ctx, s.db, newsIDs); err != nil {
 			return nil, err
 		}
 		return map[string]interface{}{
 			"analyzed":     len(newsIDs),
 			"dedupSkipped": dedupSkipped,
+			"clustersHit":  clusterStats.MatchedClusters,
+			"absaImpacts":  clusterStats.ImpactsWritten,
 			"analysisId":   nil,
 			"message":      fmt.Sprintf("本轮 %d 条资讯均与近期已分析快讯重复，已自动去重归档", len(newsIDs)),
 		}, nil
@@ -349,6 +359,10 @@ func (s *Service) RunSentimentAnalyze(ctx context.Context) (map[string]interface
 		"highRiskCount": clusterStats.HighRiskCount,
 		"message":       "分析成功",
 	}, nil
+}
+
+func sentP4IsLowEntropy(title, content string) bool {
+	return strings.TrimSpace(title+content) == "" || newscollect.AssessNewsQuality(title, content, "").IsNoise
 }
 
 func (s *Service) sentimentAutoAnalyze(ctx context.Context) (string, error) {
@@ -609,7 +623,7 @@ func orderSentimentModels(models []aiModelRow) []aiModelRow {
 	preferredCodes := []string{"grok-4.6", "x-ai/grok-4.6"}
 	scopeRank := map[string]int{"sentiment": 30, "global": 20, "chat": 10}
 	for i, m := range models {
-		score := scopeRank[m.Scope]
+		score := scopeRank[strings.ToLower(strings.TrimSpace(m.Scope))] * 100
 		for j, code := range preferredCodes {
 			if m.ModelCode == code {
 				score += 50 - j

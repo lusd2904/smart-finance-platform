@@ -274,7 +274,14 @@ func rrValidate(content, sym string, prior rrRating, params map[string]interface
 	}
 	acct := toF(params["account_size"])
 	if acct <= 0 {
-		acct = 90000
+		switch strOr(params["market"]) {
+		case "HK":
+			acct = 700000
+		case "CN":
+			acct = 650000
+		default:
+			acct = 90000
+		}
 	}
 	maxPct := toF(params["max_position_pct"])
 	if maxPct <= 0 {
@@ -292,7 +299,7 @@ func rrValidate(content, sym string, prior rrRating, params map[string]interface
 			}
 		}
 		if spent > acct*(maxPct+0.5)/100 {
-			errs = append(errs, fmt.Sprintf("仓位 $%.0f 超过约 %.0f%%", spent, maxPct))
+			errs = append(errs, fmt.Sprintf("仓位 %s%.0f 超过约 %.0f%%", rrP4Currency(strOr(params["market"])), spent, maxPct))
 		}
 	}
 	if strings.Contains(prior.AccountRule, "不符合") && !strings.Contains(strOr(j["account_rule"]), "不符合") {
@@ -314,8 +321,12 @@ func rrValidate(content, sym string, prior rrRating, params map[string]interface
 	return md, j, nil
 }
 
-func rrPlanText(j map[string]interface{}) string {
+func rrPlanText(j map[string]interface{}, market ...string) string {
 	plan, _ := j["plan"].([]interface{})
+	mkt := "US"
+	if len(market) > 0 {
+		mkt = market[0]
+	}
 	parts := []string{}
 	for _, x := range plan {
 		m, ok := x.(map[string]interface{})
@@ -323,9 +334,9 @@ func rrPlanText(j map[string]interface{}) string {
 			continue
 		}
 		if toF(m["price"]) > 0 {
-			parts = append(parts, fmt.Sprintf("第%v笔：约$%v买%v股", m["tranche"], m["price"], m["shares"]))
+			parts = append(parts, fmt.Sprintf("第%v笔：约%s%v买%v股", m["tranche"], rrP4Currency(mkt), m["price"], m["shares"]))
 		} else if toF(m["price_below"]) > 0 {
-			parts = append(parts, fmt.Sprintf("第%v笔：跌破约$%v再买%v股", m["tranche"], m["price_below"], m["shares"]))
+			parts = append(parts, fmt.Sprintf("第%v笔：跌破约%s%v再买%v股", m["tranche"], rrP4Currency(mkt), m["price_below"], m["shares"]))
 		}
 	}
 	if len(parts) == 0 {

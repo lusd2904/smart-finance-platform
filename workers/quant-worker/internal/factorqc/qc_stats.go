@@ -139,7 +139,9 @@ func DailyIC(factor, fwd [][]float64) []float64 {
 	}
 	for i := 0; i < n; i++ {
 		ic := spearman(factor[i], fwd[i])
-		if ic != nil {
+		if ic == nil {
+			ics = append(ics, math.NaN())
+		} else {
 			ics = append(ics, *ic)
 		}
 	}
@@ -249,10 +251,18 @@ func neweyWestTStat(ics []float64, lag int) (tStat, pVal *float64) {
 	if lag >= n-1 {
 		lag = n - 2
 	}
-	m := mean(ics)
+	valid := finiteValues(ics)
+	if len(valid) < 3 {
+		return nil, nil
+	}
+	m := mean(valid)
 	res := make([]float64, n)
 	for i, v := range ics {
-		res[i] = v - m
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			res[i] = 0
+		} else {
+			res[i] = v - m
+		}
 	}
 	nf := float64(n)
 	gamma0 := 0.0
@@ -281,21 +291,20 @@ func neweyWestTStat(ics []float64, lag int) (tStat, pVal *float64) {
 		return nil, nil
 	}
 	t := m / se
-	p := math.Erfc(math.Abs(t) / math.Sqrt2)
+	p := studentTwoSidedP(math.Abs(t), n-1)
 	return finitePtr(round4(t)), finitePtr(round4(p))
 }
 
 // factorTurnover computes the average daily replacement rate of the top quantile
 // (Q5) portfolio in [0, 1]. Lower turnover means more stable factor ranks.
-func factorTurnover(factor [][]float64, q int) *float64 {
-	if q < 2 || len(factor) < 2 {
+func factorTurnover(factor [][]float64, q, horizon int) *float64 {
+	if q < 2 || horizon < 1 || len(factor) <= horizon {
 		return nil
 	}
 	minN := MinCrossSection
 	if q > minN {
 		minN = q
 	}
-	var prevTop map[int]struct{}
 	turnSum := 0.0
 	turnDays := 0
 	for i := range factor {
@@ -311,7 +320,6 @@ func factorTurnover(factor [][]float64, q int) *float64 {
 		}
 		n := len(vals)
 		if n < minN {
-			prevTop = nil
 			continue
 		}
 		rks := ranks(vals)
@@ -323,20 +331,22 @@ func factorTurnover(factor [][]float64, q int) *float64 {
 			}
 		}
 		if len(curTop) == 0 {
-			prevTop = nil
 			continue
 		}
-		if len(prevTop) > 0 {
+		if i >= horizon {
+			prevTop := topQuantileSet(factor[i-horizon], q, minN)
+			if len(prevTop) == 0 {
+				continue
+			}
 			overlap := 0
 			for sym := range curTop {
 				if _, ok := prevTop[sym]; ok {
 					overlap++
 				}
 			}
-			turnSum += 1.0 - float64(overlap)/float64(len(curTop))
+			turnSum += 1.0 - float64(overlap)/math.Sqrt(float64(len(curTop)*len(prevTop)))
 			turnDays++
 		}
-		prevTop = curTop
 	}
 	if turnDays == 0 {
 		return nil
@@ -364,19 +374,19 @@ func EvaluateFactor(factor, close [][]float64, periods []int) []HorizonRow {
 	if len(close) > 0 {
 		symCount = len(close[0])
 	}
-	turnover := factorTurnover(factor, Quantiles)
 	rows := make([]HorizonRow, 0, len(periods))
 	for _, p := range periods {
 		fwd := ForwardReturns(close, p)
 		ics := DailyIC(factor, fwd)
+		validICs := finiteValues(ics)
 		qstats := QuantileMeans(factor, fwd, Quantiles)
 		var icMean, icStd *float64
 		var ir *float64
-		if len(ics) > 0 {
-			m := mean(ics)
+		if len(validICs) > 0 {
+			m := mean(validICs)
 			icMean = finitePtr(round4(m))
-			if len(ics) > 1 {
-				s := stdSample(ics)
+			if len(validICs) > 1 {
+				s := stdSample(validICs)
 				icStd = finitePtr(round4(s))
 				if s != 0 && math.Abs(s) > 1e-12 {
 					v := round4(m / s)
@@ -388,16 +398,27 @@ func EvaluateFactor(factor, close [][]float64, periods []int) []HorizonRow {
 		if lag < 0 {
 			lag = 0
 		}
+		bandwidth := int(math.Floor(4 * math.Pow(float64(len(validICs))/100, 2.0/9.0)))
+		if bandwidth > lag {
+			lag = bandwidth
+		}
 		tStat, pVal := neweyWestTStat(ics, lag)
+		turnover := factorTurnover(factor, Quantiles, p)
+		ewmaICIR := ewmaICIR(ics, 20)
+		ewmaMult := 1.0
+		if ewmaICIR != nil {
+			ewmaMult = math.Max(0.5, math.Min(1.5, 1+0.2*(*ewmaICIR)))
+		}
+		weightMult := ewmaMult
 		var pos *float64
-		if len(ics) > 0 {
+		if len(validICs) > 0 {
 			c := 0
-			for _, v := range ics {
+			for _, v := range validICs {
 				if v > 0 {
 					c++
 				}
 			}
-			x := round4(float64(c) / float64(len(ics)))
+			x := round4(float64(c) / float64(len(validICs)))
 			pos = &x
 		}
 		var spread *float64
@@ -412,15 +433,41 @@ func EvaluateFactor(factor, close [][]float64, periods []int) []HorizonRow {
 			TStat:           tStat,
 			PValue:          pVal,
 			Turnover:        turnover,
+			EWMAICIR:        ewmaICIR,
+			WeightMult:      &weightMult,
 			ICPositiveRatio: pos,
-			SampleDates:     len(ics),
+			SampleDates:     len(validICs),
 			SymbolCount:     symCount,
 			Quantiles:       qstats,
 			Spread:          spread,
-			OK:              len(ics) >= MinICDates && icMean != nil,
+			OK:              len(validICs) >= MinICDates && icMean != nil,
 		})
 	}
 	return rows
+}
+
+func ewmaICIR(values []float64, halfLife float64) *float64 {
+	if halfLife <= 0 {
+		return nil
+	}
+	alpha := 1 - math.Exp(math.Log(0.5)/halfLife)
+	mean, variance, initialized := 0.0, 0.0, false
+	for _, value := range values {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			continue
+		}
+		if !initialized {
+			mean, initialized = value, true
+			continue
+		}
+		delta := value - mean
+		mean += alpha * delta
+		variance = (1 - alpha) * (variance + alpha*delta*delta)
+	}
+	if !initialized || variance <= 1e-18 {
+		return nil
+	}
+	return finitePtr(mean / math.Sqrt(variance))
 }
 
 func mean(xs []float64) float64 {
@@ -442,4 +489,125 @@ func stdSample(xs []float64) float64 {
 		s += d * d
 	}
 	return math.Sqrt(s / float64(len(xs)-1))
+}
+
+func finiteValues(values []float64) []float64 {
+	out := make([]float64, 0, len(values))
+	for _, v := range values {
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func topQuantileSet(values []float64, q, minN int) map[int]struct{} {
+	valid, indexes := make([]float64, 0, len(values)), make([]int, 0, len(values))
+	for i, v := range values {
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			valid, indexes = append(valid, v), append(indexes, i)
+		}
+	}
+	out := map[int]struct{}{}
+	if len(valid) < minN {
+		return out
+	}
+	for i, rank := range ranks(valid) {
+		if int(math.Floor((rank-1)*float64(q)/float64(len(valid)))) >= q-1 {
+			out[indexes[i]] = struct{}{}
+		}
+	}
+	return out
+}
+
+func studentTwoSidedP(t float64, df int) float64 {
+	if df <= 0 {
+		return math.NaN()
+	}
+	x := float64(df) / (float64(df) + t*t)
+	return regularizedBeta(x, float64(df)/2, 0.5)
+}
+
+func regularizedBeta(x, a, b float64) float64 {
+	if x <= 0 {
+		return 0
+	}
+	if x >= 1 {
+		return 1
+	}
+	bt := math.Exp(logGamma(a+b) - logGamma(a) - logGamma(b) + a*math.Log(x) + b*math.Log1p(-x))
+	if x < (a+1)/(a+b+2) {
+		return bt * betaFraction(x, a, b) / a
+	}
+	return 1 - bt*betaFraction(1-x, b, a)/b
+}
+
+func betaFraction(x, a, b float64) float64 {
+	const maxIter, eps, tiny = 200, 3e-14, 1e-300
+	qab, qap, qam := a+b, a+1, a-1
+	c, d := 1.0, 1-qab*x/qap
+	if math.Abs(d) < tiny {
+		d = tiny
+	}
+	d = 1 / d
+	h := d
+	for m := 1; m <= maxIter; m++ {
+		mf := float64(m)
+		aa := mf * (b - mf) * x / ((qam + 2*mf) * (a + 2*mf))
+		d = 1 + aa*d
+		if math.Abs(d) < tiny {
+			d = tiny
+		}
+		c = 1 + aa/c
+		if math.Abs(c) < tiny {
+			c = tiny
+		}
+		d = 1 / d
+		h *= d * c
+		aa = -(a + mf) * (qab + mf) * x / ((a + 2*mf) * (qap + 2*mf))
+		d = 1 + aa*d
+		if math.Abs(d) < tiny {
+			d = tiny
+		}
+		c = 1 + aa/c
+		if math.Abs(c) < tiny {
+			c = tiny
+		}
+		d = 1 / d
+		delta := d * c
+		h *= delta
+		if math.Abs(delta-1) < eps {
+			break
+		}
+	}
+	return h
+}
+
+func logGamma(z float64) float64 {
+	coeff := []float64{676.5203681218851, -1259.1392167224028, 771.3234287776531, -176.6150291621406, 12.507343278686905, -0.13857109526572012, 9.984369578019572e-6, 1.5056327351493116e-7}
+	if z < 0.5 {
+		return math.Log(math.Pi) - math.Log(math.Sin(math.Pi*z)) - logGamma(1-z)
+	}
+	z--
+	x := 0.99999999999980993
+	for i, v := range coeff {
+		x += v / (z + float64(i) + 1)
+	}
+	t := z + 7.5
+	return 0.5*math.Log(2*math.Pi) + (z+0.5)*math.Log(t) - t + math.Log(x)
+}
+
+func maskActive(p Panel, values [][]float64) [][]float64 {
+	out := make([][]float64, len(values))
+	for i := range values {
+		out[i] = append([]float64(nil), values[i]...)
+		if i < len(p.ActiveMask) {
+			for j := range out[i] {
+				if j >= len(p.ActiveMask[i]) || !p.ActiveMask[i][j] {
+					out[i][j] = math.NaN()
+				}
+			}
+		}
+	}
+	return out
 }

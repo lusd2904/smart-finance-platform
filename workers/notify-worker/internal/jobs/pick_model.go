@@ -82,7 +82,11 @@ WHERE learner=? AND market=? AND active=1 ORDER BY id DESC LIMIT 1`, learner, mk
 	if len(m.Weights) == 0 {
 		m.Weights = nil
 	} else {
-		m.Weights = factor.NormalizeWeights(m.Weights)
+		if pickP4HasMultiSourceWeights(m.Weights) {
+			m.Weights = factor.NormalizeAllWeights(m.Weights)
+		} else {
+			m.Weights = factor.NormalizeWeights(m.Weights)
+		}
 	}
 	m.Source = "table"
 	return m, nil

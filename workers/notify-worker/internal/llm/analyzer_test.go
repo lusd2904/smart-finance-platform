@@ -12,12 +12,12 @@ import (
 )
 
 func TestGatewayFailoverCodes(t *testing.T) {
-	for _, code := range []int{401, 402, 403, 408, 502, 503, 524, 529} {
+	for _, code := range []int{0, 401, 402, 403, 408, 500, 502, 503, 504, 524, 529} {
 		if !ShouldFailover(code) {
 			t.Fatalf("expected failover for %d", code)
 		}
 	}
-	for _, code := range []int{200, 400, 404, 429, 500} {
+	for _, code := range []int{200, 400, 404, 429} {
 		if ShouldFailover(code) {
 			t.Fatalf("%d should not failover", code)
 		}

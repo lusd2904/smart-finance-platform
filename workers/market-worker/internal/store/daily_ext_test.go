@@ -63,7 +63,9 @@ type splitFakeConn struct{ d *splitFakeDriver }
 
 func (c *splitFakeConn) Prepare(string) (driver.Stmt, error) { return nil, nil }
 func (c *splitFakeConn) Close() error                        { return nil }
-func (c *splitFakeConn) Begin() (driver.Tx, error)           { return c.BeginTx(context.Background(), driver.TxOptions{}) }
+func (c *splitFakeConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
 func (c *splitFakeConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	c.d.txStarted++
 	return &splitFakeTx{d: c.d}, nil

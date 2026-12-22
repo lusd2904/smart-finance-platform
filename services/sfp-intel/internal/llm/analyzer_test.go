@@ -111,6 +111,18 @@ Let's carefully compute.
 	}
 }
 
+func TestParseJSONRejectsMissingCoreMarketFields(t *testing.T) {
+	if _, err := parseJSON(`{}`); err == nil {
+		t.Fatal("expected empty analysis to be rejected")
+	}
+}
+
+func TestStripThinkTagsUnclosedTag(t *testing.T) {
+	if got := StripThinkTags(`visible <think>private unfinished reasoning`); got != "visible" {
+		t.Fatalf("got %q", got)
+	}
+}
+
 func TestAnalyzeSendsMaxTokensAndParsesResponse(t *testing.T) {
 	var capturedPayload map[string]interface{}
 	cli := &Client{

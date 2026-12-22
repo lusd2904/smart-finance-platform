@@ -38,7 +38,9 @@ const (
 
 	// Python sets misfire_grace_time=1e12 seconds when misfire_policy=="3"
 	// (effectively always fire). int64 cannot hold that many seconds.
-	policy3Grace = 100 * 365 * 24 * time.Hour
+	policy3Grace       = 100 * 365 * 24 * time.Hour
+	policy1RetryBudget = 5 * time.Minute
+	enqueueRetryDelay  = 10 * time.Second
 )
 
 type leaderLocker interface {
@@ -162,10 +164,11 @@ func (g goRedisOps) Subscribe(ctx context.Context, channels ...string) (<-chan p
 }
 
 type scheduledJob struct {
-	row      store.JobRow
-	schedule *cron.Schedule
-	next     time.Time
-	spec     jobs.Spec
+	row        store.JobRow
+	schedule   *cron.Schedule
+	next       time.Time
+	spec       jobs.Spec
+	retryUntil time.Time
 }
 
 type HeartbeatJob struct {
@@ -381,6 +384,7 @@ func sameSchedule(a, b store.JobRow) bool {
 		a.JobArgs == b.JobArgs &&
 		a.JobKwargs == b.JobKwargs &&
 		a.MisfirePolicy == b.MisfirePolicy &&
+		a.Concurrent == b.Concurrent &&
 		a.Status == b.Status
 }
 
@@ -487,15 +491,30 @@ func (e *Engine) fireDue(ctx context.Context, now time.Time) {
 			return
 		}
 		if enqErr := e.enqueueJob(ctx, &due[i], "cron"); enqErr != nil && ctx.Err() == nil {
-			// Roll back failed trigger within misfire grace with a 10s cooldown to avoid silent daily skips.
-			if time.Since(due[i].next) < misfireGrace(due[i].row.MisfirePolicy) {
-				retryAt := now.Add(10 * time.Second)
+			retryAllowed := time.Since(due[i].next) < misfireGrace(due[i].row.MisfirePolicy)
+			if due[i].row.MisfirePolicy == "1" {
+				if due[i].retryUntil.IsZero() {
+					due[i].retryUntil = now.Add(policy1RetryBudget)
+				}
+				retryAllowed = !now.After(due[i].retryUntil)
+			}
+			if retryAllowed {
+				retryAt := now.Add(enqueueRetryDelay)
 				e.mu.Lock()
-				if cur, ok := e.jobs[due[i].row.JobID]; ok && (cur.next.IsZero() || retryAt.Before(cur.next)) {
-					cur.next = retryAt
+				if cur, ok := e.jobs[due[i].row.JobID]; ok {
+					if cur.next.IsZero() || retryAt.Before(cur.next) {
+						cur.next = retryAt
+					}
+					cur.retryUntil = due[i].retryUntil
 				}
 				e.mu.Unlock()
 			}
+		} else if enqErr == nil && due[i].row.MisfirePolicy == "1" {
+			e.mu.Lock()
+			if cur, ok := e.jobs[due[i].row.JobID]; ok {
+				cur.retryUntil = time.Time{}
+			}
+			e.mu.Unlock()
 		}
 	}
 }
@@ -524,7 +543,7 @@ func (e *Engine) enqueueJob(ctx context.Context, job *scheduledJob, reason strin
 			ok, perr := e.ops.SetNX(ctx, runKey, pending, markerTTL)
 			if perr != nil {
 				e.logger.Warn("claim running marker failed (fail-closed)", "sysJobId", job.row.JobID, "err", perr)
-				return nil
+				return perr
 			}
 			if !ok {
 				e.logger.Info("skip concurrent=1 job (atomic pre-claim exists)", "sysJobId", job.row.JobID, "type", job.spec.JobType, "reason", reason)

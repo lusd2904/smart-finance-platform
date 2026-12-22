@@ -47,7 +47,7 @@ func TestAlgoEventClustersExtendedAndLegacy(t *testing.T) {
 	row := algoOptCall(t, func(query string, _ []driver.Value) algoStubResult {
 		newCalls++
 		if strings.Contains(query, "FROM sentiment_event_cluster") {
-			if !strings.Contains(query, "COALESCE(ei.revoked, 0) = 0") {
+			if !strings.Contains(query, "COALESCE(ei2.revoked, 0) = 0") {
 				t.Errorf("cluster query missing revoked filter: %s", query)
 			}
 			return algoStubResult{cols: []string{"clusterId", "sourcesJson", "absaVersion"}, rows: [][]driver.Value{{int64(1), `[]`, int64(3)}}}

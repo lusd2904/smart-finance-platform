@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -68,6 +69,87 @@ func recallChannelsFor(symbol string, groups ...[]market.Candidate) []string {
 	return out
 }
 
+type pickP4RecallMeta struct {
+	Score    float64
+	Channels []string
+}
+
+// pickP4WeightedRRF fuses independently ranked recall channels and reserves
+// minimum slots for the four primary channels before filling by fused score.
+func pickP4WeightedRRF(groups map[string][]market.Candidate, cap int) ([]market.Candidate, map[string]pickP4RecallMeta) {
+	if cap <= 0 {
+		cap = 140
+	}
+	weights := map[string]float64{"heat": 1, "ml": 1.3, "fundamental": 1.2, "catalyst": 1.2, "featured": .8}
+	quotas := map[string]int{"heat": 35, "ml": 20, "fundamental": 15, "catalyst": 15}
+	byKey := map[string]market.Candidate{}
+	meta := map[string]pickP4RecallMeta{}
+	for _, channel := range []string{"heat", "featured", "ml", "fundamental", "catalyst"} {
+		for rank, cand := range groups[channel] {
+			key := pickSymbolKey(cand.Market, cand.Symbol)
+			if key == "" {
+				continue
+			}
+			byKey[key] = cand
+			m := meta[key]
+			m.Score += weights[channel] / float64(60+rank+1)
+			m.Channels = appendUniqueTag(m.Channels, channel)
+			meta[key] = m
+		}
+	}
+	selected := make([]market.Candidate, 0, cap)
+	used := map[string]bool{}
+	appendChannel := func(channel string, n int) {
+		for _, cand := range groups[channel] {
+			key := pickSymbolKey(cand.Market, cand.Symbol)
+			if key == "" || used[key] {
+				continue
+			}
+			used[key] = true
+			selected = append(selected, cand)
+			if n--; n <= 0 || len(selected) >= cap {
+				return
+			}
+		}
+	}
+	for _, channel := range []string{"heat", "ml", "fundamental", "catalyst"} {
+		appendChannel(channel, quotas[channel])
+	}
+	remaining := make([]market.Candidate, 0, len(byKey))
+	for key, cand := range byKey {
+		if !used[key] {
+			remaining = append(remaining, cand)
+		}
+	}
+	sort.SliceStable(remaining, func(i, j int) bool {
+		return meta[pickSymbolKey(remaining[i].Market, remaining[i].Symbol)].Score > meta[pickSymbolKey(remaining[j].Market, remaining[j].Symbol)].Score
+	})
+	for _, cand := range remaining {
+		if len(selected) >= cap {
+			break
+		}
+		selected = append(selected, cand)
+	}
+	// Preserve the heat-channel floor even when another recall channel
+	// consumed overlapping symbols during quota allocation.
+	if len(selected) < quotas["heat"] {
+		for _, cand := range groups["heat"] {
+			if len(selected) >= quotas["heat"] || len(selected) >= cap {
+				break
+			}
+			key := pickSymbolKey(cand.Market, cand.Symbol)
+			if key == "" {
+				continue
+			}
+			if !used[key] {
+				used[key] = true
+			}
+			selected = append(selected, cand)
+		}
+	}
+	return selected, meta
+}
+
 func appendUniqueTag(tags []string, tag string) []string {
 	for _, existing := range tags {
 		if existing == tag {
@@ -84,9 +166,91 @@ func capTargetWeight(metrics map[string]interface{}, cap float64) {
 	}
 }
 
+func pickP4ATRLevels(price, atr, distanceLow20, distanceHigh20 float64, regime factor.RegimeState) map[string]interface{} {
+	if price <= 0 || atr <= 0 {
+		return map[string]interface{}{}
+	}
+	stopMult, tpMult := 1.5, 2.0
+	if regime.Regime == factor.RegimeBear {
+		stopMult, tpMult = 1, 1.5
+	} else if regime.Regime == factor.RegimeLowVolTrend {
+		stopMult, tpMult = 1.8, 2.5
+	}
+	stop := price - atr*stopMult
+	if distanceLow20 < 0 {
+		low := price * (1 + distanceLow20/100)
+		if low > stop {
+			stop = low
+		}
+	}
+	if stop <= 0 || stop >= price {
+		stop = price - atr*stopMult
+	}
+	tp1 := price + atr*tpMult
+	if distanceHigh20 > 0 {
+		high := price * (1 + distanceHigh20/100)
+		if high < tp1 && high > price {
+			tp1 = high
+		}
+	}
+	tp2 := price + atr*tpMult*1.6
+	rr := 0.0
+	if price > stop {
+		rr = (tp2 - price) / (price - stop)
+	}
+	return map[string]interface{}{"atrStopLoss": stop, "atrTakeProfit1": tp1, "atrTakeProfit2": tp2, "rr20": rr}
+}
+
+func pickP4SectorOverlay(industry string, sectorChange, marketChange, breadth, heatMomentum float64, regime factor.RegimeState) float64 {
+	if strings.TrimSpace(industry) == "" {
+		return 0
+	}
+	strength := (sectorChange-marketChange)*0.45 + (breadth-0.5)*5 + heatMomentum*0.15
+	if regime.Regime == factor.RegimeBear {
+		strength *= 0.5
+	}
+	return math.Max(-3.5, math.Min(3.5, strength))
+}
+
+func pickP4Attribution(score factor.Score) map[string]interface{} {
+	type part struct {
+		name  string
+		value float64
+	}
+	parts := []part{{"trend", score.Trend}, {"priceAction", score.PriceAction}, {"momentum", score.Momentum}, {"breakout", score.Breakout}, {"volumeFlow", score.VolumeFlow}, {"reversion", score.Reversion}, {"volatility", score.Volatility}, {"liquidity", score.Liquidity}}
+	if score.Fundamental != nil {
+		parts = append(parts, part{"fundamental", *score.Fundamental})
+	}
+	if score.Sentiment != nil {
+		parts = append(parts, part{"sentiment", *score.Sentiment})
+	}
+	if score.SectorFlow != nil {
+		parts = append(parts, part{"sectorFlow", *score.SectorFlow})
+	}
+	sort.SliceStable(parts, func(i, j int) bool { return parts[i].value > parts[j].value })
+	positive, negative := []map[string]interface{}{}, []map[string]interface{}{}
+	for _, p := range parts {
+		if p.value > 0 && len(positive) < 3 {
+			positive = append(positive, map[string]interface{}{"factor": p.name, "contribution": p.value})
+		}
+	}
+	sort.SliceStable(parts, func(i, j int) bool { return parts[i].value < parts[j].value })
+	for _, p := range parts {
+		if p.value < 0 && len(negative) < 2 {
+			negative = append(negative, map[string]interface{}{"factor": p.name, "contribution": p.value})
+		}
+	}
+	return map[string]interface{}{"positive": positive, "negative": negative}
+}
+
+func pickP4DecideAfterBlend(score factor.Score, finalPickScore float64) factor.Decision {
+	score.Total = finalPickScore
+	return factor.DecideSignal(score, "balanced", nil)
+}
+
 func applyPickRiskCaps(scored []map[string]interface{}, earnings map[string]string, mkt string) int {
 	count := 0
-	liquidityThreshold := map[string]float64{"US": 8_000_000, "HK": 15_000_000, "CN": 30_000_000}[mkt]
+	liquidityThreshold := map[string]float64{"US": 8_000_000, "HK": 15_000_000, "CN": 60_000_000}[mkt]
 	for _, row := range scored {
 		metrics, _ := row["metrics"].(map[string]interface{})
 		if metrics == nil {
@@ -317,7 +481,7 @@ func (s *Service) loadPickSnapshot(ctx context.Context, mkt, tradeDate string, s
 				return err
 			}
 			r := snapRow{Symbol: sym.String, Name: name.String, Industry: strings.TrimSpace(ind.String), Last: last.Float64, Prev: prev.Float64, Volume: vol.Float64, Chg: chg.Float64, Cap: mcap.Float64, HeatScore: heat.Float64}
-			out[r.Symbol] = r
+			out[pickSymbolKey(mkt, r.Symbol)] = r
 			if collectTop {
 				if mkt == "CN" && strings.Contains(strings.ToUpper(r.Name), "ST") {
 					continue
@@ -481,7 +645,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 	}
 	fundPool := s.loadFundamentalRecallSymbols(ctx, mkt, spec.TradeDate, 20)
 	catalystPool := s.loadABSACatalystRecallSymbols(ctx, mkt, spec.TradeDate, 20)
-	candidates := market.MergeCandidates(top, append(append(append(featured, mlPool...), fundPool...), catalystPool...), 140)
+	candidates, rrfMeta := pickP4WeightedRRF(map[string][]market.Candidate{"heat": top, "featured": featured, "ml": mlPool, "fundamental": fundPool, "catalyst": catalystPool}, 140)
 	channelCounts := map[string]int{"heat": len(top), "featured": len(featured), "ml": len(mlPool), "fundamental": len(fundPool), "absaCatalyst": len(catalystPool)}
 	extra["recallChannels"] = channelCounts
 	mlPoolSet := map[string]bool{}
@@ -492,10 +656,23 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 	for _, c := range candidates {
 		symbols = append(symbols, c.Symbol)
 	}
+	// Recall channels may add symbols absent from the initial snapshot query.
+	// Refresh all selected names/prices before any intraday availability filter.
+	if refreshed, _, refreshErr := s.loadPickSnapshot(ctx, mkt, spec.TradeDate, symbols); refreshErr == nil {
+		for sym, row := range refreshed {
+			snaps[sym] = row
+		}
+	}
 	highRiskBlocks := s.loadHighRiskEventBlocks(ctx, mkt, symbols, spec.TradeDate)
 	klineMap, err := s.loadKlines(ctx, mkt, symbols)
 	if err != nil {
 		return nil, err
+	}
+	indexBars := []factor.Bar{}
+	if benches := marketBenchmarks[mkt]; len(benches) > 0 {
+		if indexMap, indexErr := s.loadKlines(ctx, mkt, []string{benches[0].Symbol}); indexErr == nil {
+			indexBars = indexMap[pickSymbolKey(mkt, benches[0].Symbol)]
+		}
 	}
 	mktSent100 := market.NormalizeSentiment(sentRaw)
 	progressPct := floatFrom(progress)
@@ -539,13 +716,36 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		exposure = math.Round(regime.ExposureMultiplier*100) / 100
 		buyTh = market.BuyThresholdForExposure(exposure)
 	}
+	macroEvents, macroScale := pickP5MacroDefense(ctx, s.db, mkt, spec.TradeDate)
+	if macroScale < 1 {
+		exposure = math.Round(exposure*macroScale*100) / 100
+		buyTh = market.BuyThresholdForExposure(exposure)
+	}
 
 	indMap := s.loadPickIndustries(ctx, mkt, symbols)
+	p5Signals := s.pickP5LoadSignals(ctx, mkt, symbols, spec.TradeDate)
 	researchMap := s.loadPickResearchRatings(ctx, mkt, symbols, spec.TradeDate)
 	extSentMap := s.loadPickExtendedSentiment(ctx, mkt, symbols, spec.TradeDate)
 	heatAnomMap := s.loadPickHeatAnomalies(ctx, mkt, symbols, spec.TradeDate)
 	secAvgChg, secAvgHeat := computeSectorSnapAverages(snaps)
-	mlPredMap, mlEvalMeta := s.loadPickMLPredictions(ctx, mkt, spec.TradeDate, symbols)
+	sectorOverlays := s.loadPickSectorOverlay(ctx, mkt, spec.TradeDate, snaps, regime)
+	marketChange, up, total := 0.0, 0.0, 0.0
+	for _, snap := range snaps {
+		marketChange += snap.Chg
+		total++
+		if snap.Chg > 0 {
+			up++
+		}
+	}
+	if total > 0 {
+		marketChange /= total
+	}
+	for industry, change := range secAvgChg {
+		if _, ok := sectorOverlays[industry]; !ok {
+			sectorOverlays[industry] = pickP4SectorOverlay(industry, change, marketChange, up/math.Max(1, total), secAvgHeat[industry]-50, regime)
+		}
+	}
+	mlPredMap, mlEvalMeta := s.pickP4LoadMLPredictionsWithMeta(ctx, mkt, spec.TradeDate, symbols, mlEvalMeta)
 	abState := s.loadPickAIABStateAsOf(ctx, mkt, spec.TradeDate)
 	if mlEvalMeta.ModelVersion == "" {
 		for _, pred := range mlPredMap {
@@ -565,6 +765,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 	extra["regimeExposureMultiplier"] = regime.ExposureMultiplier
 	extra["regimeVol20"] = regime.Vol20
 	extra["regimeReason"] = regime.Reason
+	extra["macroDefense"] = map[string]interface{}{"active": macroScale < 1, "events": macroEvents, "scale": macroScale}
 	extra["modelVersion"] = pm.Version
 	extra["modelId"] = pm.ID
 	extra["modelSource"] = pm.Source
@@ -601,8 +802,9 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		if market.IsIndexSymbol(cand.Symbol, cand.Category) {
 			continue
 		}
-		bars := trimBars(klineMap[cand.Symbol], spec.TradeDate)
-		snap, hasSnap := snaps[cand.Symbol]
+		key := pickSymbolKey(mkt, cand.Symbol)
+		bars := trimBars(klineMap[key], spec.TradeDate)
+		snap, hasSnap := snaps[key]
 		if hasSnap && snap.Last > 0 {
 			bars = withSnapshotBar(bars, spec.TradeDate, snap, progressPct)
 		} else if spec.Session == "intraday" {
@@ -613,13 +815,16 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		if !m.OK {
 			continue
 		}
+		if len(indexBars) > 0 {
+			factor.AttachIdioMetrics(&m, bars, trimBars(indexBars, spec.TradeDate))
+		}
 		comp := factor.ExtractFamilyComponents(m, "balanced", mkt)
 		ind := snap.Industry
 		if ind == "" {
-			ind = indMap[cand.Symbol]
+			ind = indMap[key]
 		}
 		var multi factor.MultiSourceInputs
-		if rr, ok := researchMap[cand.Symbol]; ok {
+		if rr, ok := researchMap[key]; ok {
 			multi.HasFundamental = true
 			multi.RatingScore = rr.TotalScore
 			multi.ValuationScore = rr.Valuation
@@ -628,19 +833,36 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 			multi.TargetUpside = rr.Upside
 			multi.MarketCapB = rr.MarketCapB
 		}
-		if es, ok := extSentMap[cand.Symbol]; ok {
+		if es, ok := extSentMap[key]; ok {
 			multi.HasSentiment = true
 			multi.SentimentScore = es.Score
 			multi.ABSAScore = es.ABSAScore
+			multi.ABSASurprise = es.ABSASurprise
+			multi.ABSANovelty = es.ABSANovelty
+			multi.HighRiskCount = es.HighRiskCount
+			if es.SentMom != 0 && multi.SentMom == 0 {
+				multi.SentMom = es.SentMom
+			}
 			multi.TSZScore = es.TSZScore
 			multi.CSRank = es.CSRank
 			multi.Divergence = es.Divergence
 			multi.PropagatedScore = es.Propagated
-		} else if rawS, ok := symSent[cand.Symbol]; ok {
+		} else if rawS, ok := symSent[key]; ok {
 			multi.HasSentiment = true
 			multi.SentimentScore = rawS
 		}
-		ar, hasAnom := heatAnomMap[cand.Symbol]
+		if sig, ok := p5Signals[key]; ok {
+			multi.SentMom, multi.Disagreement = sig.SentMom, sig.Disagreement
+			multi.AnomalyType, multi.CLV, multi.ChipZ, multi.NewsResonance = sig.AnomalyType, sig.CLV, sig.ChipZ, sig.NewsResonance
+			multi.PiotroskiFScore, multi.Accruals, multi.HasQualityMetrics = sig.PiotroskiFScore, sig.Accruals, sig.HasQualityMetrics
+			multi.MicroScore, multi.HasMicro = sig.MicroScore, sig.HasMicro
+			multi.SmartMoneyScore, multi.HasSmartMoney = sig.SmartMoneyScore, sig.HasSmartMoney
+			multi.FilingChangeScore, multi.RiskToneDelta, multi.HasFilingDiff = sig.FilingChangeScore, sig.RiskToneDelta, sig.HasFilingDiff
+		}
+		ar, hasAnom := heatAnomMap[pickSymbolKey(mkt, cand.Symbol)]
+		if !hasAnom {
+			ar, hasAnom = heatAnomMap[strings.ToUpper(cand.Symbol)]
+		}
 		if hasAnom || (hasSnap && snap.HeatScore > 0) || ind != "" {
 			multi.HasSectorFlow = true
 			multi.SectorChangePct = secAvgChg[ind]
@@ -696,32 +918,44 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 			neutralizedAny = true
 		}
 
-		decision := factor.DecideSignal(csOut.Score, "balanced", nil)
-		ruleSignal := decision.Signal
 		factorTotal := csOut.Score.Total
-		sent100 := resolveSymbolSentiment100(symSent, cand.Symbol)
+		sent100 := resolveSymbolSentiment100(symSent, pickSymbolKey(mkt, cand.Symbol))
 		pickScore := factorTotal
 		if scoringMode == factor.ModeLegacy {
 			pickScore = market.CombinePickScore(&factorTotal, &sent100, indexOpen)
 		}
+		recallMeta := rrfMeta[pickSymbolKey(mkt, cand.Symbol)]
+		if len(recallMeta.Channels) >= 3 {
+			pickScore += math.Min(3.0, 1.5+0.75*float64(len(recallMeta.Channels)-3))
+		}
+		sectorOverlay := sectorOverlays[prep.ind]
+		pickScore = math.Max(0, math.Min(100, pickScore+sectorOverlay))
 		rulePickScore := pickScore
 		mlPred, hasML := mlPredMap[cand.Symbol]
 		mlUsed := false
 		mlBlendWeight := 0.0
 		if hasML && scoringMode != factor.ModeLegacy && rollout.Mode == "active" {
-			mlCovered++
-			pickScore, mlBlendWeight, mlUsed = blendPickScoreWithMLV3(mkt, string(regime.Regime), rulePickScore, mlPred.EnsembleScore, mlPred.EnsembleScore10d, mlEvalMeta.RankICMean, mlPred.CalibratedProb, mlPred.Has10d, mlPred.Resonance, mlEvalMeta.GatePassed)
+			if mlEvalMeta.GatePassed {
+				mlCovered++
+			}
+			pickScore, mlBlendWeight, mlUsed = pickP5BlendScoreWithML(mkt, string(regime.Regime), rulePickScore, mlPred, mlEvalMeta.RankICMean, mlEvalMeta.GatePassed)
 		}
 		shadowPickScore := rulePickScore
 		if hasML && scoringMode != factor.ModeLegacy && rollout.Mode == "shadow" && mlEvalMeta.GatePassed {
-			shadowPickScore, _, _ = blendPickScoreWithMLV3(mkt, string(regime.Regime), rulePickScore, mlPred.EnsembleScore, mlPred.EnsembleScore10d, mlEvalMeta.RankICMean, mlPred.CalibratedProb, mlPred.Has10d, mlPred.Resonance, true)
+			shadowPickScore, _, _ = pickP5BlendScoreWithML(mkt, string(regime.Regime), rulePickScore, mlPred, mlEvalMeta.RankICMean, true)
 		}
-		reco, stance := market.RecoFromSignalThreshold(decision.Signal, pickScore, buyTh)
+		reco, stance := "", ""
 		if pm.ScoringRule == "legacy" && scoringMode == factor.ModeLegacy {
 			pickScore = market.CombinePickScoreLegacy(&factorTotal, sentRaw, heatScore, idxChg, indexOpen)
+			pickScore = math.Max(0, math.Min(100, pickScore+sectorOverlay))
 			rulePickScore = pickScore
-			reco, stance = market.RecoFromSignal(decision.Signal, pickScore)
 			sent100 = mktSent100
+		}
+		decision := pickP4DecideAfterBlend(csOut.Score, pickScore)
+		ruleSignal := decision.Signal
+		reco, stance = market.RecoFromSignalThreshold(decision.Signal, pickScore, buyTh)
+		if pm.ScoringRule == "legacy" && scoringMode == factor.ModeLegacy {
+			reco, stance = market.RecoFromSignal(decision.Signal, pickScore)
 		}
 		tags := csOut.Score.Tags
 		if len(tags) > 6 {
@@ -729,12 +963,15 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		}
 		tags = append(append([]string{}, tags...), verLabel)
 		var rawSentPtr *float64
-		if rawV, ok := symSent[cand.Symbol]; ok {
+		if rawV, ok := symSent[pickSymbolKey(mkt, cand.Symbol)]; ok {
 			rv := rawV
 			rawSentPtr = &rv
 		}
-		sentBlocked, sentBlockReason := isNegativeSentimentBlocked(rawSentPtr, symEventRatio[cand.Symbol])
+		sentBlocked, sentBlockReason := isNegativeSentimentBlocked(rawSentPtr, symEventRatio[pickSymbolKey(mkt, cand.Symbol)])
 		riskWarning := "无"
+		if macroScale < 1 {
+			riskWarning = "宏观高影响事件防御：组合仓位已缩减15%"
+		}
 		highRiskEvent, highRiskBlocked := highRiskBlocks[pickSymbolKey(mkt, cand.Symbol)]
 		if highRiskBlocked {
 			sentBlocked = true
@@ -746,6 +983,9 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 			reco, stance = "回避", "偏空"
 			riskWarning = "负面舆情风控降级：" + sentBlockReason
 			tags = append(tags, "负面舆情警示")
+		}
+		if macroScale < 1 && !strings.Contains(riskWarning, "宏观高影响事件防御") {
+			riskWarning = "宏观高影响事件防御：组合仓位已缩减15%；" + riskWarning
 		}
 		ruleReco, ruleStance := reco, stance
 		name := cand.Name
@@ -760,7 +1000,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 			price = snap.Last
 			chg = snap.Chg
 		}
-		bars := trimBars(klineMap[cand.Symbol], spec.TradeDate)
+		bars := trimBars(klineMap[pickSymbolKey(mkt, cand.Symbol)], spec.TradeDate)
 		if len(bars) > 20 {
 			bars = bars[len(bars)-20:]
 		}
@@ -797,7 +1037,28 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 			"legacyFactorScore": csOut.RawTotal, "rulePickScore": rulePickScore, "mlUsed": mlUsed, "mlBlendWeight": mlBlendWeight,
 			"aiDegraded":    abState.Degraded,
 			"recallChannel": recallChannelsFor(cand.Symbol, top, featured, mlPool, fundPool, catalystPool),
+			"rrfScore":      recallMeta.Score, "recallChannels": len(recallMeta.Channels),
+			"sectorOverlay": sectorOverlay,
 		}
+		metricsObj["ivol60"] = prep.metrics.Get("ivol60", 0)
+		metricsObj["resMom60"] = prep.metrics.Get("resMom60", 0)
+		if sig, ok := p5Signals[pickSymbolKey(mkt, cand.Symbol)]; ok {
+			metricsObj["sentMom"], metricsObj["sentAcc"], metricsObj["disagreement"] = sig.SentMom, sig.SentAcc, sig.Disagreement
+			metricsObj["anomalyType"], metricsObj["clv"], metricsObj["chipZ"], metricsObj["newsResonance"] = sig.AnomalyType, sig.CLV, sig.ChipZ, sig.NewsResonance
+			metricsObj["piotroskiFScore"], metricsObj["accruals"] = sig.PiotroskiFScore, sig.Accruals
+			metricsObj["microScore"], metricsObj["openCloseDiv"], metricsObj["vwapDevPct"] = sig.MicroScore, sig.OpenCloseDiv, sig.VWAPDevPct
+			metricsObj["smartMoneyScore"], metricsObj["insiderBuyCount30d"] = sig.SmartMoneyScore, sig.InsiderBuyCount30d
+			metricsObj["filingChangeScore"], metricsObj["riskToneDelta"] = sig.FilingChangeScore, sig.RiskToneDelta
+		}
+		atrLevels := pickP4ATRLevels(price, prep.metrics.Get("atr14", 0), prep.metrics.Get("distanceLow20", 0), prep.metrics.Get("distanceHigh20", 0), regime)
+		for key, value := range atrLevels {
+			metricsObj[key] = value
+		}
+		if prep.metrics.Get("atr14", 0) > 0 && floatFrom(atrLevels["rr20"]) < 1.2 && prep.metrics.Get("rsi14", 0) > 72 {
+			capTargetWeight(metricsObj, 0.10)
+			metricsObj["rrRiskCapped"] = true
+		}
+		metricsObj["attribution"] = pickP4Attribution(csOut.Score)
 		if highRiskBlocked {
 			metricsObj["highRiskEventBlocked"] = true
 			metricsObj["highRiskEventReason"] = sentBlockReason
@@ -813,6 +1074,15 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 			}
 		}
 		if hasML {
+			if mlPred.HasUncertainty {
+				metricsObj["mlUncertainty"] = mlPred.PredUncertainty
+			}
+			if mlPred.HasCILow {
+				metricsObj["mlCiLow"] = mlPred.PredCILow
+			}
+			if mlPred.HasCIHigh {
+				metricsObj["mlCiHigh"] = mlPred.PredCIHigh
+			}
 			if mlPred.Has10d {
 				metricsObj["mlEnsemble10d"] = mlPred.EnsembleScore10d
 			}
@@ -915,7 +1185,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		}
 	}
 	effectiveBuyTh := buyTh
-	if pm.ScoringRule == "legacy" {
+	if pm.ScoringRule == "legacy" && scoringMode == factor.ModeLegacy {
 		effectiveBuyTh = market.BuyScoreThreshold
 	}
 	tierRegime := "neutral"
@@ -928,11 +1198,14 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 	if regime.Regime == factor.RegimeHighVolChop {
 		tierRegime = "high_vol"
 	}
-	applyPickTieringWithRegime(picked, effectiveBuyTh, tierRegime)
 	if spec.UseAI && !abState.Degraded && len(picked) > 0 {
 		s.enrichTopPicksWithDebateAt(ctx, mkt, spec.TradeDate, picked)
 	}
+	applyPickTieringWithRegime(picked, effectiveBuyTh, tierRegime)
 	rescalePickWeights(picked, exposure)
+	portfolio := extra["portfolio"].(map[string]interface{})
+	portfolio["grossExposure"] = pickP4GrossExposure(picked)
+	extra["portfolio"] = portfolio
 	if err := s.replaceStockPickItems(ctx, pickID, picked); err != nil {
 		return nil, err
 	}
@@ -1094,6 +1367,7 @@ func (s *Service) enrichWithAIConcurrentMode(ctx context.Context, rows []map[str
 					result := s.llm.AnalyzeStockPick(ctx, model.BaseURL, model.APIKey, model.ModelCode, row, contextData, temp)
 					if result.OK {
 						mu.Lock()
+						priorRisk := strings.TrimSpace(stringFrom(row["riskWarning"]))
 						if advisoryOnly {
 							market.ApplyAIResultAdvisoryOnly(row, result.Result)
 							row["aiDegraded"] = true
@@ -1109,6 +1383,14 @@ func (s *Service) enrichWithAIConcurrentMode(ctx context.Context, rows []map[str
 							}
 						} else {
 							market.ApplyAIResult(row, result.Result)
+						}
+						if priorRisk != "" && priorRisk != "无" {
+							aiRisk := strings.TrimSpace(stringFrom(row["riskWarning"]))
+							if aiRisk == "" || aiRisk == "无" {
+								row["riskWarning"] = priorRisk
+							} else if !strings.Contains(aiRisk, priorRisk) {
+								row["riskWarning"] = priorRisk + "；" + aiRisk
+							}
 						}
 						row["modelName"] = model.ModelCode
 						mu.Unlock()
@@ -1269,35 +1551,117 @@ func rescalePickWeights(rows []map[string]interface{}, exposure float64) {
 	if exposure > 1 {
 		exposure = 1
 	}
-	sum := 0.0
+	type weightedRow struct {
+		row      map[string]interface{}
+		metrics  map[string]interface{}
+		weight   float64
+		cap      float64
+		industry string
+		hasCap   bool
+	}
+	eligible := []weightedRow{}
 	downgraded := false
+	capViolated := false
+	sum := 0.0
 	for _, row := range rows {
 		m, _ := row["metrics"].(map[string]interface{})
 		if m == nil {
 			continue
 		}
 		rec := stringFrom(row["recommendation"])
-		if rec != "买入" && rec != "关注" && floatFrom(m["targetWeight"]) != 0 {
-			downgraded = true
-			m["targetWeight"] = 0.0
-		}
 		if rec == "买入" || rec == "关注" {
-			sum += floatFrom(m["targetWeight"])
+			weight := floatFrom(m["targetWeight"])
+			maxCap := floatFrom(m["maxTargetWeightCap"])
+			hasCap := maxCap > 0
+			if hasCap && weight > math.Min(0.25, maxCap)+1e-9 {
+				capViolated = true
+			}
+			eligible = append(eligible, weightedRow{row: row, metrics: m, weight: weight, cap: maxCap, industry: strings.TrimSpace(stringFrom(row["industry"])), hasCap: hasCap})
+			sum += weight
+		} else if floatFrom(m["targetWeight"]) > 0 {
+			m["targetWeight"] = 0.0
+			row["metrics"] = m
+			downgraded = true
 		}
-		row["metrics"] = m
 	}
-	if !downgraded {
+	if (!downgraded && !capViolated) || len(eligible) == 0 || sum <= 0 {
 		return
 	}
-	for _, row := range rows {
-		m, _ := row["metrics"].(map[string]interface{})
-		if m == nil {
-			continue
-		}
-		if rec := stringFrom(row["recommendation"]); rec == "买入" || rec == "关注" {
-			if sum > 0 {
-				m["targetWeight"] = math.Round(floatFrom(m["targetWeight"])*exposure/sum*10000) / 10000
-			}
+	budget := exposure
+	caps := make([]float64, len(eligible))
+	for i, item := range eligible {
+		switch {
+		case item.hasCap:
+			caps[i] = math.Min(0.25, item.cap)
+		case item.industry != "" || len(eligible) >= 4:
+			caps[i] = 0.25
+		default:
+			caps[i] = math.Min(1.0, budget)
 		}
 	}
+	allocated := make([]float64, len(eligible))
+	active := make([]bool, len(eligible))
+	for i := range active {
+		if eligible[i].weight > 0 && caps[i] > 0 {
+			active[i] = true
+		}
+	}
+	rem := budget
+	for iter := 0; iter < len(eligible); iter++ {
+		activeSum := 0.0
+		for i, ok := range active {
+			if ok {
+				activeSum += eligible[i].weight
+			}
+		}
+		if activeSum <= 0 || rem <= 1e-12 {
+			break
+		}
+		capped := false
+		for i, ok := range active {
+			if !ok {
+				continue
+			}
+			w := rem * eligible[i].weight / activeSum
+			if w >= caps[i]-1e-12 {
+				allocated[i] = caps[i]
+				rem -= caps[i]
+				active[i] = false
+				capped = true
+			}
+		}
+		if !capped {
+			for i, ok := range active {
+				if ok {
+					allocated[i] = rem * eligible[i].weight / activeSum
+				}
+			}
+			break
+		}
+	}
+	byIndustry := map[string]float64{}
+	for i, item := range eligible {
+		if item.industry != "" {
+			byIndustry[item.industry] += allocated[i]
+		}
+	}
+	for i, item := range eligible {
+		w := allocated[i]
+		if item.industry != "" && byIndustry[item.industry] > 0.35 {
+			w = w * 0.35 / byIndustry[item.industry]
+		}
+		if w > caps[i] {
+			w = caps[i]
+		}
+		item.metrics["targetWeight"] = math.Round(w*10000) / 10000
+		item.row["metrics"] = item.metrics
+	}
+}
+
+func pickP4GrossExposure(rows []map[string]interface{}) float64 {
+	total := 0.0
+	for _, row := range rows {
+		total += floatFrom(rowMetrics(row)["targetWeight"])
+	}
+	return math.Round(total*10000) / 10000
 }

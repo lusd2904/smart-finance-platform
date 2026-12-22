@@ -122,7 +122,7 @@ func TestAlgoSymbolSentimentPhase3AndFallback(t *testing.T) {
 func TestAlgoEventClustersPhase3Filters(t *testing.T) {
 	db := openAlgoStubDB(t, func(query string, args []driver.Value) algoStubResult {
 		if strings.Contains(query, "FROM sentiment_event_cluster") {
-			if !strings.Contains(query, "entity_anchors_json") || !strings.Contains(query, "ei2.market=?") || !strings.Contains(query, "ei2.symbol=?") || len(args) != 7 {
+			if !strings.Contains(query, "entity_anchors_json") || !strings.Contains(query, "ei3.market=?") || !strings.Contains(query, "ei3.symbol=?") || !strings.Contains(query, "AND EXISTS (SELECT 1 FROM sentiment_entity_impact ei3") || len(args) != 7 {
 				t.Fatalf("unexpected filtered cluster query: %s %#v", query, args)
 			}
 			return algoStubResult{cols: []string{"clusterId", "sourcesJson", "entityAnchorsJson"}, rows: [][]driver.Value{{int64(9), "[]", "[]"}}}

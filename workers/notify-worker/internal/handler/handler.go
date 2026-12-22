@@ -17,9 +17,10 @@ var nativeJobs = map[string]bool{
 	"req_send": true, "req_summarize": true,
 	"watchlist_analyze": true, "stock_pick_run": true, "market_review": true,
 	"ai_analyze": true, "ai_batch": true,
-	"research_reanalyze": true,
-	"symbol_ai_digest":   true,
-	"learner_run":        true,
+	"research_reanalyze":  true,
+	"symbol_ai_digest":    true,
+	"learner_run":         true,
+	"falsification_watch": true,
 }
 
 type Handler struct {

@@ -65,7 +65,7 @@ func (c *symbolPhase3Conn) QueryContext(_ context.Context, q string, _ []driver.
 func TestSymbolHighRiskEventVeto(t *testing.T) {
 	row := map[string]interface{}{"recommendation": "买入", "stance": "偏多", "operationAdvice": "买入", "riskWarning": "原风险", "tags": []string{"技术面"}}
 	(&Service{}).applyHighRiskEventVeto(row, []map[string]interface{}{{"highRisk": true, "sentiment": -0.4, "summary": "业绩突发预警"}})
-	if row["recommendation"] != "观望" || row["stance"] != "谨慎" || row["operationAdvice"] != "暂缓买入，规避突发高危事件" || row["sentimentBlocked"] != true {
+	if row["recommendation"] != "观望" || row["stance"] != "偏空" || row["operationAdvice"] != "暂缓买入，规避突发高危事件" || row["sentimentBlocked"] != true {
 		t.Fatalf("high-risk veto did not override buy: %#v", row)
 	}
 	if !containsString(row["tags"].([]string), "高危事件否决") || !strings.Contains(stringFrom(row["riskWarning"]), "近24h触发") {

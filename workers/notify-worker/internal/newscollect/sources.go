@@ -3,6 +3,7 @@ package newscollect
 import (
 	"encoding/json"
 	"encoding/xml"
+	"net/url"
 	"strings"
 )
 
@@ -39,7 +40,7 @@ func parseEastmoney(body []byte) []Item {
 			Content:  Truncate(content, contentMax),
 			URL:      url,
 			PubTime:  ParseTime(raw.ShowTime),
-			UniqHash: MakeHash("eastmoney", title),
+			UniqHash: MakeHash("eastmoney", firstNonEmpty(code, title)),
 		})
 	}
 	return out
@@ -230,16 +231,24 @@ func parseJin10(body []byte) []Item {
 			title = Truncate(content, 80)
 		}
 		id := asString(raw.ID)
+		hashKey := id
 		if id == "" {
 			id = title
+		}
+		if hashKey == "" {
+			hashKey = title
+		}
+		detailURL := ""
+		if strings.TrimSpace(asString(raw.ID)) != "" {
+			detailURL = "https://flash.jin10.com/detail/" + url.PathEscape(hashKey)
 		}
 		out = append(out, Item{
 			Source:   "jin10",
 			Title:    Truncate(title, titleMax),
 			Content:  Truncate(firstNonEmpty(content, title), contentMax),
-			URL:      "https://www.jin10.com/",
+			URL:      detailURL,
 			PubTime:  ParseTime(raw.Time),
-			UniqHash: MakeHash("jin10", id),
+			UniqHash: MakeHash("jin10", hashKey),
 		})
 	}
 	return out

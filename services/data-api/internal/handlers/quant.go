@@ -64,7 +64,7 @@ func (s *Server) FactorQCHistory(w http.ResponseWriter, r *http.Request) {
 	market := defaultStr(q.Get("market"), "US")
 	horizon := intQuery(q.Get("horizon"), 5)
 	limit := intQuery(q.Get("limit"), 12)
-	data, err := s.DB.FactorQCHistory(r.Context(), market, horizon, limit)
+	data, err := s.DB.FactorQCHistory(r.Context(), market, horizon, limit, r.URL.Query().Get("factorKey"))
 	if err != nil {
 		Success(w, map[string]interface{}{
 			"market":  strings.ToUpper(strings.TrimSpace(market)),

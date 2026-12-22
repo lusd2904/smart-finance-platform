@@ -120,29 +120,33 @@ func NormalizeWeights(weights map[string]float64) map[string]float64 {
 }
 
 type Score struct {
-	FactorVersion   string   `json:"factorVersion"`
-	StrategyProfile string   `json:"strategyProfile"`
-	Total           float64  `json:"total"`
-	Trend           float64  `json:"trend"`
-	PriceAction     float64  `json:"priceAction"`
-	Momentum        float64  `json:"momentum"`
-	Breakout        float64  `json:"breakout"`
-	VolumeFlow      float64  `json:"volumeFlow"`
-	Reversion       float64  `json:"reversion"`
-	Volatility      float64  `json:"volatility"`
-	Liquidity       float64  `json:"liquidity"`
-	Fundamental     *float64 `json:"fundamental,omitempty"`
-	Sentiment       *float64 `json:"sentiment,omitempty"`
-	SectorFlow      *float64 `json:"sectorFlow,omitempty"`
-	RiskPenalty     float64  `json:"riskPenalty"`
-	RiskLevel       string   `json:"riskLevel"`
-	TrendDirection  string   `json:"trendDirection"`
-	ScoringMode     string   `json:"scoringMode,omitempty"`
-	CSZScore        *float64 `json:"csZScore,omitempty"`
-	CSPercentile    *float64 `json:"csPercentile,omitempty"`
-	Neutralized     bool     `json:"neutralized,omitempty"`
-	Tags            []string `json:"tags"`
+	FactorVersion   string             `json:"factorVersion"`
+	StrategyProfile string             `json:"strategyProfile"`
+	Total           float64            `json:"total"`
+	Trend           float64            `json:"trend"`
+	PriceAction     float64            `json:"priceAction"`
+	Momentum        float64            `json:"momentum"`
+	Breakout        float64            `json:"breakout"`
+	VolumeFlow      float64            `json:"volumeFlow"`
+	Reversion       float64            `json:"reversion"`
+	Volatility      float64            `json:"volatility"`
+	Liquidity       float64            `json:"liquidity"`
+	Fundamental     *float64           `json:"fundamental,omitempty"`
+	Sentiment       *float64           `json:"sentiment,omitempty"`
+	SectorFlow      *float64           `json:"sectorFlow,omitempty"`
+	RiskPenalty     float64            `json:"riskPenalty"`
+	RiskLevel       string             `json:"riskLevel"`
+	TrendDirection  string             `json:"trendDirection"`
+	ScoringMode     string             `json:"scoringMode,omitempty"`
+	CSZScore        *float64           `json:"csZScore,omitempty"`
+	CSPercentile    *float64           `json:"csPercentile,omitempty"`
+	Neutralized     bool               `json:"neutralized,omitempty"`
+	Tags            []string           `json:"tags"`
+	Attribution     map[string]float64 `json:"attribution,omitempty"`
 }
+
+// ScoreBreakdown is kept as an alias for callers that use the breakdown name.
+type ScoreBreakdown = Score
 
 // FamilyScore stores precomputed weight-independent family sub-scores
 // (each standardized to [-50, +50]) plus risk penalty, allowing walk-forward
@@ -338,11 +342,14 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 		}
 	}
 	if mh, ok := gs("macdHist"); ok {
-		if mh > 0 {
-			trend += 3
+		atr := g("atr14", 0)
+		mhNorm := mh
+		if atr > 0 {
+			mhNorm = mh / atr
+		}
+		trend += smoothRamp(mhNorm, -2.0, 2.0, -4.0, 4.0)
+		if mhNorm > 0 {
 			tags = append(tags, "MACD偏多")
-		} else if mh < 0 {
-			trend -= 3
 		}
 	}
 	trend = clamp(trend, -50, 50)
@@ -386,6 +393,12 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 	if roc12, ok := gs("roc12"); ok {
 		mom += smoothRamp(roc12, -14, 14, -8, 8)
 	}
+	if mom120, ok := gs("mom120_20"); ok {
+		mom += smoothRamp(mom120, -30, 30, -7, 7)
+	}
+	if nearHigh, ok := gs("near52WHigh"); ok {
+		mom += smoothRamp(nearHigh, 0.70, 1.0, -4, 5)
+	}
 	if _, okVol20 := gs("volatility20"); okVol20 {
 		mom += smoothRamp(g("returnVolatilityRatio20", 0), -1.5, 1.5, -8, 8)
 	}
@@ -419,6 +432,9 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 		} else {
 			mom += smoothRamp(cciV, 180, 260, 5, -5)
 		}
+	}
+	if resMom60, ok := gs("resMom60"); ok {
+		mom += smoothRamp(resMom60, -0.12, 0.12, -6, 6)
 	}
 	momentum := clamp(mom*1.4, -50, 50)
 
@@ -548,6 +564,9 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 			vol += smoothRamp(dvol, 1.0, 4.5, 6, -10)
 		}
 	}
+	if ivol60, ok := gs("ivol60"); ok {
+		vol += smoothRamp(ivol60, 0.15, 0.55, 6, -6)
+	}
 	volatility := clamp(vol*1.3, -50, 50)
 
 	// 8. Liquidity (currency-normalized to USD before log-scoring, standardized to [-50, +50])
@@ -567,6 +586,9 @@ func ExtractFamilyComponents(m Metrics, profile, market string) FamilyScore {
 	liq += smoothRamp(g("volumeTrend20", 0), -30, 50, -6, 10)
 	if vwapDist, ok := gs("vwapDistance20"); ok {
 		liq += smoothRamp(abs(vwapDist), 12, 0, -5, 8)
+	}
+	if illiq, ok := gs("amihudIlliq20"); ok && illiq > 0 {
+		liq += smoothRamp(math.Log10(illiq), -8, -3, 8, -8)
 	}
 	liquidity := clamp(liq*1.25, -50, 50)
 
@@ -687,6 +709,12 @@ func CombineFamilies(comp FamilyScore, weights map[string]float64) Score {
 		RiskLevel:       comp.RiskLevel,
 		TrendDirection:  comp.TrendDirection,
 		Tags:            comp.Tags,
+		Attribution: map[string]float64{
+			"trend": roundN(comp.Trend*w["trend"], 4), "priceAction": roundN(comp.PriceAction*w["priceAction"], 4),
+			"momentum": roundN(comp.Momentum*w["momentum"], 4), "breakout": roundN(comp.Breakout*w["breakout"], 4),
+			"volumeFlow": roundN(comp.VolumeFlow*w["volumeFlow"], 4), "reversion": roundN(comp.Reversion*w["reversion"], 4),
+			"volatility": roundN(comp.Volatility*w["volatility"], 4), "liquidity": roundN(comp.Liquidity*w["liquidity"], 4),
+		},
 	}
 }
 

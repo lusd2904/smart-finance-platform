@@ -547,7 +547,7 @@ func attachPickFactorMetadata(item map[string]interface{}, raw string) {
 		return
 	}
 	mlMeta := map[string]interface{}{}
-	for _, k := range []string{"mlEnsembleScore", "mlRidgeScore", "mlLgbmScore", "mlCalibratedProb", "mlPredExcess5d", "mlPsiStatus", "mlUsed", "mlEnsemble10d", "mlResonance", "mlBlendWeight", "mlFromPool"} {
+	for _, k := range []string{"mlEnsembleScore", "mlRidgeScore", "mlLgbmScore", "mlCalibratedProb", "mlPredExcess5d", "mlPsiStatus", "mlUsed", "mlEnsemble10d", "mlResonance", "mlBlendWeight", "mlFromPool", "mlUncertainty", "mlCiLow", "mlCiHigh", "predUncertainty", "predCiLow", "predCiHigh"} {
 		if v, ok := fObj[k]; ok {
 			mlMeta[k] = v
 		}
@@ -563,6 +563,11 @@ func attachPickFactorMetadata(item map[string]interface{}, raw string) {
 	}
 	if len(portMeta) > 0 {
 		item["portfolio"] = portMeta
+	}
+	for _, key := range []string{"upcomingEarningsDate", "atrStopLoss", "atrTakeProfit1", "atrTakeProfit2", "rr20", "attribution", "regime", "piotroskiFScore", "accruals", "smartMoneyScore", "microScore", "filingDiff", "filingRiskToneDelta", "macroDefenseActive", "falsificationTriggers"} {
+		if value, ok := fObj[key]; ok {
+			item[key] = value
+		}
 	}
 	if deb, ok := fObj["debate"]; ok && deb != nil {
 		item["debate"] = deb

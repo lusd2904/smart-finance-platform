@@ -3,6 +3,7 @@ package factorqc
 import (
 	"fmt"
 	"math"
+	"time"
 )
 
 const (
@@ -39,8 +40,12 @@ func EvaluatePruning(items []Item, asOf string, history map[string][]HistoryPoin
 	out := make([]Item, len(items))
 	for idx, it := range items {
 		cur := it
+		ewmaMult := 1.0
+		if cur.EWMAICIR != nil {
+			ewmaMult = math.Max(0.5, math.Min(1.5, 1+0.2*(*cur.EWMAICIR)))
+		}
 		if cur.SampleDates < MinICDates || cur.ICMean == nil {
-			mult := 1.0
+			mult := ewmaMult
 			cur.QCStatus = QCStatusInsufficient
 			cur.WeightMult = &mult
 			cur.FailStreak = 0
@@ -77,13 +82,23 @@ func EvaluatePruning(items []Item, asOf string, history map[string][]HistoryPoin
 		rollIC := round4(mean(icWindow))
 		cur.RollingICMean = &rollIC
 
-		// Count consecutive weak periods ending at current run.
+		// Count only non-overlapping QC observations to avoid pruning on adjacent
+		// overlapping forward-return windows.
 		streak := 0
 		if isWeakPeriod(curIC, cur.TStat, cur.Spread) {
 			streak = 1
+			minGap := cur.Horizon
+			if minGap < 5 {
+				minGap = 5
+			}
+			lastAsOf := asOf
 			for i := len(prior) - 1; i >= 0; i-- {
+				if businessDaysBetween(prior[i].AsOf, lastAsOf) < minGap {
+					continue
+				}
 				if isWeakPeriod(*prior[i].ICMean, prior[i].TStat, prior[i].Spread) {
 					streak++
+					lastAsOf = prior[i].AsOf
 				} else {
 					break
 				}
@@ -121,7 +136,26 @@ func EvaluatePruning(items []Item, asOf string, history map[string][]HistoryPoin
 			cur.WeightMult = &mult
 			cur.StatusReason = fmt.Sprintf("滚动RankIC稳健(%.4f)", rollIC)
 		}
+		if cur.QCStatus != QCStatusPruned && cur.WeightMult != nil {
+			mult := math.Max(0.0, math.Min(1.5, *cur.WeightMult*ewmaMult))
+			cur.WeightMult = &mult
+		}
 		out[idx] = cur
 	}
 	return out
+}
+
+func businessDaysBetween(start, end string) int {
+	a, errA := time.Parse("2006-01-02", start)
+	b, errB := time.Parse("2006-01-02", end)
+	if errA != nil || errB != nil || !b.After(a) {
+		return 0
+	}
+	days := 0
+	for d := a.AddDate(0, 0, 1); !d.After(b); d = d.AddDate(0, 0, 1) {
+		if d.Weekday() != time.Saturday && d.Weekday() != time.Sunday {
+			days++
+		}
+	}
+	return days
 }

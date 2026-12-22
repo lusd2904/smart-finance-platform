@@ -251,7 +251,8 @@ func alpha101(o, h, l, c, v, vw, r []float64) map[string]float64 {
 	put(out, "alpha054", a54)
 
 	// alpha101
-	put(out, "alpha101", (last(c)-last(o))/((last(h)-last(l))+0.001))
+	den101 := math.Max(last(h)-last(l), 1e-4*last(c))
+	put(out, "alpha101", clamp(safeDiv(last(c)-last(o), den101), -1, 1))
 	return out
 }
 
@@ -325,10 +326,10 @@ func alpha158(o, h, l, c, v, vw []float64) map[string]float64 {
 	posChg := clipLower(chg, 0)
 	negChg := clipLower(negSeries(chg), 0)
 	for _, w := range []int{5, 10, 20, 30, 60} {
-		if n < w {
+		if n <= w {
 			continue
 		}
-		put(out, fmt.Sprintf("ROC%d", w), safeDiv(delay(c, w), lastC))
+		put(out, fmt.Sprintf("ROC%d", w), safeDiv(lastC, delay(c, w))-1)
 		put(out, fmt.Sprintf("MA%d", w), safeDiv(rollingMean(c, w), lastC))
 		put(out, fmt.Sprintf("STD%d", w), safeDiv(rollingStd(c, w), lastC))
 		put(out, fmt.Sprintf("BETA%d", w), safeDiv(slopeLast(c, w), lastC))

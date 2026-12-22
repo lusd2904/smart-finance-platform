@@ -225,8 +225,35 @@ func DetectRegime(in RegimeInput) RegimeState {
 		}
 		st.Reason += "；指数-市场广度顶背离"
 	}
+	// Continuous exposure blends trend, volatility target, breadth and top divergence.
+	trendSignal := sigmoid(7.0*(0.55*boolScore(st.AboveMA20)+0.45*boolScore(st.AboveMA60)-0.5) + 22*st.MA20Slope)
+	volScale := clamp(math.Sqrt(0.16/math.Max(st.Vol20, 0.04)), 0.45, 1.20)
+	breadthScale := 0.72 + 0.28*sigmoid(10*(st.Breadth-0.45))
+	topDamp := 1.0
+	if st.BreadthDivergence {
+		topDamp = 1.0 - 0.22*sigmoid(16*(0.30-st.Breadth))
+	}
+	pulseDamp := 1.0 - 0.18*sigmoid(8*(st.VolTermRatio-1.60))
+	continuous := 0.30 + 0.70*0.97*trendSignal*volScale*breadthScale*topDamp*pulseDamp
+	st.ExposureMultiplier = roundN(clamp(continuous, 0.30, 1.00), 2)
 
 	return st
+}
+
+func sigmoid(x float64) float64 {
+	if x >= 0 {
+		z := math.Exp(-x)
+		return 1 / (1 + z)
+	}
+	z := math.Exp(x)
+	return z / (1 + z)
+}
+
+func boolScore(v bool) float64 {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 // ApplyRegimeToWeights scales factor weights by regime multipliers and re-normalizes across all keys.

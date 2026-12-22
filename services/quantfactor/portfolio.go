@@ -56,15 +56,17 @@ type PortfolioAllocation struct {
 
 // PortfolioResult summarizes constructed portfolio allocations and diversification metrics.
 type PortfolioResult struct {
-	Allocations      []PortfolioAllocation          `json:"allocations"`
-	BySymbol         map[string]PortfolioAllocation `json:"-"`
-	GrossExposure    float64                        `json:"grossExposure"`
-	AvgPairwiseCorr  float64                        `json:"avgPairwiseCorr"`
-	MaxIndustryShare float64                        `json:"maxIndustryShare"`
-	CorrPenalizedCnt int                            `json:"corrPenalizedCount"`
-	TurnoverRate     float64                        `json:"turnoverRate"`
-	RetainedCount    int                            `json:"retainedCount"`
-	AvgCVaR95        float64                        `json:"avgCvar95,omitempty"`
+	Allocations       []PortfolioAllocation          `json:"allocations"`
+	BySymbol          map[string]PortfolioAllocation `json:"-"`
+	GrossExposure     float64                        `json:"grossExposure"`
+	AvgPairwiseCorr   float64                        `json:"avgPairwiseCorr"`
+	MaxIndustryShare  float64                        `json:"maxIndustryShare"`
+	CorrPenalizedCnt  int                            `json:"corrPenalizedCount"`
+	TurnoverRate      float64                        `json:"turnoverRate"`
+	RetainedCount     int                            `json:"retainedCount"`
+	AvgCVaR95         float64                        `json:"avgCvar95,omitempty"`
+	EffectiveHoldings float64                        `json:"effectiveHoldings,omitempty"`
+	NEff              float64                        `json:"nEff,omitempty"`
 }
 
 func tailCorrelation(a, b []float64) (float64, int, bool) {
@@ -195,10 +197,10 @@ func resolveCandidateRiskMetrics(c PortfolioCandidate) (symVol, downsideVol, cva
 	rets := candidateReturnSlice(c)
 	downsideVol = downsideAnnualizedVol(rets)
 	cvar95 = historicalCVaR95(rets)
-	if c.Volatility <= 0 && len(rets) >= 15 {
+	if len(rets) >= 15 {
 		downsideVol = math.Min(math.Max(downsideVol, 0.04), 1.80)
 	}
-	if c.Volatility <= 0 && len(rets) >= 15 && downsideVol > 0 {
+	if len(rets) >= 15 && downsideVol > 0 {
 		effRisk = clamp(0.55*downsideVol+0.30*symVol+0.15*(cvar95*math.Sqrt(252)*0.45), 0.06, 1.50)
 	} else {
 		effRisk = symVol
@@ -259,56 +261,218 @@ func normalizedSymbol(symbol string) string {
 	return strings.ToUpper(strings.TrimSpace(symbol))
 }
 
-func normalizeWeightsWithinBounds(weights []float64, lower float64, upper []float64) []float64 {
-	out := make([]float64, len(weights))
-	if len(weights) == 0 {
+// ledoitWolfCovariance builds a PSD covariance estimate shrunk toward a
+// constant-correlation target. Unequal histories are aligned on their tails.
+func ledoitWolfCovariance(series [][]float64) [][]float64 {
+	n := len(series)
+	if n == 0 {
+		return nil
+	}
+	obs := math.MaxInt
+	for _, s := range series {
+		if len(s) < obs {
+			obs = len(s)
+		}
+	}
+	if obs == math.MaxInt || obs < 2 {
+		cov := make([][]float64, n)
+		for i := range cov {
+			cov[i] = make([]float64, n)
+			cov[i][i] = 0.06 * 0.06
+		}
+		return cov
+	}
+	aligned := make([][]float64, n)
+	mu := make([]float64, n)
+	for i, s := range series {
+		aligned[i] = s[len(s)-obs:]
+		mu[i] = meanSlice(aligned[i])
+	}
+	cov := make([][]float64, n)
+	for i := range cov {
+		cov[i] = make([]float64, n)
+	}
+	for i := 0; i < n; i++ {
+		for j := i; j < n; j++ {
+			a, b := aligned[i], aligned[j]
+			var s float64
+			for k := 0; k < obs; k++ {
+				s += (a[k] - mu[i]) * (b[k] - mu[j])
+			}
+			cov[i][j] = s / float64(obs-1)
+			cov[j][i] = cov[i][j]
+		}
+	}
+	avgCorr, count := 0.0, 0
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			den := math.Sqrt(math.Max(cov[i][i], 1e-10) * math.Max(cov[j][j], 1e-10))
+			if den > 0 {
+				avgCorr += cov[i][j] / den
+				count++
+			}
+		}
+	}
+	if count > 0 {
+		avgCorr /= float64(count)
+	}
+	avgCorr = clamp(avgCorr, -0.95/math.Max(float64(n-1), 1), 0.95)
+	target := make([][]float64, n)
+	for i := range target {
+		target[i] = make([]float64, n)
+		for j := range target[i] {
+			if i == j {
+				target[i][j] = math.Max(cov[i][i], 1e-8)
+			} else {
+				target[i][j] = avgCorr * math.Sqrt(math.Max(cov[i][i], 1e-8)*math.Max(cov[j][j], 1e-8))
+			}
+		}
+	}
+	// Ledoit-Wolf intensity: beta estimates covariance sampling noise, delta is
+	// the squared distance to the constant-correlation target.
+	delta, beta := 0.0, 0.0
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			d := cov[i][j] - target[i][j]
+			delta += d * d
+		}
+	}
+	for k := 0; k < obs; k++ {
+		for i := 0; i < n; i++ {
+			for j := 0; j < n; j++ {
+				x := (aligned[i][k] - mu[i]) * (aligned[j][k] - mu[j])
+				d := x - cov[i][j]
+				beta += d * d
+			}
+		}
+	}
+	if obs > 0 {
+		beta /= float64(obs * obs)
+	}
+	lambda := 1.0
+	if delta > 1e-18 {
+		lambda = clamp(beta/delta, 0, 1)
+	}
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			cov[i][j] = (1-lambda)*cov[i][j] + lambda*target[i][j]
+		}
+	}
+	return cov
+}
+
+func ercCoordinateDescent(cov [][]float64, budgets []float64, iterations int) []float64 {
+	n := len(cov)
+	if n == 0 {
+		return nil
+	}
+	w := make([]float64, n)
+	sumB := 0.0
+	for _, b := range budgets {
+		sumB += math.Max(b, 0.01)
+	}
+	for i, b := range budgets {
+		w[i] = math.Max(b, 0.01) / sumB
+	}
+	for it := 0; it < iterations; it++ {
+		maxChange := 0.0
+		for i := range w {
+			a := math.Max(cov[i][i], 1e-10)
+			b := 0.0
+			for j := range w {
+				if j != i {
+					b += cov[i][j] * w[j]
+				}
+			}
+			budget := math.Max(budgets[i], 0.01) / sumB
+			updated := (-b + math.Sqrt(b*b+4*a*budget)) / (2 * a)
+			if math.IsNaN(updated) || math.IsInf(updated, 0) || updated <= 0 {
+				updated = w[i]
+			}
+			maxChange = math.Max(maxChange, math.Abs(updated-w[i]))
+			w[i] = updated
+		}
+		if maxChange < 1e-9 {
+			break
+		}
+	}
+	s := 0.0
+	for _, x := range w {
+		s += x
+	}
+	if s > 0 {
+		for i := range w {
+			w[i] /= s
+		}
+	}
+	return w
+}
+
+// projectPortfolioWeights finds a feasible allocation under the joint name,
+// industry and gross constraints. Any infeasible remainder stays in cash.
+func projectPortfolioWeights(preferred []float64, lower, target float64, upper []float64, industries []string, industryCap float64) []float64 {
+	n := len(preferred)
+	out := make([]float64, n)
+	if n == 0 || target <= 0 {
 		return out
 	}
-	weightAtScale := func(i int, scale float64) float64 {
-		w := weights[i] * scale
-		if w < lower {
-			return lower
-		}
-		if w > upper[i] {
-			return upper[i]
-		}
-		return w
+	if lower < 0 {
+		lower = 0
 	}
-	sumAtScale := func(scale float64) float64 {
-		sum := 0.0
-		for i := range weights {
-			sum += weightAtScale(i, scale)
-		}
-		return sum
-	}
-	lo, hi := 0.0, 1.0
-	for sumAtScale(hi) < 1 && hi < 1e15 {
-		hi *= 2
-	}
-	for iter := 0; iter < 80; iter++ {
-		mid := (lo + hi) / 2
-		if sumAtScale(mid) < 1 {
-			lo = mid
-		} else {
-			hi = mid
-		}
-	}
-	sum := 0.0
 	for i := range out {
-		out[i] = weightAtScale(i, hi)
-		sum += out[i]
+		out[i] = lower
 	}
-	residual := 1 - sum
-	for i := range out {
-		if residual > 0 {
-			change := math.Min(residual, upper[i]-out[i])
-			out[i] += change
-			residual -= change
-		} else if residual < 0 {
-			change := math.Min(-residual, out[i]-lower)
-			out[i] -= change
-			residual += change
+	group := func(i int) string {
+		if i < len(industries) && strings.TrimSpace(industries[i]) != "" {
+			return strings.TrimSpace(industries[i])
 		}
+		return "__OTHER__"
+	}
+	groupSum := map[string]float64{}
+	for i := range out {
+		groupSum[group(i)] += out[i]
+	}
+	base := 0.0
+	for _, w := range out {
+		base += w
+	}
+	if base > target {
+		for i := range out {
+			out[i] = 0
+		}
+		clear(groupSum)
+		base = 0
+	}
+	remaining := target - base
+	for pass := 0; pass < n+2 && remaining > 1e-10; pass++ {
+		weightSum := 0.0
+		for i := range out {
+			if out[i] < upper[i]-1e-12 && groupSum[group(i)] < industryCap-1e-12 {
+				weightSum += math.Max(preferred[i], 1e-12)
+			}
+		}
+		if weightSum == 0 {
+			break
+		}
+		added := 0.0
+		for i := range out {
+			g := group(i)
+			if out[i] >= upper[i]-1e-12 || groupSum[g] >= industryCap-1e-12 {
+				continue
+			}
+			proposal := remaining * math.Max(preferred[i], 1e-12) / weightSum
+			room := math.Min(upper[i]-out[i], industryCap-groupSum[g])
+			inc := math.Min(proposal, room)
+			if inc > 0 {
+				out[i] += inc
+				groupSum[g] += inc
+				added += inc
+			}
+		}
+		if added <= 1e-12 {
+			break
+		}
+		remaining -= added
 	}
 	return out
 }
@@ -472,7 +636,7 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 		if len(selected) >= opts.MaxPicks {
 			break
 		}
-		if bufferEnabled && item.industryDeferred {
+		if item.industryDeferred {
 			ind := strings.TrimSpace(item.cand.Industry)
 			if ind != "" && indCnt[ind] >= opts.MaxIndustryCount {
 				continue
@@ -483,10 +647,8 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 		item.corrWith = cw
 		item.corrPenalized = mc > opts.CorrThreshold
 		selected = append(selected, item)
-		if bufferEnabled {
-			if ind := strings.TrimSpace(item.cand.Industry); ind != "" {
-				indCnt[ind]++
-			}
+		if ind := strings.TrimSpace(item.cand.Industry); ind != "" {
+			indCnt[ind]++
 		}
 	}
 
@@ -513,6 +675,15 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 			relW[i] /= sumW
 		}
 	}
+	returns := make([][]float64, n)
+	budgets := make([]float64, n)
+	for i, it := range selected {
+		returns[i] = candidateReturnSlice(it.cand)
+		budgets[i] = math.Max(0.05, (1.0+0.01*clamp(it.cand.Score-50, -30, 30))/math.Max(it.effRisk, 0.06))
+	}
+	if cov := ledoitWolfCovariance(returns); len(cov) == n {
+		relW = ercCoordinateDescent(cov, budgets, 80)
+	}
 
 	// 检查各行业是否足以在 MaxIndustryWeight 内把全权重分散完毕，避免无可分散对象时死循环
 	distinctNonEmptyInd := map[string]bool{}
@@ -523,83 +694,78 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 		}
 		distinctNonEmptyInd[ind] = true
 	}
-	canEnforceIndCap := len(distinctNonEmptyInd) >= int(math.Ceil(1.0/opts.MaxIndustryWeight)) && len(selected) > 1
+	canEnforceIndCap := opts.MaxIndustryWeight < 1
 
 	minBound := math.Min(opts.MinSingleWeight, 1.0/float64(n))
-	headroomCap := 1.0
-	if n > 1 {
-		headroomCap = math.Min(0.65, 1.35/float64(n))
+	maxBound := opts.MaxSingleWeight
+	if maxBound <= 0 {
+		maxBound = 0.25
 	}
-	maxBound := math.Max(opts.MaxSingleWeight, headroomCap)
 	upperBounds := make([]float64, n)
 	upperSum := 0.0
+	for _, it := range selected {
+		if it.cand.MaxWeight > 0 && it.cand.MaxWeight < minBound {
+			minBound = it.cand.MaxWeight
+		}
+	}
 	for i := range selected {
 		upperBounds[i] = maxBound
 		if selected[i].cand.MaxWeight > 0 && selected[i].cand.MaxWeight < maxBound {
-			upperBounds[i] = math.Max(minBound, selected[i].cand.MaxWeight)
+			upperBounds[i] = selected[i].cand.MaxWeight
 		}
 		upperSum += upperBounds[i]
 	}
-	if upperSum < 1.0-1e-9 && upperSum > 0 {
-		for i := range upperBounds {
-			upperBounds[i] /= upperSum
-		}
-	}
-
-	// 迭代投影到单票上下界与行业权重上限，严格保持 sum(relW) == 1.0
-	for iter := 0; iter < 50; iter++ {
-		// 1. 按剩余容量归一化，避免整体缩放再次突破单票上限。
-		relW = normalizeWeightsWithinBounds(relW, minBound, upperBounds)
-
-		// 2. 行业权重封顶与向未超限行业重分配
-		if !canEnforceIndCap {
-			break
-		}
-		indSum := map[string]float64{}
-		for i, it := range selected {
+	capacity := upperSum
+	if canEnforceIndCap {
+		industryCounts := make(map[string]int, len(distinctNonEmptyInd))
+		for _, it := range selected {
 			ind := strings.TrimSpace(it.cand.Industry)
-			if ind != "" {
-				indSum[ind] += relW[i]
+			if ind == "" {
+				ind = "__OTHER_" + it.cand.Symbol
 			}
+			industryCounts[ind]++
 		}
-		excess := 0.0
-		underSum := 0.0
-		for i, it := range selected {
-			ind := strings.TrimSpace(it.cand.Industry)
-			if ind != "" && indSum[ind] > opts.MaxIndustryWeight+1e-9 {
-				ratio := opts.MaxIndustryWeight / indSum[ind]
-				cut := relW[i] * (1.0 - ratio)
-				relW[i] *= ratio
-				excess += cut
-			} else {
-				underSum += relW[i]
-			}
+		indCap := 0.0
+		for _, count := range industryCounts {
+			indCap += math.Min(float64(count)*maxBound, opts.MaxIndustryWeight)
 		}
-		if excess > 1e-9 && underSum > 1e-9 {
-			for i, it := range selected {
-				ind := strings.TrimSpace(it.cand.Industry)
-				if ind == "" || indSum[ind] <= opts.MaxIndustryWeight+1e-9 {
-					relW[i] += excess * (relW[i] / underSum)
-				}
-			}
+		if indCap > 0 && indCap < capacity {
+			capacity = indCap
 		}
 	}
-	// 行业重分配后再次保证局部单票上限。
-	relW = normalizeWeightsWithinBounds(relW, minBound, upperBounds)
+	if capacity > 1 {
+		capacity = 1
+	}
 
-	// 修复四位小数舍入差额；只向仍有容量的持仓分配。
-	targetWeights := make([]float64, n)
-	targetSum := 0.0
-	for i := range targetWeights {
-		targetWeights[i] = clamp(roundN(relW[i]*opts.GrossExposure, 4), minBound*opts.GrossExposure, upperBounds[i]*opts.GrossExposure)
-		targetSum += targetWeights[i]
+	industryCap := 1.0
+	if canEnforceIndCap {
+		industryCap = opts.MaxIndustryWeight
 	}
-	remaining := opts.GrossExposure - targetSum
-	for i := range targetWeights {
-		change := clamp(remaining, minBound*opts.GrossExposure-targetWeights[i], upperBounds[i]*opts.GrossExposure-targetWeights[i])
-		targetWeights[i] += change
-		remaining -= change
+	industries := make([]string, n)
+	for i, it := range selected {
+		industries[i] = it.cand.Industry
 	}
+	targetGross := opts.GrossExposure * capacity
+	for i := range upperBounds {
+		upperBounds[i] *= opts.GrossExposure
+	}
+	minAbsolute := minBound * opts.GrossExposure
+	industryCapAbsolute := industryCap * opts.GrossExposure
+	industryCount := map[string]int{}
+	for _, ind := range industries {
+		key := strings.TrimSpace(ind)
+		if key == "" {
+			key = "__OTHER__"
+		}
+		industryCount[key]++
+	}
+	for _, count := range industryCount {
+		minAbsolute = math.Min(minAbsolute, industryCapAbsolute/float64(count))
+	}
+	if minAbsolute*float64(n) > targetGross {
+		minAbsolute = 0
+	}
+	targetWeights := projectPortfolioWeights(relW, minAbsolute, targetGross, upperBounds, industries, industryCapAbsolute)
 
 	// 计算最终组合目标权重与行业聚集度指标
 	indFinal := map[string]float64{}
@@ -610,7 +776,7 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 		gross += tw
 		ind := strings.TrimSpace(it.cand.Industry)
 		if ind != "" {
-			indFinal[ind] += tw / opts.GrossExposure
+			indFinal[ind] += tw / math.Max(opts.GrossExposure, 1e-12)
 		}
 		alloc := PortfolioAllocation{
 			Symbol:        it.cand.Symbol,
@@ -655,6 +821,17 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 
 	res.Allocations = allocs
 	res.GrossExposure = roundN(gross, 4)
+	neff := 0.0
+	for _, w := range targetWeights {
+		if w > 0 {
+			neff += (w / gross) * (w / gross)
+		}
+	}
+	if neff > 0 {
+		neff = 1 / neff
+		res.EffectiveHoldings = roundN(neff, 4)
+		res.NEff = res.EffectiveHoldings
+	}
 	if pairCnt > 0 {
 		res.AvgPairwiseCorr = roundN(pairSum/float64(pairCnt), 4)
 	}

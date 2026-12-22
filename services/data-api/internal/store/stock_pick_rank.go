@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -18,8 +19,13 @@ func (d *DB) StockPickRanking(ctx context.Context, market string, days int, firs
 	key := fmt.Sprintf("rank|v2|%s|%d|%v", market, days, firstOnly)
 	perfMu.Lock()
 	if e, ok := perfCache[key]; ok && time.Since(e.at) < 60*time.Second {
-		perfMu.Unlock()
-		return e.data, nil
+		var data map[string]interface{}
+		if json.Unmarshal(e.data, &data) == nil {
+			perfMu.Unlock()
+			return data, nil
+		}
+	} else {
+		delete(perfCache, key)
 	}
 	perfMu.Unlock()
 	markets := pickMarkets
@@ -69,7 +75,15 @@ func (d *DB) StockPickRanking(ctx context.Context, market string, days int, firs
 		for s := range symSet {
 			syms = append(syms, s)
 		}
-		if bars, err = d.perfBars(ctx, syms, from); err != nil {
+		hints := map[string][]string{}
+		for _, m := range markets {
+			hints[pickBench[m][0]] = append(hints[pickBench[m][0]], m)
+		}
+		for _, it := range items {
+			symbol := strings.ToUpper(strings.TrimSpace(it.Symbol))
+			hints[symbol] = append(hints[symbol], it.Mkt)
+		}
+		if bars, err = d.perfBars(ctx, syms, from, hints); err != nil {
 			return nil, err
 		}
 	}
@@ -83,12 +97,7 @@ func (d *DB) StockPickRanking(ctx context.Context, market string, days int, firs
 		"items": list, "summary": so, "benchmarks": bench,
 		"note": "合并模式按区间内首次推荐日收盘→最新收盘计算收益，逐次模式按各次推荐日计算；超额=同期减同市场指数（标普500/恒指/上证）。全市场按有效因子动态前复权，已前复权行情不重复处理；缺少因子时使用原价，疑似除权或无行情的标的单独标注、不参与排名与统计。",
 	}
-	perfMu.Lock()
-	if len(perfCache) > 200 {
-		perfCache = map[string]perfCacheEntry{}
-	}
-	perfCache[key] = perfCacheEntry{at: time.Now(), data: data}
-	perfMu.Unlock()
+	cachePerfResult(key, data)
 	return data, nil
 }
 
@@ -200,7 +209,8 @@ func buildStockPickRanking(items []perfItem, bars map[string][]perfBar, merge bo
 			history = append(history, map[string]interface{}{
 				"tradeDate": h["tradeDate"], "recommendation": h["recommendation"],
 				"stance": h["stance"], "pickScore": h["pickScore"], "baseClose": h["baseClose"],
-				"returnPct": h["returnPct"], "excessPct": h["excessPct"], "flag": h["flag"],
+				"returnPct": h["returnPct"], "excessPct": h["excessPct"],
+				"netReturnPct": h["netReturnPct"], "netExcessPct": h["netExcessPct"], "flag": h["flag"],
 			})
 		}
 		c.row["pickHistory"] = history
@@ -214,6 +224,7 @@ func buildStockPickRanking(items []perfItem, bars map[string][]perfBar, merge bo
 		if c.ok {
 			x.ret = *c.ret
 			sum.add(*c.ret, c.ex)
+			sum.addNet(c.netRet, c.netEx)
 		} else {
 			excluded++
 		}

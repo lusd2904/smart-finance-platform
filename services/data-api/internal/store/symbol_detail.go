@@ -187,6 +187,11 @@ func symbolSentimentCandidates(symbol, market string) []string {
 	return out
 }
 
+// SymbolAliases returns normalized symbol spellings used by legacy tables.
+func SymbolAliases(symbol, market string) []string {
+	return symbolSentimentCandidates(symbol, market)
+}
+
 // SymbolAlgoSentiment reads latest per-symbol 72h sentiment and 7-day news surge events
 // from algo_symbol_sentiment / algo_news_event, degrading silently to nil on missing data or errors.
 func (d *DB) SymbolAlgoSentiment(ctx context.Context, symbol, market string) (map[string]interface{}, error) {
@@ -194,7 +199,7 @@ func (d *DB) SymbolAlgoSentiment(ctx context.Context, symbol, market string) (ma
 		return nil, nil
 	}
 	mkt := strings.ToUpper(strings.TrimSpace(market))
-	cands := symbolSentimentCandidates(symbol, mkt)
+	cands := SymbolAliases(symbol, mkt)
 	if len(cands) == 0 {
 		return nil, nil
 	}
@@ -216,16 +221,34 @@ func (d *DB) SymbolAlgoSentiment(ctx context.Context, symbol, market string) (ma
 	var newsCount sql.NullInt64
 	var lastTitle, asOf sql.NullString
 	sentQuery := `
-SELECT score, news_count, IFNULL(last_title,''), DATE_FORMAT(as_of,'%Y-%m-%d')
+SELECT score, news_count, IFNULL(last_title,''), DATE_FORMAT(as_of,'%Y-%m-%d'),
+ ts_zscore, cs_rank, divergence, absa_score, event_count, dominant_event, propagated_score,
+ absa_surprise, absa_novelty, high_risk_count, sent_mom, sent_acc, disagreement, total_mentions
 FROM algo_symbol_sentiment
 WHERE market = ? AND symbol IN (` + placeholders + `)
 ORDER BY as_of DESC LIMIT 1`
-	if err := d.sql.QueryRowContext(ctx, sentQuery, args...).Scan(&score, &newsCount, &lastTitle, &asOf); err == nil {
+	var tsZ, csRank, divergence, absaScore, propagated, absaSurprise, absaNovelty, sentMom, sentAcc, disagreement sql.NullFloat64
+	var eventCount, highRisk, totalMentions sql.NullInt64
+	var dominant sql.NullString
+	err := d.sql.QueryRowContext(ctx, sentQuery, args...).Scan(&score, &newsCount, &lastTitle, &asOf, &tsZ, &csRank, &divergence, &absaScore, &eventCount, &dominant, &propagated, &absaSurprise, &absaNovelty, &highRisk, &sentMom, &sentAcc, &disagreement, &totalMentions)
+	if err != nil && isUnknownFinancialColumn(err) {
+		err = d.sql.QueryRowContext(ctx, `SELECT score, news_count, IFNULL(last_title,''), DATE_FORMAT(as_of,'%Y-%m-%d') FROM algo_symbol_sentiment WHERE market=? AND symbol IN (`+placeholders+`) ORDER BY as_of DESC LIMIT 1`, args...).Scan(&score, &newsCount, &lastTitle, &asOf)
+	}
+	if err == nil {
 		hasData = true
 		out["score"] = nullFloat(score)
 		out["newsCount"] = nullInt(newsCount)
 		out["lastTitle"] = nullStr(lastTitle)
 		out["asOf"] = nullStr(asOf)
+		for key, value := range map[string]interface{}{
+			"tsZscore": nullFloat(tsZ), "csRank": nullFloat(csRank), "divergence": nullFloat(divergence),
+			"absaScore": nullFloat(absaScore), "eventCount": nullInt(eventCount), "dominantEvent": nullStr(dominant),
+			"propagatedScore": nullFloat(propagated), "absaSurprise": nullFloat(absaSurprise), "absaNovelty": nullFloat(absaNovelty),
+			"highRiskCount": nullInt(highRisk), "sentMom": nullFloat(sentMom), "sentAcc": nullFloat(sentAcc),
+			"disagreement": nullFloat(disagreement), "totalMentions": nullInt(totalMentions),
+		} {
+			out[key] = value
+		}
 	}
 
 	events := []map[string]interface{}{}

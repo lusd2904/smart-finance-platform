@@ -304,11 +304,17 @@ type rrRating struct {
 	Price       sql.NullFloat64
 }
 
-func (s *Service) rrLoadRatings(ctx context.Context, sym string) ([]rrRating, error) {
+func (s *Service) rrLoadRatings(ctx context.Context, sym, market string) ([]rrRating, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id,batch_id,index_code,name_en,name_cn,sector,sub_industry,rating,total_score,score_valuation,score_growth,score_moat,
  score_financial,score_return,score_catalyst,conclusion,price,market_cap_b,off_52w_high,chg_1y,fwd_pe,ttm_pe,hist_pe,ev_ebitda,rev_growth,eps_growth,op_margin,
  fcf_yield,net_debt_ebitda,div_yield_pct,shareholder_yield,target_price,target_upside,analyst_rating,next_earnings,account_rule,action_plan,as_of_date,version_no
+FROM v_research_latest WHERE symbol=? AND market=? ORDER BY FIELD(index_code,'SP500') DESC, batch_id DESC`, sym, market)
+	if rrP4UnknownMarketColumn(err) {
+		rows, err = s.db.QueryContext(ctx, `SELECT id,batch_id,index_code,name_en,name_cn,sector,sub_industry,rating,total_score,score_valuation,score_growth,score_moat,
+ score_financial,score_return,score_catalyst,conclusion,price,market_cap_b,off_52w_high,chg_1y,fwd_pe,ttm_pe,hist_pe,ev_ebitda,rev_growth,eps_growth,op_margin,
+ fcf_yield,net_debt_ebitda,div_yield_pct,shareholder_yield,target_price,target_upside,analyst_rating,next_earnings,account_rule,action_plan,as_of_date,version_no
 FROM v_research_latest WHERE symbol=? ORDER BY FIELD(index_code,'SP500') DESC, batch_id DESC`, sym)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -377,6 +383,21 @@ func strOr(v interface{}) string {
 	return fmt.Sprint(v)
 }
 
+func rrP4Currency(mkt string) string {
+	switch mkt {
+	case "HK":
+		return "HK$"
+	case "CN":
+		return "¥"
+	default:
+		return "$"
+	}
+}
+
+func rrP4UnknownMarketColumn(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "unknown column") && strings.Contains(strings.ToLower(err.Error()), "market")
+}
+
 func (s *Service) rrProcess(ctx context.Context, t rrTask) (map[string]interface{}, rrUsage, string, error) {
 	var usage rrUsage
 	p, err := s.rrLoadPrompt(ctx)
@@ -385,7 +406,8 @@ func (s *Service) rrProcess(ctx context.Context, t rrTask) (map[string]interface
 	}
 	_, _ = s.db.ExecContext(ctx, `UPDATE research_reanalysis_task SET prompt_key=?, prompt_version=?, model_id=? WHERE id=?`, p.Key, p.Version, p.ModelID, t.ID)
 	carry := map[string]interface{}{"_params": p.Params}
-	ratings, err := s.rrLoadRatings(ctx, t.Symbol)
+	mkt := normalizeResearchMarket(t.Symbol, t.Market)
+	ratings, err := s.rrLoadRatings(ctx, t.Symbol, mkt)
 	if err != nil {
 		return carry, usage, "", err
 	}
@@ -413,7 +435,6 @@ func (s *Service) rrProcess(ctx context.Context, t rrTask) (map[string]interface
 	if maxChars <= 0 {
 		maxChars = 60000
 	}
-	mkt := normalizeResearchMarket(t.Symbol, t.Market)
 	var (
 		pr         string
 		prURL      string
@@ -444,8 +465,47 @@ func (s *Service) rrProcess(ctx context.Context, t rrTask) (map[string]interface
 			evidences = xEvs
 		}
 	}
+	filingDiffSummary := ""
+	if strings.TrimSpace(pr) != "" {
+		var prevAcc sql.NullString
+		var prevFiled sql.NullTime
+		prevErr := s.db.QueryRowContext(ctx, "SELECT accession_no,filed_at FROM research_reanalysis_task WHERE symbol=? AND market=? AND accession_no<>? AND status='done' ORDER BY filed_at DESC,id DESC LIMIT 1", t.Symbol, mkt, t.Acc).Scan(&prevAcc, &prevFiled)
+		prevText := ""
+		if prevErr == nil && prevAcc.Valid {
+			if mkt == "US" {
+				if cik, cikErr := rrCIK(ctx, s.db, t.Symbol); cikErr == nil {
+					prevText, _, _ = rrExhibitText(ctx, cik, prevAcc.String, maxChars)
+				}
+			} else {
+				var priorReport sql.NullString
+				_ = s.db.QueryRowContext(ctx, "SELECT content_md FROM research_company_rating_version WHERE symbol=? AND source_accession=? ORDER BY id DESC LIMIT 1", t.Symbol, prevAcc.String).Scan(&priorReport)
+				prevText = priorReport.String
+			}
+		}
+		if strings.TrimSpace(prevText) != "" {
+			var period sql.NullTime
+			_ = s.db.QueryRowContext(ctx, "SELECT period_end FROM research_company_financials WHERE market=? AND symbol=? ORDER BY period_end DESC LIMIT 1", mkt, t.Symbol).Scan(&period)
+			periodEnd := nowBeijing().Format("2006-01-02")
+			if period.Valid {
+				periodEnd = period.Time.Format("2006-01-02")
+			}
+			prevPeriodEnd := ""
+			if prevFiled.Valid {
+				prevPeriodEnd = prevFiled.Time.Format("2006-01-02")
+			}
+			filedDate := ""
+			if t.FiledAt.Valid {
+				filedDate = t.FiledAt.Time.Format("2006-01-02")
+			}
+			diff, _ := ComputeAndSaveFilingDiff(ctx, s.db, mkt, t.Symbol, periodEnd, prevPeriodEnd, t.Form, filedDate, prevText, pr)
+			filingDiffSummary = fmt.Sprintf("财报文本变化度 %.2f/100，风险语调变化 %.4f（越高表示风险词频上升）", floatFrom(diff["text_change_score"]), floatFrom(diff["risk_tone_delta"]))
+		}
+	}
 	wrappedPR, secGuard := wrapUntrustedSECFiling(pr)
 	priceBlock := s.rrPriceBlock(ctx, t.Symbol, mkt, primary)
+	if filingDiffSummary != "" {
+		priceBlock += "\n" + filingDiffSummary
+	}
 	if len(evidences) > 0 {
 		priceBlock += "\n" + formatEvidencePromptBlock(evidences)
 	}
@@ -476,6 +536,7 @@ func (s *Service) rrProcess(ctx context.Context, t rrTask) (map[string]interface
 			vars[k] = strconv.FormatFloat(x, 'f', -1, 64)
 		}
 	}
+	p.Params["market"] = mkt
 	system := rrRender(p.System, vars) + secGuard
 	user := rrRender(p.User, vars)
 	var (
@@ -604,12 +665,12 @@ func (s *Service) rrPriceBlock(ctx context.Context, sym, mkt string, r rrRating)
 			var d string
 			var c sql.NullFloat64
 			if rows.Scan(&d, &c) == nil && c.Valid {
-				fmt.Fprintf(&b, "- %s 收盘 $%.2f\n", d, c.Float64)
+				fmt.Fprintf(&b, "- %s 收盘 %s%.2f\n", d, rrP4Currency(mkt), c.Float64)
 			}
 		}
 	}
 	if b.Len() == 0 && r.Price.Valid {
-		fmt.Fprintf(&b, "- 研究库价格 $%.2f（批次 %v）\n", r.Price.Float64, r.Fields["as_of_date"])
+		fmt.Fprintf(&b, "- 研究库价格 %s%.2f（批次 %v）\n", rrP4Currency(mkt), r.Price.Float64, r.Fields["as_of_date"])
 	}
 	if b.Len() == 0 {
 		return "（平台暂无价格，请勿编造现价，操作方案以新闻稿口径给区间）"
@@ -626,8 +687,13 @@ func (s *Service) rrPersist(ctx context.Context, t rrTask, p rrPrompt, modelCode
 	primary := ratings[0]
 	mkt := normalizeResearchMarket(t.Symbol, t.Market)
 	var maxVer sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT MAX(version_no) FROM research_company_rating_version WHERE symbol=? FOR UPDATE`, t.Symbol).Scan(&maxVer); err != nil {
-		return 0, 0, err
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(version_no) FROM research_company_rating_version WHERE market=? AND symbol=? FOR UPDATE`, mkt, t.Symbol).Scan(&maxVer); err != nil {
+		if !rrP4UnknownMarketColumn(err) {
+			return 0, 0, err
+		}
+		if err = tx.QueryRowContext(ctx, `SELECT MAX(version_no) FROM research_company_rating_version WHERE symbol=? FOR UPDATE`, t.Symbol).Scan(&maxVer); err != nil {
+			return 0, 0, err
+		}
 	}
 	var prevID sql.NullInt64
 	if !maxVer.Valid {
@@ -665,7 +731,7 @@ FROM research_company_rating WHERE id=?`, repMD, primary.ID)
 	if j["hard_flaw"] == nil {
 		hard = ""
 	}
-	plan := rrPlanText(j)
+	plan := rrPlanText(j, mkt)
 	conclusion := strOr(j["conclusion"])
 	acct := strOr(j["account_rule"])
 	r, err := tx.ExecContext(ctx, `INSERT INTO research_company_rating_version(symbol,market,version_no,batch_id,rating_id,trigger_type,source_accession,source_url,task_id,rating,total_score,
@@ -685,11 +751,11 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 	for _, rt := range ratings {
 		if _, err := tx.ExecContext(ctx, `UPDATE research_company_rating SET rating=?, total_score=?, score_valuation=?, score_growth=?, score_financial=?, score_return=?,
  score_moat=?, score_catalyst=?, conclusion=?, action_plan=?, target_price=COALESCE(?,target_price),
- target_upside=IF(COALESCE(?,target_price) IS NOT NULL AND price>0, COALESCE(?,target_price)/price-1, target_upside),
+ price=COALESCE(?,price), target_upside=IF(COALESCE(?,target_price) IS NOT NULL AND COALESCE(?,price,price)>0, COALESCE(?,target_price)/COALESCE(?,price,price)-1, target_upside),
  account_rule=COALESCE(?,account_rule), version_no=?, trigger_type=?, prev_version_id=?, source_accession=?, analyzed_at=UTC_TIMESTAMP(),
  last_earnings=COALESCE(?,last_earnings) WHERE id=?`,
 			j["rating"], j["total_score"], sc["valuation"], sc["growth"], sc["financial_quality"], sc["shareholder_return"], sc["moat"], sc["catalyst_sentiment"],
-			conclusion, plan, target, target, target, nullStr(acct), verNo, t.Trigger, prevID, t.Acc, lastEarn, rt.ID); err != nil {
+			conclusion, plan, target, price, target, price, target, price, nullStr(acct), verNo, t.Trigger, prevID, t.Acc, lastEarn, rt.ID); err != nil {
 			return 0, 0, err
 		}
 		title := fmt.Sprintf("%s 财报后更新 v%d", t.Symbol, verNo)

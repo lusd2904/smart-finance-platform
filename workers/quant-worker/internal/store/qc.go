@@ -48,7 +48,7 @@ func (s *Service) RunFactorQC(ctx context.Context, market string) (map[string]an
 	}
 	panel := factorqc.KlinesOHLCVToPanel(raw)
 	enrichQCPanel(ctx, s.db, market, &panel)
-	weights := quantfactor.LoadActiveModelWeights(ctx, s.db, market)
+	weights, _ := quantfactor.LoadEffectiveWeightsWithQC(ctx, s.db, market, nil)
 	report := factorqc.ComputeReportWithWeights(panel, market, weights)
 	hist := loadQCHistoryMap(ctx, s.db, market)
 	report.Items = factorqc.EvaluatePruning(report.Items, report.AsOf, hist)

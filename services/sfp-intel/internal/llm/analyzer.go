@@ -244,6 +244,9 @@ func parseJSON(text string) (*AnalysisResult, error) {
 	normalizeMarketScore(&out.US)
 	normalizeMarketScore(&out.HK)
 	normalizeMarketScore(&out.A)
+	if strings.TrimSpace(out.Summary) == "" || !validCoreMarket(out.US) || !validCoreMarket(out.HK) || !validCoreMarket(out.A) {
+		return nil, fmt.Errorf("模型分析缺少核心市场字段")
+	}
 	return &out, nil
 }
 
@@ -272,10 +275,20 @@ func StripThinkTags(text string) string {
 }
 
 func stripThinkTags(text string) string {
+	if start := strings.Index(strings.ToLower(text), "<think>"); start >= 0 {
+		lower := strings.ToLower(text)
+		if !strings.Contains(lower[start:], "</think>") {
+			text = text[:start]
+		}
+	}
 	cleaned := thinkBlockRe.ReplaceAllString(text, "")
 	cleaned = strings.ReplaceAll(cleaned, "<think>", "")
 	cleaned = strings.ReplaceAll(cleaned, "</think>", "")
 	return strings.TrimSpace(cleaned)
+}
+
+func validCoreMarket(ms MarketScore) bool {
+	return validDirections[strings.TrimSpace(ms.Direction)] && strings.TrimSpace(ms.Reason) != "" && !math.IsNaN(ms.Score) && !math.IsInf(ms.Score, 0)
 }
 
 // RepairJSON escapes unescaped quotes inside string values, strips trailing commas,

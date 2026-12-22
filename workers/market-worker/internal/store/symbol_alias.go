@@ -15,7 +15,7 @@ func priceSymbolAliases(symbol, market string) []string {
 	if i := strings.LastIndex(raw, "."); i >= 0 {
 		suffix := raw[i+1:]
 		switch suffix {
-		case "US", "HK", "SH", "SZ", "SS":
+		case "US", "HK", "SH", "SZ", "SS", "BJ":
 			base = raw[:i]
 			if mkt == "" {
 				switch suffix {
@@ -32,27 +32,23 @@ func priceSymbolAliases(symbol, market string) []string {
 	aliases := []string{raw, base}
 	switch mkt {
 	case "HK":
-		digits := digitsOnly(base)
-		if digits == "" {
-			digits = base
+		aliases = append(aliases, base+".HK")
+		if digits := digitsOnly(base); digits != "" && len(digits) == len(base) {
+			stripped := strings.TrimLeft(digits, "0")
+			if stripped == "" {
+				stripped = "0"
+			}
+			aliases = append(aliases, digits, stripped, padLeft(stripped, 4), padLeft(stripped, 5), padLeft(stripped, 4)+".HK", padLeft(stripped, 5)+".HK")
 		}
-		stripped := strings.TrimLeft(digits, "0")
-		if stripped == "" {
-			stripped = "0"
-		}
-		aliases = append(aliases,
-			base+".HK",
-			digits,
-			stripped,
-			padLeft(stripped, 4),
-			padLeft(stripped, 5),
-			padLeft(stripped, 4)+".HK",
-			padLeft(stripped, 5)+".HK",
-		)
 	case "CN":
-		aliases = append(aliases, base+".SH", base+".SZ", base+".SS")
+		aliases = append(aliases, base+".SH", base+".SZ", base+".BJ", base+".SS")
 	case "US":
 		aliases = append(aliases, base+".US")
+		if strings.ContainsAny(base, ".-") {
+			dot := strings.ReplaceAll(base, "-", ".")
+			hyphen := strings.ReplaceAll(base, ".", "-")
+			aliases = append(aliases, dot, hyphen, dot+".US", hyphen+".US")
+		}
 	}
 	out := make([]string, 0, len(aliases))
 	seen := map[string]struct{}{}
@@ -71,37 +67,19 @@ func priceSymbolAliases(symbol, market string) []string {
 }
 
 func mapClosesByAlias(requested []string, found map[string]float64, market string) map[string]float64 {
-	aliasToRequested := map[string]string{}
+	out := map[string]float64{}
 	for _, symbol := range requested {
 		key := strings.ToUpper(strings.TrimSpace(symbol))
 		if key == "" {
 			continue
 		}
-		for _, alias := range priceSymbolAliases(key, market) {
-			if _, ok := aliasToRequested[alias]; !ok {
-				aliasToRequested[alias] = key
-			}
-		}
-	}
-	out := map[string]float64{}
-	for dbSymbol, close := range found {
-		if close <= 0 {
+		if _, done := out[key]; done {
 			continue
 		}
-		dbKey := strings.ToUpper(strings.TrimSpace(dbSymbol))
-		target, ok := aliasToRequested[dbKey]
-		if !ok {
-			for _, alias := range priceSymbolAliases(dbKey, market) {
-				if t, hit := aliasToRequested[alias]; hit {
-					target = t
-					ok = true
-					break
-				}
-			}
-		}
-		if ok {
-			if _, exists := out[target]; !exists {
-				out[target] = close
+		for _, alias := range priceSymbolAliases(key, market) {
+			if close := found[alias]; close > 0 {
+				out[key] = close
+				break
 			}
 		}
 	}

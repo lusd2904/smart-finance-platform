@@ -97,6 +97,8 @@ func (s *Service) Handle(ctx context.Context, jobType string, payload map[string
 		return s.RunAIDigestPlan(ctx, payload)
 	case "research_reanalyze":
 		return s.RunResearchReanalyze(ctx, payload)
+	case "falsification_watch":
+		return s.RunFalsificationWatch(ctx, payload)
 	default:
 		return nil, jobspec.Permanent(fmt.Errorf("unsupported llm job type: %s", jobType))
 	}

@@ -74,6 +74,7 @@ func TestPerfItemsForRunsMarkets(t *testing.T) {
 	items := []perfItem{{PickID: 7, Mkt: "CN", Symbol: "600000.SH", Rank: 1}, {PickID: 7, Mkt: "HK", Symbol: "00700.HK", Rank: 1}, {PickID: 7, Mkt: "HK", Symbol: "09988.HK", Rank: 2}, {PickID: 7, Mkt: "US", Symbol: "AAPL"}, {PickID: 8, Mkt: "HK", Symbol: "00700.HK"}, {PickID: 8, Mkt: "US", Symbol: "AAPL"}, {PickID: 10, Mkt: "HK", Symbol: "09988.HK"}}
 	want := []perfItem{items[1], items[2], items[0], items[5]}
 	want[0].TradeDate, want[1].TradeDate, want[2].TradeDate, want[3].TradeDate = "2026-11-01", "2026-11-01", "2026-11-02", "2026-11-03"
+	want[0].Session, want[1].Session, want[2].Session, want[3].Session = "legacy", "legacy", "legacy", ""
 	if got := perfItemsForRuns(runs, items); !reflect.DeepEqual(got, want) {
 		t.Fatalf("版本及市场映射错误：%+v", got)
 	}
@@ -82,6 +83,17 @@ func TestPerfItemsForRunsMarkets(t *testing.T) {
 	}
 	if got := perfItemsForRuns(nil, items); len(got) != 0 {
 		t.Fatalf("空版本不应有明细：%+v", got)
+	}
+}
+
+func TestPerfSourceAdjustedUsesAnySeparator(t *testing.T) {
+	for _, source := range []string{"provider|qfq", "provider|hfq", "provider|raw"} {
+		if !perfSourceAdjusted(source) {
+			t.Errorf("source %q should be treated as adjusted", source)
+		}
+	}
+	if perfSourceAdjusted("provider") {
+		t.Fatal("source without separator should not be treated as adjusted")
 	}
 }
 

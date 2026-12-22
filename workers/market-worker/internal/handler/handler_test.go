@@ -32,3 +32,12 @@ func TestExistingNativeJobsUnchanged(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyMarketDefaultsToAllForPhase5Jobs(t *testing.T) {
+	if got := marketOrAll(map[string]interface{}{}); got != "ALL" {
+		t.Fatalf("empty payload market=%q, want ALL", got)
+	}
+	if got := marketOrAll(map[string]interface{}{"market": "HK"}); got != "HK" {
+		t.Fatalf("explicit market=%q, want HK", got)
+	}
+}

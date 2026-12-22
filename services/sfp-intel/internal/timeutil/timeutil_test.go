@@ -34,3 +34,15 @@ func TestBeijingDayRange(t *testing.T) {
 		t.Fatal("expected fail")
 	}
 }
+
+func TestParseFlexibleEpochAndRubyDate(t *testing.T) {
+	sec := ParseFlexible("1790000000")
+	ms := ParseFlexible("1790000000000")
+	ruby := ParseFlexible("Mon Dec 21 10:00:00 +0800 2026")
+	if sec.Unix() != 1790000000 || ms.Unix() != 1790000000 {
+		t.Fatalf("epoch parsing failed: %v %v", sec, ms)
+	}
+	if ruby.Year() != 2026 || ruby.Month() != time.December || ruby.Day() != 21 {
+		t.Fatalf("ruby date parsing failed: %v", ruby)
+	}
+}

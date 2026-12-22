@@ -25,8 +25,8 @@ func (d *DB) contentFallback(ctx context.Context, symbol, market, contentType st
 		rows, err := d.sql.QueryContext(ctx, `
 SELECT fiscal_period, form, accession_no, filed_at, release_url, cik, eps_actual, eps_estimate, status
 FROM research_earnings_calendar
-WHERE symbol = ? AND (accession_no IS NOT NULL OR release_url IS NOT NULL)
-ORDER BY COALESCE(filed_at, expected_date) DESC LIMIT ?`, strings.ToUpper(symbol), limit)
+WHERE symbol = ? AND market = ? AND (accession_no IS NOT NULL OR release_url IS NOT NULL)
+ORDER BY COALESCE(filed_at, expected_date) DESC LIMIT ?`, strings.ToUpper(symbol), market, limit)
 		if err != nil {
 			return nil, ""
 		}
@@ -64,7 +64,7 @@ ORDER BY COALESCE(filed_at, expected_date) DESC LIMIT ?`, strings.ToUpper(symbol
 	case "news":
 		keys := []string{}
 		var name sql.NullString
-		_ = d.sql.QueryRowContext(ctx, `SELECT name FROM market_instrument WHERE symbol = ? LIMIT 1`, NormalizeDetailSymbol(symbol, market)).Scan(&name)
+		_ = d.sql.QueryRowContext(ctx, `SELECT name FROM market_instrument WHERE symbol = ? AND market = ? LIMIT 1`, NormalizeDetailSymbol(symbol, market), market).Scan(&name)
 		n := strings.TrimSpace(name.String)
 		if len([]rune(n)) >= 2 && !strings.EqualFold(n, symbol) {
 			keys = append(keys, n)

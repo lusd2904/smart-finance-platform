@@ -1,6 +1,7 @@
 package market
 
 import (
+	"strings"
 	"time"
 )
 
@@ -51,7 +52,10 @@ func IsInSession(market string, now time.Time) bool {
 func ListSessionStatus(now time.Time) map[string]map[string]interface{} {
 	out := map[string]map[string]interface{}{}
 	for market, tzName := range marketTZ {
-		loc, _ := time.LoadLocation(tzName)
+		loc, err := time.LoadLocation(tzName)
+		if err != nil || loc == nil {
+			loc = time.UTC
+		}
 		local := now.In(loc)
 		out[market] = map[string]interface{}{
 			"market":    market,
@@ -64,6 +68,7 @@ func ListSessionStatus(now time.Time) map[string]map[string]interface{} {
 }
 
 func normalizeMarket(market string) string {
+	market = strings.ToUpper(strings.TrimSpace(market))
 	switch market {
 	case "US", "HK", "CN":
 		return market

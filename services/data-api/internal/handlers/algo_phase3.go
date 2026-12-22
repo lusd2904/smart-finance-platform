@@ -44,8 +44,8 @@ func (s *Server) AlgoDebateAB(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	m := algoMarket(q.Get("market"))
-	h := algoHorizonParam(q.Get("horizon"), 5)
-	query := `SELECT a.market,a.horizon,a.as_of AS asOf,a.window_days AS windowDays,a.sample_picks AS samplePicks,a.downgrade_count AS downgradeCount,a.pre_debate_avg_excess AS preDebateAvgExcess,a.post_debate_avg_excess AS postDebateAvgExcess,a.delta_alpha AS deltaAlpha,a.t_stat AS tStat,a.p_value AS pValue,a.debate_degraded AS debateDegraded,IFNULL(a.degrade_reason,'') AS degradeReason,IFNULL(a.detail_json,'{}') AS detailJson,a.update_time AS updateTime
+	h := algoHorizonParam(q.Get("horizon"), 0)
+	query := `SELECT a.market,a.horizon,a.as_of AS asOf,a.window_days AS windowDays,a.sample_picks AS samplePicks,a.downgrade_count AS downgradeCount,a.pre_debate_avg_excess AS preDebateAvgExcess,a.post_debate_avg_excess AS postDebateAvgExcess,a.delta_alpha AS deltaAlpha,a.t_stat AS tStat,a.p_value AS pValue,a.debate_degraded AS debateDegraded,IFNULL(a.degrade_reason,'') AS degradeReason,IFNULL(a.detail_json,'{}') AS detailJson,DATE_FORMAT(DATE_ADD(a.update_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS updateTime
 FROM algo_debate_ab_attribution a JOIN (SELECT market,horizon,MAX(as_of) AS max_as_of FROM algo_debate_ab_attribution WHERE (?='' OR market=?) AND (?=0 OR horizon=?) GROUP BY market,horizon) l ON l.market=a.market AND l.horizon=a.horizon AND l.max_as_of=a.as_of WHERE (?='' OR a.market=?) AND (?=0 OR a.horizon=?) ORDER BY a.market,a.horizon`
 	rows, err := algoRows(r, s.DB.SQL(), query, m, m, h, h, m, m, h, h)
 	if algoMissingTable(err) {
@@ -53,7 +53,7 @@ FROM algo_debate_ab_attribution a JOIN (SELECT market,horizon,MAX(as_of) AS max_
 		return
 	}
 	if algoUnknownColumn(err) {
-		legacy := strings.Replace(query, ",a.debate_degraded AS debateDegraded,IFNULL(a.degrade_reason,'') AS degradeReason,IFNULL(a.detail_json,'{}') AS detailJson,a.update_time AS updateTime", "", 1)
+		legacy := strings.Replace(query, ",a.debate_degraded AS debateDegraded,IFNULL(a.degrade_reason,'') AS degradeReason,IFNULL(a.detail_json,'{}') AS detailJson,DATE_FORMAT(DATE_ADD(a.update_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS updateTime", "", 1)
 		rows, err = algoRows(r, s.DB.SQL(), legacy, m, m, h, h, m, m, h, h)
 	}
 	if err != nil {
@@ -108,15 +108,15 @@ func (s *Server) AlgoEntityGraph(w http.ResponseWriter, r *http.Request) {
 		enabled = 1
 	}
 	const cols = `id,src_symbol AS srcSymbol,src_market AS srcMarket,dst_symbol AS dstSymbol,dst_market AS dstMarket,relation_type AS relationType,weight,IFNULL(note,'') AS note,enabled`
-	query := `SELECT ` + cols + `,IFNULL(source,'manual') AS source FROM symbol_entity_graph WHERE (?='' OR src_market=? OR dst_market=?) AND (?='' OR src_symbol=? OR dst_symbol=?) AND (?=0 OR enabled='1') ORDER BY src_market,src_symbol,relation_type,dst_market,dst_symbol`
-	args := []interface{}{m, m, m, sym, sym, sym, enabled}
+	query := `SELECT ` + cols + `,IFNULL(source,'manual') AS source FROM symbol_entity_graph WHERE (?='' OR src_market=? OR dst_market=?) AND (?='' OR src_symbol=? OR dst_symbol=?) AND (?=0 OR enabled='1') ORDER BY src_market,src_symbol,relation_type,dst_market,dst_symbol LIMIT ?`
+	args := []interface{}{m, m, m, sym, sym, sym, enabled, clampInt(intQuery(q.Get("limit"), 100), 1, 500)}
 	rows, err := algoRows(r, s.DB.SQL(), query, args...)
 	if algoMissingTable(err) {
 		Success(w, []map[string]interface{}{})
 		return
 	}
 	if algoUnknownColumn(err) {
-		rows, err = algoRows(r, s.DB.SQL(), `SELECT `+cols+` FROM symbol_entity_graph WHERE (?='' OR src_market=? OR dst_market=?) AND (?='' OR src_symbol=? OR dst_symbol=?) AND (?=0 OR enabled='1') ORDER BY src_market,src_symbol,relation_type,dst_market,dst_symbol`, args...)
+		rows, err = algoRows(r, s.DB.SQL(), `SELECT `+cols+` FROM symbol_entity_graph WHERE (?='' OR src_market=? OR dst_market=?) AND (?='' OR src_symbol=? OR dst_symbol=?) AND (?=0 OR enabled='1') ORDER BY src_market,src_symbol,relation_type,dst_market,dst_symbol LIMIT ?`, args...)
 	}
 	if err != nil {
 		slog.Error("algo entity-graph query failed", "err", err)
@@ -227,9 +227,9 @@ func (s *Server) AlgoReviewEntityGraphCandidate(w http.ResponseWriter, r *http.R
 		return
 	}
 	if req.Action == "approve" {
-		_, err = tx.ExecContext(r.Context(), `INSERT INTO symbol_entity_graph (src_symbol,src_market,dst_symbol,dst_market,relation_type,weight,source,note,enabled) VALUES (?,?,?,?,?,?,'mined_approved',?,'1') ON DUPLICATE KEY UPDATE weight=VALUES(weight),enabled='1',source='mined_approved',note=VALUES(note)`, src, srcMkt, dst, dstMkt, relation, weight, req.Note)
+		_, err = tx.ExecContext(r.Context(), `INSERT INTO symbol_entity_graph (src_symbol,src_market,dst_symbol,dst_market,relation_type,weight,source,note,enabled) VALUES (?,?,?,?,?,?,'mined_approved',?,'1') ON DUPLICATE KEY UPDATE weight=IF(source='mined_approved',VALUES(weight),weight),enabled=IF(source='mined_approved','1',enabled),note=IF(source='mined_approved',VALUES(note),note)`, src, srcMkt, dst, dstMkt, relation, weight, req.Note)
 		if algoUnknownColumn(err) {
-			_, err = tx.ExecContext(r.Context(), `INSERT INTO symbol_entity_graph (src_symbol,src_market,dst_symbol,dst_market,relation_type,weight,note,enabled) VALUES (?,?,?,?,?,?,?,'1') ON DUPLICATE KEY UPDATE weight=VALUES(weight),enabled='1',note=VALUES(note)`, src, srcMkt, dst, dstMkt, relation, weight, req.Note)
+			_, err = tx.ExecContext(r.Context(), `INSERT INTO symbol_entity_graph (src_symbol,src_market,dst_symbol,dst_market,relation_type,weight,note,enabled) VALUES (?,?,?,?,?,?,?,'1') ON DUPLICATE KEY UPDATE id=id`, src, srcMkt, dst, dstMkt, relation, weight, req.Note)
 		}
 		if err != nil {
 			algoBadRequest(w, "写入实体关系失败")

@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"math"
 	"sort"
 	"strings"
@@ -57,6 +58,20 @@ func (s *Service) detectPickRegime(ctx context.Context, mkt, tradeDate string, s
 	}
 	if in.HasBreadth {
 		in.BreadthRatio = float64(upCnt) / float64(totalCnt)
+	}
+	if s != nil && s.db != nil {
+		var raw sql.NullString
+		if s.db.QueryRowContext(ctx, `SELECT IFNULL(summary_json,'{}') FROM market_heat_snapshot_meta WHERE market=? AND trade_date=? LIMIT 1`, mkt, tradeDate).Scan(&raw) == nil {
+			var meta map[string]interface{}
+			if json.Unmarshal([]byte(raw.String), &meta) == nil {
+				up, down, flat, total := floatFrom(meta["advance"]), floatFrom(meta["decline"]), floatFrom(meta["flat"]), floatFrom(meta["total"])
+				if total > 0 {
+					in.BreadthRatio, in.HasBreadth = up/total, true
+				} else if up+down+flat > 0 {
+					in.BreadthRatio, in.HasBreadth = up/(up+down+flat), true
+				}
+			}
+		}
 	}
 	if s != nil && s.influx != nil {
 		for _, idxSym := range regimeIndexCandidates[mkt] {
@@ -138,9 +153,9 @@ func selectPortfolioPicksWithPrior(
 		bySym[sym] = row
 		effScore := floatFrom(row["pickScore"])
 		if strings.ToUpper(stringFrom(row["signal"])) == "BUY" {
-			effScore += 1000.0
+			effScore += 5.0
 		}
-		bars := trimBars(klineMap[sym], tradeDate)
+		bars := trimBars(klineMap[pickSymbolKey(stringFrom(row["market"]), sym)], tradeDate)
 		datedRets := trailingDatedReturns60(bars)
 		rets := make([]float64, 0, len(datedRets))
 		for _, r := range datedRets {

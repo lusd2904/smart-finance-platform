@@ -34,7 +34,7 @@ var (
 	// 429 is intentionally excluded so the caller can stop and surface rate-limit.
 	GatewayFailoverCodes = map[int]bool{
 		401: true, 402: true, 403: true, 408: true,
-		502: true, 503: true, 524: true, 529: true,
+		500: true, 502: true, 503: true, 504: true, 524: true, 529: true,
 	}
 	trailingCommaRe = regexp.MustCompile(`,\s*([}\]])`)
 	codeBlockRe     = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
@@ -45,7 +45,7 @@ var (
 
 // ShouldFailover reports whether Analyze should try the next configured model.
 func ShouldFailover(code int) bool {
-	return GatewayFailoverCodes[code]
+	return code == 0 || GatewayFailoverCodes[code]
 }
 
 const systemPrompt = `你是一名资深宏观与市场策略分析师。用户会给你一批最新财经舆情快讯，请你综合分析这批舆情对全球主要股指的短期（1-3个交易日）的影响。

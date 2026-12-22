@@ -171,10 +171,10 @@ func TestStockPickRankingHistory(t *testing.T) {
 	for i, h := range history {
 		item := items[i]
 		expected := perfCompute(item, bars).row
-		if len(h) != 8 {
+		if len(h) != 10 {
 			t.Fatalf("历史字段数错误：%+v", h)
 		}
-		for _, key := range []string{"tradeDate", "recommendation", "stance", "pickScore", "baseClose", "returnPct", "excessPct", "flag"} {
+		for _, key := range []string{"tradeDate", "recommendation", "stance", "pickScore", "baseClose", "returnPct", "excessPct", "netReturnPct", "netExcessPct", "flag"} {
 			if !reflect.DeepEqual(h[key], expected[key]) {
 				t.Fatalf("第%d条历史字段%s错误：%v，预期%v", i, key, h[key], expected[key])
 			}
@@ -192,6 +192,18 @@ func TestStockPickRankingHistory(t *testing.T) {
 		if !ok || len(history) != 1 || history[0]["tradeDate"] != row["tradeDate"] || history[0]["returnPct"] != row["returnPct"] {
 			t.Fatalf("未合并模式历史错误：%+v", row)
 		}
+	}
+}
+
+func TestBuildStockPickRankingIncludesNetMetrics(t *testing.T) {
+	items := []perfItem{{TradeDate: "2026-12-01", Symbol: "TEST", Mkt: "US"}}
+	bars := map[string][]perfBar{
+		"TEST":  {{d: "2026-12-01", c: 100}, {d: "2026-12-02", o: 100, h: 110, l: 99, c: 110, v: 10, hasOHLC: true}, {d: "2026-12-03", c: 120}},
+		"^GSPC": {{d: "2026-12-02", c: 100}, {d: "2026-12-03", c: 105}},
+	}
+	_, summary := buildStockPickRanking(items, bars, false)
+	if summary["avgNetReturn"] != 19.86 || summary["netWinRate"] != 100.0 || summary["avgNetExcess"] != 14.86 {
+		t.Fatalf("净收益指标未计入汇总：%+v", summary)
 	}
 }
 

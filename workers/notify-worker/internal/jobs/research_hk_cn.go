@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -70,9 +72,14 @@ func cnNumericCode(sym string) string {
 }
 
 func fetchBoundedURL(ctx context.Context, method, targetURL string, body []byte, contentType string) ([]byte, error) {
+	b, _, err := fetchBoundedURLWithType(ctx, method, targetURL, body, contentType)
+	return b, err
+}
+
+func fetchBoundedURLWithType(ctx context.Context, method, targetURL string, body []byte, contentType string) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, method, targetURL, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; SFPResearch/1.0)")
 	if contentType != "" {
@@ -80,21 +87,24 @@ func fetchBoundedURL(ctx context.Context, method, targetURL string, body []byte,
 	}
 	resp, err := hkcnHTTPClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("http %d from %s", resp.StatusCode, targetURL)
+		return nil, resp.Header.Get("Content-Type"), fmt.Errorf("http %d from %s", resp.StatusCode, targetURL)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	return b, resp.Header.Get("Content-Type"), err
 }
 
 var (
-	hkcnRevRe  = regexp.MustCompile(`(?i)(?:营业(?:总)?收入|revenue|turnover)[^\d\n-]{0,20}([\d,]+(?:\.\d+)?)\s*(亿|百万|million|billion)?`)
-	hkcnNiRe   = regexp.MustCompile(`(?i)(?:归母净利润|净利润|net profit|profit attributable|net income)[^\d\n-]{0,20}(-?[\d,]+(?:\.\d+)?)\s*(亿|百万|million|billion)?`)
-	hkcnYoyRe  = regexp.MustCompile(`(?i)(?:同比(?:增长|变动)|yoy)[^\d\n-]{0,12}(-?\d+(?:\.\d+)?)\s*%`)
-	hkcnEpsRe  = regexp.MustCompile(`(?i)(?:基本每股收益|每股盈利|basic eps|diluted eps)[^\d\n-]{0,16}(-?\d+(?:\.\d+)?)`)
-	hkcnDateRe = regexp.MustCompile(`(20\d{2}-\d{2}-\d{2})`)
+	hkcnRevRe         = regexp.MustCompile(`(?i)(?:营业(?:总)?收入|revenue|turnover)[^\d\n-]{0,20}([\d,]+(?:\.\d+)?)\s*(万元|万|千元|千|亿|百万|million|billion)?`)
+	hkcnNiRe          = regexp.MustCompile(`(?i)(?:归母净利润|净利润|net profit|profit attributable|net income)[^\d\n-]{0,20}(-?[\d,]+(?:\.\d+)?)\s*(万元|万|千元|千|亿|百万|million|billion)?`)
+	hkcnYoyRe         = regexp.MustCompile(`(?i)(?:营业收入|营收|revenue|turnover)[^。；;\n]{0,60}?(?:同比(?:增长|变动)?|yoy)[^\d\n-]{0,12}(-?\d+(?:\.\d+)?)\s*%`)
+	hkcnEpsRe         = regexp.MustCompile(`(?i)(?:基本每股收益|每股盈利|basic eps|diluted eps)[^\d\n-]{0,16}(-?\d+(?:\.\d+)?)`)
+	hkcnPeriodDateRe  = regexp.MustCompile(`截至\s*(20\d{2})年(\d{1,2})月(\d{1,2})日`)
+	hkcnChineseDateRe = regexp.MustCompile(`截至\s*([零〇一二兩三四五六七八九十]+)年([零〇一二兩三四五六七八九十]+)月([零〇一二兩三四五六七八九十]+)日`)
+	hkcnPDFTextRe     = regexp.MustCompile(`(?s)\(([^()]*(?:\\.[^()]*)*)\)\s*Tj|\[(.*?)\]\s*TJ`)
 )
 
 func parseScaledAmount(numStr, unit string) *float64 {
@@ -103,6 +113,10 @@ func parseScaledAmount(numStr, unit string) *float64 {
 		return nil
 	}
 	switch strings.ToLower(strings.TrimSpace(unit)) {
+	case "万", "万元":
+		v *= 1e4
+	case "千", "千元":
+		v *= 1e3
 	case "亿":
 		v *= 1e8
 	case "百万", "million":
@@ -113,27 +127,204 @@ func parseScaledAmount(numStr, unit string) *float64 {
 	return optF64(v)
 }
 
-func extractFinancialSnapshotFromText(sym, mkt, periodEnd, form, filingURL, plainText string) []XBRLFinancialPeriod {
+func xbrlP4IsPDF(contentType string, b []byte) bool {
+	return strings.Contains(strings.ToLower(contentType), "application/pdf") || bytes.HasPrefix(bytes.TrimSpace(b), []byte("%PDF-"))
+}
+
+func xbrlP4PDFText(ctx context.Context, b []byte) (string, bool) {
+	if !bytes.HasPrefix(bytes.TrimSpace(b), []byte("%PDF-")) {
+		return "", false
+	}
+	if _, err := exec.LookPath("pdftotext"); err == nil {
+		cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(cctx, "pdftotext", "-layout", "-", "-")
+		cmd.Stdin = bytes.NewReader(b)
+		if out, e := cmd.Output(); e == nil && xbrlP4ReadableText(string(out)) {
+			return string(out), true
+		}
+	}
+	var out strings.Builder
+	for pos := 0; pos < len(b); {
+		i := bytes.Index(b[pos:], []byte("stream"))
+		if i < 0 {
+			break
+		}
+		start := pos + i + 6
+		if start < len(b) && b[start] == '\r' {
+			start++
+		}
+		if start < len(b) && b[start] == '\n' {
+			start++
+		}
+		j := bytes.Index(b[start:], []byte("endstream"))
+		if j < 0 {
+			break
+		}
+		stream := b[start : start+j]
+		pos = start + j + 9
+		if z, e := zlib.NewReader(bytes.NewReader(stream)); e == nil {
+			decoded, re := io.ReadAll(io.LimitReader(z, 8<<20))
+			z.Close()
+			if re == nil {
+				stream = decoded
+			} else {
+				continue
+			}
+		}
+		for _, m := range hkcnPDFTextRe.FindAllStringSubmatch(string(stream), -1) {
+			s := m[1]
+			if s == "" {
+				s = m[2]
+			}
+			s = strings.ReplaceAll(s, `\(`, "(")
+			s = strings.ReplaceAll(s, `\)`, ")")
+			s = strings.ReplaceAll(s, `\n`, " ")
+			s = strings.ReplaceAll(s, `\r`, " ")
+			out.WriteString(s)
+			out.WriteByte(' ')
+		}
+	}
+	txt := out.String()
+	return txt, xbrlP4ReadableText(txt)
+}
+
+func xbrlP4ReadableText(s string) bool {
+	if len(strings.TrimSpace(s)) < 8 {
+		return false
+	}
+	readable := 0
+	total := 0
+	for _, r := range s {
+		if r < 0x20 && r != '\n' && r != '\r' && r != '\t' {
+			continue
+		}
+		total++
+		if r >= 0x20 && r <= 0x7e || r >= 0x4e00 && r <= 0x9fff || r == '\n' || r == '\r' || r == '\t' {
+			readable++
+		}
+	}
+	return total > 0 && float64(readable)/float64(total) >= 0.7
+}
+
+func xbrlP4ChineseNumber(s string) (int, bool) {
+	digits := map[rune]int{'零': 0, '〇': 0, '一': 1, '二': 2, '兩': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+	if strings.ContainsRune(s, '十') {
+		parts := strings.SplitN(s, "十", 2)
+		tens := 1
+		if parts[0] != "" {
+			d, ok := digits[[]rune(parts[0])[0]]
+			if !ok {
+				return 0, false
+			}
+			tens = d
+		}
+		ones := 0
+		if len(parts) == 2 && parts[1] != "" {
+			d, ok := digits[[]rune(parts[1])[0]]
+			if !ok {
+				return 0, false
+			}
+			ones = d
+		}
+		return tens*10 + ones, true
+	}
+	n := 0
+	for _, r := range s {
+		d, ok := digits[r]
+		if !ok {
+			return 0, false
+		}
+		n = n*10 + d
+	}
+	return n, len(s) > 0
+}
+
+func xbrlP4PeriodEnd(text, title, filed string) string {
+	if m := hkcnPeriodDateRe.FindStringSubmatch(text); len(m) == 4 {
+		return fmt.Sprintf("%s-%02s-%02s", m[1], m[2], m[3])
+	}
+	if m := hkcnPeriodDateRe.FindStringSubmatch(title); len(m) == 4 {
+		return fmt.Sprintf("%s-%02s-%02s", m[1], m[2], m[3])
+	}
+	for _, source := range []string{text, title} {
+		if m := hkcnChineseDateRe.FindStringSubmatch(source); len(m) == 4 {
+			y, yok := xbrlP4ChineseNumber(m[1])
+			mon, mok := xbrlP4ChineseNumber(m[2])
+			day, dok := xbrlP4ChineseNumber(m[3])
+			if yok && mok && dok && mon >= 1 && mon <= 12 && day >= 1 && day <= 31 {
+				return fmt.Sprintf("%04d-%02d-%02d", y, mon, day)
+			}
+		}
+	}
+	year := 0
+	if idx := strings.Index(title, "年"); idx >= 4 {
+		year, _ = strconv.Atoi(title[idx-4 : idx])
+	}
+	if len(filed) >= 4 {
+		if year == 0 {
+			year, _ = strconv.Atoi(filed[:4])
+		}
+	}
+	if year == 0 {
+		return ""
+	}
+	all := text + " " + title
+	if strings.Contains(all, "半年度") || strings.Contains(all, "中期") || strings.Contains(strings.ToLower(all), "interim") {
+		return fmt.Sprintf("%04d-06-30", year)
+	}
+	if strings.Contains(all, "第二季度") || strings.Contains(all, "二季度") || strings.Contains(all, "Q2") {
+		return fmt.Sprintf("%04d-06-30", year)
+	}
+	if strings.Contains(all, "第一季度") || strings.Contains(all, "一季度") {
+		return fmt.Sprintf("%04d-03-31", year)
+	}
+	if strings.Contains(all, "第三季度") || strings.Contains(all, "三季度") {
+		return fmt.Sprintf("%04d-09-30", year)
+	}
+	if strings.Contains(all, "第四季度") || strings.Contains(all, "四季度") || strings.Contains(all, "Q4") {
+		return fmt.Sprintf("%04d-12-31", year)
+	}
+	if strings.Contains(all, "年度") || strings.Contains(strings.ToLower(all), "annual") {
+		if len(filed) >= 4 {
+			if filingYear, err := strconv.Atoi(filed[:4]); err == nil {
+				year = filingYear
+			}
+		}
+		return fmt.Sprintf("%04d-12-31", year)
+	}
+	return ""
+}
+
+func extractFinancialSnapshotFromText(sym, mkt, filedDate, form, filingURL, plainText string) []XBRLFinancialPeriod {
 	var p XBRLFinancialPeriod
 	p.Symbol = strings.ToUpper(strings.TrimSpace(sym))
 	p.Market = mkt
-	p.PeriodEnd = periodEnd
+	p.FiledDate = filedDate
+	p.PeriodEnd = xbrlP4PeriodEnd(plainText, form, filedDate)
 	if p.PeriodEnd == "" {
-		if m := hkcnDateRe.FindStringSubmatch(plainText); len(m) > 1 {
-			p.PeriodEnd = m[1]
-		} else {
-			p.PeriodEnd = time.Now().UTC().Format("2006-01-02")
-		}
+		return nil
 	}
 	p.PeriodType = "quarterly"
 	p.FiscalPeriod = "Q"
 	lowerForm := strings.ToLower(form)
-	if strings.Contains(lowerForm, "年") || strings.Contains(lowerForm, "annual") {
+	if strings.Contains(lowerForm, "年度") || strings.Contains(lowerForm, "annual") {
 		p.PeriodType = "annual"
 		p.FiscalPeriod = "FY"
 	} else if strings.Contains(lowerForm, "半") || strings.Contains(lowerForm, "中") || strings.Contains(lowerForm, "interim") {
 		p.PeriodType = "quarterly"
 		p.FiscalPeriod = "H1"
+	} else if strings.Contains(lowerForm, "三個月") || strings.Contains(lowerForm, "三个月") || strings.Contains(lowerForm, "季度") || strings.Contains(lowerForm, "quarter") {
+		p.PeriodType = "quarterly"
+		if strings.Contains(lowerForm, "第一") || strings.Contains(lowerForm, "一季度") {
+			p.FiscalPeriod = "Q1"
+		} else if strings.Contains(lowerForm, "第二") || strings.Contains(lowerForm, "二季度") {
+			p.FiscalPeriod = "Q2"
+		} else if strings.Contains(lowerForm, "第三") || strings.Contains(lowerForm, "三季度") {
+			p.FiscalPeriod = "Q3"
+		} else if strings.Contains(lowerForm, "第四") || strings.Contains(lowerForm, "四季度") {
+			p.FiscalPeriod = "Q4"
+		}
 	}
 	if len(p.PeriodEnd) >= 4 {
 		p.FiscalYear, _ = strconv.Atoi(p.PeriodEnd[:4])
@@ -201,6 +392,13 @@ func FetchHKEXLatestFiling(ctx context.Context, db *sql.DB, sym string, maxChars
 		// Fallback: top-level array
 		_ = json.Unmarshal(raw, &items)
 	}
+	if len(items) == 0 {
+		fallbackURL := strings.Replace(searchURL, "stockId=-1", "stockId="+url.QueryEscape(code), 1)
+		if fallback, ferr := fetchBoundedURL(ctx, http.MethodGet, fallbackURL, nil, ""); ferr == nil {
+			_ = json.Unmarshal(fallback, &payload)
+			_ = json.Unmarshal([]byte(payload.Result), &items)
+		}
+	}
 	for _, it := range items {
 		tLower := strings.ToLower(it.Title)
 		if !strings.Contains(it.Title, "業績") && !strings.Contains(it.Title, "业绩") &&
@@ -214,8 +412,14 @@ func FetchHKEXLatestFiling(ctx context.Context, db *sql.DB, sym string, maxChars
 		}
 		var docText string
 		if docURL != "" {
-			if docBytes, derr := fetchBoundedURL(ctx, http.MethodGet, docURL, nil, ""); derr == nil {
-				docText = rrStrip(string(docBytes))
+			if docBytes, ct, derr := fetchBoundedURLWithType(ctx, http.MethodGet, docURL, nil, ""); derr == nil {
+				if xbrlP4IsPDF(ct, docBytes) {
+					if text, ok := xbrlP4PDFText(ctx, docBytes); ok {
+						docText = rrStrip(text)
+					}
+				} else {
+					docText = rrStrip(string(docBytes))
+				}
 			}
 		}
 		if strings.TrimSpace(docText) == "" {
@@ -269,6 +473,7 @@ func FetchCNINFOLatestFiling(ctx context.Context, db *sql.DB, sym string, maxCha
 	var payload struct {
 		Announcements []struct {
 			Title        string `json:"announcementTitle"`
+			SecCode      string `json:"secCode"`
 			AdjunctURL   string `json:"adjunctUrl"`
 			AnnounceTime int64  `json:"announcementTime"`
 		} `json:"announcements"`
@@ -277,6 +482,9 @@ func FetchCNINFOLatestFiling(ctx context.Context, db *sql.DB, sym string, maxCha
 		return nil, fmt.Errorf("parse CNINFO response: %w", err)
 	}
 	for _, it := range payload.Announcements {
+		if secCode := strings.TrimSpace(it.SecCode); secCode != "" && secCode != code {
+			continue
+		}
 		title := rrStrip(it.Title)
 		if !strings.Contains(title, "报告") && !strings.Contains(title, "快报") && !strings.Contains(title, "业绩") {
 			continue
@@ -287,8 +495,14 @@ func FetchCNINFOLatestFiling(ctx context.Context, db *sql.DB, sym string, maxCha
 		}
 		var docText string
 		if docURL != "" {
-			if docBytes, derr := fetchBoundedURL(ctx, http.MethodGet, docURL, nil, ""); derr == nil {
-				docText = rrStrip(string(docBytes))
+			if docBytes, ct, derr := fetchBoundedURLWithType(ctx, http.MethodGet, docURL, nil, ""); derr == nil {
+				if xbrlP4IsPDF(ct, docBytes) {
+					if text, ok := xbrlP4PDFText(ctx, docBytes); ok {
+						docText = rrStrip(text)
+					}
+				} else {
+					docText = rrStrip(string(docBytes))
+				}
 			}
 		}
 		if strings.TrimSpace(docText) == "" {

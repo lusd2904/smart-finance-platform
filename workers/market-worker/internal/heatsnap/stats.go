@@ -208,9 +208,17 @@ func loadStats(ctx context.Context, db *sql.DB, market string) map[string]symSta
 }
 
 // indexHistory returns up to n daily closes (ascending) for an index symbol.
-func indexHistory(ctx context.Context, db *sql.DB, symbol string, before string, n int) []bar {
+func indexHistory(ctx context.Context, db *sql.DB, market, symbol string, before string, n int) []bar {
+	alias := symbol
+	if market == "CN" && !strings.Contains(symbol, ".") {
+		if strings.HasPrefix(symbol, "399") {
+			alias += ".SZ"
+		} else {
+			alias += ".SH"
+		}
+	}
 	rs, err := db.QueryContext(ctx, `SELECT trade_date, close_price, IFNULL(volume,0) FROM market_price_history_daily
-WHERE symbol=? AND trade_date<? AND close_price>0 ORDER BY trade_date DESC LIMIT ?`, symbol, before, n)
+WHERE market=? AND symbol IN (?,?) AND trade_date<? AND close_price>0 ORDER BY trade_date DESC LIMIT ?`, market, symbol, alias, before, n)
 	if err != nil {
 		return nil
 	}

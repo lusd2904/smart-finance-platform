@@ -59,14 +59,15 @@ func TestShouldTryNextSentimentModel(t *testing.T) {
 		{408, true},
 		{502, true},
 		{503, true},
+		{504, true},
 		{524, true},
 		{529, true},
 		{429, false},
 		{400, false},
 		{404, false},
-		{500, false},
+		{500, true},
 		{200, false},
-		{0, false},
+		{0, true},
 	}
 	for _, tc := range cases {
 		if got := shouldTryNextSentimentModel(tc.code); got != tc.next {

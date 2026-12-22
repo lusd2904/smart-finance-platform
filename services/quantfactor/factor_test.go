@@ -324,9 +324,8 @@ func TestShortHistoryWarmupInScoringAndMergeEvalConfig(t *testing.T) {
 	mergedCustom := quantfactor.MergeEvalConfig("balanced", "HK", hkW, custom)
 	cw := quantfactor.MergeProfileConfig("balanced", mergedCustom)
 	wantTrend := 1.0 / 1.74 // balanced starts with trend=0.26 + others=0.74; explicit trend=1.0 -> 1.0/1.74
-	wantRev := 0.07 / 1.74 // must NOT inject hkW reversion=0.14
+	wantRev := 0.07 / 1.74  // must NOT inject hkW reversion=0.14
 	if math.Abs(cw["trend"]-wantTrend) > 1e-6 || math.Abs(cw["reversion"]-wantRev) > 1e-6 {
 		t.Fatalf("explicit user weights should override model weights: got %+v", cw)
 	}
 }
-

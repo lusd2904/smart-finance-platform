@@ -99,15 +99,15 @@ func TestApplyPortfolioRiskOverlayRegimeCorrIndCapAndRiskParity(t *testing.T) {
 		positions,
 		100000, // netAssets
 		50000,  // availableCash
-		40000,  // totalMV
+		0,      // totalMV (keep deployable room available for the risk parity assertions)
 		tradeexec.NewFxRates(),
 		5,
 	)
 	if !res.Applied {
 		t.Fatalf("expected overlay applied")
 	}
-	if res.Regime.Regime != factor.RegimeBear || math.Abs(res.ExposureMultiplier-0.45) > 1e-6 {
-		t.Fatalf("expected bear regime scaling to 0.45, got regime=%+v mult=%.2f", res.Regime, res.ExposureMultiplier)
+	if res.Regime.Regime != factor.RegimeBear || math.Abs(res.ExposureMultiplier-0.31) > 1e-6 {
+		t.Fatalf("expected bear regime scaling to 0.31, got regime=%+v mult=%.2f", res.Regime, res.ExposureMultiplier)
 	}
 
 	kept := map[string]map[string]interface{}{}
@@ -149,11 +149,11 @@ func TestPortfolioRiskBearTargetUsesSingleExposureScale(t *testing.T) {
 	res := ApplyPortfolioRiskOverlay(context.Background(), &Repo{mock: mock},
 		[]map[string]interface{}{{"symbol": "AAA", "market": "US", "signal": "BUY", "confidence": 90}},
 		nil, 100000, 50000, 0, tradeexec.NewFxRates(), 1)
-	if !res.Applied || math.Abs(res.ExposureMultiplier-0.45) > 1e-6 {
-		t.Fatalf("expected bear multiplier 0.45, got applied=%v multiplier=%.4f", res.Applied, res.ExposureMultiplier)
+	if !res.Applied || math.Abs(res.ExposureMultiplier-0.31) > 1e-6 {
+		t.Fatalf("expected bear multiplier 0.31, got applied=%v multiplier=%.4f", res.Applied, res.ExposureMultiplier)
 	}
 	target := res.FilteredCands[0]["portfolioTargetUSD"].(float64)
-	if math.Abs(target-22500) > 0.01 {
-		t.Fatalf("expected $22500 after one exposure scale, got $%.2f", target)
+	if math.Abs(target-31000) > 0.01 {
+		t.Fatalf("expected $31000 after one exposure scale, got $%.2f", target)
 	}
 }

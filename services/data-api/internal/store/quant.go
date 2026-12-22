@@ -196,7 +196,8 @@ func queryFactorQCRowsP5(ctx context.Context, db *sql.DB, mkt string) ([]map[str
 SELECT factor_key, factor_label, horizon, ic_mean, ic_std, ir, spread, sample_dates,
        symbol_count, quantile_json, payload_json, as_of, create_time,
        qc_status, weight_mult, rolling_ic_mean, fail_streak, IFNULL(status_reason,'')
-FROM quant_factor_qc WHERE market = ? ORDER BY as_of DESC, create_time DESC LIMIT 200`, mkt)
+FROM quant_factor_qc WHERE market = ? AND as_of = (SELECT MAX(as_of) FROM quant_factor_qc WHERE market = ?)
+ORDER BY create_time DESC LIMIT 200`, mkt, mkt)
 	if err != nil {
 		return nil, "", nil, "", nil, err
 	}
@@ -245,7 +246,8 @@ func queryFactorQCRowsLegacy(ctx context.Context, db *sql.DB, mkt string) ([]map
 	rows, err := db.QueryContext(ctx, `
 SELECT factor_key, factor_label, horizon, ic_mean, ic_std, ir, spread, sample_dates,
        symbol_count, quantile_json, payload_json, as_of, create_time
-FROM quant_factor_qc WHERE market = ? ORDER BY as_of DESC, create_time DESC LIMIT 200`, mkt)
+FROM quant_factor_qc WHERE market = ? AND as_of = (SELECT MAX(as_of) FROM quant_factor_qc WHERE market = ?)
+ORDER BY create_time DESC LIMIT 200`, mkt, mkt)
 	if err != nil {
 		return nil, "", nil, "", nil, err
 	}
@@ -301,7 +303,7 @@ func (d *DB) queryFactorQCTrendsSafe(ctx context.Context, mkt string, horizon, l
 }
 
 // FactorQCHistory reads rolling historical IC series from quant_factor_qc_history.
-func (d *DB) FactorQCHistory(ctx context.Context, market string, horizon, limit int) (map[string]interface{}, error) {
+func (d *DB) FactorQCHistory(ctx context.Context, market string, horizon, limit int, factorKeys ...string) (map[string]interface{}, error) {
 	mkt := strings.ToUpper(strings.TrimSpace(market))
 	if mkt == "" {
 		mkt = "US"
@@ -321,13 +323,18 @@ func (d *DB) FactorQCHistory(ctx context.Context, market string, horizon, limit 
 	if d == nil || d.sql == nil {
 		return empty, nil
 	}
+	factorKey := ""
+	if len(factorKeys) > 0 {
+		factorKey = strings.TrimSpace(factorKeys[0])
+	}
 	rows, err := d.sql.QueryContext(ctx, `
 SELECT factor_key, IFNULL(factor_label, factor_key), IFNULL(family,''), as_of,
        ic_mean, IFNULL(qc_status,'active'), weight_mult
 FROM quant_factor_qc_history
 WHERE market = ? AND horizon = ?
-ORDER BY as_of DESC, factor_key ASC
-LIMIT 1500`, mkt, horizon)
+  AND as_of IN (SELECT as_of FROM (SELECT DISTINCT as_of FROM quant_factor_qc_history WHERE market = ? AND horizon = ? ORDER BY as_of DESC LIMIT ?) recent_dates)
+  AND (? = '' OR factor_key = ?)
+ORDER BY as_of DESC, factor_key ASC`, mkt, horizon, mkt, horizon, limit, factorKey, factorKey)
 	if err != nil {
 		return empty, err
 	}
@@ -380,10 +387,12 @@ LIMIT 1500`, mkt, horizon)
 		key, label, family, latestStatus string
 		latestMult                       float64
 		values                           []interface{}
+		statuses                         []string
+		mults                            []interface{}
 	}
 	byKey := map[string]*seriesAcc{}
 	for _, p := range pts {
-		if p.family != "composite" && p.family != "family" && p.family != "multiSource" {
+		if factorKey == "" && p.family != "composite" && p.family != "family" && p.family != "multiSource" {
 			continue
 		}
 		di, ok := dateIdx[p.asOf]
@@ -395,13 +404,17 @@ LIMIT 1500`, mkt, horizon)
 			acc = &seriesAcc{
 				key: p.factorKey, label: p.label, family: p.family,
 				latestStatus: p.status, latestMult: p.mult,
-				values: make([]interface{}, len(dates)),
+				values:   make([]interface{}, len(dates)),
+				statuses: make([]string, len(dates)),
+				mults:    make([]interface{}, len(dates)),
 			}
 			byKey[p.factorKey] = acc
 		}
 		if p.ic != nil {
 			acc.values[di] = *p.ic
 		}
+		acc.statuses[di] = p.status
+		acc.mults[di] = p.mult
 		if di == len(dates)-1 {
 			acc.latestStatus = p.status
 			acc.latestMult = p.mult
@@ -421,6 +434,8 @@ LIMIT 1500`, mkt, horizon)
 			"factorLabel":  acc.label,
 			"family":       acc.family,
 			"values":       acc.values,
+			"statuses":     acc.statuses,
+			"mults":        acc.mults,
 			"latestStatus": acc.latestStatus,
 			"latestMult":   acc.latestMult,
 		})
@@ -455,15 +470,38 @@ func (d *DB) LoadSymbolMultiSource(ctx context.Context, symbol, market string) q
 
 	// 1. Research rating fundamentals
 	var tot, val, gro, fin, moat, upside, mcapB sql.NullFloat64
+	fundArgs := append([]interface{}{mkt}, symArgs...)
 	if err := d.sql.QueryRowContext(ctx, `
 SELECT total_score, score_valuation, score_growth, score_financial, score_moat, target_upside, market_cap_b
 FROM research_company_rating
-WHERE symbol IN (`+ph+`) AND total_score IS NOT NULL
-ORDER BY id DESC LIMIT 1`, symArgs...).Scan(&tot, &val, &gro, &fin, &moat, &upside, &mcapB); err == nil && tot.Valid {
+WHERE market = ? AND symbol IN (`+ph+`) AND total_score IS NOT NULL
+ORDER BY id DESC LIMIT 1`, fundArgs...).Scan(&tot, &val, &gro, &fin, &moat, &upside, &mcapB); err == nil && tot.Valid {
 		in.HasFundamental = true
 		in.RatingScore = tot.Float64
+		if in.RatingScore <= 30 {
+			in.RatingScore *= 100.0 / 30.0
+		}
 		in.ValuationScore = val.Float64
 		in.GrowthScore = gro.Float64
+		if in.ValuationScore <= 5 {
+			in.ValuationScore *= 20
+		}
+		if in.GrowthScore <= 5 {
+			in.GrowthScore *= 20
+		}
+		if fin.Valid && moat.Valid {
+			in.QualityScore = (fin.Float64 + moat.Float64) / 2.0
+		} else if fin.Valid {
+			in.QualityScore = fin.Float64
+		} else if moat.Valid {
+			in.QualityScore = moat.Float64
+		}
+		if fin.Valid && fin.Float64 <= 5 {
+			fin.Float64 *= 20
+		}
+		if moat.Valid && moat.Float64 <= 5 {
+			moat.Float64 *= 20
+		}
 		if fin.Valid && moat.Valid {
 			in.QualityScore = (fin.Float64 + moat.Float64) / 2.0
 		} else if fin.Valid {
@@ -472,6 +510,9 @@ ORDER BY id DESC LIMIT 1`, symArgs...).Scan(&tot, &val, &gro, &fin, &moat, &upsi
 			in.QualityScore = moat.Float64
 		}
 		in.TargetUpside = upside.Float64
+		if in.TargetUpside >= -3 && in.TargetUpside <= 3 {
+			in.TargetUpside *= 100
+		}
 		in.MarketCapB = mcapB.Float64
 	}
 
@@ -515,10 +556,17 @@ ORDER BY trade_date DESC LIMIT 1`, sentArgs...).Scan(&snapHeat, &snapChg, &ind) 
 		in.HasSectorFlow = true
 		in.AnomalyScore = anomScore.Float64
 		in.TurnoverZ = tz.Float64
-		if anomChg.Valid {
-			in.SectorChangePct = anomChg.Float64
-		} else {
-			in.SectorChangePct = snapChg.Float64
+		if ind.Valid && strings.TrimSpace(ind.String) != "" {
+			var sectorChange sql.NullFloat64
+			err := d.sql.QueryRowContext(ctx, `SELECT turn_weighted_chg FROM market_sector_daily WHERE market=? AND sector_name=? ORDER BY trade_date DESC LIMIT 1`, mkt, ind.String).Scan(&sectorChange)
+			if err == nil && sectorChange.Valid {
+				in.SectorChangePct = sectorChange.Float64
+			} else {
+				err = d.sql.QueryRowContext(ctx, `SELECT AVG(IFNULL(h.change_pct,0)) FROM market_heat_snapshot h WHERE h.market=? AND h.industry=? AND h.trade_date=(SELECT MAX(trade_date) FROM market_heat_snapshot WHERE market=?)`, mkt, ind.String, mkt).Scan(&sectorChange)
+				if err == nil && sectorChange.Valid {
+					in.SectorChangePct = sectorChange.Float64
+				}
+			}
 		}
 		in.SectorHeatScore = snapHeat.Float64
 	}

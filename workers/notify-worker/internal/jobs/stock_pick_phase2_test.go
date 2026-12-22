@@ -110,11 +110,11 @@ func TestSelectPortfolioPicksWithPriorRetainsAndReportsTurnover(t *testing.T) {
 	if len(got) != 1 || stringFrom(got[0]["symbol"]) != "HELD" {
 		t.Fatalf("buffer should retain incumbent and exclude blocked: %#v", got)
 	}
-	if res.RetainedCount != 1 || res.TurnoverRate != 0 {
+	if res.RetainedCount != 1 || res.TurnoverRate != 0.375 {
 		t.Fatalf("bad turnover stats: %+v", res)
 	}
 	m := got[0]["metrics"].(map[string]interface{})
-	if m["retained"] != true || intFrom(m["retainedCount"]) != 1 || floatFrom(m["turnoverRate"]) != 0 {
+	if m["retained"] != true || intFrom(m["retainedCount"]) != 1 || floatFrom(m["turnoverRate"]) != 0.375 {
 		t.Fatalf("metrics missing portfolio stats: %#v", m)
 	}
 }

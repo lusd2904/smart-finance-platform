@@ -52,16 +52,23 @@ type TurnoverFact struct {
 }
 
 type IndustryFact struct {
-	Name           string  `json:"name"`
-	Count          int     `json:"count"`
-	AvgChange      float64 `json:"avgChangePct"`
-	WeightedChange float64 `json:"turnoverWeightedChangePct"`
-	UpRatio        float64 `json:"upRatioPct"`
-	TurnoverShare  float64 `json:"turnoverSharePct"`
-	LimitUp        int     `json:"limitUp"`
-	TopName        string  `json:"topStock"`
-	TopChange      float64 `json:"topStockChangePct"`
-	PrevRank       *int    `json:"prevRank,omitempty"`
+	Name             string  `json:"name"`
+	Count            int     `json:"count"`
+	AvgChange        float64 `json:"avgChangePct"`
+	WeightedChange   float64 `json:"turnoverWeightedChangePct"`
+	UpRatio          float64 `json:"upRatioPct"`
+	TurnoverShare    float64 `json:"turnoverSharePct"`
+	LimitUp          int     `json:"limitUp"`
+	TopName          string  `json:"topStock"`
+	TopChange        float64 `json:"topStockChangePct"`
+	PrevRank         *int    `json:"prevRank,omitempty"`
+	RPS5             float64 `json:"rps5"`
+	RPS20            float64 `json:"rps20"`
+	RPS60            float64 `json:"rps60"`
+	MomAccel         float64 `json:"momAccel"`
+	BreadthDiffusion float64 `json:"breadthDiffusion"`
+	HHI              float64 `json:"hhiConc"`
+	MainlineScore    float64 `json:"mainlineScore"`
 }
 
 type Mover struct {
@@ -76,13 +83,17 @@ type Mover struct {
 }
 
 type HeatFact struct {
-	Score      float64            `json:"score"`
-	Components map[string]float64 `json:"components"`
-	Weights    map[string]float64 `json:"weights"`
-	PrevDate   string             `json:"prevDate,omitempty"`
-	PrevScore  *float64           `json:"prevScore,omitempty"`
-	Delta      *float64           `json:"delta,omitempty"`
-	CompDelta  map[string]float64 `json:"componentDelta,omitempty"`
+	Score       float64            `json:"score"`
+	Components  map[string]float64 `json:"components"`
+	Weights     map[string]float64 `json:"weights"`
+	ZScore      *float64           `json:"heatZscore,omitempty"`
+	Pctile      *float64           `json:"heatPctile,omitempty"`
+	Regime      string             `json:"heatRegime,omitempty"`
+	Divergences []string           `json:"divergences,omitempty"`
+	PrevDate    string             `json:"prevDate,omitempty"`
+	PrevScore   *float64           `json:"prevScore,omitempty"`
+	Delta       *float64           `json:"delta,omitempty"`
+	CompDelta   map[string]float64 `json:"componentDelta,omitempty"`
 }
 
 type Summary struct {
@@ -157,7 +168,7 @@ func buildSummary(ctx context.Context, db *sql.DB, market string, mc marketConf,
 			continue
 		}
 		f := IndexFact{Name: ix.Name, Symbol: ix.Symbol, Last: r2(q.Last), ChangePct: roundPtr(q.ChangePct)}
-		h := indexHistory(ctx, db, ix.Symbol, tradeDate, 60)
+		h := indexHistory(ctx, db, market, ix.Symbol, tradeDate, 60)
 		closes := []float64{}
 		for _, b := range h {
 			closes = append(closes, b.Close)
@@ -410,32 +421,56 @@ func buildSummary(ctx context.Context, db *sql.DB, market string, mc marketConf,
 		s.New52wHighList = append(s.New52wHighList, mover(near[i]))
 	}
 
-	// market heat score
+	// Five-dimensional heat score
 	comp := map[string]float64{}
 	comp["breadth"] = r2(b.AdvanceRatio)
 	act := 50.0
-	if tf.Pace != nil {
-		act = clamp(50+*tf.Pace, 0, 100)
-	} else if tf.RatioAvg5 != nil {
-		act = clamp(50+*tf.RatioAvg5, 0, 100)
+	if tf.Avg5 != nil && *tf.Avg5 > 0 {
+		ratio := math.Max(0.01, total / *tf.Avg5)
+		act = 100 / (1 + math.Exp(-1.5*math.Log(ratio)))
 	}
 	comp["activity"] = r2(act)
 	mom := 50.0
 	if len(s.Indices) > 0 && s.Indices[0].ChangePct != nil {
-		mom = clamp(50+*s.Indices[0].ChangePct*16.67, 0, 100)
+		vol := barReturnStd(indexHistory(ctx, db, market, s.Indices[0].Symbol, tradeDate, 21))
+		if vol < 0.1 {
+			vol = 0.1
+		}
+		mom = clamp(50+*s.Indices[0].ChangePct/vol*12, 0, 100)
 	}
 	comp["momentum"] = r2(mom)
 	str := 50.0
 	if b.Total > 0 {
-		str = clamp(50+float64(b.BigUp-b.BigDown)/float64(b.Total)*500, 0, 100)
+		breadthStrength := clamp(50+float64(b.Advance-b.Decline)/float64(b.Total)*50, 0, 100)
+		str = clamp((b.ProfitEffect+breadthStrength)/2, 0, 100)
 	}
 	comp["strength"] = r2(str)
-	weights := map[string]float64{"breadth": 0.3, "activity": 0.25, "momentum": 0.25, "strength": 0.2}
-	score := 0.0
-	for k, w := range weights {
-		score += comp[k] * w
+	structure := 50.0
+	if len(s.Indices) > 0 {
+		above := 0.0
+		for _, ix := range s.Indices {
+			if ix.VsMA20 != nil && *ix.VsMA20 > 0 {
+				above++
+			}
+		}
+		structure = 100 * above / float64(len(s.Indices))
 	}
+	comp["structure"] = r2(structure)
+	weights := map[string]float64{"breadth": 0.25, "activity": 0.20, "momentum": 0.20, "strength": 0.20, "structure": 0.15}
+	score := calcHeatScore(comp, weights)
 	s.Heat = HeatFact{Score: r2(score), Components: comp, Weights: weights}
+	applyHeatHistory(ctx, db, market, tradeDate, s)
+	if len(s.Indices) > 0 && s.Indices[0].ChangePct != nil {
+		if *s.Indices[0].ChangePct > 0.8 && b.ProfitEffect < 40 && b.Decline > b.Advance {
+			s.Heat.Divergences = append(s.Heat.Divergences, "赚指数不赚钱顶背离")
+		}
+		if s.Indices[0].Chg20 != nil && *s.Indices[0].Chg20 > 0 && tf.RatioAvg5 != nil && *tf.RatioAvg5 < -10 {
+			s.Heat.Divergences = append(s.Heat.Divergences, "缩量新高")
+		}
+		if *s.Indices[0].ChangePct > 0 && b.Advance < b.Decline && b.BigDown > b.BigUp {
+			s.Heat.Divergences = append(s.Heat.Divergences, "恐慌衰竭底背离")
+		}
+	}
 	if prev != nil {
 		ps := prev.Heat.Score
 		d := r2(score - ps)
@@ -447,6 +482,87 @@ func buildSummary(ctx context.Context, db *sql.DB, market string, mc marketConf,
 	}
 	s.Watch = watchFacts(s)
 	return s
+}
+
+func barReturnStd(bars []bar) float64 {
+	returns := make([]float64, 0, 20)
+	for i := 1; i < len(bars); i++ {
+		a, b := bars[i-1], bars[i]
+		if a.Close <= 0 {
+			continue
+		}
+		returns = append(returns, (b.Close/a.Close-1)*100)
+	}
+	if len(returns) > 20 {
+		returns = returns[len(returns)-20:]
+	}
+	if len(returns) < 2 {
+		return 1
+	}
+	m := mean(returns)
+	v := 0.0
+	for _, x := range returns {
+		v += (x - m) * (x - m)
+	}
+	return math.Sqrt(v / float64(len(returns)-1))
+}
+
+func applyHeatHistory(ctx context.Context, db *sql.DB, market, tradeDate string, s *Summary) {
+	rows, err := db.QueryContext(ctx, `SELECT heat_score FROM market_heat_snapshot_meta WHERE market=? AND trade_date<? AND is_final=1 ORDER BY trade_date DESC LIMIT 119`, market, tradeDate)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	history := []float64{s.Heat.Score}
+	for rows.Next() {
+		var score float64
+		if rows.Scan(&score) == nil {
+			history = append(history, score)
+		}
+	}
+	if len(history) < 20 {
+		return
+	}
+	avg := mean(history)
+	variance := 0.0
+	below := 0
+	for _, value := range history {
+		variance += (value - avg) * (value - avg)
+		if value <= s.Heat.Score {
+			below++
+		}
+	}
+	std := math.Sqrt(variance / float64(len(history)))
+	if std > 0 {
+		z := r2((s.Heat.Score - avg) / std)
+		s.Heat.ZScore = &z
+	}
+	pct := r2(float64(below-1) / float64(len(history)-1) * 100)
+	s.Heat.Pctile = &pct
+	s.Heat.Regime = classifyHeatRegime(pct)
+}
+
+func calcHeatScore(components, weights map[string]float64) float64 {
+	score := 0.0
+	for name, weight := range weights {
+		score += components[name] * weight
+	}
+	return r2(score)
+}
+
+func classifyHeatRegime(percentile float64) string {
+	switch {
+	case percentile >= 90:
+		return "过热"
+	case percentile >= 75:
+		return "活跃"
+	case percentile <= 10:
+		return "冰点"
+	case percentile <= 25:
+		return "偏冷"
+	default:
+		return "中性"
+	}
 }
 
 func mean(v []float64) float64 {

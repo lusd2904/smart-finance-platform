@@ -9,7 +9,7 @@ import (
 
 // ToolKlineIndicators reads trailing daily OHLCV bars for symbol/market and computes indicator stats.
 func (s *Store) ToolKlineIndicators(ctx context.Context, symbol, market string, days int) map[string]interface{} {
-	normMkt := normalizeContextMarket(market)
+	normMkt := s.inferStoreToolMarket(ctx, symbol, market)
 	if days <= 0 || days > 120 {
 		days = 60
 	}
@@ -74,7 +74,7 @@ ORDER BY trade_date DESC LIMIT ?`, cand, normMkt, days)
 
 // ToolSymbolNewsEvents reads recent sentiment scores, abnormal news bursts, and news headlines for a symbol.
 func (s *Store) ToolSymbolNewsEvents(ctx context.Context, symbol, market string, limit int) map[string]interface{} {
-	normMkt := normalizeContextMarket(market)
+	normMkt := s.inferStoreToolMarket(ctx, symbol, market)
 	if limit <= 0 || limit > 10 {
 		limit = 5
 	}
@@ -199,7 +199,7 @@ ORDER BY COALESCE(pub_time, create_time) DESC LIMIT ?`
 // ToolFinancials reads structured financial statements from research_company_financials
 // along with latest rating snapshot from research_company_rating.
 func (s *Store) ToolFinancials(ctx context.Context, symbol, market string) map[string]interface{} {
-	normMkt := normalizeContextMarket(market)
+	normMkt := s.inferStoreToolMarket(ctx, symbol, market)
 	out := map[string]interface{}{
 		"symbol": strings.ToUpper(strings.TrimSpace(symbol)),
 		"market": normMkt,
@@ -293,13 +293,47 @@ func inferToolMarket(symbol, market string) string {
 	switch {
 	case strings.HasSuffix(sym, ".HK"):
 		return "HK"
-	case strings.HasSuffix(sym, ".SH"), strings.HasSuffix(sym, ".SZ"), strings.HasSuffix(sym, ".SS"):
+	case strings.HasSuffix(sym, ".SH"), strings.HasSuffix(sym, ".SZ"), strings.HasSuffix(sym, ".SS"), strings.HasSuffix(sym, ".BJ"):
 		return "CN"
 	case strings.HasSuffix(sym, ".US"):
 		return "US"
+	case len(sym) == 6 && allDigits(sym):
+		return "CN"
+	case (len(sym) == 4 || len(sym) == 5) && allDigits(sym):
+		return "HK"
 	default:
 		return "US"
 	}
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) inferStoreToolMarket(ctx context.Context, symbol, market string) string {
+	m := inferToolMarket(symbol, market)
+	if normalizeContextMarket(market) == "US" || normalizeContextMarket(market) == "HK" || normalizeContextMarket(market) == "CN" {
+		return m
+	}
+	if s != nil && s.db != nil {
+		for _, candidate := range []string{strings.ToUpper(strings.TrimSpace(symbol)), strings.TrimSuffix(strings.ToUpper(strings.TrimSpace(symbol)), ".US")} {
+			var dbMarket string
+			if err := s.db.QueryRowContext(ctx, "SELECT UPPER(market) FROM market_instrument WHERE UPPER(symbol)=? LIMIT 1", candidate).Scan(&dbMarket); err == nil {
+				if normalized := normalizeContextMarket(dbMarket); normalized == "US" || normalized == "HK" || normalized == "CN" {
+					return normalized
+				}
+			}
+		}
+	}
+	return m
 }
 
 func (s *Store) latestResearchRating(ctx context.Context, cands []string, normMkt string) (researchRatingRow, bool) {
@@ -489,7 +523,7 @@ WHERE p.trade_date>=DATE_SUB(CURDATE(), INTERVAL ? DAY) AND p.status IN ('ok','p
 
 // ToolResearchDebate returns latest rating plus the latest available structured debate.
 func (s *Store) ToolResearchDebate(ctx context.Context, symbol, market string) map[string]interface{} {
-	normMkt := inferToolMarket(symbol, market)
+	normMkt := s.inferStoreToolMarket(ctx, symbol, market)
 	sym := strings.ToUpper(strings.TrimSpace(symbol))
 	out := map[string]interface{}{"symbol": sym, "market": normMkt}
 	if s == nil || s.db == nil || sym == "" {
@@ -538,7 +572,7 @@ ORDER BY version_no DESC, id DESC LIMIT 1`, cand).Scan(&raw)
 
 // ToolFactorShap reads latest ML prediction, calibrated win probability, and SHAP attribution for a symbol.
 func (s *Store) ToolFactorShap(ctx context.Context, symbol, market string) map[string]interface{} {
-	normMkt := normalizeContextMarket(market)
+	normMkt := s.inferStoreToolMarket(ctx, symbol, market)
 	out := map[string]interface{}{
 		"symbol": strings.ToUpper(strings.TrimSpace(symbol)),
 		"market": normMkt,

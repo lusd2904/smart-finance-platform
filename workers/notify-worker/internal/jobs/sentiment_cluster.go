@@ -12,7 +12,6 @@ import (
 	"math"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -150,7 +149,10 @@ func (s *Service) loadEntityAnchorDirectory(ctx context.Context) *llm.EntityAnch
 			entityAnchorDirectoryCache.entries[s.db] = entityAnchorDirectoryEntry{dir: dir, loadedAt: time.Now()}
 		}
 	}()
-	rows, err := s.db.QueryContext(ctx, "SELECT market, symbol, name FROM market_instrument WHERE COALESCE(status,'1') IN ('1','0','active') OR status IS NULL")
+	rows, err := s.db.QueryContext(ctx, "SELECT market, symbol, name FROM market_instrument WHERE enabled='1' UNION ALL SELECT market,symbol,name FROM (SELECT market,symbol,MAX(name) AS name FROM market_heat_snapshot WHERE trade_date=(SELECT MAX(trade_date) FROM market_heat_snapshot) GROUP BY market,symbol LIMIT 3000) AS heat_directory")
+	if schemaMissing(err) {
+		rows, err = s.db.QueryContext(ctx, "SELECT market, symbol, name FROM market_instrument WHERE enabled='1'")
+	}
 	if isMissingColumnErr(err) {
 		rows, err = s.db.QueryContext(ctx, "SELECT market, symbol, name FROM market_instrument")
 	}
@@ -191,13 +193,22 @@ ORDER BY last_seen_at DESC LIMIT ?`, clusterLookbackHours, maxLoadedActiveCluste
 	out := make([]*activeEventCluster, 0, 64)
 	for rows.Next() {
 		var c activeEventCluster
-		var embJSON, srcJSON string
-		if scanErr := rows.Scan(
-			&c.ClusterID, &c.Fingerprint, &c.RepNewsID, &c.RepSource, &c.RepTitle, &c.RepURL,
-			&embJSON, &srcJSON, &c.FirstSeen, &c.LastSeen, &c.NewsCount, &c.SourceCount,
-		); scanErr != nil {
+		values, scanErr := scanSQLColumns(rows)
+		if scanErr != nil {
 			continue
 		}
+		c.ClusterID = clusterSQLInt(values["cluster_id"])
+		c.Fingerprint = clusterSQLString(values["fingerprint"])
+		c.RepNewsID = clusterSQLInt(values["rep_news_id"])
+		c.RepSource = clusterSQLString(values["rep_source"])
+		c.RepTitle = clusterSQLString(values["rep_title"])
+		c.RepURL = clusterSQLString(values["rep_url"])
+		c.FirstSeen = clusterSQLTime(values["first_seen_at"])
+		c.LastSeen = clusterSQLTime(values["last_seen_at"])
+		c.NewsCount = int(clusterSQLInt(values["news_count"]))
+		c.SourceCount = int(clusterSQLInt(values["source_count"]))
+		embJSON := clusterSQLString(values["embedding_json"])
+		srcJSON := clusterSQLString(values["sources_json"])
 		if srcJSON != "" {
 			_ = json.Unmarshal([]byte(srcJSON), &c.Sources)
 		}
@@ -207,12 +218,8 @@ ORDER BY last_seen_at DESC LIMIT ?`, clusterLookbackHours, maxLoadedActiveCluste
 		if embJSON != "" {
 			_ = json.Unmarshal([]byte(embJSON), &c.DenseVec)
 		}
-		c.SparseVec = llm.SparseNgramVector(c.RepTitle)
-		if fpVal, pErr := strconv.ParseUint(strings.TrimSpace(c.Fingerprint), 16, 64); pErr == nil && fpVal != 0 {
-			c.SimHash = fpVal
-		} else {
-			c.SimHash = llm.ComputeSimHash64(c.RepTitle)
-		}
+		c.SparseVec = llm.SparseNgramVector(clusterP4FeatureText(c.RepTitle, c.RepContent))
+		c.SimHash = llm.ComputeSimHash64(clusterP4FeatureText(c.RepTitle, c.RepContent))
 		out = append(out, &c)
 	}
 	rows.Close()
@@ -279,10 +286,92 @@ ORDER BY last_seen_at DESC LIMIT ?`, clusterLookbackHours, maxLoadedActiveCluste
 	}
 	dir := s.loadEntityAnchorDirectory(ctx)
 	for _, c := range out {
-		c.EntityAnchors = mergeStrings(c.EntityAnchors, llm.ExtractEntityAnchorsWithDir(c.RepTitle+" "+c.RepContent, dir))
-		c.TopicTags = llm.ExtractEventTopicTags(c.RepTitle + " " + c.RepContent)
+		featureText := clusterP4FeatureText(c.RepTitle, c.RepContent)
+		c.SparseVec = llm.SparseNgramVector(featureText)
+		c.SimHash = llm.ComputeSimHash64(featureText)
+		c.EntityAnchors = mergeStrings(c.EntityAnchors, llm.ExtractEntityAnchorsWithDir(featureText, dir))
+		c.TopicTags = llm.ExtractEventTopicTags(featureText)
 	}
 	return out, nil
+}
+
+func scanSQLColumns(rows *sql.Rows) (map[string]any, error) {
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	values := make([]any, len(cols))
+	dest := make([]any, len(cols))
+	for i := range values {
+		dest[i] = &values[i]
+	}
+	if err := rows.Scan(dest...); err != nil {
+		return nil, err
+	}
+	out := make(map[string]any, len(cols))
+	for i, col := range cols {
+		out[strings.ToLower(strings.TrimSpace(col))] = values[i]
+	}
+	return out, nil
+}
+
+func clusterSQLString(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case []byte:
+		return string(x)
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
+func clusterSQLInt(v any) int64 {
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case int32:
+		return int64(x)
+	case uint64:
+		return int64(x)
+	case float64:
+		return int64(x)
+	case []byte:
+		var n int64
+		_, _ = fmt.Sscan(string(x), &n)
+		return n
+	case string:
+		var n int64
+		_, _ = fmt.Sscan(x, &n)
+		return n
+	default:
+		return 0
+	}
+}
+
+func clusterSQLTime(v any) time.Time {
+	switch x := v.(type) {
+	case time.Time:
+		return x
+	case string:
+		for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999", "2006-01-02 15:04:05"} {
+			if parsed, err := time.ParseInLocation(layout, x, time.UTC); err == nil {
+				return parsed
+			}
+		}
+	case []byte:
+		return clusterSQLTime(string(x))
+	}
+	return time.Time{}
+}
+
+func clusterP4FeatureText(title, content string) string {
+	title = strings.TrimSpace(title)
+	return title + " " + title + " " + llm.TruncateRunes(strings.TrimSpace(content), 300)
 }
 
 var entityClueRE = regexp.MustCompile(`(?i)\$[A-Z]{1,8}\b|\b[0-9]{4,6}\.(?:HK|SH|SZ|BJ)\b`)
@@ -393,6 +482,101 @@ func appendUniqueSource(existing []string, src string) ([]string, bool) {
 	return append(existing, s), true
 }
 
+func sentP4UpdateClusterAtomic(ctx context.Context, db *sql.DB, c *activeEventCluster, row unanalyzedNews, score float64) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	relation, relationErr := tx.ExecContext(ctx, "INSERT IGNORE INTO sentiment_cluster_news (news_id,cluster_id,similarity) VALUES (?,?,?)", row.NewsID, c.ClusterID, math.Round(score*1000)/1000)
+	if relationErr != nil {
+		if !schemaMissing(relationErr) {
+			return relationErr
+		}
+	} else if affected, e := relation.RowsAffected(); e == nil && affected == 0 {
+		return tx.Commit()
+	}
+	var first, last time.Time
+	var count, sourceCount int
+	var rawSources sql.NullString
+	var summary sql.NullString
+	locked, err := tx.QueryContext(ctx, "SELECT first_seen_at,last_seen_at,news_count,source_count,IFNULL(sources_json,'[]'),IFNULL(multi_source_summary,'') FROM sentiment_event_cluster WHERE cluster_id=? FOR UPDATE", c.ClusterID)
+	if schemaMissing(err) {
+		locked, err = tx.QueryContext(ctx, "SELECT first_seen_at,last_seen_at,news_count,source_count,IFNULL(sources_json,'[]') FROM sentiment_event_cluster WHERE cluster_id=? FOR UPDATE", c.ClusterID)
+	}
+	if err != nil {
+		return err
+	}
+	cols, err := locked.Columns()
+	if err != nil {
+		locked.Close()
+		return err
+	}
+	if !locked.Next() {
+		err = locked.Err()
+		locked.Close()
+		// The cluster may have been removed since the active snapshot. The
+		// deferred rollback also discards its tentative news relation.
+		return err
+	}
+	switch len(cols) {
+	case 5:
+		err = locked.Scan(&first, &last, &count, &sourceCount, &rawSources)
+	case 6:
+		err = locked.Scan(&first, &last, &count, &sourceCount, &rawSources, &summary)
+	case 12:
+		// Older adapters return the complete active-cluster projection.
+		var id, repID int64
+		var fingerprint, source, title, url, embedding sql.NullString
+		err = locked.Scan(&id, &fingerprint, &repID, &source, &title, &url, &embedding, &rawSources, &first, &last, &count, &sourceCount)
+		if err == nil && id != c.ClusterID {
+			err = fmt.Errorf("locked cluster %d does not match requested %d", id, c.ClusterID)
+		}
+		summary.String = c.MultiSourceSummary
+	default:
+		err = fmt.Errorf("unsupported locked cluster projection: %d columns", len(cols))
+	}
+	locked.Close()
+	if err != nil {
+		return err
+	}
+	var sources []string
+	_ = json.Unmarshal([]byte(rawSources.String), &sources)
+	if len(sources) == 0 && c.RepSource != "" {
+		sources = []string{c.RepSource}
+	}
+	eventAt := row.PubAt
+	if eventAt.IsZero() {
+		eventAt = row.EffectiveTime
+	}
+	if eventAt.IsZero() {
+		eventAt = time.Now().UTC()
+	}
+	if eventAt.After(last) {
+		last = eventAt
+	}
+	if first.IsZero() || eventAt.Before(first) {
+		first = eventAt
+	}
+	count++
+	sources, _ = appendUniqueSource(sources, row.Source)
+	sourceCount = max(1, len(sources))
+	srcJSON, _ := json.Marshal(sources)
+	vel := cascadePerHour(first, last, count)
+	if _, err = tx.ExecContext(ctx, "UPDATE sentiment_event_cluster SET first_seen_at=?,last_seen_at=?,news_count=?,source_count=?,sources_json=?,cascade_velocity=? WHERE cluster_id=?", first, last, count, sourceCount, string(srcJSON), vel, c.ClusterID); err != nil {
+		return err
+	}
+	if _, e := tx.ExecContext(ctx, "UPDATE sentiment_event_cluster SET entity_anchors_json=?,multi_source_summary=? WHERE cluster_id=?", string(sentP4MustJSON(c.EntityAnchors)), mergeMultiSourceSummary(summary.String, row), c.ClusterID); e != nil && !schemaMissing(e) {
+		return e
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	c.FirstSeen, c.LastSeen, c.NewsCount, c.SourceCount, c.Sources, c.MultiSourceSummary = first, last, count, sourceCount, sources, mergeMultiSourceSummary(summary.String, row)
+	return nil
+}
+func sentP4MustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
+
 func cascadePerHour(firstSeen, lastSeen time.Time, count int) float64 {
 	if count <= 0 {
 		count = 1
@@ -485,11 +669,27 @@ type catalogSecurity struct{ Symbol, Market string }
 type entityCatalog struct {
 	instruments map[string]catalogSecurity
 	aliases     map[string]map[string]catalogSecurity
+	symbols     map[string]map[string]catalogSecurity
 }
+type clusterP4CatalogEntry struct {
+	catalog  *entityCatalog
+	loadedAt time.Time
+}
+
+var clusterP4CatalogCache = struct {
+	sync.Mutex
+	entries map[*sql.DB]clusterP4CatalogEntry
+}{entries: map[*sql.DB]clusterP4CatalogEntry{}}
 
 func securityKey(m, s string) string { return m + "|" + llm.CanonicalizeSymbol(s, m) }
 func (s *Service) loadEntityCatalog(ctx context.Context) (*entityCatalog, error) {
-	c := &entityCatalog{instruments: map[string]catalogSecurity{}, aliases: map[string]map[string]catalogSecurity{}}
+	clusterP4CatalogCache.Lock()
+	if entry, ok := clusterP4CatalogCache.entries[s.db]; ok && time.Since(entry.loadedAt) < entityAnchorDirectoryTTL {
+		clusterP4CatalogCache.Unlock()
+		return entry.catalog, nil
+	}
+	clusterP4CatalogCache.Unlock()
+	c := &entityCatalog{instruments: map[string]catalogSecurity{}, aliases: map[string]map[string]catalogSecurity{}, symbols: map[string]map[string]catalogSecurity{}}
 	rows, err := s.db.QueryContext(ctx, "SELECT symbol, market FROM market_instrument WHERE enabled='1'")
 	if schemaMissing(err) {
 		return c, nil
@@ -506,6 +706,28 @@ func (s *Service) loadEntityCatalog(ctx context.Context) (*entityCatalog, error)
 		v.Market = strings.ToUpper(strings.TrimSpace(v.Market))
 		v.Symbol = llm.CanonicalizeSymbol(v.Symbol, v.Market)
 		c.instruments[securityKey(v.Market, v.Symbol)] = v
+		if c.symbols[v.Symbol] == nil {
+			c.symbols[v.Symbol] = map[string]catalogSecurity{}
+		}
+		c.symbols[v.Symbol][securityKey(v.Market, v.Symbol)] = v
+	}
+	if heatRows, heatErr := s.db.QueryContext(ctx, `SELECT market,symbol FROM market_heat_snapshot WHERE trade_date=(SELECT MAX(trade_date) FROM market_heat_snapshot) GROUP BY market,symbol LIMIT 3000`); heatErr == nil {
+		for heatRows.Next() {
+			var v catalogSecurity
+			if heatRows.Scan(&v.Market, &v.Symbol) == nil {
+				v.Market = strings.ToUpper(strings.TrimSpace(v.Market))
+				v.Symbol = llm.CanonicalizeSymbol(v.Symbol, v.Market)
+				key := securityKey(v.Market, v.Symbol)
+				if _, ok := c.instruments[key]; !ok {
+					c.instruments[key] = v
+					if c.symbols[v.Symbol] == nil {
+						c.symbols[v.Symbol] = map[string]catalogSecurity{}
+					}
+					c.symbols[v.Symbol][key] = v
+				}
+			}
+		}
+		_ = heatRows.Close()
 	}
 	err = rows.Err()
 	rows.Close()
@@ -516,6 +738,9 @@ func (s *Service) loadEntityCatalog(ctx context.Context) (*entityCatalog, error)
 	for _, query := range queries {
 		rows, err = s.db.QueryContext(ctx, query)
 		if isMissingTableErr(err) {
+			clusterP4CatalogCache.Lock()
+			clusterP4CatalogCache.entries[s.db] = clusterP4CatalogEntry{catalog: c, loadedAt: time.Now()}
+			clusterP4CatalogCache.Unlock()
 			return c, nil
 		}
 		if isMissingColumnErr(err) {
@@ -540,8 +765,16 @@ func (s *Service) loadEntityCatalog(ctx context.Context) (*entityCatalog, error)
 		}
 		alias = strings.ToUpper(strings.TrimSpace(alias))
 		mkt = strings.ToUpper(strings.TrimSpace(mkt))
-		for key, v := range c.instruments {
-			if (mkt == "" || mkt == v.Market) && llm.CanonicalizeSymbol(sym, v.Market) == v.Symbol {
+		markets := []string{mkt}
+		if mkt == "" {
+			markets = []string{"US", "HK", "CN"}
+		}
+		for _, candidateMarket := range markets {
+			if candidateMarket == "" {
+				continue
+			}
+			key := securityKey(candidateMarket, sym)
+			if v, ok := c.instruments[key]; ok {
 				if c.aliases[alias] == nil {
 					c.aliases[alias] = map[string]catalogSecurity{}
 				}
@@ -549,7 +782,13 @@ func (s *Service) loadEntityCatalog(ctx context.Context) (*entityCatalog, error)
 			}
 		}
 	}
-	return c, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	clusterP4CatalogCache.Lock()
+	clusterP4CatalogCache.entries[s.db] = clusterP4CatalogEntry{catalog: c, loadedAt: time.Now()}
+	clusterP4CatalogCache.Unlock()
+	return c, nil
 }
 func symbolMarket(sym string) string {
 	s := strings.ToUpper(strings.TrimSpace(sym))
@@ -574,9 +813,17 @@ func (c *entityCatalog) resolve(symbol, market string) (catalogSecurity, string)
 		market = inferred
 	}
 	matches := map[string]catalogSecurity{}
-	for key, v := range c.instruments {
-		if (market == "" || market == v.Market) && llm.CanonicalizeSymbol(symbol, v.Market) == v.Symbol {
-			matches[key] = v
+	if market != "" {
+		if v, ok := c.instruments[securityKey(market, symbol)]; ok {
+			matches[securityKey(market, symbol)] = v
+		}
+	} else {
+		for _, candidateMarket := range []string{"US", "HK", "CN"} {
+			if bySymbol := c.symbols[llm.CanonicalizeSymbol(symbol, candidateMarket)]; len(bySymbol) > 0 {
+				for k, v := range bySymbol {
+					matches[k] = v
+				}
+			}
 		}
 	}
 	if len(matches) == 0 {
@@ -646,8 +893,24 @@ func (s *Service) maybeReanalyze(ctx context.Context, c *activeEventCluster, row
 	}
 	text := row.Title + " " + row.Content
 	oldText := c.RepTitle + " " + c.RepContent
+	dir := s.loadEntityAnchorDirectory(ctx)
+	oldAnchors := llm.ExtractEntityAnchorsWithDir(oldText, dir)
+	newAnchors := llm.ExtractEntityAnchorsWithDir(text, dir)
 	clues := entityClueRE.FindAllString(text, -1)
 	newEntity := false
+	for _, anchor := range newAnchors {
+		found := false
+		for _, previous := range oldAnchors {
+			if anchor == previous {
+				found = true
+				break
+			}
+		}
+		if !found {
+			newEntity = true
+			break
+		}
+	}
 	for _, clue := range clues {
 		if !strings.Contains(strings.ToUpper(oldText), strings.ToUpper(clue)) {
 			newEntity = true
@@ -656,12 +919,12 @@ func (s *Service) maybeReanalyze(ctx context.Context, c *activeEventCluster, row
 	lower := strings.ToLower(text)
 	newNegative := strings.Contains(text, "调查") || strings.Contains(text, "处罚") || strings.Contains(text, "下滑") || strings.Contains(text, "亏损") || strings.Contains(lower, "miss") || strings.Contains(lower, "lawsuit")
 	newPositive := strings.Contains(text, "上调") || strings.Contains(text, "增长") || strings.Contains(text, "获批") || strings.Contains(text, "超预期") || strings.Contains(lower, "beat") || strings.Contains(lower, "approved")
-	reversal := (sentiment < -0.3 && newPositive) || (sentiment > 0.3 && newNegative) ||
-		(sentiment < -0.3 && (strings.Contains(text, "澄清") || strings.Contains(text, "撤销") || strings.Contains(text, "不实") || strings.Contains(lower, "cleared")))
+	refuted := sentiment < -0.3 && (strings.Contains(text, "辟谣") || strings.Contains(text, "澄清") || strings.Contains(text, "撤销") || strings.Contains(text, "不实") || strings.Contains(lower, "cleared")) && sourcePriority(row.Source) >= 1
+	reversal := (sentiment < -0.3 && newPositive) || (sentiment > 0.3 && newNegative) || refuted
 	if sourcePriority(row.Source) < 2 && !newEntity && !reversal {
 		return nil
 	}
-	if last.Valid && time.Since(last.Time) < 30*time.Minute {
+	if last.Valid && time.Since(last.Time) < 30*time.Minute && !refuted {
 		return nil
 	}
 	var count int
@@ -672,10 +935,28 @@ func (s *Service) maybeReanalyze(ctx context.Context, c *activeEventCluster, row
 	if err != nil {
 		return err
 	}
-	if count >= 3 {
+	if count >= 3 && !refuted {
 		return nil
 	}
-	_, err = tx.ExecContext(ctx, "UPDATE sentiment_event_cluster SET absa_status='pending', absa_input_hash=?, rep_news_id=?, rep_source=?, rep_title=?, rep_url=?, absa_attempts=0, absa_next_retry_at=NULL, reanalyze_count_24h=?, last_reanalyze_at=UTC_TIMESTAMP() WHERE cluster_id=?", newHash, row.NewsID, row.Source, llm.TruncateRunes(row.Title, 512), row.URL, count+1, c.ClusterID)
+	featureText := clusterP4FeatureText(row.Title, row.Content)
+	fingerprint := fmt.Sprintf("%016x", llm.ComputeSimHash64(featureText))
+	var embedding any
+	if model := s.findActiveEmbeddingModel(ctx); model != nil {
+		client := s.llm
+		if client == nil {
+			client = llm.NewClient()
+		}
+		denseText := strings.TrimSpace(row.Title) + "\n" + llm.TruncateRunes(row.Content, 350)
+		if vectors, embedErr := client.Embed(ctx, model.BaseURL, model.APIKey, model.ModelCode, []string{denseText}); embedErr == nil && len(vectors) == 1 {
+			if raw, marshalErr := json.Marshal(vectors[0]); marshalErr == nil {
+				embedding = string(raw)
+			}
+		}
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE sentiment_event_cluster SET absa_status='pending', absa_input_hash=?, rep_news_id=?, rep_source=?, rep_title=?, rep_url=?, fingerprint=?, embedding_json=?, absa_attempts=0, absa_next_retry_at=NULL, reanalyze_count_24h=?, last_reanalyze_at=UTC_TIMESTAMP() WHERE cluster_id=?", newHash, row.NewsID, row.Source, llm.TruncateRunes(row.Title, 512), row.URL, fingerprint, embedding, count+1, c.ClusterID)
+	if schemaMissing(err) {
+		_, err = tx.ExecContext(ctx, "UPDATE sentiment_event_cluster SET absa_status='pending',absa_input_hash=?,rep_news_id=?,rep_source=?,rep_title=?,rep_url=?,absa_attempts=0 WHERE cluster_id=?", newHash, row.NewsID, row.Source, llm.TruncateRunes(row.Title, 512), row.URL, c.ClusterID)
+	}
 	if err != nil {
 		return err
 	}
@@ -686,8 +967,73 @@ func (s *Service) maybeReanalyze(ctx context.Context, c *activeEventCluster, row
 	if err = tx.Commit(); err == nil {
 		c.RepTitle = row.Title
 		c.RepContent = row.Content
+		c.SparseVec = llm.SparseNgramVector(clusterP4FeatureText(row.Title, row.Content))
+		c.SimHash = llm.ComputeSimHash64(clusterP4FeatureText(row.Title, row.Content))
+		c.DenseVec = nil
+		if model := s.findActiveEmbeddingModel(ctx); model != nil {
+			client := s.llm
+			if client == nil {
+				client = llm.NewClient()
+			}
+			if vectors, embedErr := client.Embed(ctx, model.BaseURL, model.APIKey, model.ModelCode, []string{clusterP4FeatureText(row.Title, row.Content)}); embedErr == nil && len(vectors) == 1 {
+				c.DenseVec = vectors[0]
+			}
+		}
+	}
+	if err == nil && refuted {
+		_, updateErr := s.db.ExecContext(ctx, "UPDATE sentiment_entity_impact SET sentiment=sentiment*0.15,high_risk=0 WHERE cluster_id=? AND revoked=0", c.ClusterID)
+		if isMissingColumnErr(updateErr) {
+			_, updateErr = s.db.ExecContext(ctx, "UPDATE sentiment_entity_impact SET high_risk=0 WHERE cluster_id=?", c.ClusterID)
+		}
+		if updateErr != nil && !schemaMissing(updateErr) {
+			return updateErr
+		}
 	}
 	return err
+}
+
+func sentP4States(c *activeEventCluster, row unanalyzedNews) (string, string, float64) {
+	text := strings.ToLower(row.Title + " " + row.Content)
+	verification := "unverified"
+	if row.Source == "sec_edgar" || row.Source == "hkex" || row.Source == "cninfo" {
+		verification = "officially_confirmed"
+	} else if c.SourceCount >= 2 {
+		verification = "corroborated"
+	}
+	if strings.Contains(text, "辟谣") || strings.Contains(text, "不实") || strings.Contains(text, "澄清") {
+		if sourcePriority(row.Source) >= 1 {
+			verification = "refuted"
+		}
+	}
+	stage := "emerging"
+	if c.NewsCount >= 3 {
+		stage = "fermenting"
+	}
+	if c.NewsCount >= 6 {
+		stage = "peaking"
+	}
+	if c.NewsCount >= 3 && time.Since(c.LastSeen) > 6*time.Hour {
+		stage = "clarified_or_fading"
+	}
+	burst := cascadePerHour(c.FirstSeen, c.LastSeen, c.NewsCount)
+	return verification, stage, burst
+}
+func sentP4PersistStates(ctx context.Context, db *sql.DB, id int64, verification, stage string, burst float64) {
+	var avg, std sql.NullFloat64
+	if err := db.QueryRowContext(ctx, "SELECT AVG(cascade_velocity),STDDEV_POP(cascade_velocity) FROM sentiment_event_cluster WHERE cluster_id<>? AND last_seen_at>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL 48 HOUR)", id).Scan(&avg, &std); err == nil && avg.Valid {
+		if std.Valid && std.Float64 > 0 {
+			burst = (burst - avg.Float64) / std.Float64
+		} else {
+			burst = burst - avg.Float64
+		}
+	}
+	_, err := db.ExecContext(ctx, "UPDATE sentiment_event_cluster SET verification_state=?,lifecycle_stage=?,burst_zscore=? WHERE cluster_id=?", verification, stage, burst, id)
+	if err != nil && !schemaMissing(err) {
+		slog.Warn("write optional sentiment phase4 state failed", "cluster_id", id, "err", err)
+	}
+}
+func sentP4HighRiskAllowed(q queuedABSA, impact llm.ABSAEntityImpact, eventType string, surprise float64) bool {
+	return impact.Salience != "incidental" && (q.SourceCount > 1 || sourcePriority(q.Source) != 0) && llm.IsHighRiskImpact(eventType, impact.Sentiment, surprise)
 }
 
 func (s *Service) saveABSA(ctx context.Context, q queuedABSA, parsed *llm.ABSAResult, catalog *entityCatalog, model, status string, failure llm.ABSAResponse) (int, int, int, error) {
@@ -778,9 +1124,9 @@ func (s *Service) saveABSA(ctx context.Context, q queuedABSA, parsed *llm.ABSARe
 		imp.Symbol, imp.Market = sec.Symbol, sec.Market
 		key := securityKey(imp.Market, imp.Symbol) + "|" + imp.Role
 		seen[key] = true
-		hr := llm.IsHighRiskImpact(parsed.EventType, imp.Sentiment, parsed.Surprise)
+		hr := sentP4HighRiskAllowed(q, imp, parsed.EventType, parsed.Surprise)
 		eventAt := q.LastSeen
-		_, e = tx.ExecContext(ctx, "INSERT INTO sentiment_entity_impact (cluster_id,symbol,market,role,event_type,sentiment,surprise,novelty,horizon_hours,high_risk,summary,event_time,analysis_version,revoked,revoked_at,alerted,alert_version) VALUES (?,?,?,?,?,?,?,?,?,?,?, ?,?,0,NULL,0,0) ON DUPLICATE KEY UPDATE event_type=VALUES(event_type),sentiment=VALUES(sentiment),surprise=VALUES(surprise),novelty=VALUES(novelty),horizon_hours=VALUES(horizon_hours),high_risk=VALUES(high_risk),summary=VALUES(summary),event_time=VALUES(event_time),analysis_version=VALUES(analysis_version),revoked=0,revoked_at=NULL,alerted=0,alert_version=0", q.ID, imp.Symbol, imp.Market, imp.Role, parsed.EventType, imp.Sentiment, parsed.Surprise, parsed.Novelty, horizon, boolToTinyInt(hr), llm.TruncateRunes(imp.Summary, 480), eventAt, version)
+		_, e = tx.ExecContext(ctx, "INSERT INTO sentiment_entity_impact (cluster_id,symbol,market,role,event_type,sentiment,surprise,novelty,horizon_hours,high_risk,summary,event_time,analysis_version,revoked,revoked_at,alerted,alert_version,salience,confidence) VALUES (?,?,?,?,?,?,?,?,?,?,?, ?,?,0,NULL,0,0,?,?) ON DUPLICATE KEY UPDATE event_type=VALUES(event_type),sentiment=VALUES(sentiment),surprise=VALUES(surprise),novelty=VALUES(novelty),horizon_hours=VALUES(horizon_hours),high_risk=VALUES(high_risk),summary=VALUES(summary),event_time=VALUES(event_time),analysis_version=VALUES(analysis_version),salience=VALUES(salience),confidence=VALUES(confidence),revoked=0,revoked_at=NULL,alerted=0,alert_version=0", q.ID, imp.Symbol, imp.Market, imp.Role, parsed.EventType, imp.Sentiment, parsed.Surprise, parsed.Novelty, horizon, boolToTinyInt(hr), llm.TruncateRunes(imp.Summary, 480), eventAt, version, imp.Salience, imp.Confidence)
 		if schemaMissing(e) {
 			_, e = tx.ExecContext(ctx, "INSERT INTO sentiment_entity_impact (cluster_id,symbol,market,role,event_type,sentiment,surprise,novelty,horizon_hours,high_risk,summary,event_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE event_type=VALUES(event_type),sentiment=VALUES(sentiment),surprise=VALUES(surprise),novelty=VALUES(novelty),horizon_hours=VALUES(horizon_hours),high_risk=VALUES(high_risk),summary=VALUES(summary),event_time=VALUES(event_time)", q.ID, imp.Symbol, imp.Market, imp.Role, parsed.EventType, imp.Sentiment, parsed.Surprise, parsed.Novelty, horizon, boolToTinyInt(hr), llm.TruncateRunes(imp.Summary, 480), eventAt)
 		}
@@ -862,8 +1208,9 @@ func (s *Service) ClusterAndAnalyzeEvents(ctx context.Context, newsRows []unanal
 			dVec = newsDense[i]
 		}
 		combinedText := row.Title + " " + llm.TruncateRunes(row.Content, 300)
-		spVec := llm.SparseNgramVector(combinedText)
-		fp := llm.ComputeSimHash64(combinedText)
+		featureText := clusterP4FeatureText(row.Title, row.Content)
+		spVec := llm.SparseNgramVector(featureText)
+		fp := llm.ComputeSimHash64(featureText)
 		eventAt := row.PubAt
 		if eventAt.IsZero() {
 			eventAt = time.Now().UTC()
@@ -873,35 +1220,13 @@ func (s *Service) ClusterAndAnalyzeEvents(ctx context.Context, newsRows []unanal
 		topics := llm.ExtractEventTopicTags(combinedText)
 		matched, simScore := matchBestClusterWithAnchors(activeClusters, dVec, spVec, fp, anchors, topics, eventAt)
 		if matched != nil {
-			if eventAt.After(matched.LastSeen) {
-				matched.LastSeen = eventAt
-			}
-			if eventAt.Before(matched.FirstSeen) {
-				matched.FirstSeen = eventAt
-			}
-			matched.NewsCount++
-			matched.Sources, _ = appendUniqueSource(matched.Sources, row.Source)
 			matched.EntityAnchors = mergeStrings(matched.EntityAnchors, anchors)
 			matched.TopicTags = mergeStrings(matched.TopicTags, topics)
-			matched.MultiSourceSummary = mergeMultiSourceSummary(matched.MultiSourceSummary, row)
-			matched.SourceCount = len(matched.Sources)
-			if matched.SourceCount == 0 {
-				matched.SourceCount = 1
+			if err := sentP4UpdateClusterAtomic(ctx, s.db, matched, row, simScore); err != nil {
+				return stats, err
 			}
-			vel := cascadePerHour(matched.FirstSeen, matched.LastSeen, matched.NewsCount)
-			srcJSON, _ := json.Marshal(matched.Sources)
-			_, _ = s.db.ExecContext(ctx, `INSERT IGNORE INTO sentiment_cluster_news (news_id, cluster_id, similarity) VALUES (?, ?, ?)`,
-				row.NewsID, matched.ClusterID, math.Round(simScore*1000)/1000)
-			_, _ = s.db.ExecContext(ctx, `
-UPDATE sentiment_event_cluster
-SET last_seen_at = ?, news_count = ?, source_count = ?, sources_json = ?, cascade_velocity = ?
-WHERE cluster_id = ?`,
-				matched.LastSeen, matched.NewsCount, matched.SourceCount, string(srcJSON), vel, matched.ClusterID)
-			anchorsJSON, _ := json.Marshal(matched.EntityAnchors)
-			_, optionalErr := s.db.ExecContext(ctx, "UPDATE sentiment_event_cluster SET entity_anchors_json=?, multi_source_summary=? WHERE cluster_id=?", string(anchorsJSON), matched.MultiSourceSummary, matched.ClusterID)
-			if optionalErr != nil && !schemaMissing(optionalErr) {
-				slog.Warn("update optional event cluster summary failed", "cluster_id", matched.ClusterID, "err", optionalErr)
-			}
+			verification, stage, burst := sentP4States(matched, row)
+			sentP4PersistStates(ctx, s.db, matched.ClusterID, verification, stage, burst)
 			if err := s.maybeReanalyze(ctx, matched, row); err != nil {
 				return stats, err
 			}
@@ -953,6 +1278,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1.0, 'pending')`,
 		if cid <= 0 {
 			continue
 		}
+		stateCluster := &activeEventCluster{NewsCount: 1, SourceCount: max(1, len(sources)), LastSeen: eventAt}
+		verification, stage, burst := sentP4States(stateCluster, row)
+		sentP4PersistStates(ctx, s.db, cid, verification, stage, burst)
 		initialSummary := mergeMultiSourceSummary("", row)
 		anchorsJSON, _ := json.Marshal(anchors)
 		_, optionalErr := s.db.ExecContext(ctx, "UPDATE sentiment_event_cluster SET entity_anchors_json=?, multi_source_summary=? WHERE cluster_id=?", string(anchorsJSON), initialSummary, cid)
@@ -1017,10 +1345,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1.0, 'pending')`,
 		var sources []string
 		_ = json.Unmarshal([]byte(q.Sources), &sources)
 		repContent := q.Content
-		if summary := strings.TrimSpace(q.MultiSourceSummary); summary != "" && !strings.Contains(repContent, summary) {
-			repContent = llm.TruncateRunes(strings.TrimSpace(repContent+"\n\n多源事件摘要：\n"+summary), 3000)
-		}
-		in := llm.ABSAClusterInput{ClusterID: q.ID, SourceCount: q.SourceCount, NewsCount: q.NewsCount, Sources: sources, CascadePerHour: cascadePerHour(q.FirstSeen, q.LastSeen, q.NewsCount), RepSource: q.Source, RepTitle: q.Title, RepContent: repContent, PubTime: formatBeijing(q.LastSeen)}
+		in := llm.ABSAClusterInput{ClusterID: q.ID, SourceCount: q.SourceCount, NewsCount: q.NewsCount, Sources: sources, CascadePerHour: cascadePerHour(q.FirstSeen, q.LastSeen, q.NewsCount), RepSource: q.Source, RepTitle: q.Title, RepContent: repContent, MultiSourceSummary: q.MultiSourceSummary, PubTime: formatBeijing(q.LastSeen)}
 		var parsed *llm.ABSAResult
 		var failure llm.ABSAResponse
 		model, status := "rule-fallback", "fallback"

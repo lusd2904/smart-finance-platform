@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -43,7 +44,7 @@ func (s *Service) RefreshBoardQuotesCache(ctx context.Context) (map[string]inter
 			continue
 		}
 		for sym, bars := range grouped {
-			barsBySymbol[sym] = bars
+			barsBySymbol[mkt+"|"+sym] = bars
 		}
 	}
 
@@ -93,7 +94,14 @@ func (s *Service) latestDailyBars(ctx context.Context, market string, symbols []
 func assembleBoardQuotes(instruments []instrumentRow, barsBySymbol map[string][]dailyBar) []map[string]interface{} {
 	quotes := make([]map[string]interface{}, 0, len(instruments))
 	for _, inst := range instruments {
-		bars := barsBySymbol[inst.Symbol]
+		mkt := strings.ToUpper(inst.Market)
+		if mkt == "" {
+			mkt = "US"
+		}
+		bars := barsBySymbol[mkt+"|"+inst.Symbol]
+		if len(bars) == 0 {
+			bars = barsBySymbol[inst.Symbol]
+		}
 		quote := buildQuoteFromKlines(bars)
 		source := "none"
 		if len(bars) > 0 {
@@ -106,10 +114,6 @@ func assembleBoardQuotes(instruments []instrumentRow, barsBySymbol map[string][]
 		if rate, ok := changeRate.(float64); ok {
 			changeText = fmt.Sprintf("%+.2f%%", rate)
 			up = rate >= 0
-		}
-		mkt := strings.ToUpper(inst.Market)
-		if mkt == "" {
-			mkt = "US"
 		}
 		quotes = append(quotes, map[string]interface{}{
 			"symbol":     inst.Symbol,
@@ -231,7 +235,7 @@ func buildQuoteFromKlines(bars []dailyBar) map[string]interface{} {
 }
 
 func round4(v float64) float64 {
-	return float64(int(v*10000+0.5)) / 10000
+	return math.Round(v*10000) / 10000
 }
 
 func beijingNow() string {

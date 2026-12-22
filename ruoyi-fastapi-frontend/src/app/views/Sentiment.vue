@@ -16,6 +16,21 @@
       <DashboardPanel v-show="active === 'dashboard'" v-if="visited.dashboard" />
       <NewsPanel v-show="active === 'news'" v-if="visited.news" />
       <AnalysisPanel v-show="active === 'analysis'" v-if="visited.analysis" />
+      <section v-if="active === 'events' && visited.events" class="events-panel">
+        <div class="event-filters">
+          <select v-model="eventMarket" @change="loadClusters"><option value="">全部市场</option><option value="US">美股</option><option value="HK">港股</option><option value="CN">A股</option></select>
+          <select v-model="eventType" @change="loadClusters"><option value="">全部事件</option><option v-for="(label, key) in ABSA_EVENT_LABEL" :key="key" :value="key">{{ label }}</option></select>
+          <label><input v-model="highRiskOnly" type="checkbox" @change="loadClusters">仅高危</label>
+        </div>
+        <p v-if="eventLoading && !clusters.length" class="event-empty">加载事件簇…</p>
+        <p v-else-if="!clusters.length" class="event-empty">暂无 48 小时 ABSA 事件簇</p>
+        <article v-for="row in clusters" :key="row.clusterId || row.id" class="event-card">
+          <div class="event-card__title"><b>{{ row.repTitle || row.summary || '语义事件' }}</b><span v-if="row.hasHighRisk" class="risk">高危</span></div>
+          <div class="event-card__meta">{{ eventLabel(row.eventType) }} · {{ row.repSource || '综合信源' }} · {{ row.sourceCount || 1 }} 源</div>
+          <div class="event-card__meta">ABSA {{ row.absaStatus || '待验证' }} · {{ row.lifecycleStage ?? row.lifecycle ?? row.lifecycleStatus ?? '进行中' }} · {{ row.lastSeenAt || '--' }}</div>
+          <div class="event-impacts"><button v-for="impact in (row.entityImpacts || []).slice(0, 5)" :key="impact.market + ':' + impact.symbol" type="button" @click="openSymbol(impact)">{{ impact.symbol }} · {{ impact.market || 'US' }}</button></div>
+        </article>
+      </section>
     </div>
   </div>
 </template>
@@ -24,11 +39,15 @@
 import DashboardPanel from '../components/sentiment/DashboardPanel.vue'
 import NewsPanel from '../components/sentiment/NewsPanel.vue'
 import AnalysisPanel from '../components/sentiment/AnalysisPanel.vue'
+import { getAlgoEventClusters } from '../utils/phase4Api'
+import { unwrapList } from '../utils/payload'
+import { ABSA_EVENT_LABEL, eventLabel } from '../components/sentiment/direction'
 
 const tabs = [
   { key: 'dashboard', label: '大盘' },
   { key: 'news', label: '资讯' },
-  { key: 'analysis', label: '研判' }
+  { key: 'analysis', label: '研判' },
+  { key: 'events', label: '事件簇' }
 ]
 
 const route = useRoute()
@@ -44,7 +63,8 @@ const active = ref(tabFromQuery())
 const visited = reactive({
   dashboard: false,
   news: false,
-  analysis: false
+  analysis: false,
+  events: false
 })
 visited[active.value] = true
 
@@ -56,6 +76,23 @@ function switchTab(key) {
     router.replace({ path: route.path, query: { ...route.query, tab: key } })
   }
 }
+const eventMarket = ref('')
+const eventType = ref('')
+const highRiskOnly = ref(false)
+const eventLoading = ref(false)
+const clusters = ref([])
+async function loadClusters() {
+  eventLoading.value = true
+  try {
+    clusters.value = unwrapList(await getAlgoEventClusters({ hours: 48, limit: 100, market: eventMarket.value || undefined, eventType: eventType.value || undefined, highRiskOnly: highRiskOnly.value || undefined }))
+  } catch { clusters.value = [] } finally { eventLoading.value = false }
+}
+function openSymbol(row) {
+  const symbol = row.symbol
+  if (!symbol) return
+  router.push({ path: `/app/symbol/${encodeURIComponent(symbol)}`, query: { market: row.market || 'US' } })
+}
+watch(active, (key) => { if (key === 'events' && !clusters.value.length) loadClusters() })
 
 watch(
   () => route.query.tab,
@@ -81,7 +118,7 @@ watch(
   top: var(--sat);
   z-index: 5;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
   padding: 8px 12px;
   background: rgba(245, 246, 248, 0.96);
@@ -105,4 +142,17 @@ watch(
   flex: 1;
   min-height: 0;
 }
+.events-panel { padding: 10px 12px 18px; }
+.event-filters { display: grid; grid-template-columns: 1fr 1.4fr auto; gap: 6px; align-items: center; }
+.event-filters select { min-width: 0; height: 40px; padding: 0 8px; border: 1px solid #e5e7eb; border-radius: 9px; background: #fff; }
+.event-filters label { display: flex; align-items: center; gap: 4px; color: #6b7280; font-size: 11px; }
+.event-empty { padding: 24px 8px; color: #8b8d98; text-align: center; font-size: 13px; }
+.event-card { margin-top: 9px; padding: 12px; border: 1px solid #ececef; border-radius: 12px; background: #fff; }
+.event-card__title { display: flex; align-items: flex-start; gap: 8px; justify-content: space-between; font-size: 14px; line-height: 1.45; }
+.event-card__title b { min-width: 0; }
+.event-card__meta { margin-top: 5px; color: #737783; font-size: 11px; }
+.event-card .risk { flex: none; padding: 2px 7px; border-radius: 999px; background: #fee2e2; color: #b42318; }
+.event-impacts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.event-impacts button { min-height: 34px; padding: 0 9px; border: 1px solid #dbeafe; border-radius: 8px; background: #eff6ff; color: #1d4ed8; }
+@media (max-width: 420px) { .sent-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 </style>

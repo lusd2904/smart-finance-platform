@@ -11,6 +11,7 @@
       <div class="m-chip-row">
         <button v-for="item in periods" :key="item.days" type="button" class="m-chip" :class="{ 'is-on': days === item.days }" @click="selectDays(item.days)">{{ item.label }}</button>
       </div>
+      <div class="ranking-tools"><button type="button" :class="{ active: firstOnly }" @click="firstOnly = !firstOnly; load()">{{ firstOnly ? '仅首次推荐' : '逐次推荐' }}</button><span>点击标的查看推荐历史轨迹</span></div>
       <section v-if="summary" class="a-ranking__summary">
         <div><b>{{ summary.count ?? rows.length }}</b><span>标的</span></div>
         <div><b>{{ summary.totalPicks ?? '--' }}</b><span>推荐总次数</span></div>
@@ -21,22 +22,24 @@
       </section>
       <EmptyState v-if="error && !rows.length" :message="error" retry @retry="load" />
       <EmptyState v-else-if="!loading && !rows.length" message="暂无排行数据" retry @retry="load" />
-      <article v-for="(row, index) in rows" :key="row.symbol + (row.market || '')" class="a-ranking__card" @click="openSymbol(row)">
+      <article v-for="(row, index) in rows" :key="`${row.market || ''}:${row.symbol}:${row.tradeDate || row.pickDate || ''}:${index}`" class="a-ranking__card" @click="openHistory(row)">
         <div class="a-ranking__head"><div><b>{{ row.symbol }}</b><span>{{ row.name || '' }}</span></div><span class="a-ranking__market">{{ marketName(row.market) }}</span></div>
         <div class="a-ranking__meta">首次推荐 {{ row.firstTradeDate || row.tradeDate || '--' }} · {{ row.pickCount || 1 }} 次推荐</div>
         <div class="a-ranking__metrics">
-          <div><small>涨跌幅</small><b :class="tone(row.returnPct)">{{ pct(row.returnPct) }}</b></div>
-          <div><small>超额收益</small><b :class="tone(row.excessPct)">{{ pct(row.excessPct) }}</b></div>
+          <div><small>净收益</small><b :class="tone(row.netReturnPct ?? row.returnPct)">{{ pct(row.netReturnPct ?? row.returnPct) }}</b></div>
+          <div><small>净超额</small><b :class="tone(row.netExcessPct ?? row.excessPct)">{{ pct(row.netExcessPct ?? row.excessPct) }}</b></div>
           <div><small>排名</small><b>#{{ row.rank || index + 1 }}</b></div>
         </div>
+        <div class="a-ranking__entry">执行入场价 {{ row.execEntryPrice == null ? '--' : Number(row.execEntryPrice).toFixed(2) }}</div>
       </article>
+      <div v-if="historyOpen" class="history-mask" @click.self="historyOpen = false"><section class="history-drawer"><button class="history-close" @click="historyOpen = false">关闭</button><h3>{{ historyRow?.symbol }} 推荐历史</h3><p v-if="historyLoading">加载历史轨迹…</p><p v-else-if="!historyRows.length">暂无逐次推荐记录</p><article v-for="item in historyRows" :key="item.pickId || item.tradeDate"><b>{{ item.tradeDate || item.firstTradeDate || '--' }}</b><span>{{ item.recommendation || item.stance || '--' }}</span><span>入场 {{ item.execEntryPrice ?? '--' }}</span><span>净收益 {{ pct(item.netReturnPct) }} · 超额 {{ pct(item.netExcessPct) }}</span></article></section></div>
       <Skeleton v-if="loading && !rows.length" :rows="5" />
     </PullRefresh>
   </div>
 </template>
 
 <script setup name="AppRanking">
-import { getStockPickRanking } from '@/api/market'
+import { getStockPickRanking } from '../utils/phase4Api'
 import PullRefresh from '@/app/components/PullRefresh.vue'
 import EmptyState from '@/app/components/EmptyState.vue'
 import Skeleton from '@/app/components/Skeleton.vue'
@@ -52,15 +55,28 @@ const summary = ref(null)
 const loading = ref(false)
 const refreshing = ref(false)
 const error = ref('')
+const firstOnly = ref(false)
+const historyOpen = ref(false)
+const historyLoading = ref(false)
+const historyRows = ref([])
+const historyRow = ref(null)
 
 function num(value) { return value == null || value === '' || Number.isNaN(Number(value)) ? null : Number(value) }
 function pct(value) { const n = num(value); return n == null ? '--' : (n > 0 ? '+' : '') + n.toFixed(2) + '%' }
 function percent(value) { const n = num(value); return n == null ? '--' : Math.round(n) + '%' }
 function tone(value) { const n = num(value); return n == null || !n ? '' : n > 0 ? 'm-up' : 'm-down' }
 function marketName(value) { return ({ US: '美股', HK: '港股', CN: 'A股' })[value] || value || '—' }
-function openSymbol(row) { router.push({ path: '/app/symbol/' + encodeURIComponent(row.symbol), query: { market: row.market || 'US' } }) }
 function selectMarket(value) { if (market.value !== value) { market.value = value; load() } }
 function selectDays(value) { if (days.value !== value) { days.value = value; load() } }
+async function openHistory(row) {
+  historyRow.value = row
+  historyOpen.value = true
+  historyLoading.value = true
+  try {
+    const data = unwrapData(await getStockPickRanking({ market: row.market, days: days.value, firstOnly: false }))
+    historyRows.value = (data.items || []).filter((item) => item.symbol === row.symbol && item.market === row.market)
+  } catch { historyRows.value = Array.isArray(row.pickHistory) ? row.pickHistory : [] } finally { historyLoading.value = false }
+}
 
 let loadSequence = 0
 async function load() {
@@ -68,7 +84,7 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const data = unwrapData(await getStockPickRanking({ market: market.value || undefined, days: days.value }))
+    const data = unwrapData(await getStockPickRanking({ market: market.value || undefined, days: days.value, firstOnly: firstOnly.value }))
     if (current !== loadSequence) return
     rows.value = Array.isArray(data.items) ? data.items : []
     summary.value = data.summary || null
@@ -103,6 +119,14 @@ onMounted(load)
 .a-ranking__meta { margin-top: 6px; }
 .a-ranking__metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
 .a-ranking__metrics b { font-size: 14px; }
+.ranking-tools { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; color: #737783; font-size: 12px; }
+.ranking-tools button { min-height: 38px; padding: 0 12px; border: 1px solid #d1d5db; border-radius: 9px; background: #fff; color: #374151; }
+.ranking-tools button.active { color: #fff; border-color: #2563eb; background: #2563eb; }
+.a-ranking__entry { margin-top: 8px; color: #737783; font-size: 12px; }
+.history-mask { position: fixed; inset: 0; z-index: 50; display: flex; align-items: flex-end; background: #0006; }
+.history-drawer { width: 100%; max-height: 78vh; overflow: auto; padding: 16px; border-radius: 18px 18px 0 0; background: #fff; padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+.history-drawer article { display: grid; gap: 5px; padding: 10px 0; border-top: 1px solid #ececef; font-size: 13px; }
+.history-close { float: right; min-height: 38px; padding: 0 12px; border: 1px solid #ddd; border-radius: 8px; background: #fff; }
 .m-up { color: #e5484d; }
 .m-down { color: #16a34a; }
 </style>

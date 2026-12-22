@@ -35,6 +35,16 @@
         <KlineChart v-else-if="bars.length" :bars="bars" :period="period" />
         <EmptyState v-else-if="!klineLoading" message="暂无K线" retry @retry="loadKline" />
         <Skeleton v-else :rows="4" />
+        <nav class="symbol-insight-tabs">
+          <button v-for="t in insightTabs" :key="t.key" type="button" :class="{ active: insightTab === t.key }" @click="selectInsight(t.key)">{{ t.label }}</button>
+        </nav>
+        <section class="symbol-insight">
+          <template v-if="insightTab === 'technical'"><b>技术与 AI</b><p>{{ overview.latestAiAnalysis?.summary || overview.marketScan?.summary || '暂无技术与 AI 摘要' }}</p></template>
+          <template v-else-if="insightTab === 'ml'"><b>ML 与 SHAP</b><p v-if="mlData">校准胜率 {{ pct(mlData.calibratedProb) }} · 预期 5D 超额 {{ pctPoints(mlData.predExcessPct) }} · PSI {{ mlData.psiStatus || '--' }}</p><p v-else>暂无 ML 预测</p><p v-if="mlData?.shap">SHAP：{{ JSON.stringify(mlData.shap) }}</p></template>
+          <template v-else-if="insightTab === 'sentiment'"><b>ABSA 舆情与传导</b><p>{{ senti ? `舆情 ${senti.score} · ${senti.newsCount} 条/72h` : '暂无舆情' }}</p><p v-for="(edge, i) in linkage.slice(0, 6)" :key="i">{{ edge.sourceSymbol || edge.srcSymbol || code }} → {{ edge.targetSymbol || edge.dstSymbol || '--' }} · {{ edge.relationType || edge.relation_type || '关联' }}</p></template>
+          <template v-else-if="insightTab === 'phase5'"><b>聪明钱 · 分钟微观结构</b><p v-if="phase5Signals.smartMoney">聪明钱评分 {{ phase5Signals.smartMoney.smartMoneyScore ?? phase5Signals.smartMoney.smart_money_score ?? '--' }} · 龙虎榜机构净买 {{ phase5Signals.smartMoney.lhbInstNetBuy ?? phase5Signals.smartMoney.lhb_inst_net_buy ?? '--' }} · 内部人买入 {{ phase5Signals.smartMoney.insiderBuyUsd30d ?? phase5Signals.smartMoney.insider_buy_usd30d ?? phase5Signals.smartMoney.insider_buy_usd_30d ?? '--' }} · 南向5日 {{ phase5Signals.smartMoney.southboundChg5d ?? phase5Signals.smartMoney.southbound_chg5d ?? phase5Signals.smartMoney.southbound_chg_5d ?? '--' }}</p><p v-if="phase5Signals.microstructure">微观结构评分 {{ phase5Signals.microstructure.microScore ?? phase5Signals.microstructure.micro_score ?? '--' }} · 开收盘背离 {{ phase5Signals.microstructure.openCloseDiv ?? phase5Signals.microstructure.open_close_div ?? '--' }} · VWAP偏离 {{ phase5Signals.microstructure.vwapDevPct ?? phase5Signals.microstructure.vwap_dev_pct ?? '--' }}</p><p v-if="!phase5Signals.smartMoney && !phase5Signals.microstructure">暂无聪明钱或微观结构数据</p></template>
+          <template v-else><b>公告资讯</b><p v-if="!symbolContent.length">暂无公告资讯</p><p v-for="item in symbolContent" :key="item.id || item.newsId || item.title">{{ item.title || item.summary || '--' }} · {{ item.sourceName || item.publishedAt || '' }}</p></template>
+        </section>
       </template>
     </PullRefresh>
     <div class="a-symbol__bar">
@@ -44,7 +54,9 @@
 </template>
 
 <script setup>
-import { getKline, getSymbolOverview, delMarketWatchlist, getMarketWatchlistOverview, listMarketWatchlist, getAlgoSymbolSentiment } from '@/api/market'
+import { getKline, getSymbolOverview, getSymbolContent, delMarketWatchlist, getMarketWatchlistOverview, listMarketWatchlist, getAlgoSymbolSentiment } from '@/api/market'
+import { getAlgoMlPredictions, getAlgoEntityGraphLinkage } from '../utils/phase4Api'
+import { getSmartMoneySignals, getMicrostructureSignals } from '@/api/market/phase5Signals'
 import { getTradeQuoteSnapshot } from '@/api/trade'
 import PullRefresh from '@/app/components/PullRefresh.vue'
 import EmptyState from '@/app/components/EmptyState.vue'
@@ -69,6 +81,13 @@ const code = computed(() => {
 })
 const market = computed(() => String(route.query.market || 'US').toUpperCase())
 const periods = KLINE_PERIODS.filter((p) => p.key !== 'intraday')
+const insightTabs = [{ key: 'technical', label: '技术与AI' }, { key: 'ml', label: 'ML与SHAP' }, { key: 'sentiment', label: 'ABSA与传导' }, { key: 'phase5', label: '新信号' }, { key: 'content', label: '公告资讯' }]
+const insightTab = ref('technical')
+const mlData = ref(null)
+const linkage = ref([])
+const symbolContent = ref([])
+const loadedInsights = ref(new Set())
+const phase5Signals = ref({ smartMoney: null, microstructure: null })
 
 const period = ref('daily')
 const overview = ref({})
@@ -183,6 +202,22 @@ async function load() {
     refreshing.value = false
   }
 }
+function pct(v) { const n = num(v); return n == null ? '--' : `${(Math.abs(n) <= 1 ? n * 100 : n).toFixed(1)}%` }
+function pctPoints(v) { const n = num(v); return n == null ? '--' : `${n.toFixed(1)}%` }
+async function selectInsight(key) {
+  insightTab.value = key
+  if (loadedInsights.value.has(key)) return
+  loadedInsights.value.add(key)
+  const q = { symbol: code.value, market: market.value }
+  if (key === 'ml') { try { mlData.value = unwrapList(await getAlgoMlPredictions({ ...q, horizon: 5 }))[0] || null } catch { mlData.value = null } }
+  if (key === 'sentiment') { try { linkage.value = unwrapList(await getAlgoEntityGraphLinkage(q)) } catch { linkage.value = [] } }
+  if (key === 'content') { try { symbolContent.value = unwrapList(await getSymbolContent(code.value, { market: market.value, limit: 20 })) } catch { symbolContent.value = [] } }
+  if (key === 'phase5') {
+    const [smart, micro] = await Promise.allSettled([getSmartMoneySignals(q), getMicrostructureSignals(q)])
+    const record = (result) => { if (result.status !== 'fulfilled') return null; const data = unwrapData(result.value); const list = Array.isArray(data) ? data : data.items || data.rows || data.signals || [data]; return list.find((item) => !item.symbol || String(item.symbol).toUpperCase() === code.value.toUpperCase()) || null }
+    phase5Signals.value = { smartMoney: record(smart), microstructure: record(micro) }
+  }
+}
 
 async function refresh() {
   refreshing.value = true
@@ -240,6 +275,12 @@ function goBack() {
 }
 
 watch(() => [code.value, market.value], () => {
+  loadedInsights.value = new Set()
+  mlData.value = null
+  linkage.value = []
+  symbolContent.value = []
+  phase5Signals.value = { smartMoney: null, microstructure: null }
+  senti.value = null
   period.value = period.value && period.value !== 'intraday' ? period.value : 'daily'
   snapshot.value = null
   snapshotLoaded.value = false
@@ -250,7 +291,7 @@ watch(() => [code.value, market.value], () => {
 const senti = ref(null)
 async function loadSenti() {
   try {
-    const r = unwrapList(await getAlgoSymbolSentiment({ symbol: code.value }))[0]
+    const r = unwrapList(await getAlgoSymbolSentiment({ symbol: code.value, market: market.value }))[0]
     senti.value = r && Number(r.newsCount) > 0 ? { score: Number(r.score), newsCount: Number(r.newsCount) } : null
   } catch (_e) { senti.value = null }
 }
@@ -312,4 +353,10 @@ onMounted(() => { load(); loadSenti() })
 }
 .a-symbol__bar .ghost { background: #111827; }
 .a-symbol__senti { padding: 0 16px 8px; font-size: 13px; color: var(--m-muted); }
+.symbol-insight-tabs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; margin: 10px 12px 0; padding: 4px; border-radius: 10px; background: #e9edf2; }
+.symbol-insight-tabs button { min-height: 38px; padding: 4px; border: 0; border-radius: 8px; background: transparent; color: #6b7280; font-size: 11px; }
+.symbol-insight-tabs button.active { background: #fff; color: #111827; font-weight: 700; box-shadow: 0 1px 3px #0001; }
+.symbol-insight { margin: 8px 12px 16px; padding: 12px; border: 1px solid #ececef; border-radius: 12px; background: #fff; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.symbol-insight p { margin: 6px 0 0; color: #6b7280; }
+@media (max-width: 360px) { .symbol-insight-tabs button { font-size: 10px; } }
 </style>
