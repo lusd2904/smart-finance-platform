@@ -305,7 +305,7 @@ var analysisGoInvokeTargets = map[string]string{
 	"factor_scan": "quant", "factor_qc": "quant", "indicator_refresh": "quant",
 	"strategy_run": "quant", "position_monitor": "quant", "daily_list_scan": "quant", "learner_run": "quant",
 	"reconcile_unknown_orders": "trade", "daily_list_open": "trade", "auto_trade_scan": "trade",
-	"feishu_push":  "trade",
+	"feishu_push": "trade", "bark_push": "trade",
 	"daily_review": "sentiment", "req_send": "sentiment", "req_summarize": "sentiment",
 	"ai_analyze": "sentiment", "ai_batch": "sentiment", "user_notice": "sentiment",
 	"research_reanalyze": "sentiment", "symbol_ai_digest": "sentiment",

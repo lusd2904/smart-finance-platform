@@ -3,6 +3,7 @@ package factorqc
 import (
 	"fmt"
 	"math"
+	"sort"
 	"time"
 )
 
@@ -34,8 +35,9 @@ func isWeakPeriod(ic float64, tStat, spread *float64) bool {
 	return false
 }
 
-// EvaluatePruning classifies each QC item using current metrics and up to 2 prior historical periods
-// (rolling 3-period window) into active / decayed / pruned / insufficient and sets WeightMult.
+// EvaluatePruning classifies each QC item using current metrics and up to 2 prior
+// non-overlapping historical periods (rolling 3-period window) into active / decayed /
+// pruned / insufficient and sets WeightMult.
 func EvaluatePruning(items []Item, asOf string, history map[string][]HistoryPoint) []Item {
 	out := make([]Item, len(items))
 	for idx, it := range items {
@@ -58,49 +60,69 @@ func EvaluatePruning(items []Item, asOf string, history map[string][]HistoryPoin
 		key := fmt.Sprintf("%s|%d", cur.FactorKey, cur.Horizon)
 		histPts := history[key]
 
-		// Filter prior observations excluding current asOf to keep repeated runs idempotent.
-		var prior []HistoryPoint
+		// Keep only strictly prior observations (< asOf), deduplicated per date and sorted ascending.
+		byDate := make(map[string]HistoryPoint, len(histPts))
 		for _, hp := range histPts {
-			if asOf != "" && hp.AsOf == asOf {
+			if hp.ICMean == nil || hp.AsOf == "" {
 				continue
 			}
-			if hp.ICMean != nil {
-				prior = append(prior, hp)
+			if asOf != "" && hp.AsOf >= asOf {
+				continue
 			}
+			byDate[hp.AsOf] = hp
+		}
+		prior := make([]HistoryPoint, 0, len(byDate))
+		for _, hp := range byDate {
+			prior = append(prior, hp)
+		}
+		sort.Slice(prior, func(i, j int) bool {
+			return prior[i].AsOf < prior[j].AsOf
+		})
+
+		// Non-overlapping window spacing: require at least max(MinICDates=20, Horizon)
+		// business days between counted QC observations so repeated daily/weekly runs
+		// over the same rolling evaluation window never fabricate consecutive failures.
+		minGap := MinICDates
+		if cur.Horizon > minGap {
+			minGap = cur.Horizon
 		}
 
-		// Rolling window: up to 2 most recent prior periods + current period (max 3 periods).
+		// Rolling window: up to 2 most recent non-overlapping prior periods + current period.
 		icWindow := make([]float64, 0, 3)
-		startPrior := len(prior) - 2
-		if startPrior < 0 {
-			startPrior = 0
-		}
-		for i := startPrior; i < len(prior); i++ {
-			icWindow = append(icWindow, *prior[i].ICMean)
+		if asOf != "" {
+			lastWindowAsOf := asOf
+			selectedPrior := make([]float64, 0, 2)
+			for i := len(prior) - 1; i >= 0 && len(selectedPrior) < 2; i-- {
+				if businessDaysBetween(prior[i].AsOf, lastWindowAsOf) < minGap {
+					continue
+				}
+				selectedPrior = append(selectedPrior, *prior[i].ICMean)
+				lastWindowAsOf = prior[i].AsOf
+			}
+			for i := len(selectedPrior) - 1; i >= 0; i-- {
+				icWindow = append(icWindow, selectedPrior[i])
+			}
 		}
 		icWindow = append(icWindow, curIC)
 		rollIC := round4(mean(icWindow))
 		cur.RollingICMean = &rollIC
 
-		// Count only non-overlapping QC observations to avoid pruning on adjacent
-		// overlapping forward-return windows.
+		// Count consecutive non-overlapping weak observations; any intervening strong
+		// observation breaks the consecutive failure streak immediately.
 		streak := 0
 		if isWeakPeriod(curIC, cur.TStat, cur.Spread) {
 			streak = 1
-			minGap := cur.Horizon
-			if minGap < 5 {
-				minGap = 5
-			}
-			lastAsOf := asOf
-			for i := len(prior) - 1; i >= 0; i-- {
-				if businessDaysBetween(prior[i].AsOf, lastAsOf) < minGap {
-					continue
-				}
-				if isWeakPeriod(*prior[i].ICMean, prior[i].TStat, prior[i].Spread) {
+			if asOf != "" {
+				lastAsOf := asOf
+				for i := len(prior) - 1; i >= 0; i-- {
+					if !isWeakPeriod(*prior[i].ICMean, prior[i].TStat, prior[i].Spread) {
+						break
+					}
+					if businessDaysBetween(prior[i].AsOf, lastAsOf) < minGap {
+						continue
+					}
 					streak++
 					lastAsOf = prior[i].AsOf
-				} else {
-					break
 				}
 			}
 		}

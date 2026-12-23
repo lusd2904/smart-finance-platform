@@ -49,6 +49,18 @@ func (s *Service) RefreshBoardQuotesCache(ctx context.Context) (map[string]inter
 	}
 
 	quotes := assembleBoardQuotes(instruments, barsBySymbol)
+	asOf := beijingNow()
+	if s.rdb != nil {
+		if err := writeBoardPayloads(ctx, quotes, asOf, func(c context.Context, key string, val interface{}, ttl time.Duration) error {
+			return cache.SetJSON(c, s.rdb, key, val, ttl)
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return map[string]interface{}{"count": len(quotes), "asOf": asOf}, nil
+}
+
+func buildBoardPayload(quotes []map[string]interface{}, asOf string) map[string]interface{} {
 	indices := []map[string]interface{}{}
 	indexSymbols := map[string]bool{}
 	for _, q := range quotes {
@@ -66,8 +78,7 @@ func (s *Service) RefreshBoardQuotesCache(ctx context.Context) (map[string]inter
 			rows = append(rows, q)
 		}
 	}
-	asOf := beijingNow()
-	payload := map[string]interface{}{
+	return map[string]interface{}{
 		"quotes":  quotes,
 		"indices": indices,
 		"rows":    rows,
@@ -76,12 +87,34 @@ func (s *Service) RefreshBoardQuotesCache(ctx context.Context) (map[string]inter
 		"asOf":    asOf,
 		"stale":   false,
 	}
-	if s.rdb != nil {
-		if err := cache.SetJSON(ctx, s.rdb, cache.BoardQuotesKey, payload, cache.BoardQuotesTTL); err != nil {
-			return nil, err
+}
+
+// writeBoardPayloads publishes per-market sharded keys (sfp:cache:board:quotes:{US,HK,CN})
+// alongside the legacy unified key so market-read can read market shards without loading 8MB.
+func writeBoardPayloads(
+	ctx context.Context,
+	quotes []map[string]interface{},
+	asOf string,
+	setJSON func(context.Context, string, interface{}, time.Duration) error,
+) error {
+	byMarket := map[string][]map[string]interface{}{
+		"US": {},
+		"HK": {},
+		"CN": {},
+	}
+	for _, q := range quotes {
+		mkt := strings.ToUpper(strings.TrimSpace(fmt.Sprint(q["market"])))
+		if _, ok := byMarket[mkt]; ok {
+			byMarket[mkt] = append(byMarket[mkt], q)
 		}
 	}
-	return map[string]interface{}{"count": len(quotes), "asOf": asOf}, nil
+	for _, mkt := range []string{"US", "HK", "CN"} {
+		shardPayload := buildBoardPayload(byMarket[mkt], asOf)
+		if err := setJSON(ctx, cache.BoardQuotesMarketKey(mkt), shardPayload, cache.BoardQuotesTTL); err != nil {
+			return err
+		}
+	}
+	return setJSON(ctx, cache.BoardQuotesKey, buildBoardPayload(quotes, asOf), cache.BoardQuotesTTL)
 }
 
 func (s *Service) latestDailyBars(ctx context.Context, market string, symbols []string, n int, start string) (map[string][]dailyBar, error) {

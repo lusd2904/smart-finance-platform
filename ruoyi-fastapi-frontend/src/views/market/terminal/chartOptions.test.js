@@ -60,4 +60,42 @@ describe('terminal chartOptions', () => {
     assert.equal(option.series[1].data[4], 103)
     assert.ok(option.tooltip.formatter([{ dataIndex: 0 }]).includes('2026-08-01'))
   })
+
+  it('supports EMA, BOLL overlays and MACD, KDJ, RSI sub-indicators', () => {
+    const bars = Array.from({ length: 30 }, (_, i) => ({
+      date: `2026-08-${String(i + 1).padStart(2, '0')}`,
+      open: 100 + i,
+      close: 101 + i,
+      high: 103 + i,
+      low: 99 + i,
+      volume: 1000 * (i + 1)
+    }))
+
+    const optMacd = buildTerminalChartOption({
+      stock: { liveBars: bars, liveBarsKind: 'ohlc' },
+      period: 'daily',
+      mainIndicators: ['EMA', 'BOLL'],
+      subIndicator: 'MACD'
+    })
+    assert.deepEqual(
+      optMacd.series.map((s) => s.name),
+      ['K线', 'EMA12', 'EMA26', 'BOLL上轨', 'BOLL中轨', 'BOLL下轨', 'DIF', 'DEA', 'MACD']
+    )
+
+    const optKdj = buildTerminalChartOption({
+      stock: { liveBars: bars, liveBarsKind: 'ohlc' },
+      period: 'daily',
+      mainIndicators: [],
+      subIndicator: 'KDJ'
+    })
+    assert.deepEqual(optKdj.series.map((s) => s.name), ['K线', 'K', 'D', 'J'])
+
+    const optRsi = buildTerminalChartOption({
+      stock: { liveBars: bars, liveBarsKind: 'ohlc' },
+      period: 'daily',
+      mainIndicators: [],
+      subIndicator: 'RSI'
+    })
+    assert.deepEqual(optRsi.series.map((s) => s.name), ['K线', 'RSI6', 'RSI12', 'RSI24'])
+  })
 })

@@ -5,13 +5,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/auth"
@@ -19,6 +22,16 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/redis/go-redis/v9"
 )
+
+// HaltStore persists and reads authoritative trading halt state from MySQL trade_halt_state.
+type HaltStore interface {
+	ReadHaltState(ctx context.Context, haltKey string) (sharedhalt.State, bool, error)
+	WriteHaltState(ctx context.Context, haltKey string, st sharedhalt.State) error
+}
+
+type todayLocalExposureLoader interface {
+	LoadTodayLocalBuyRecords(ctx context.Context, userID int) ([]tradeexec.LocalBuyRecord, error)
+}
 
 type TradeRepo interface {
 	LoadCreds(ctx context.Context, userID int) (tradeexec.Creds, error)
@@ -81,6 +94,7 @@ func UserLockRedisKey(userID int) string {
 type Trade struct {
 	Broker  tradeexec.Broker
 	Repo    TradeRepo
+	HaltDB  HaltStore
 	Redis   *redis.Client
 	Metrics *metrics.Registry
 }
@@ -89,41 +103,67 @@ func (s *Trade) creds(ctx context.Context, userID int) (tradeexec.Creds, error) 
 	return s.Repo.LoadCreds(ctx, userID)
 }
 
-func (s *Trade) readHaltKey(ctx context.Context, key string) (tradeexec.HaltState, error) {
-	if s == nil || s.Redis == nil {
-		return tradeexec.HaltState{Halted: true, Reason: "停机状态校验异常(Redis未初始化，Fail-Closed)"}, fmt.Errorf("redis client is nil")
+func (s *Trade) haltStore() HaltStore {
+	if s == nil {
+		return nil
 	}
-	raw, err := s.Redis.Get(ctx, key).Result()
-	if err == redis.Nil {
-		return tradeexec.HaltState{}, nil
+	if s.HaltDB != nil {
+		return s.HaltDB
 	}
-	if err != nil {
-		return tradeexec.HaltState{Halted: true, Reason: "停机状态校验异常(Fail-Closed): " + err.Error()}, err
+	if hs, ok := s.Repo.(HaltStore); ok {
+		return hs
 	}
-	if strings.TrimSpace(raw) == "" {
-		return tradeexec.HaltState{}, nil
-	}
-	return tradeexec.ParseHalt(raw), nil
+	return nil
 }
 
-// ReadGlobalHalt reads global sfp:trade:halt with Fail-Closed semantics (only redis.Nil is unhalted).
-func (s *Trade) ReadGlobalHalt(ctx context.Context) (tradeexec.HaltState, error) {
-	return s.readHaltKey(ctx, tradeexec.HaltRedisKey)
-}
-
-// CheckHalt verifies global halt and optional per-user halt with Fail-Closed semantics.
-func (s *Trade) CheckHalt(ctx context.Context, userID int) (tradeexec.HaltState, error) {
-	gh, err := s.ReadGlobalHalt(ctx)
-	if err != nil || gh.Halted {
-		return gh, err
-	}
-	if userID > 0 {
-		uh, uerr := s.readHaltKey(ctx, UserHaltRedisKey(userID))
-		if uerr != nil || uh.Halted {
-			return uh, uerr
+func (s *Trade) haltCheckArgs() (sharedhalt.ReadFunc, sharedhalt.IsMissFunc, sharedhalt.DBReadFunc) {
+	var readFn sharedhalt.ReadFunc
+	if s != nil && s.Redis != nil {
+		readFn = func(c context.Context, key string) (string, error) {
+			return s.Redis.Get(c, key).Result()
 		}
 	}
-	return tradeexec.HaltState{}, nil
+	isMiss := func(err error) bool {
+		return errors.Is(err, redis.Nil)
+	}
+	var dbRead sharedhalt.DBReadFunc
+	if hs := s.haltStore(); hs != nil {
+		dbRead = hs.ReadHaltState
+	}
+	return readFn, isMiss, dbRead
+}
+
+func toTradeExecHalt(st sharedhalt.State) tradeexec.HaltState {
+	return tradeexec.HaltState{
+		Halted: st.Halted,
+		Reason: st.Reason,
+		By:     st.By,
+		At:     st.At,
+	}
+}
+
+// ReadGlobalHalt reads global sfp:trade:halt with Fail-Closed semantics via
+// sfpshared/halt.ReadFailClosedWithDB (Redis cache + MySQL trade_halt_state fallback).
+func (s *Trade) ReadGlobalHalt(ctx context.Context) (tradeexec.HaltState, error) {
+	readFn, isMiss, dbRead := s.haltCheckArgs()
+	st, err := sharedhalt.ReadFailClosedWithDB(ctx, readFn, isMiss, dbRead)
+	return toTradeExecHalt(st), err
+}
+
+// CheckHalt verifies global halt and optional per-user halt with Fail-Closed semantics
+// via sfpshared/halt.ReadFailClosedWithDB (Redis cache + MySQL trade_halt_state fallback).
+func (s *Trade) CheckHalt(ctx context.Context, userID int) (tradeexec.HaltState, error) {
+	readFn, isMiss, dbRead := s.haltCheckArgs()
+	var (
+		st  sharedhalt.State
+		err error
+	)
+	if userID > 0 {
+		st, err = sharedhalt.ReadFailClosedWithDB(ctx, readFn, isMiss, dbRead, int64(userID))
+	} else {
+		st, err = sharedhalt.ReadFailClosedWithDB(ctx, readFn, isMiss, dbRead)
+	}
+	return toTradeExecHalt(st), err
 }
 
 // BrokerHaltCheck satisfies SDKBroker.HaltCheck using context user ID when available.
@@ -145,40 +185,67 @@ func (s *Trade) ReadHalt(ctx context.Context, userID ...int) tradeexec.HaltState
 	return h
 }
 
-// WriteHalt persists global or per-user halt state and returns any Redis write error.
+// WriteHalt persists global or per-user halt state to MySQL trade_halt_state (source of truth)
+// and synchronizes the Redis cache. Any MySQL write failure fails closed and returns an error.
 func (s *Trade) WriteHalt(ctx context.Context, halted bool, reason string, userID int, global ...bool) (tradeexec.HaltState, error) {
-	if s == nil || s.Redis == nil {
+	if s == nil {
+		return tradeexec.HaltState{}, fmt.Errorf("trade service is nil")
+	}
+	hs := s.haltStore()
+	if hs == nil && s.Redis == nil {
 		return tradeexec.HaltState{}, fmt.Errorf("redis client is nil")
 	}
 	isGlobal := true
 	if len(global) > 0 {
 		isGlobal = global[0]
 	}
-	key := tradeexec.HaltRedisKey
+	key := sharedhalt.GlobalKey
 	if !isGlobal {
 		if userID <= 0 {
 			return tradeexec.HaltState{}, fmt.Errorf("无法识别用户，不能写入用户级停机状态")
 		}
-		key = UserHaltRedisKey(userID)
+		key = sharedhalt.UserKey(int64(userID))
+	}
+	trimmedReason := strings.TrimSpace(reason)
+	if halted && trimmedReason == "" {
+		if isGlobal {
+			trimmedReason = "紧急停机"
+		} else {
+			trimmedReason = "账户紧急停机"
+		}
+	}
+	byStr := strconv.Itoa(userID)
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
+	st := sharedhalt.State{
+		Halted: halted,
+		Reason: trimmedReason,
+		By:     byStr,
+		At:     nowUTC,
+	}
+	if hs != nil {
+		if err := hs.WriteHaltState(ctx, key, st); err != nil {
+			return tradeexec.HaltState{}, fmt.Errorf("持久化停机状态失败: %w", err)
+		}
 	}
 	payload := tradeexec.HaltState{
-		Halted: halted,
-		Reason: strings.TrimSpace(reason),
-		By:     userID,
-		At:     tradeexec.BeijingNow(),
+		Halted: st.Halted,
+		Reason: st.Reason,
+		By:     byStr,
+		At:     st.At,
 	}
-	if halted && payload.Reason == "" {
-		if isGlobal {
-			payload.Reason = "紧急停机"
-		} else {
-			payload.Reason = "账户紧急停机"
-		}
+	if s.Redis == nil {
+		return tradeexec.HaltState{}, fmt.Errorf("redis client is nil")
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return tradeexec.HaltState{}, err
 	}
 	if err := s.Redis.Set(ctx, key, string(b), 0).Err(); err != nil {
+		if halted {
+			delCtx, delCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			_ = s.Redis.Del(delCtx, key).Err()
+			delCancel()
+		}
 		return tradeexec.HaltState{}, err
 	}
 	return payload, nil
@@ -346,6 +413,15 @@ func (s *Trade) SubmitOrder(ctx context.Context, userID int, in SubmitInput) (ma
 	if userID <= 0 {
 		return nil, fmt.Errorf("无法识别当前用户")
 	}
+	if conflict := tradeexec.ValidateSymbolMarketConflict(in.Symbol, in.Market); conflict != "" {
+		return map[string]interface{}{
+			"configured": true,
+			"ok":         false,
+			"blocked":    true,
+			"message":    conflict,
+			"reason":     conflict,
+		}, nil
+	}
 	if s.Redis == nil {
 		return map[string]interface{}{
 			"configured": false,
@@ -482,9 +558,22 @@ func (s *Trade) SubmitOrder(ctx context.Context, userID int, in SubmitInput) (ma
 		}, nil
 	}
 
+	var localRecords []tradeexec.LocalBuyRecord
+	if loader, ok := s.Repo.(todayLocalExposureLoader); ok {
+		recs, lerr := loader.LoadTodayLocalBuyRecords(renewCtx, userID)
+		if lerr != nil {
+			if tradeexec.IsBuySide(in.Side) {
+				return nil, fmt.Errorf("加载当日委托敞口失败(Fail-Closed): %w", lerr)
+			}
+		} else {
+			localRecords = recs
+		}
+	}
+	exposure := tradeexec.MergeTodayBuyExposure(snap.TodayOrders, localRecords, fx)
+
 	eval := tradeexec.EvaluateManualOrder(snap.Account, snap.Positions, snap.TodayOrders, tradeexec.ManualEvalInput{
 		Symbol: in.Symbol, Side: in.Side, Quantity: in.Quantity, Price: in.Price, Market: in.Market,
-		Settings: settings, Fx: fx, Halted: halt,
+		Settings: settings, Fx: fx, Halted: halt, TodayExposure: &exposure,
 	}, last)
 	if !eval.OK {
 		return map[string]interface{}{
@@ -706,9 +795,21 @@ func (s *Trade) AutoStatus(ctx context.Context, userID int) (map[string]interfac
 	todayOrders := 0
 	todayNotional := 0.0
 	if configured {
+		var localRecords []tradeexec.LocalBuyRecord
+		if loader, ok := s.Repo.(todayLocalExposureLoader); ok {
+			if recs, lerr := loader.LoadTodayLocalBuyRecords(ctx, userID); lerr == nil {
+				localRecords = recs
+			}
+		}
 		orders, err := s.Broker.TodayOrders(ctx, creds)
 		if err == nil {
-			todayOrders, todayNotional = tradeexec.TodayBuyNotionalFromOrdersUSD(orders, fx)
+			exp := tradeexec.MergeTodayBuyExposure(orders, localRecords, fx)
+			todayOrders = exp.OrderCount
+			todayNotional = exp.BuyNotionalUSD
+		} else if len(localRecords) > 0 {
+			exp := tradeexec.MergeTodayBuyExposure(nil, localRecords, fx)
+			todayOrders = exp.OrderCount
+			todayNotional = exp.BuyNotionalUSD
 		}
 	}
 	msg := ""

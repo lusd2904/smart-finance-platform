@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Slim 栈部署与冒烟（与 deploy_and_verify.sh 相同，但使用 memory overlay）
 # 用法: bash scripts/deploy_and_verify_slim.sh
+# 顺序：配置校验 -> 构建镜像 -> 增量 SQL 迁移（严格 fail-fast）-> 滚动替换业务容器 -> 健康检查与前端 -> 冒烟与内存快照。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=/dev/null
@@ -12,16 +13,38 @@ bash scripts/sfp_data_init.sh
 export COMPOSE_FILE="docker-compose.sentiment.yml:docker-compose.sentiment.slim.yml"
 COMPOSE="docker compose"
 
-echo "==> [0/5] compose config（slim + SFP_DATA_ROOT=${SFP_DATA_ROOT})"
+echo "==> [0/6] compose config（slim + SFP_DATA_ROOT=${SFP_DATA_ROOT})"
 $COMPOSE config >/dev/null
 
-echo "==> [1/5] 构建并滚动更新 slim API / scheduler / Go workers / sfp-algo"
-$COMPOSE up -d --no-deps --build \
+echo "==> [1/6] 构建 slim 业务与前端镜像（尚未替换运行中容器）"
+$COMPOSE build \
+  sfp-backend sentiment-trade-api \
+  sfp-scheduler sentiment-market-read sfp-intel sentiment-data-api \
+  sfp-market-worker sfp-quant-worker sfp-notify-worker sfp-algo \
+  sentiment-frontend
+
+echo "==> [2/6] 增量 SQL（构建完成后、替换业务容器之前，严格 fail-fast）"
+MYSQL_PWD_VAL="${MYSQL_ROOT_PASSWORD:-}"
+if [ -z "$MYSQL_PWD_VAL" ] && [ -f .env ]; then
+  MYSQL_PWD_VAL="$(grep '^MYSQL_ROOT_PASSWORD=' .env | head -1 | cut -d= -f2- || true)"
+fi
+if [ -z "$MYSQL_PWD_VAL" ]; then
+  MYSQL_PWD_VAL="$(docker exec sentiment-mysql printenv MYSQL_ROOT_PASSWORD 2>/dev/null || true)"
+fi
+if [ -z "$MYSQL_PWD_VAL" ]; then
+  echo "!! 未找到 MYSQL_ROOT_PASSWORD，无法执行增量 SQL 迁移，中止部署（fail-closed）" >&2
+  exit 1
+fi
+MYSQL_ROOT_PASSWORD="$MYSQL_PWD_VAL" python3 scripts/sql_migrate.py apply
+echo "增量 SQL 同步完成"
+
+echo "==> [3/6] 滚动替换 slim API / scheduler / Go workers / sfp-algo"
+$COMPOSE up -d --no-deps --no-build \
   sfp-backend sentiment-trade-api \
   sfp-scheduler sentiment-market-read sfp-intel sentiment-data-api \
   sfp-market-worker sfp-quant-worker sfp-notify-worker sfp-algo
 
-echo "==> [2/5] 等待平台 API 健康（最长 90s），再起前端"
+echo "==> [4/6] 等待平台 API 健康（最长 90s），再替换前端"
 ok=""
 for i in $(seq 1 30); do
   if curl -sf http://127.0.0.1:19099/readyz >/dev/null 2>&1; then ok=1; echo "sfp-backend ready"; break; fi
@@ -82,7 +105,7 @@ for i in $(seq 1 20); do
 done
 [ -n "$trade_ok" ] || echo "!! sentiment-trade-api 尚未 ready"
 
-$COMPOSE up -d --no-deps --build sentiment-frontend
+$COMPOSE up -d --no-deps --no-build sentiment-frontend
 front_ok=""
 for i in $(seq 1 20); do
   if curl -sf http://127.0.0.1:12580/ >/dev/null 2>&1; then front_ok=1; echo "frontend healthy"; break; fi
@@ -90,19 +113,7 @@ for i in $(seq 1 20); do
 done
 [ -n "$front_ok" ] || echo "!! 前端尚未返回 200，继续后续步骤"
 
-echo "==> [3/5] 增量 SQL"
-MYSQL_PWD_VAL="${MYSQL_ROOT_PASSWORD:-}"
-if [ -z "$MYSQL_PWD_VAL" ] && [ -f .env ]; then
-  MYSQL_PWD_VAL="$(grep '^MYSQL_ROOT_PASSWORD=' .env | head -1 | cut -d= -f2- || true)"
-fi
-if [ -z "$MYSQL_PWD_VAL" ]; then
-  MYSQL_PWD_VAL="$(docker exec sentiment-mysql printenv MYSQL_ROOT_PASSWORD 2>/dev/null || true)"
-fi
-if [ -n "$MYSQL_PWD_VAL" ]; then
-  MYSQL_ROOT_PASSWORD="$MYSQL_PWD_VAL" python3 scripts/sql_migrate.py apply --keep-going || true
-fi
-
-echo "==> [4/5] 冒烟验证"
+echo "==> [5/6] 冒烟验证"
 ADMIN_PWD_VAL="${ADMIN_PASSWORD:-}"
 if [ -z "$ADMIN_PWD_VAL" ] && [ -f .env ]; then
   ADMIN_PWD_VAL="$(grep '^ADMIN_PASSWORD=' .env | head -1 | cut -d= -f2- || true)"
@@ -120,5 +131,5 @@ if [ -n "$TOKEN" ]; then
 fi
 echo "-- 前端首页: $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:12580/)"
 
-echo "==> [5/5] 内存快照"
+echo "==> [6/6] 内存快照"
 docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}' 2>/dev/null | head -20 || true

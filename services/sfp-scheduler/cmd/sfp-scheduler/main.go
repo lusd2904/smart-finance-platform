@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -18,6 +19,37 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-scheduler/internal/store"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 )
+
+type metricsProvider interface {
+	QueueDepth(ctx context.Context) int64
+	JobCount() int
+	MisfireSkipped() int64
+	IsLeader() bool
+}
+
+func newMetricsHandler(reg *metrics.Registry, eng metricsProvider) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !reg.Authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		probeCtx, probeCancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer probeCancel()
+		reg.SetGauge("sfp_scheduler_queue_depth", float64(eng.QueueDepth(probeCtx)))
+		reg.SetGauge("sfp_scheduler_jobs_loaded", float64(eng.JobCount()))
+		leaderVal := 0.0
+		if eng.IsLeader() {
+			leaderVal = 1.0
+		}
+		reg.SetGauge("sfp_scheduler_leader", leaderVal)
+
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		reg.WritePrometheus(w)
+		fmt.Fprintln(w, "# HELP sfp_scheduler_misfire_total Total scheduled jobs skipped due to misfire grace expiry.")
+		fmt.Fprintln(w, "# TYPE sfp_scheduler_misfire_total counter")
+		fmt.Fprintf(w, "sfp_scheduler_misfire_total{service=%q} %d\n", "sfp-scheduler", eng.MisfireSkipped())
+	}
+}
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -45,6 +77,7 @@ func main() {
 		logger.Error("redis ping failed", "err", err)
 		os.Exit(1)
 	}
+	defer rdb.Close()
 
 	host, _ := os.Hostname()
 	workerID := scheduler.BuildWorkerID(host, os.Getpid())
@@ -79,23 +112,7 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 	})
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		if !reg.Authorized(r) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		probeCtx, probeCancel := context.WithTimeout(r.Context(), 2*time.Second)
-		defer probeCancel()
-		reg.SetGauge("sfp_scheduler_queue_depth", float64(engine.QueueDepth(probeCtx)))
-		reg.SetGauge("sfp_scheduler_jobs_loaded", float64(engine.JobCount()))
-		reg.SetGauge("sfp_scheduler_misfire_total", float64(engine.MisfireSkipped()))
-		leaderVal := 0.0
-		if engine.IsLeader() {
-			leaderVal = 1.0
-		}
-		reg.SetGauge("sfp_scheduler_leader", leaderVal)
-		reg.Handler().ServeHTTP(w, r)
-	})
+	mux.HandleFunc("/metrics", newMetricsHandler(reg, engine))
 	mux.Handle("/readyz", metrics.ReadyzHandler(
 		"sfp-scheduler",
 		metrics.Check{Name: "mysql", Fn: func(c context.Context) error { return st.Ping(c) }},
@@ -119,7 +136,11 @@ func main() {
 		}
 	}()
 
+	// D4-06 / ARCH-03: Wait for engine.Run(ctx) to finish release() before closing DB/Redis and exiting.
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		if err := engine.Run(ctx); err != nil && ctx.Err() == nil {
 			logger.Error("scheduler stopped", "err", err)
 			cancel()
@@ -130,5 +151,6 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	_ = server.Shutdown(shutdownCtx)
+	wg.Wait()
 	logger.Info("sfp-scheduler stopped")
 }

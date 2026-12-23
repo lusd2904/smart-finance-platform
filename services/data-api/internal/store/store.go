@@ -3,13 +3,28 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/config"
 )
+
+const maxPageSize = 200
+
+// IsMySQLMissingTable reports whether err is MySQL error 1146 (table doesn't exist).
+func IsMySQLMissingTable(err error) bool {
+	var me *mysql.MySQLError
+	return errors.As(err, &me) && me.Number == 1146
+}
+
+// IsMySQLUnknownColumn reports whether err is MySQL error 1054 (unknown column).
+func IsMySQLUnknownColumn(err error) bool {
+	var me *mysql.MySQLError
+	return errors.As(err, &me) && me.Number == 1054
+}
 
 type DB struct {
 	sql *sql.DB
@@ -20,9 +35,10 @@ func New(cfg *config.Config) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(12)
-	db.SetMaxIdleConns(6)
+	db.SetMaxOpenConns(24)
+	db.SetMaxIdleConns(12)
 	db.SetConnMaxLifetime(30 * time.Minute)
+	db.SetConnMaxIdleTime(5 * time.Minute)
 	if err := db.Ping(); err != nil {
 		return nil, err
 	}
@@ -53,8 +69,8 @@ func paginate(pageNum, pageSize, total int) Page {
 	if pageSize < 1 {
 		pageSize = 10
 	}
-	if pageSize > 200 {
-		pageSize = 200
+	if pageSize > maxPageSize {
+		pageSize = maxPageSize
 	}
 	hasNext := pageNum*pageSize < total
 	return Page{PageNum: pageNum, PageSize: pageSize, Total: total, HasNext: hasNext}

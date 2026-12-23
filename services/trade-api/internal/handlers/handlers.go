@@ -143,14 +143,24 @@ func (s *Server) SubmitOrder(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "幂等键长度不能超过64个字符")
 		return
 	}
+	symbol := strings.TrimSpace(str(body["symbol"]))
+	rawMarket := strings.TrimSpace(str(body["market"]))
+	if conflict := tradeexec.ValidateSymbolMarketConflict(symbol, rawMarket); conflict != "" {
+		response.Error(w, conflict)
+		return
+	}
+	market := rawMarket
+	if market == "" {
+		_, market = tradeexec.ParseSymbolMarket(symbol, "US")
+	}
 	data, err := s.Trade.SubmitManualOrder(r.Context(), userID(r), service.SubmitInput{
-		Symbol:        str(body["symbol"]),
+		Symbol:        symbol,
 		Side:          str(body["side"]),
 		Quantity:      qty,
 		OrderType:     strOr(body["orderType"], "LO"),
 		Price:         price,
 		HasPrice:      hasPrice,
-		Market:        strOr(body["market"], "US"),
+		Market:        market,
 		ClientOrderID: clientOrderID,
 	})
 	if err != nil {

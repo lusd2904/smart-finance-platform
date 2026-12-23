@@ -31,6 +31,8 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 )
 
+const gracefulShutdownTimeout = 25 * time.Second
+
 func main() {
 	logx.SetupDefault("sfp-backend")
 	cfg, err := config.Load()
@@ -165,7 +167,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), gracefulShutdownTimeout)
 	defer cancel()
 	_ = server.Shutdown(ctx)
 	_ = db.Close()
@@ -217,7 +219,7 @@ func registerSystemRoutes(mux *http.ServeMux, mw *middleware.Middleware, srv *ha
 
 	mux.Handle("/system/menu/list", mw.RequirePerms("system:menu:list")(http.HandlerFunc(srv.MenuList)))
 	mux.Handle("/system/menu/treeselect", mw.RequireAuth(http.HandlerFunc(srv.MenuTreeSelect)))
-	mux.Handle("/system/menu/roleMenuTreeselect/", mw.RequireAuth(http.HandlerFunc(srv.MenuRoleTreeSelect)))
+	mux.Handle("/system/menu/roleMenuTreeselect/", mw.RequirePerms("system:role:query")(http.HandlerFunc(srv.MenuRoleTreeSelect)))
 	mux.Handle("/system/menu", routeCRUD(mw, srv,
 		nil, []string{"system:menu:add"}, []string{"system:menu:edit"}, []string{"system:menu:remove"},
 		srv.MenuGet, srv.MenuAdd, srv.MenuEdit, srv.MenuDelete,

@@ -14,6 +14,7 @@ import (
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/influx"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/newscollect"
+	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/store"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/timeutil"
 )
 
@@ -35,6 +36,7 @@ func NewService(cfg mwcfg.Config) (*Service, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(4)
 	db.SetConnMaxLifetime(30 * time.Minute) // P6: 统一连接生命周期，避免被 MySQL wait_timeout / 代理断开的陈旧连接
 	db.SetConnMaxIdleTime(5 * time.Minute)
 	if err := db.Ping(); err != nil {
@@ -65,6 +67,11 @@ func (s *Service) Handle(ctx context.Context, jobType string, payload map[string
 	switch jobType {
 	case "feishu_push":
 		return nil, jobspec.Permanent(fmt.Errorf("feishu_push handled by store service"))
+	case "bark_push":
+		return store.RunBarkPushWithOptions(ctx, s.db, s.rdb, store.BarkOptions{
+			CredentialKey: s.cfg.CredentialKey,
+			JWTSecret:     s.cfg.JWTSecret,
+		})
 	case "user_notice":
 		return s.RunUserNotice(ctx, payload)
 	case "sentiment_analyze":

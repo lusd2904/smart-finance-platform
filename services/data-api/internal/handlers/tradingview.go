@@ -50,7 +50,15 @@ func (s *Server) TradingViewHistory(w http.ResponseWriter, r *http.Request) {
 	fromTS, _ := strconv.ParseInt(q.Get("from"), 10, 64)
 	toTS, _ := strconv.ParseInt(q.Get("to"), 10, 64)
 	resolution := strings.ToUpper(defaultStr(q.Get("resolution"), "D"))
-	if resolution != "D" && resolution != "W" && resolution != "M" && resolution != "1D" {
+	period := ""
+	switch resolution {
+	case "D", "1D":
+		period = "daily"
+	case "W", "1W":
+		period = "weekly"
+	case "M", "1M":
+		period = "monthly"
+	default:
 		writeRawJSON(w, map[string]interface{}{"s": "no_data"})
 		return
 	}
@@ -64,7 +72,7 @@ func (s *Server) TradingViewHistory(w http.ResponseWriter, r *http.Request) {
 		stop = time.Unix(toTS, 0).UTC().Format("2006-01-02T15:04:05Z")
 	}
 	limit := 5000
-	bars, err := s.Influx.GetKlineSeries(r.Context(), market, querySymbol, "daily", start, stop, &limit)
+	bars, err := s.Influx.GetKlineSeries(r.Context(), market, querySymbol, period, start, stop, &limit)
 	if err != nil || len(bars) == 0 {
 		writeRawJSON(w, map[string]interface{}{"s": "no_data"})
 		return

@@ -59,6 +59,52 @@ POOL_CAP = 160
 MIN_VALID_DAYS = 20
 LOOKBACK_CAL_DAYS = 420
 HALF_LIFE_DAYS = 60.0
+MIN_FEATURE_COVERAGE = ml_stats.MIN_FEATURE_COVERAGE
+
+
+def _cn_limit_threshold(symbol: str = "", name: str = "") -> float:
+    """A 股分板块涨跌停判定阈值（Q-09）：ST 4.8%、创/科 19.5%、北交所 29.5%、主板 9.5%。"""
+    if "ST" in str(name or "").upper():
+        return 0.048
+    code = str(symbol or "").strip().upper()
+    code = re.sub(r"\.(?:SH|SZ|BJ)$", "", code)
+    code = re.sub(r"^(?:SH|SZ|BJ)(?=\d)", "", code)
+    if code.startswith(("300", "301", "688", "689")):
+        return 0.195
+    if code.startswith(("4", "8", "920")):
+        return 0.295
+    return 0.095
+
+
+def _training_feature_coverage(
+    days: Sequence[Dict[str, Any]],
+    indices: Sequence[int],
+    n_feats: int,
+) -> Optional[List[float]]:
+    """Q-18: 仅在指定训练日索引内统计每维原始特征有效覆盖率；若完全无 raw_features 返回 None。"""
+    total = 0
+    has_any_raw = False
+    valid_counts = [0] * n_feats
+    feat_names = FEATURE_NAMES[:n_feats]
+    for idx_d in indices:
+        day = days[idx_d]
+        n_day = len(day["y"])
+        raw_list = day.get("raw_features") or []
+        total += n_day
+        for rf in raw_list[:n_day]:
+            if isinstance(rf, dict) and rf:
+                has_any_raw = True
+                for j, fname in enumerate(feat_names):
+                    val = rf.get(fname)
+                    if val is not None:
+                        try:
+                            if math.isfinite(float(val)):
+                                valid_counts[j] += 1
+                        except (TypeError, ValueError):
+                            pass
+    if total <= 0 or not has_any_raw:
+        return None
+    return [valid_counts[j] / float(total) for j in range(n_feats)]
 
 FEATURE_NAMES: List[str] = [
     "ret_5d",
@@ -534,9 +580,12 @@ def simulate_holding_execution(
     market: str,
     cost_scale: float = 1.0,
     signal_adv20: Optional[float] = None,
+    symbol: str = "",
+    name: str = "",
 ) -> Dict[str, Any]:
     """Simulate executable T+1 entry and delayed close exit; all returns/costs are percent."""
     mkt = str(market).upper()
+    limit_pct = _cn_limit_threshold(symbol=symbol, name=name) if mkt == "CN" else 0.095
     empty = {"filled": False, "unfilled_reason": "unfilled_entry", "gross_return_pct": None,
              "net_return_pct": None, "cost_pct": None, "slippage_pct": None, "impact_pct": None,
              "actual_holding_days": 0, "entry_date": None, "exit_date": None}
@@ -558,7 +607,9 @@ def simulate_holding_execution(
             continue
         prev_close = bars[k - 1][2] if k > 0 else 0.0
         if mkt == "CN" and b[3] is not None and b[4] is not None and prev_close > 0:
-            if abs(b[3] - b[4]) <= 1e-6 * op and op / prev_close - 1.0 >= 0.095:
+            adj_op = float(op) * ratio(k)
+            adj_prev_close = float(prev_close) * ratio(k - 1)
+            if abs(float(b[3]) - float(b[4])) <= 1e-6 * float(op) and adj_prev_close > 0 and adj_op / adj_prev_close - 1.0 >= limit_pct:
                 continue
         entry_i = k
         break
@@ -574,7 +625,9 @@ def simulate_holding_execution(
             continue
         prev_close = bars[k - 1][2] if k > 0 else 0.0
         if mkt == "CN" and b[3] is not None and b[4] is not None and prev_close > 0:
-            if abs(b[3] - b[4]) <= 1e-6 * close and close / prev_close - 1.0 <= -0.095:
+            adj_close = float(close) * ratio(k)
+            adj_prev_close = float(prev_close) * ratio(k - 1)
+            if abs(float(b[3]) - float(b[4])) <= 1e-6 * float(close) and adj_prev_close > 0 and adj_close / adj_prev_close - 1.0 <= -limit_pct:
                 continue
         exit_i = k
         break
@@ -597,10 +650,28 @@ def simulate_holding_execution(
     cost_pct = (explicit_bps + slip_bps + impact_bps) * max(0.0, float(cost_scale)) / 100.0
     slippage_pct = slip_bps * max(0.0, float(cost_scale)) / 100.0
     impact_pct = impact_bps * max(0.0, float(cost_scale)) / 100.0
+    # 构造真实逐日盯市净收益率路径，供 1/H 分批日度组合净值序列（Q-04）使用
+    daily_net_returns: Dict[str, float] = {}
+    cost_dec = cost_pct / 100.0
+    for k in range(entry_i, exit_i + 1):
+        bar_date = str(bars[k][0])
+        if k == entry_i:
+            p0 = float(bars[k][1]) * ratio(k)
+            p1 = float(bars[k][2]) * ratio(k)
+            day_ret = (p1 / p0 - 1.0) if p0 > 0 else 0.0
+            day_cost = cost_dec if entry_i == exit_i else (0.5 * cost_dec)
+        else:
+            p0 = float(bars[k - 1][2]) * ratio(k - 1)
+            p1 = float(bars[k][2]) * ratio(k)
+            day_ret = (p1 / p0 - 1.0) if p0 > 0 else 0.0
+            day_cost = (0.5 * cost_dec) if k == exit_i else 0.0
+        if math.isfinite(day_ret):
+            daily_net_returns[bar_date] = day_ret - day_cost
     return {"filled": True, "unfilled_reason": None, "gross_return_pct": gross,
             "net_return_pct": gross - cost_pct, "cost_pct": cost_pct, "slippage_pct": slippage_pct,
             "impact_pct": impact_pct, "actual_holding_days": exit_i - entry_i + 1,
-            "entry_date": bars[entry_i][0], "exit_date": bars[exit_i][0]}
+            "entry_date": bars[entry_i][0], "exit_date": bars[exit_i][0],
+            "daily_net_returns": daily_net_returns}
 
 
 def _forward_holding_return_pct(bars, adj_ratios, idx, horizon, market) -> Optional[float]:
@@ -887,7 +958,8 @@ def train_and_evaluate_panel(
     model_oos: Dict[str, Dict[str, Any]] = {
         name: {"ics": [], "top_rets": [], "scores": [], "y_bin": [], "preds": [], "actuals": [], "dates": [], "fold_metrics": [],
                "top10": [], "wins": [], "fills": [], "daily": [], "selected": [], "capacity": [],
-               "sensitivity": {"0.75x": [], "1.00x": [], "1.25x": []}, "regimes": {}, "fold_daily": []}
+               "sensitivity": {"0.75x": [], "1.00x": [], "1.25x": []}, "regimes": {}, "fold_daily": [],
+               "cohorts": [], "fold_cohorts": {}}
         for name in ("ridge", "lgbm_ranker", "lgbm_regressor", "ensemble")
     }
 
@@ -901,24 +973,34 @@ def train_and_evaluate_panel(
             return 10.0
         inner_train, inner_val = usable[:split_at], usable[split_at + inner_gap:]
         max_tr = inner_train[-1]
+        reference_volatility = _training_reference_volatility(prepared_days, inner_train)
         X_tr_list, y_tr_list, w_tr_list = [], [], []
         for idx_d in inner_train:
-            age = max(0, max_tr - idx_d)
-            reference_volatility = _training_reference_volatility(prepared_days, inner_train)
             decay = _day_weight(idx_d, max_tr, reference_volatility)
             pd_day = prepared_days[idx_d]
             X_tr_list.append(pd_day["X"])
             y_tr_list.append(pd_day["y_norm"])
             w_tr_list.extend([decay] * len(pd_day["y"]))
-        X_tr = np.vstack(X_tr_list)
+        X_tr_raw_in = np.vstack(X_tr_list)
         y_tr = _winsorize_training_targets(np.concatenate(y_tr_list))
         w_tr = np.asarray(w_tr_list, dtype=float)
+        in_means, in_scales = _fit_fold_feature_scaler(X_tr_raw_in)
+        in_cov = _training_feature_coverage(prepared_days, inner_train, X_tr_raw_in.shape[1])
+        in_dates = [prepared_days[idx_d]["trade_date"] for idx_d in inner_train for _ in range(len(prepared_days[idx_d]["y"]))]
+        in_gates = np.asarray(ml_stats.compute_fold_feature_gates(
+            _apply_fold_feature_scaler(X_tr_raw_in, in_means, in_scales, np.ones(X_tr_raw_in.shape[1])),
+            y_tr, in_dates, min_coverage=MIN_FEATURE_COVERAGE, feature_coverage=in_cov,
+        ), dtype=float)
+        if in_gates.size != X_tr_raw_in.shape[1] or not np.all(np.isfinite(in_gates)):
+            in_gates = np.ones(X_tr_raw_in.shape[1], dtype=float)
+        X_tr = _apply_fold_feature_scaler(X_tr_raw_in, in_means, in_scales, in_gates)
         scores: Dict[float, List[float]] = {a: [] for a in ridge_alphas}
         for alpha in ridge_alphas:
             r_mod = _fit_huber(X_tr, y_tr, w_tr, alpha)
             for idx_d in inner_val:
                 pd_day = prepared_days[idx_d]
-                ic = ml_stats.cross_sectional_rank_ic(r_mod.predict(pd_day["X"]), pd_day["y"])
+                X_val = _apply_fold_feature_scaler(pd_day["X"], in_means, in_scales, in_gates)
+                ic = ml_stats.cross_sectional_rank_ic(r_mod.predict(X_val), pd_day["y"])
                 if ic is not None:
                     scores[alpha].append(ic)
         return max(ridge_alphas, key=lambda a: sum(scores[a]) / len(scores[a]) if scores[a] else -1.0)
@@ -935,10 +1017,10 @@ def train_and_evaluate_panel(
         if len(inner_val) < 4:
             return 0.40
         max_idx = inner_train[-1]
+        reference_volatility = _training_reference_volatility(prepared_days, inner_train)
         xs, ys, weights, labels, groups = [], [], [], [], []
         for idx_d in inner_train:
             day = prepared_days[idx_d]
-            reference_volatility = _training_reference_volatility(prepared_days, inner_train)
             decay = _day_weight(idx_d, max_idx, reference_volatility)
             xs.append(day["X"])
             ys.append(day["y_norm"])
@@ -947,16 +1029,29 @@ def train_and_evaluate_panel(
             groups.append(len(day["y"]))
         if sum(map(len, ys)) < 120:
             return 0.40
-        ridge_model = _fit_huber(np.vstack(xs), _winsorize_training_targets(np.concatenate(ys)), np.asarray(weights), alpha)
-        lgb_model = _fit_lgbm_ranker(np.vstack(xs), labels, groups, sample_weight=weights)
+        X_in_raw = np.vstack(xs)
+        y_in = _winsorize_training_targets(np.concatenate(ys))
+        in_means, in_scales = _fit_fold_feature_scaler(X_in_raw)
+        in_cov = _training_feature_coverage(prepared_days, inner_train, X_in_raw.shape[1])
+        in_dates = [prepared_days[idx_d]["trade_date"] for idx_d in inner_train for _ in range(len(prepared_days[idx_d]["y"]))]
+        in_gates = np.asarray(ml_stats.compute_fold_feature_gates(
+            _apply_fold_feature_scaler(X_in_raw, in_means, in_scales, np.ones(X_in_raw.shape[1])),
+            y_in, in_dates, min_coverage=MIN_FEATURE_COVERAGE, feature_coverage=in_cov,
+        ), dtype=float)
+        if in_gates.size != X_in_raw.shape[1] or not np.all(np.isfinite(in_gates)):
+            in_gates = np.ones(X_in_raw.shape[1], dtype=float)
+        X_in = _apply_fold_feature_scaler(X_in_raw, in_means, in_scales, in_gates)
+        ridge_model = _fit_huber(X_in, y_in, np.asarray(weights), alpha)
+        lgb_model = _fit_lgbm_ranker(X_in, labels, groups, sample_weight=weights)
         if lgb_model is None:
             return 1.0
         candidates = (0.2, 0.4, 0.6, 0.8)
         ic_by_weight: Dict[float, List[float]] = {w: [] for w in candidates}
         for idx_d in inner_val:
             day = prepared_days[idx_d]
-            zr, _, _ = _cross_section_z(ridge_model.predict(day["X"]))
-            zl, _, _ = _cross_section_z(lgb_model.predict(day["X"]))
+            X_val = _apply_fold_feature_scaler(day["X"], in_means, in_scales, in_gates)
+            zr, _, _ = _cross_section_z(ridge_model.predict(X_val))
+            zl, _, _ = _cross_section_z(lgb_model.predict(X_val))
             for w in candidates:
                 ic = ml_stats.cross_sectional_rank_ic([w * a + (1.0 - w) * b for a, b in zip(zr, zl)], day["y"])
                 if ic is not None:
@@ -990,18 +1085,23 @@ def train_and_evaluate_panel(
         w_tr = np.asarray(w_tr_list, dtype=float)
         dates_tr = [prepared_days[idx_d]["trade_date"] for idx_d in tr_idx for _ in range(len(prepared_days[idx_d]["y"]))]
         fold_means, fold_scales = _fit_fold_feature_scaler(X_tr_raw)
+        fold_coverage = _training_feature_coverage(prepared_days, tr_idx, X_tr_raw.shape[1])
         fold_gates = np.asarray(ml_stats.compute_fold_feature_gates(
-            _apply_fold_feature_scaler(X_tr_raw, fold_means, fold_scales, np.ones(X_tr_raw.shape[1])), y_tr, dates_tr
+            _apply_fold_feature_scaler(X_tr_raw, fold_means, fold_scales, np.ones(X_tr_raw.shape[1])),
+            y_tr, dates_tr, min_coverage=MIN_FEATURE_COVERAGE, feature_coverage=fold_coverage,
         ), dtype=float)
         if fold_gates.size != X_tr_raw.shape[1] or not np.all(np.isfinite(fold_gates)):
             fold_gates = np.ones(X_tr_raw.shape[1], dtype=float)
         X_tr = _apply_fold_feature_scaler(X_tr_raw, fold_means, fold_scales, fold_gates)
+        low_cov_count = sum(1 for c_val in (fold_coverage or []) if c_val < MIN_FEATURE_COVERAGE)
         fold_gate_summary = {"activeFeatures": int(np.count_nonzero(fold_gates > 0)),
                              "shrunkFeatures": int(np.count_nonzero((fold_gates > 0) & (fold_gates < 1))),
+                             "lowCoverageFeatures": int(low_cov_count),
                              "featureGates": [round(float(g), 4) for g in fold_gates]}
         fold_gate_summary["featureGatesSummary"] = {
             "activeFeatures": fold_gate_summary["activeFeatures"],
             "shrunkFeatures": fold_gate_summary["shrunkFeatures"],
+            "lowCoverageFeatures": fold_gate_summary["lowCoverageFeatures"],
             "gates": fold_gate_summary["featureGates"],
         }
 
@@ -1022,13 +1122,6 @@ def train_and_evaluate_panel(
             reg_mod = _fit_lgbm_regressor(X_tr, y_tr, sample_weight=w_tr_list)
             if reg_mod is not None:
                 has_lgbm_any = True
-        for j, name in enumerate(FEATURE_NAMES[:len(r_mod.coef_)]):
-            feature_importance[name] += abs(ml_stats.safe_float(r_mod.coef_[j], 0.0))
-        for model in (l_mod, reg_mod):
-            importances = getattr(model, "feature_importances_", None) if model is not None else None
-            if importances is not None:
-                for j, name in enumerate(FEATURE_NAMES[:len(importances)]):
-                    feature_importance[name] += max(0.0, ml_stats.safe_float(importances[j], 0.0))
         if l_mod is not None and reg_mod is not None:
             head_weights = (0.40, 0.25, 0.35)
         elif l_mod is not None:
@@ -1037,6 +1130,24 @@ def train_and_evaluate_panel(
             head_weights = (0.65, 0.0, 0.35)
         else:
             head_weights = (1.0, 0.0, 0.0)
+
+        # Q-14: 先将 Huber abs(coef) 与 LightGBM split 次数各自做 L1 归一化后再按头权重融合
+        def _accumulate_norm_importance(raw_vec: Sequence[float], weight_share: float) -> None:
+            if weight_share <= 0.0:
+                return
+            vals = [max(0.0, ml_stats.safe_float(v, 0.0)) for v in raw_vec]
+            total_imp = sum(vals)
+            if total_imp <= 1e-12:
+                return
+            for j, name in enumerate(FEATURE_NAMES[:len(vals)]):
+                feature_importance[name] += weight_share * (vals[j] / total_imp)
+
+        _accumulate_norm_importance([abs(ml_stats.safe_float(c, 0.0)) for c in r_mod.coef_], head_weights[0])
+        for model, m_weight in ((l_mod, head_weights[1]), (reg_mod, head_weights[2])):
+            importances = getattr(model, "feature_importances_", None) if model is not None else None
+            if importances is not None:
+                _accumulate_norm_importance(importances, m_weight)
+
         fold_ics: Dict[str, List[float]] = {"ridge": [], "lgbm_ranker": [], "lgbm_regressor": [], "ensemble": []}
         fold_rets: Dict[str, List[float]] = {"ridge": [], "lgbm_ranker": [], "lgbm_regressor": [], "ensemble": []}
 
@@ -1077,7 +1188,21 @@ def train_and_evaluate_panel(
                 top5 = ranked[:min(5, n_row)]
                 top10 = ranked[:min(10, n_row)]
                 daily_ex = sum(float(y_te[i]) for i in top5) / max(1, len(top5))
-                # Staggered daily cohorts allocate 1/H of capital to each signal.
+                # 收集真实 1/H 分批组合的逐日盯市超额收益路径（若有）
+                cohort_day_sums: Dict[str, List[float]] = {}
+                for i in top5:
+                    ex_info = pd_day["executions"][i]
+                    d_path = ex_info.get("daily_excess_returns") if isinstance(ex_info, dict) else None
+                    if isinstance(d_path, dict) and d_path:
+                        for d_key, d_ret in d_path.items():
+                            rf_v = ml_stats.safe_float(d_ret, math.nan)
+                            if math.isfinite(rf_v):
+                                cohort_day_sums.setdefault(str(d_key), []).append(rf_v)
+                if cohort_day_sums:
+                    cohort_daily = {d_key: sum(vs) / len(vs) for d_key, vs in cohort_day_sums.items()}
+                    model_oos[mname]["cohorts"].append(cohort_daily)
+                    model_oos[mname]["fold_cohorts"].setdefault(int(sp["fold"]), []).append(cohort_daily)
+                # 纯面板退路（无日级盯市路径时）
                 model_oos[mname]["daily"].append(daily_ex / (100.0 * max(1, horizon)))
                 model_oos[mname]["fold_daily"].append((int(sp["fold"]), daily_ex / (100.0 * max(1, horizon))))
                 model_oos[mname]["top10"].append(sum(float(y_te[i]) for i in top10) / max(1, len(top10)))
@@ -1169,21 +1294,50 @@ def train_and_evaluate_panel(
         ic_mean = sum(ics) / len(ics) if ics else 0.0
         ic_sd = statistics.pstdev(ics) if len(ics) >= 2 else 0.0
         ic_ir = (ic_mean / ic_sd) if ic_sd > 1e-12 else 0.0
-        dsr_res = ml_stats.deflated_sharpe_ratio(mdata["daily"], n_trials=trials_map[mname], annualization=252.0 / max(1, int(horizon)))
-        p_val = ml_stats.one_sided_p_value_from_sharpe(dsr_res["sharpe"], len(mdata["top_rets"]), annualization=252.0 / max(1, int(horizon)))
-        cal_res = ml_stats.evaluate_calibration_oos(mdata["scores"], mdata["y_bin"])
+        h_int = max(1, int(horizon))
+        if mdata["cohorts"]:
+            # Q-04: 真实 1/H 分批日度组合净值序列，非重叠日度收益，年化尺度严格为 252
+            staggered_pairs = ml_stats.build_staggered_portfolio_returns(mdata["cohorts"], h_int)
+            staggered_rets = [ret for _, ret in staggered_pairs]
+            dsr_res = ml_stats.deflated_sharpe_ratio(
+                staggered_rets, n_trials=trials_map[mname], annualization=252.0, overlap_horizon=1,
+            )
+            p_val = ml_stats.one_sided_p_value_from_sharpe(
+                dsr_res["sharpe"], len(staggered_rets), annualization=252.0,
+            )
+        else:
+            # 退路（纯面板无日度路径）：传入 H 日收益并单次校正有效样本数与年化尺度 252/H
+            period_rets = [r / 100.0 for r in mdata["top_rets"]]
+            ann_h = 252.0 / float(h_int)
+            dsr_res = ml_stats.deflated_sharpe_ratio(
+                period_rets, n_trials=trials_map[mname], annualization=ann_h, overlap_horizon=h_int,
+            )
+            eff_obs = max(2, int(round(len(period_rets) / float(h_int))))
+            p_val = ml_stats.one_sided_p_value_from_sharpe(dsr_res["sharpe"], eff_obs, annualization=ann_h)
+        cal_res = ml_stats.evaluate_calibration_oos(
+            mdata["scores"], mdata["y_bin"], trade_dates=mdata["dates"], purge_days=purge_days,
+        )
         mono_res = ml_stats.evaluate_quantile_monotonicity(mdata["preds"], mdata["actuals"], mdata["dates"], bootstrap_samples=120)
         drift_res = ml_stats.rolling_ic_cusum(ics, threshold=0.5, drift=0.0)
         max_dd = 0.0
-        by_fold: Dict[int, List[float]] = {}
-        for fold_id, ret in mdata["fold_daily"]:
-            by_fold.setdefault(fold_id, []).append(ret)
-        for fold_returns in by_fold.values():
-            wealth, peak = 1.0, 1.0
-            for ret in fold_returns:
-                wealth *= max(0.0, 1.0 + ret)
-                peak = max(peak, wealth)
-                max_dd = max(max_dd, (peak - wealth) / peak if peak else 0.0)
+        if mdata["fold_cohorts"]:
+            for f_cohorts in mdata["fold_cohorts"].values():
+                fold_pairs = ml_stats.build_staggered_portfolio_returns(f_cohorts, h_int)
+                wealth, peak = 1.0, 1.0
+                for _, ret in fold_pairs:
+                    wealth *= max(0.0, 1.0 + ret)
+                    peak = max(peak, wealth)
+                    max_dd = max(max_dd, (peak - wealth) / peak if peak else 0.0)
+        else:
+            by_fold: Dict[int, List[float]] = {}
+            for fold_id, ret in mdata["fold_daily"]:
+                by_fold.setdefault(fold_id, []).append(ret)
+            for fold_returns in by_fold.values():
+                wealth, peak = 1.0, 1.0
+                for ret in fold_returns:
+                    wealth *= max(0.0, 1.0 + ret)
+                    peak = max(peak, wealth)
+                    max_dd = max(max_dd, (peak - wealth) / peak if peak else 0.0)
         selected = mdata["selected"]
         turnover = (sum(len(a.symmetric_difference(b)) for a, b in zip(selected, selected[1:])) / max(1, 2 * len(selected[1:]) * 5)) if len(selected) > 1 else 0.0
         has_execution_data = any(row.get("execution") is not None for day in day_panels for row in day.get("rows", []))
@@ -1317,8 +1471,10 @@ def train_and_evaluate_panel(
     w_full = np.asarray(w_full_list, dtype=float)
     dates_all = [prepared_days[idx_d]["trade_date"] for idx_d in range(n_days) for _ in range(len(prepared_days[idx_d]["y"]))]
     final_means, final_scales = _fit_fold_feature_scaler(X_full_raw)
+    final_coverage = _training_feature_coverage(prepared_days, range(n_days), X_full_raw.shape[1])
     final_gates = np.asarray(ml_stats.compute_fold_feature_gates(
-        _apply_fold_feature_scaler(X_full_raw, final_means, final_scales, np.ones(X_full_raw.shape[1])), y_full, dates_all
+        _apply_fold_feature_scaler(X_full_raw, final_means, final_scales, np.ones(X_full_raw.shape[1])),
+        y_full, dates_all, min_coverage=MIN_FEATURE_COVERAGE, feature_coverage=final_coverage,
     ), dtype=float)
     if final_gates.size != X_full_raw.shape[1] or not np.all(np.isfinite(final_gates)):
         final_gates = np.ones(X_full_raw.shape[1], dtype=float)
@@ -1336,10 +1492,21 @@ def train_and_evaluate_panel(
         final_head_weights = (1.0, 0.0, 0.0)
     final_ensemble_weight = final_head_weights[0]
     oos_ens = model_oos["ensemble"]
+    # Q-14: Conformal 校准切分在保序映射与残差校准区间之间预留 purge_days 间隔防标签重叠泄漏
     unique_oos_dates = sorted(set(oos_ens["dates"]))
-    calibration_start = max(1, int(len(unique_oos_dates) * 0.60))
-    mapping_dates = set(unique_oos_dates[:calibration_start])
-    conformal_dates = set(unique_oos_dates[calibration_start:])
+    n_oos_dates = len(unique_oos_dates)
+    conformal_purge = min(max(0, int(purge_days)), max(0, n_oos_dates - 2))
+    if n_oos_dates > conformal_purge + 1:
+        usable_oos = n_oos_dates - conformal_purge
+        map_end = max(1, min(int(usable_oos * 0.60), n_oos_dates - conformal_purge - 1))
+        conf_start = map_end + conformal_purge
+        mapping_dates = set(unique_oos_dates[:map_end])
+        conformal_dates = set(unique_oos_dates[conf_start:])
+    else:
+        conformal_purge = 0
+        calibration_start = max(1, int(n_oos_dates * 0.60))
+        mapping_dates = set(unique_oos_dates[:calibration_start])
+        conformal_dates = set(unique_oos_dates[calibration_start:])
     mapping_indices = [i for i, date in enumerate(oos_ens["dates"]) if date in mapping_dates]
     conformal_indices = [i for i, date in enumerate(oos_ens["dates"]) if date in conformal_dates]
     if not mapping_indices:
@@ -1352,6 +1519,7 @@ def train_and_evaluate_panel(
         conformal_preds = oos_ens["preds"]
         conformal_actuals = oos_ens["actuals"]
     conformal = ml_stats.conformal_interval(conformal_actuals, _apply_isotonic_mapping(oos_mapping, conformal_preds), coverage=0.80)
+    conformal["purge_days"] = conformal_purge
     conformal_radius = ml_stats.safe_float(conformal.get("radius"), 0.0)
 
     pred_rows_db: List[Tuple[Any, ...]] = []
@@ -1402,9 +1570,12 @@ def train_and_evaluate_panel(
             head_uncertainty.append(disagreement)
             z_lcb.append(z_val - 1e-3 * disagreement)
         mapped_predictions = _apply_isotonic_mapping(oos_mapping, z_lcb)
-        for rank, pos in enumerate(sorted(range(len(mapped_predictions)), key=lambda j: z_lcb[j])):
-            if rank and mapped_predictions[pos] <= mapped_predictions[sorted(range(len(mapped_predictions)), key=lambda j: z_lcb[j])[rank - 1]]:
-                prev_pos = sorted(range(len(mapped_predictions)), key=lambda j: z_lcb[j])[rank - 1]
+        # Q-14: 预排序一次 O(N log N)，消除循环内重复 sorted 导致的 O(N^2 log N)
+        order = sorted(range(len(mapped_predictions)), key=lambda j: z_lcb[j])
+        for rank in range(1, len(order)):
+            pos = order[rank]
+            prev_pos = order[rank - 1]
+            if mapped_predictions[pos] <= mapped_predictions[prev_pos]:
                 mapped_predictions[pos] = mapped_predictions[prev_pos] + 1e-9
 
         raw_probs = ml_stats._default_sigmoid_probs(z_lcb)
@@ -1492,6 +1663,9 @@ def train_and_evaluate_panel(
         "psi_max": psi_max,
         "pit_meta": pit,
         "fold_alpha": fold_alpha,
+        "feature_importance": feature_importance,
+        "final_feature_gates": [round(float(g), 4) for g in final_gates],
+        "final_feature_coverage": final_coverage,
         "portfolio_metrics": {item["model_name"]: item["portfolio_metrics"] for item in temp_evals},
     }
 
@@ -1501,17 +1675,28 @@ def _adj_ratios_to_latest(
     trade_dates: Sequence[str],
     sources: Optional[Sequence[Optional[str]]] = None,
 ) -> List[float]:
-    """按升序因子计算 f(td)/f(latest)；已前复权或缺失历史因子的行情保持原价。"""
+    """按升序因子计算 f(td)/f(latest)；已前复权行保持 1.0，早于首个因子日向后锚定到 firstFactor/latestFactor（Q-05）。"""
     dates = [d for d, _ in series]
-    f_latest = series[-1][1] if series else 0.0
-    ratios = []
+    f_latest = float(series[-1][1]) if series else 0.0
+    f_first = float(series[0][1]) if series else 0.0
+    ratios: List[float] = []
     for i, td in enumerate(trade_dates):
         source = sources[i] if sources is not None and i < len(sources) else None
-        pos = bisect.bisect_right(dates, td) - 1
-        if "|qfq" in str(source or "").lower() or pos < 0 or f_latest <= 0 or series[pos][1] <= 0:
+        if "|qfq" in str(source or "").lower() or not series or not math.isfinite(f_latest) or f_latest <= 0:
             ratios.append(1.0)
+            continue
+        pos = bisect.bisect_right(dates, td) - 1
+        if pos < 0:
+            if math.isfinite(f_first) and f_first > 0:
+                ratios.append(f_first / f_latest)
+            else:
+                ratios.append(1.0)
         else:
-            ratios.append(series[pos][1] / f_latest)
+            f_pos = float(series[pos][1])
+            if math.isfinite(f_pos) and f_pos > 0:
+                ratios.append(f_pos / f_latest)
+            else:
+                ratios.append(1.0)
     return ratios
 
 
@@ -1752,7 +1937,7 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int], as_of_date
         extra_exprs = [col if col in sent_cols else "NULL" for col in ("absa_surprise", "absa_novelty", "propagated_score", "divergence", "sent_mom", "sent_acc", "disagreement")]
         for sent_row in _q(
             c,
-            f"SELECT symbol, DATE_FORMAT(as_of,'%%Y-%%m-%%d'), score, {ts_expr}, {', '.join(extra_exprs)} FROM algo_symbol_sentiment WHERE market=%s AND as_of>=%s AND as_of<=%s AND symbol IN ({ph}) ORDER BY as_of",
+            f"SELECT symbol, DATE_FORMAT(as_of,'%%Y-%%m-%%d'), score, {ts_expr}, {', '.join(extra_exprs)} FROM algo_symbol_sentiment WHERE market=%s AND as_of>=%s AND as_of<%s AND symbol IN ({ph}) ORDER BY as_of",
             [market, cutoff, upper, *symbols],
         ):
             sym, as_of_d, sc, tsz = sent_row[:4]
@@ -1861,21 +2046,54 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int], as_of_date
         for sym, bars in bars_by_sym.items()
     }
     sorted_dates = sorted(date_set)
-    strict_lt = str(market).upper() != "US"
 
-    def _lookup_sent(sym: str, td: str) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float], Optional[float], Optional[float]]:
+    # 预计算全市场与分行业逐日毛收益率均值（o2c 用于入场日，c2c 用于持有日），用于构造真实 1/H 分批日度超额路径
+    mkt_o2c_by_date: Dict[str, List[float]] = {}
+    mkt_c2c_by_date: Dict[str, List[float]] = {}
+    ind_o2c_by_date: Dict[Tuple[str, str], List[float]] = {}
+    ind_c2c_by_date: Dict[Tuple[str, str], List[float]] = {}
+    for sym, bars in bars_by_sym.items():
+        ratios = adj_ratios_by_sym.get(sym, [])
+        ind_s = ind_map.get(sym, "")
+        for idx_b, b in enumerate(bars):
+            d_s = b[0]
+            r_cur = ratios[idx_b] if idx_b < len(ratios) and ratios[idx_b] > 0 else 1.0
+            c_cur = float(b[2]) * r_cur
+            if b[1] is not None and b[1] > 0 and c_cur > 0:
+                o_cur = float(b[1]) * r_cur
+                r_o2c = c_cur / o_cur - 1.0
+                if math.isfinite(r_o2c):
+                    mkt_o2c_by_date.setdefault(d_s, []).append(r_o2c)
+                    if ind_s:
+                        ind_o2c_by_date.setdefault((d_s, ind_s), []).append(r_o2c)
+            if idx_b > 0 and c_cur > 0:
+                r_prev = ratios[idx_b - 1] if idx_b - 1 < len(ratios) and ratios[idx_b - 1] > 0 else 1.0
+                c_prev = float(bars[idx_b - 1][2]) * r_prev
+                if c_prev > 0:
+                    r_c2c = c_cur / c_prev - 1.0
+                    if math.isfinite(r_c2c):
+                        mkt_c2c_by_date.setdefault(d_s, []).append(r_c2c)
+                        if ind_s:
+                            ind_c2c_by_date.setdefault((d_s, ind_s), []).append(r_c2c)
+    mkt_o2c_mean = {d: sum(vs) / len(vs) for d, vs in mkt_o2c_by_date.items() if vs}
+    mkt_c2c_mean = {d: sum(vs) / len(vs) for d, vs in mkt_c2c_by_date.items() if vs}
+    ind_o2c_mean = {k: sum(vs) / len(vs) for k, vs in ind_o2c_by_date.items() if len(vs) >= 3}
+    ind_c2c_mean = {k: sum(vs) / len(vs) for k, vs in ind_c2c_by_date.items() if len(vs) >= 3}
+
+    def _lookup_sent(sym: str, td: str) -> Tuple[Optional[float], ...]:
+        # Q-07: US/HK/CN 全部执行严格点时截断（无时间戳日表一律 as_of < td）
         arr = sent_by_sym.get(sym)
         if not arr:
-            return (None,) * 6
+            return (None,) * 9
         dates_only = sent_dates_by_sym[sym]
-        pos = (bisect.bisect_left(dates_only, td) - 1) if strict_lt else (bisect.bisect_right(dates_only, td) - 1)
+        pos = bisect.bisect_left(dates_only, td) - 1
         if pos < 0:
-            return (None,) * 6
+            return (None,) * 9
         # 超过 5 天视为过期不强行绑定
         try:
             gap = (dt.date.fromisoformat(td) - dt.date.fromisoformat(arr[pos][0])).days
             if gap > 5:
-                return (None,) * 6
+                return (None,) * 9
         except ValueError:
             pass
         return tuple(arr[pos][1:])
@@ -1986,15 +2204,32 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int], as_of_date
             if not rf:
                 continue
             executions: Dict[int, Dict[str, Any]] = {}
+            ind = ind_map.get(sym, "")
             for h in horizons:
-                executions[h] = simulate_holding_execution(bars, adj_ratios_by_sym.get(sym), idx, h, market, signal_adv20=adv20_by_sym[sym][idx])
-                executions[h]["signal_adv20"] = adv20_by_sym[sym][idx]
-                executions[h]["sensitivity"] = {
-                    f"{scale:.2f}x": simulate_holding_execution(bars, adj_ratios_by_sym.get(sym), idx, h, market, cost_scale=scale, signal_adv20=adv20_by_sym[sym][idx]).get("net_return_pct")
+                ex_h = simulate_holding_execution(
+                    bars, adj_ratios_by_sym.get(sym), idx, h, market,
+                    signal_adv20=adv20_by_sym[sym][idx], symbol=sym, name=hist_name,
+                )
+                ex_h["signal_adv20"] = adv20_by_sym[sym][idx]
+                ex_h["sensitivity"] = {
+                    f"{scale:.2f}x": simulate_holding_execution(
+                        bars, adj_ratios_by_sym.get(sym), idx, h, market,
+                        cost_scale=scale, signal_adv20=adv20_by_sym[sym][idx], symbol=sym, name=hist_name,
+                    ).get("net_return_pct")
                     for scale in (0.75, 1.0, 1.25)
                 }
+                if ex_h.get("filled") and ex_h.get("daily_net_returns"):
+                    entry_d = str(ex_h.get("entry_date") or "")
+                    daily_ex_path: Dict[str, float] = {}
+                    for d_key, d_net in ex_h["daily_net_returns"].items():
+                        if d_key == entry_d:
+                            bench_d = ind_o2c_mean.get((d_key, ind), mkt_o2c_mean.get(d_key, 0.0))
+                        else:
+                            bench_d = ind_c2c_mean.get((d_key, ind), mkt_c2c_mean.get(d_key, 0.0))
+                        daily_ex_path[d_key] = d_net - bench_d
+                    ex_h["daily_excess_returns"] = daily_ex_path
+                executions[h] = ex_h
             fwd: Dict[int, Optional[float]] = {h: executions[h]["net_return_pct"] if executions[h]["filled"] else None for h in horizons}
-            ind = ind_map.get(sym, "")
             raw_list.append({"symbol": sym, "name": hist_name, "industry": ind, "raw_features": rf, "fwd": fwd, "execution": executions})
 
         if len(raw_list) < MIN_CROSS_SECTION:
@@ -2045,7 +2280,7 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int], as_of_date
             "financial_filed_coverage": filed_coverage,
             "degraded_financial_source": any(not filed_ok for filed_ok in known_financial_records),
             "decision_timezone": MARKET_TIMEZONE_MAP.get(str(market).upper()),
-            "sentiment_same_day_allowed": str(market).upper() == "US",
+            "sentiment_same_day_allowed": False,
         }})
 
     universe_cols = _table_columns(c, "algo_ml_universe_snapshot")
@@ -2141,11 +2376,12 @@ def evaluate_ai_ab_rows(
     positive_recos = {"买入", "关注"}
 
     by_pick: Dict[int, List[Tuple[str, str, str, float, float]]] = {}
+    pick_date: Dict[int, str] = {}
     override_count = 0
     upgrade_exs: List[float] = []
     downgrade_exs: List[float] = []
 
-    for pick_id, _td, _sym, src, final_reco, rule_reco, ps, sig, ex5 in rows:
+    for pick_id, td, _sym, src, final_reco, rule_reco, ps, sig, ex5 in rows:
         if not math.isfinite(float(ex5)):
             continue
         f_reco = str(final_reco or "").strip()
@@ -2153,7 +2389,11 @@ def evaluate_ai_ab_rows(
         src_s = str(src or "rule").strip().lower()
         score_f = ml_stats.safe_float(ps, 50.0)
         ex_f = float(ex5)
-        by_pick.setdefault(int(pick_id), []).append((src_s, f_reco, r_reco, score_f, ex_f))
+        pid_int = int(pick_id)
+        by_pick.setdefault(pid_int, []).append((src_s, f_reco, r_reco, score_f, ex_f))
+        td_s = str(td or "")
+        if pid_int not in pick_date or td_s < pick_date[pid_int]:
+            pick_date[pid_int] = td_s
 
         if src_s == "ai" and f_reco and f_reco != r_reco:
             override_count += 1
@@ -2170,7 +2410,8 @@ def evaluate_ai_ab_rows(
     rule_hits = 0
     sample_picks = len(by_pick)
 
-    for _pid, items in by_pick.items():
+    for pid_int in sorted(by_pick, key=lambda pid: (pick_date.get(pid, ""), pid)):
+        items = by_pick[pid_int]
         # AI 组：当期使用 AI 建议为 买入/关注（若无显式积极项则取 AI 评分最高前 3）
         ai_pos = [it[4] for it in items if it[0] == "ai" and it[1] in positive_recos]
         if not ai_pos:
@@ -2203,18 +2444,9 @@ def evaluate_ai_ab_rows(
     t_stat: Optional[float] = None
     p_value: Optional[float] = None
     if len(paired_diffs) >= 5:
-        mu_d = sum(paired_diffs) / len(paired_diffs)
-        var_d = sum((d - mu_d) ** 2 for d in paired_diffs) / max(len(paired_diffs) - 1, 1)
-        se_d = math.sqrt(max(var_d, 0.0) / len(paired_diffs))
-        if se_d > 1e-12:
-            t_stat = round(mu_d / se_d, 4)
-            p_value = round(2.0 * (1.0 - ml_stats.normal_cdf(abs(t_stat))), 6)
-        elif abs(mu_d) > 1e-12:
-            t_stat = 99.0 if mu_d > 0 else -99.0
-            p_value = 0.0
-        else:
-            t_stat = 0.0
-            p_value = 1.0
+        # Q-14: 对 5D/10D 重叠收益使用 Newey-West HAC 校正标准误
+        hac_lag = max(max(1, int(horizon)) - 1, int(math.sqrt(len(paired_diffs))))
+        t_stat, p_value = ml_stats.paired_t_test(paired_diffs, max_lag=hac_lag)
 
     # 自动降级判定：近窗样本 >= 20 期、覆写 >= 10 次且增量 Alpha <= -0.30% 且 t <= -1.65
     ai_degraded = 0
@@ -2273,16 +2505,22 @@ def evaluate_debate_ab_rows(market: str, rows: Sequence[Tuple[int, str, str, Opt
     as_of_s = as_of or max((str(r[1]) for r in rows), default=now_dt.strftime("%Y-%m-%d"))
     positive = {"买入", "关注"}
     picks: Dict[int, List[Tuple[str, str, str, bool, float]]] = {}
+    pick_date: Dict[int, str] = {}
     downgraded = []
-    for pid, _td, sym, pre, post, down, _score, _signal, excess in rows:
+    for pid, td, sym, pre, post, down, _score, _signal, excess in rows:
         val = ml_stats.safe_float(excess, math.nan)
         if not math.isfinite(val):
             continue
-        picks.setdefault(int(pid), []).append((str(sym), str(pre or "").strip(), str(post or "").strip(), bool(down), val))
+        pid_int = int(pid)
+        picks.setdefault(pid_int, []).append((str(sym), str(pre or "").strip(), str(post or "").strip(), bool(down), val))
+        td_s = str(td or "")
+        if pid_int not in pick_date or td_s < pick_date[pid_int]:
+            pick_date[pid_int] = td_s
         if down:
             downgraded.append(val)
     pre_vals, post_vals, pairs = [], [], []
-    for items in picks.values():
+    for pid_int in sorted(picks, key=lambda pid: (pick_date.get(pid, ""), pid)):
+        items = picks[pid_int]
         before = [x[4] for x in items if x[1] in positive]
         after = [x[4] for x in items if x[2] in positive]
         if before: pre_vals.append(sum(before) / len(before))
@@ -2291,7 +2529,8 @@ def evaluate_debate_ab_rows(market: str, rows: Sequence[Tuple[int, str, str, Opt
     pre_avg = sum(pre_vals) / len(pre_vals) if pre_vals else None
     post_avg = sum(post_vals) / len(post_vals) if post_vals else None
     delta = round(post_avg - pre_avg, 4) if pre_avg is not None and post_avg is not None else None
-    t_stat, p_value = ml_stats.paired_t_test(pairs)
+    hac_lag = max(max(1, int(horizon)) - 1, int(math.sqrt(len(pairs)))) if pairs else None
+    t_stat, p_value = ml_stats.paired_t_test(pairs, max_lag=hac_lag)
     sample_n, down_n = len(picks), len(downgraded)
     degraded = int(sample_n >= 20 and down_n >= 8 and delta is not None and delta <= -0.25 and t_stat is not None and t_stat <= -1.65)
     reason = (f"近{sample_n}期辩论降级{down_n}只，增量Alpha={delta:+.2f}%显著为负(t={t_stat:.2f})，已自动降级" if degraded else ("配对样本不足，维持辩论建议" if delta is None else f"近{sample_n}期辩论后增量Alpha={delta:+.2f}%，暂未触发降级"))

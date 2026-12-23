@@ -73,6 +73,32 @@ var hkHolidays = map[string]struct{}{
 	"2027-10-01": {}, "2027-12-27": {},
 }
 
+// usHalfDays lists NYSE/NASDAQ early-close sessions (2025-2027), where regular
+// trading closes at 13:00 ET (and extended after-hours close at 17:00 ET).
+var usHalfDays = map[string]int{
+	"2025-07-03": 13 * 60, // Day before Independence Day
+	"2025-11-28": 13 * 60, // Day after Thanksgiving
+	"2025-12-24": 13 * 60, // Christmas Eve
+	"2026-11-27": 13 * 60, // Day after Thanksgiving
+	"2026-12-24": 13 * 60, // Christmas Eve
+	"2027-11-26": 13 * 60, // Day after Thanksgiving
+}
+
+// hkHalfDays lists HKEX half-day trading sessions (2025-2027): morning session
+// 09:30-12:00 HKT only, with no afternoon session (Lunar New Year's Eve,
+// Christmas Eve, and New Year's Eve falling on weekdays).
+var hkHalfDays = map[string]int{
+	"2025-01-28": 12 * 60, // Lunar New Year's Eve
+	"2025-12-24": 12 * 60, // Christmas Eve
+	"2025-12-31": 12 * 60, // New Year's Eve
+	"2026-02-16": 12 * 60, // Lunar New Year's Eve
+	"2026-12-24": 12 * 60, // Christmas Eve
+	"2026-12-31": 12 * 60, // New Year's Eve
+	"2027-02-05": 12 * 60, // Lunar New Year's Eve
+	"2027-12-24": 12 * 60, // Christmas Eve
+	"2027-12-31": 12 * 60, // New Year's Eve
+}
+
 var holidaysMu sync.RWMutex
 
 func cloneHolidayMap(src map[string]struct{}) map[string]struct{} {
@@ -285,16 +311,66 @@ func isUSOvernightOrderSession(et time.Time) bool {
 	return false
 }
 
+// IsUSHalfDay reports whether d (in America/New_York) is an NYSE/NASDAQ early-close trading day (13:00 ET).
+func IsUSHalfDay(d time.Time) bool {
+	if d.IsZero() {
+		d = time.Now()
+	}
+	et := d.In(usLocation)
+	if !IsUSTradingDay(et) {
+		return false
+	}
+	_, ok := usHalfDays[dateKey(et)]
+	return ok
+}
+
+// IsHKHalfDay reports whether d (in Asia/Hong_Kong) is an HKEX half-day session (morning 09:30-12:00 HKT only).
+func IsHKHalfDay(d time.Time) bool {
+	if d.IsZero() {
+		d = time.Now()
+	}
+	hk := d.In(hkLocation)
+	if !IsHKTradingDay(hk) {
+		return false
+	}
+	_, ok := hkHalfDays[dateKey(hk)]
+	return ok
+}
+
+// IsMarketHalfDay reports whether the given market has an early-close half-day session on d.
+func IsMarketHalfDay(market string, d time.Time) bool {
+	switch NormalizeMarket(market) {
+	case "US", "":
+		return IsUSHalfDay(d)
+	case "HK":
+		return IsHKHalfDay(d)
+	default:
+		return false
+	}
+}
+
 func IsUSRegularSessionOpen(et time.Time) bool {
+	if et.IsZero() {
+		et = time.Now()
+	}
+	et = et.In(usLocation)
 	if !IsUSTradingDay(et) {
 		return false
 	}
 	h, m, _ := et.Clock()
 	mins := h*60 + m
-	return mins >= 9*60+30 && mins < 16*60
+	closeMins := 16 * 60
+	if earlyClose, ok := usHalfDays[dateKey(et)]; ok {
+		closeMins = earlyClose
+	}
+	return mins >= 9*60+30 && mins < closeMins
 }
 
 func IsUSTradeSessionOpen(et time.Time) bool {
+	if et.IsZero() {
+		et = time.Now()
+	}
+	et = et.In(usLocation)
 	if isUSOvernightOrderSession(et) {
 		return true
 	}
@@ -303,7 +379,12 @@ func IsUSTradeSessionOpen(et time.Time) bool {
 	}
 	h, m, _ := et.Clock()
 	mins := h*60 + m
-	return mins >= 4*60 && mins < 20*60
+	closeMins := 20 * 60
+	if _, halfDay := usHalfDays[dateKey(et)]; halfDay {
+		// NYSE/NASDAQ extended after-hours close at 17:00 ET on 13:00 early-close days.
+		closeMins = 17 * 60
+	}
+	return mins >= 4*60 && mins < closeMins
 }
 
 func USOutsideRTHMode(now time.Time) string {
@@ -317,18 +398,20 @@ func USOutsideRTHMode(now time.Time) string {
 	return "anytime"
 }
 
-// IsMarketSessionOpen checks market-specific trading calendars and midday breaks.
-func IsMarketSessionOpen(market string, now time.Time) bool {
+// IsRegularMarketSessionOpen strictly checks regular continuous trading hours
+// (excluding US pre-market/after-hours/overnight and respecting US/HK half-day
+// early closes) so daily-frequency strategies do not execute in thin liquidity.
+func IsRegularMarketSessionOpen(market string, now time.Time) bool {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	mkt := strings.ToUpper(strings.TrimSpace(market))
+	mkt := NormalizeMarket(market)
 	if mkt == "" {
 		mkt = "US"
 	}
 	switch mkt {
 	case "US":
-		return IsUSTradeSessionOpen(now.In(usLocation))
+		return IsUSRegularSessionOpen(now)
 	case "HK":
 		local := now.In(hkLocation)
 		if !IsHKTradingDay(local) {
@@ -336,8 +419,13 @@ func IsMarketSessionOpen(market string, now time.Time) bool {
 		}
 		h, m, _ := local.Clock()
 		mins := h*60 + m
-		// HKEX morning 09:30-12:00, afternoon 13:00-16:00 (excludes midday lunch break)
-		return (mins >= 9*60+30 && mins <= 12*60) || (mins >= 13*60 && mins <= 16*60)
+		if mins >= 9*60+30 && mins <= 12*60 {
+			return true
+		}
+		if _, halfDay := hkHalfDays[dateKey(local)]; halfDay {
+			return false
+		}
+		return mins >= 13*60 && mins <= 16*60
 	case "CN":
 		local := now.In(cnLocation)
 		if !IsCNTradingDay(local) {
@@ -345,8 +433,72 @@ func IsMarketSessionOpen(market string, now time.Time) bool {
 		}
 		h, m, _ := local.Clock()
 		mins := h*60 + m
-		// SSE/SZSE morning 09:30-11:30, afternoon 13:00-15:00
 		return (mins >= 9*60+30 && mins <= 11*60+30) || (mins >= 13*60 && mins <= 15*60)
+	default:
+		return IsUSRegularSessionOpen(now)
+	}
+}
+
+// RegularSessionBlockReason returns an empty string when now is within regular
+// trading hours for market, or a human-readable Chinese reason explaining why
+// daily-frequency automated execution should wait or skip.
+func RegularSessionBlockReason(market string, now time.Time) string {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	mkt := NormalizeMarket(market)
+	if mkt == "" {
+		mkt = "US"
+	}
+	if !IsTradingDay(mkt, now) {
+		return fmt.Sprintf("%s 非交易日，禁止触发下单", mkt)
+	}
+	if IsRegularMarketSessionOpen(mkt, now) {
+		return ""
+	}
+	switch mkt {
+	case "US":
+		et := now.In(usLocation)
+		if IsUSHalfDay(et) {
+			h, m, _ := et.Clock()
+			if h*60+m >= 13*60 {
+				return "美股半日市已于 13:00 ET 提前收市，禁止常规策略下单"
+			}
+		}
+		return "非美股常规交易时段（09:30-16:00 ET），盘前/盘后/夜盘低流动性禁止日频策略下单"
+	case "HK":
+		hk := now.In(hkLocation)
+		if IsHKHalfDay(hk) {
+			h, m, _ := hk.Clock()
+			if h*60+m > 12*60 {
+				return "港股半日市已于 12:00 HKT 休市（无下午盘），禁止下单"
+			}
+		}
+		return "非港股常规交易时段（09:30-12:00 / 13:00-16:00 HKT），禁止下单"
+	case "CN":
+		return "非A股常规交易时段（09:30-11:30 / 13:00-15:00 CST），禁止下单"
+	default:
+		return "非市场常规交易时段，禁止下单"
+	}
+}
+
+// IsMarketSessionOpen checks market-specific trading calendars, midday breaks,
+// and US/HK half-day early closes.
+func IsMarketSessionOpen(market string, now time.Time) bool {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	mkt := NormalizeMarket(market)
+	if mkt == "" {
+		mkt = "US"
+	}
+	switch mkt {
+	case "US":
+		return IsUSTradeSessionOpen(now.In(usLocation))
+	case "HK":
+		return IsRegularMarketSessionOpen("HK", now)
+	case "CN":
+		return IsRegularMarketSessionOpen("CN", now)
 	default:
 		return IsUSTradeSessionOpen(now.In(usLocation))
 	}

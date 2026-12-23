@@ -32,7 +32,7 @@ type Spec struct {
 }
 
 // EnabledProductionIDs are the sys_job ids currently enabled on cursor-1.
-var EnabledProductionIDs = []int{100, 101, 103, 104, 107, 113, 114, 115, 117, 119, 121, 122, 123, 124}
+var EnabledProductionIDs = []int{100, 101, 103, 104, 107, 113, 114, 115, 117, 119, 121, 122, 123, 124, 169}
 
 func GroupFor(jobType string) QueueName {
 	return jobspec.GroupFor(jobType)
@@ -132,6 +132,8 @@ func resolveTarget(target string, args []string, kwargs map[string]any) (Spec, b
 		return Spec{JobType: "reconcile_unknown_orders", Payload: map[string]any{}}, true
 	case "module_task.trade_task.run_feishu_push_job":
 		return Spec{JobType: "feishu_push", Payload: map[string]any{}}, true
+	case "module_task.trade_task.run_bark_push_job":
+		return Spec{JobType: "bark_push", Payload: map[string]any{}}, true
 	default:
 		return resolveGoKey(target, args, kwargs)
 	}
@@ -184,6 +186,12 @@ func resolveGoKey(target string, args []string, kwargs map[string]any) (Spec, bo
 			payload["profile"] = profile
 		}
 		return Spec{JobType: target, Payload: payload}, true
+	case "bark_push":
+		payload := map[string]any{}
+		for k, v := range kwargs {
+			payload[k] = cloneJSONValue(v)
+		}
+		return Spec{JobType: "bark_push", Payload: payload}, true
 	default:
 		payload := map[string]any{}
 		for k, v := range kwargs {

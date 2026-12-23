@@ -36,12 +36,13 @@ func (s *Service) RunFactorQC(ctx context.Context, market string) (map[string]an
 		rows := make([]factorqc.OHLCVBar, 0, len(bars))
 		for _, b := range bars {
 			rows = append(rows, factorqc.OHLCVBar{
-				Date:   b.Date,
-				Open:   b.Open,
-				High:   b.High,
-				Low:    b.Low,
-				Close:  b.Close,
-				Volume: b.Volume,
+				Date:     b.Date,
+				Open:     b.Open,
+				High:     b.High,
+				Low:      b.Low,
+				Close:    b.Close,
+				Volume:   b.Volume,
+				Turnover: b.Turnover,
 			})
 		}
 		raw[sym] = rows

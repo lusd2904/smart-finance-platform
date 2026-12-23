@@ -115,6 +115,13 @@ func (s *Server) RoleDataScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deptIDs := intSliceFromJSON(body["deptIds"])
+	if dataScope == "2" {
+		if !s.guardRoleDataScopeDepts(w, r, dataScope, deptIDs) {
+			return
+		}
+	} else {
+		deptIDs = nil
+	}
 	if err := s.DB.UpdateRoleDataScope(r.Context(), roleID, dataScope, deptIDs, operatorName(r)); err != nil {
 		response.Error(w, httpx.PublicErrorMsg("sfp-backend", err))
 		return
@@ -185,7 +192,7 @@ func (s *Server) RoleAuthUserCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	roleID := intField(body, "roleId")
 	userID := intField(body, "userId")
-	if !s.guardTargetUsers(w, r, []int64{userID}, []int64{roleID}) { // S1
+	if !s.guardTargetUsersForRoleChange(w, r, []int64{userID}, []int64{roleID}) { // S1 / D1-04
 		return
 	}
 	if err := s.DB.CancelRoleUsers(r.Context(), roleID, []int64{userID}); err != nil {
@@ -199,7 +206,7 @@ func (s *Server) RoleAuthUserCancel(w http.ResponseWriter, r *http.Request) {
 func (s *Server) RoleAuthUserCancelAll(w http.ResponseWriter, r *http.Request) {
 	roleID := queryInt64(r, "roleId")
 	userIDs := parseIDList(r.URL.Query().Get("userIds"))
-	if !s.guardTargetUsers(w, r, userIDs, []int64{roleID}) { // S1
+	if !s.guardTargetUsersForRoleChange(w, r, userIDs, []int64{roleID}) { // S1 / D1-04
 		return
 	}
 	if err := s.DB.CancelRoleUsers(r.Context(), roleID, userIDs); err != nil {
@@ -215,7 +222,7 @@ func (s *Server) RoleAuthUserCancelAll(w http.ResponseWriter, r *http.Request) {
 func (s *Server) RoleAuthUserSelectAll(w http.ResponseWriter, r *http.Request) {
 	roleID := queryInt64(r, "roleId")
 	userIDs := parseIDList(r.URL.Query().Get("userIds"))
-	if !s.guardTargetUsers(w, r, userIDs, []int64{roleID}) { // S1: 禁止非管理员把用户（含自己）加入管理员角色
+	if !s.guardTargetUsersForRoleChange(w, r, userIDs, []int64{roleID}) { // S1 / D1-04: 禁止非管理员把用户（含自己）加入管理员或越权角色
 		return
 	}
 	if err := s.DB.AssignRoleUsers(r.Context(), roleID, userIDs); err != nil {

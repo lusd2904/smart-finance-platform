@@ -169,8 +169,15 @@ func (s *Service) insertSentimentNews(ctx context.Context, items []newscollect.I
 		return 0, err
 	}
 	stmt, err := tx.PrepareContext(ctx, `
+INSERT IGNORE INTO sentiment_news (source, title, content, url, pub_time, uniq_hash, analyzed, skip_analysis, create_time)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	hasSkipCol := true
+	if isMissingColumnErr(err) {
+		hasSkipCol = false
+		stmt, err = tx.PrepareContext(ctx, `
 INSERT IGNORE INTO sentiment_news (source, title, content, url, pub_time, uniq_hash, analyzed, create_time)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+	}
 	if err != nil {
 		_ = tx.Rollback()
 		return 0, err
@@ -178,22 +185,49 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 	defer stmt.Close()
 	now := nowBeijing()
 	inserted := 0
+	var quarantineIDs []int64
 	for _, item := range fresh {
 		var url any
 		if strings.TrimSpace(item.URL) != "" {
 			url = item.URL
 		}
-		res, err := stmt.ExecContext(ctx, item.Source, item.Title, item.Content, url, item.PubTime, item.UniqHash, "0", now)
+		var pubArg any
+		missingPub := item.PubTime.IsZero()
+		if !missingPub {
+			pubArg = item.PubTime
+		}
+		var res sql.Result
+		if hasSkipCol {
+			skipVal := 0
+			if missingPub {
+				skipVal = 1
+			}
+			res, err = stmt.ExecContext(ctx, item.Source, item.Title, item.Content, url, pubArg, item.UniqHash, "0", skipVal, now)
+		} else {
+			res, err = stmt.ExecContext(ctx, item.Source, item.Title, item.Content, url, pubArg, item.UniqHash, "0", now)
+		}
 		if err != nil {
 			_ = tx.Rollback()
 			return inserted, err
 		}
 		if ra, rerr := res.RowsAffected(); rerr == nil && ra > 0 {
+			if missingPub {
+				if id, idErr := res.LastInsertId(); idErr == nil && id > 0 {
+					quarantineIDs = append(quarantineIDs, id)
+				}
+				slog.Warn("news item has missing/unparseable pub_time; routing to quarantine", "source", item.Source, "title", llm.TruncateRunes(item.Title, 80))
+				continue
+			}
 			inserted += int(ra)
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return inserted, err
+	}
+	for _, qid := range quarantineIDs {
+		if qerr := s.quarantineMissingTimeNews(ctx, qid); qerr != nil {
+			slog.Warn("quarantine ingested news with missing pub_time failed", "newsID", qid, "err", qerr)
+		}
 	}
 	return inserted, nil
 }

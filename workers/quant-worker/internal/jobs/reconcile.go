@@ -67,10 +67,10 @@ func (s *sqlReconcileStore) ListUnresolvedDecisions(ctx context.Context) ([]unre
 	rows, err := s.repo.DB.QueryContext(ctx, `
 SELECT decision_id, user_id, IFNULL(symbol,''), IFNULL(market,'US'), IFNULL(side,''),
        IFNULL(order_id,''), IFNULL(error,''),
-       GREATEST(0, IFNULL(TIMESTAMPDIFF(MINUTE, create_time, NOW()), 0)) AS age_min
+       GREATEST(0, IFNULL(TIMESTAMPDIFF(MINUTE, create_time, UTC_TIMESTAMP()), 0)) AS age_min
 FROM plat_auto_trade_decision
 WHERE status = 'unknown'
-   OR (status = 'pending' AND create_time IS NOT NULL AND TIMESTAMPDIFF(MINUTE, create_time, NOW()) >= 5)
+   OR (status = 'pending' AND create_time IS NOT NULL AND TIMESTAMPDIFF(MINUTE, create_time, UTC_TIMESTAMP()) >= 5)
 ORDER BY decision_id ASC LIMIT 200`)
 	if err != nil {
 		return nil, err
@@ -105,10 +105,10 @@ func (s *sqlReconcileStore) ListUnresolvedDailyItems(ctx context.Context) ([]unr
 	rows, err := s.repo.DB.QueryContext(ctx, `
 SELECT item_id, list_id, user_id, IFNULL(symbol,''), IFNULL(market,'US'),
        IFNULL(order_id,''), IFNULL(error,''),
-       GREATEST(0, IFNULL(TIMESTAMPDIFF(MINUTE, COALESCE(update_time, create_time), NOW()), 0)) AS age_min
+       GREATEST(0, IFNULL(TIMESTAMPDIFF(MINUTE, COALESCE(update_time, create_time), UTC_TIMESTAMP()), 0)) AS age_min
 FROM quant_daily_list_item
 WHERE status = 'unknown'
-   OR (status = 'submitting' AND COALESCE(update_time, create_time) IS NOT NULL AND TIMESTAMPDIFF(MINUTE, COALESCE(update_time, create_time), NOW()) >= 5)
+   OR (status = 'submitting' AND COALESCE(update_time, create_time) IS NOT NULL AND TIMESTAMPDIFF(MINUTE, COALESCE(update_time, create_time), UTC_TIMESTAMP()) >= 5)
 ORDER BY item_id ASC LIMIT 200`)
 	if err != nil {
 		return nil, err
@@ -131,7 +131,7 @@ func (s *sqlReconcileStore) ResolveDailyItem(ctx context.Context, itemID int64, 
 	}
 	_, err := s.repo.DB.ExecContext(ctx, `
 UPDATE quant_daily_list_item
-SET status = ?, order_id = COALESCE(NULLIF(?, ''), order_id), error = ?, update_time = NOW()
+SET status = ?, order_id = COALESCE(NULLIF(?, ''), order_id), error = ?, update_time = UTC_TIMESTAMP()
 WHERE item_id = ?`, status, orderID, nullStr(truncate(errText, 500)), itemID)
 	return err
 }
@@ -143,10 +143,10 @@ func (s *sqlReconcileStore) ListUnresolvedOrderIntents(ctx context.Context) ([]u
 	rows, err := s.repo.DB.QueryContext(ctx, `
 SELECT client_order_id, user_id, IFNULL(symbol,''), IFNULL(market,'US'), IFNULL(side,''),
        IFNULL(broker_order_id,''), IFNULL(message,''),
-       GREATEST(0, IFNULL(TIMESTAMPDIFF(MINUTE, COALESCE(update_time, create_time), NOW()), 0)) AS age_min
+       GREATEST(0, IFNULL(TIMESTAMPDIFF(MINUTE, COALESCE(update_time, create_time), UTC_TIMESTAMP()), 0)) AS age_min
 FROM trade_order_intent
 WHERE status = 'unknown'
-   OR (status = 'pending' AND COALESCE(update_time, create_time) IS NOT NULL AND TIMESTAMPDIFF(MINUTE, COALESCE(update_time, create_time), NOW()) >= 5)
+   OR (status = 'pending' AND COALESCE(update_time, create_time) IS NOT NULL AND TIMESTAMPDIFF(MINUTE, COALESCE(update_time, create_time), UTC_TIMESTAMP()) >= 5)
 ORDER BY update_time ASC LIMIT 200`)
 	if err != nil {
 		return nil, err
@@ -169,7 +169,7 @@ func (s *sqlReconcileStore) ResolveOrderIntent(ctx context.Context, clientOrderI
 	}
 	_, err := s.repo.DB.ExecContext(ctx, `
 UPDATE trade_order_intent
-SET status = ?, broker_order_id = COALESCE(NULLIF(?, ''), broker_order_id), message = ?, update_time = NOW()
+SET status = ?, broker_order_id = COALESCE(NULLIF(?, ''), broker_order_id), message = ?, update_time = UTC_TIMESTAMP()
 WHERE client_order_id = ? AND user_id = ?`, status, brokerOrderID, truncate(msg, 255), clientOrderID, userID)
 	return err
 }
@@ -214,6 +214,9 @@ func runReconcileUnknownOrdersWithStore(ctx context.Context, st reconcileStore, 
 		userSet[in.UserID] = struct{}{}
 	}
 
+	type historyOrdersDaysBroker interface {
+		HistoryOrdersDays(ctx context.Context, creds tradeexec.Creds, days, maxCount int) ([]tradeexec.Order, error)
+	}
 	type userBrokerView struct {
 		byRemark map[string]tradeexec.Order
 		complete bool
@@ -225,7 +228,13 @@ func runReconcileUnknownOrdersWithStore(ctx context.Context, st reconcileStore, 
 			continue
 		}
 		today, err1 := broker.TodayOrders(ctx, creds)
-		hist, err2 := broker.HistoryOrders(ctx, creds, 7)
+		var hist []tradeexec.Order
+		var err2 error
+		if hb, ok := broker.(historyOrdersDaysBroker); ok {
+			hist, err2 = hb.HistoryOrdersDays(ctx, creds, 7, tradeexec.DefaultHistoryOrdersLimit)
+		} else {
+			hist, err2 = broker.HistoryOrders(ctx, creds, tradeexec.DefaultHistoryOrdersLimit)
+		}
 		if err1 != nil || err2 != nil {
 			// 查询券商失败时不将任何记录判定为“未见”或错改状态
 			continue

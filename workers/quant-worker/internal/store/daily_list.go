@@ -229,7 +229,7 @@ SELECT list_id FROM quant_daily_list WHERE user_id = ? AND trade_date = ? FOR UP
 		res, err := tx.ExecContext(ctx, `
 INSERT INTO quant_daily_list
 (user_id, scan_date, trade_date, profile, status, auto_enabled, item_count, message, create_time, update_time)
-VALUES (?, ?, ?, ?, ?, '0', ?, ?, NOW(), NOW())`,
+VALUES (?, ?, ?, ?, ?, '0', ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())`,
 			userID, scanS, tradeS, profile, status, len(buys), message)
 		if err != nil {
 			return nil, err
@@ -240,7 +240,7 @@ VALUES (?, ?, ?, ?, ?, '0', ?, ?, NOW(), NOW())`,
 	} else {
 		if _, err := tx.ExecContext(ctx, `
 UPDATE quant_daily_list
-SET scan_date=?, profile=?, status=?, item_count=?, message=?, update_time=NOW()
+SET scan_date=?, profile=?, status=?, item_count=?, message=?, update_time=UTC_TIMESTAMP()
 WHERE list_id=?`, scanS, profile, status, len(buys), message, listID); err != nil {
 			return nil, err
 		}
@@ -298,7 +298,7 @@ WHERE list_id=? AND status NOT IN ('queued','submitting','submitted','filled','u
 INSERT INTO quant_daily_list_item
 (list_id, user_id, trade_date, symbol, market, name, signal, score, confidence, reason,
  selected, auto_trade, status, side, price, create_time, update_time)
-VALUES (?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, '0', '0', 'listed', 'BUY', ?, NOW(), NOW())`,
+VALUES (?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, '0', '0', 'listed', 'BUY', ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())`,
 			listID, userID, itemTradeS, sig.Symbol, sig.Market, name, sig.Score, sig.Confidence, truncate(sig.Reason, 500), price)
 		if err != nil {
 			return nil, err
@@ -311,7 +311,7 @@ VALUES (?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, '0', '0', 'listed', 'BUY', ?, NOW(), N
 		})
 	}
 	totalCount := protectedCount + len(items)
-	if _, err := tx.ExecContext(ctx, `UPDATE quant_daily_list SET item_count=?, update_time=NOW() WHERE list_id=?`, totalCount, listID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE quant_daily_list SET item_count=?, update_time=UTC_TIMESTAMP() WHERE list_id=?`, totalCount, listID); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

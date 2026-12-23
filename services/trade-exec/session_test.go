@@ -150,3 +150,96 @@ func TestSyncHolidaysFromDBMergesFutureYear(t *testing.T) {
 		t.Fatal("2028-07-04 loaded from DB must be closed for US market")
 	}
 }
+
+func TestHalfDaySessions2026And2027(t *testing.T) {
+	// US half-days (13:00 ET regular close, 17:00 ET extended close):
+	// 2026-11-27 (Black Friday), 2026-12-24 (Christmas Eve), 2027-11-26 (Black Friday).
+	for _, dt := range []time.Time{
+		time.Date(2026, 11, 27, 12, 30, 0, 0, usLocation),
+		time.Date(2026, 12, 24, 12, 30, 0, 0, usLocation),
+		time.Date(2027, 11, 26, 12, 30, 0, 0, usLocation),
+	} {
+		if !IsMarketHalfDay("US", dt) {
+			t.Fatalf("expected %s to be US half-day", dt.Format("2006-01-02"))
+		}
+		if !IsUSRegularSessionOpen(dt) || !IsRegularMarketSessionOpen("US", dt) {
+			t.Fatalf("expected %s 12:30 ET to be open for regular trading", dt.Format("2006-01-02"))
+		}
+		if reason := RegularSessionBlockReason("US", dt); reason != "" {
+			t.Fatalf("expected empty block reason at 12:30 ET on half-day, got %q", reason)
+		}
+		afterEarlyClose := time.Date(dt.Year(), dt.Month(), dt.Day(), 13, 0, 0, 0, usLocation)
+		if IsUSRegularSessionOpen(afterEarlyClose) || IsRegularMarketSessionOpen("US", afterEarlyClose) {
+			t.Fatalf("expected %s 13:00 ET to be closed for regular session", dt.Format("2006-01-02"))
+		}
+		if reason := RegularSessionBlockReason("US", afterEarlyClose); reason == "" {
+			t.Fatalf("expected non-empty block reason at 13:00 ET on US half-day")
+		}
+		afterExtendedClose := time.Date(dt.Year(), dt.Month(), dt.Day(), 17, 0, 0, 0, usLocation)
+		if IsUSTradeSessionOpen(afterExtendedClose) || IsMarketSessionOpen("US", afterExtendedClose) {
+			t.Fatalf("expected %s 17:00 ET to close extended US session on half-day", dt.Format("2006-01-02"))
+		}
+	}
+
+	// HK half-days (09:30-12:00 HKT morning only, no afternoon session):
+	// 2026-02-16 (LNY Eve), 2026-12-24 (Xmas Eve), 2026-12-31 (NY Eve),
+	// 2027-02-05 (LNY Eve), 2027-12-24 (Xmas Eve), 2027-12-31 (NY Eve).
+	for _, dt := range []time.Time{
+		time.Date(2026, 2, 16, 10, 30, 0, 0, hkLocation),
+		time.Date(2026, 12, 24, 10, 30, 0, 0, hkLocation),
+		time.Date(2026, 12, 31, 10, 30, 0, 0, hkLocation),
+		time.Date(2027, 2, 5, 10, 30, 0, 0, hkLocation),
+		time.Date(2027, 12, 24, 10, 30, 0, 0, hkLocation),
+		time.Date(2027, 12, 31, 10, 30, 0, 0, hkLocation),
+	} {
+		if !IsMarketHalfDay("HK", dt) {
+			t.Fatalf("expected %s to be HK half-day", dt.Format("2006-01-02"))
+		}
+		if !IsMarketSessionOpen("HK", dt) || !IsRegularMarketSessionOpen("HK", dt) {
+			t.Fatalf("expected %s 10:30 HKT morning session open", dt.Format("2006-01-02"))
+		}
+		afternoon := time.Date(dt.Year(), dt.Month(), dt.Day(), 14, 0, 0, 0, hkLocation)
+		if IsMarketSessionOpen("HK", afternoon) || IsRegularMarketSessionOpen("HK", afternoon) {
+			t.Fatalf("expected %s 14:00 HKT afternoon session closed on HK half-day", dt.Format("2006-01-02"))
+		}
+		if reason := RegularSessionBlockReason("HK", afternoon); reason == "" {
+			t.Fatalf("expected non-empty block reason on HK half-day afternoon")
+		}
+	}
+}
+
+func TestIsRegularMarketSessionOpenExcludesUSExtendedAndOvernight(t *testing.T) {
+	// Normal US Tuesday 2026-09-08:
+	// pre-market 08:00 ET, after-hours 16:30 ET, overnight 21:30 ET and 02:00 ET are open in extended
+	// session (IsMarketSessionOpen) but MUST be blocked by IsRegularMarketSessionOpen.
+	for _, ts := range []time.Time{
+		time.Date(2026, 9, 8, 8, 0, 0, 0, usLocation),
+		time.Date(2026, 9, 8, 16, 30, 0, 0, usLocation),
+		time.Date(2026, 9, 8, 21, 30, 0, 0, usLocation),
+		time.Date(2026, 9, 8, 2, 0, 0, 0, usLocation),
+	} {
+		if !IsMarketSessionOpen("US", ts) {
+			t.Fatalf("expected extended US session open at %s", ts)
+		}
+		if IsRegularMarketSessionOpen("US", ts) {
+			t.Fatalf("regular session helper must reject non-RTH time %s", ts)
+		}
+		if reason := RegularSessionBlockReason("US", ts); reason == "" {
+			t.Fatalf("expected non-empty block reason at non-RTH time %s", ts)
+		}
+	}
+	regular := time.Date(2026, 9, 8, 10, 30, 0, 0, usLocation)
+	if !IsRegularMarketSessionOpen("US", regular) || RegularSessionBlockReason("US", regular) != "" {
+		t.Fatalf("expected US regular trading open at 10:30 ET")
+	}
+
+	// Normal HK afternoon 14:00 HKT is open; CN morning 10:00 CST is open.
+	hkPM := time.Date(2026, 9, 8, 14, 0, 0, 0, hkLocation)
+	if !IsRegularMarketSessionOpen("HK", hkPM) || RegularSessionBlockReason("HK", hkPM) != "" {
+		t.Fatalf("expected normal HK afternoon open")
+	}
+	cnAM := time.Date(2026, 9, 8, 10, 0, 0, 0, cnLocation)
+	if !IsRegularMarketSessionOpen("CN", cnAM) || RegularSessionBlockReason("CN", cnAM) != "" {
+		t.Fatalf("expected normal CN morning open")
+	}
+}

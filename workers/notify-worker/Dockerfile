@@ -8,7 +8,7 @@ COPY services/sfpshared /src/services/sfpshared
 COPY services/klineread /src/services/klineread
 RUN go mod download
 COPY workers/notify-worker .
-RUN CGO_ENABLED=0 go build -o /notify-worker ./cmd/notify-worker
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /notify-worker ./cmd/notify-worker
 
 FROM alpine:3.24
 RUN apk add --no-cache ca-certificates tzdata wget

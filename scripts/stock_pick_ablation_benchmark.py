@@ -10,13 +10,32 @@ import sqlite3
 import statistics
 import sys
 from collections import defaultdict
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MARKETS = ("US", "CN", "HK")
 POSITIVE = {"买入", "关注"}
 BASE_COST = {"US": 0.14, "CN": 0.15, "HK": 0.24}
+MARKET_CLOSE_SPEC = {
+    "CN": ("Asia/Shanghai", time(15, 0), timezone(timedelta(hours=8))),
+    "HK": ("Asia/Hong_Kong", time(16, 0), timezone(timedelta(hours=8))),
+    "US": ("America/New_York", time(16, 0), timezone(timedelta(hours=-5))),
+}
+
+
+def _market_close_cutoff_utc(trade_day: date, market: str) -> datetime:
+    """缺少显式决策时间时，按市场当日收盘时刻转换为 naive UTC 截断，禁止回退 time.max。"""
+    spec = MARKET_CLOSE_SPEC.get(str(market or "").upper())
+    if spec is None:
+        return datetime.combine(trade_day, time(7, 0))
+    tz_name, close_local, fallback_tz = spec
+    try:
+        tz = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        tz = fallback_tz
+    return datetime.combine(trade_day, close_local, tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def _columns(conn: Any, table: str) -> set[str]:
@@ -62,14 +81,16 @@ def _dt(value: Any) -> datetime | None:
         return None
 
 
-def _nw_t_stat(values: list[float], lags: int | None = None) -> float | None:
-    """按样本顺序计算 Newey-West HAC t 统计量。"""
+def _nw_t_stat(values: list[float], lags: int | None = None, horizon: int = 1) -> float | None:
+    """按样本顺序计算 Newey-West HAC t 统计量；重叠 h 期收益强制 lags >= h - 1。"""
     n = len(values)
     if n < 2:
         return None
     mean = statistics.fmean(values)
     centered = [x - mean for x in values]
-    lag_count = min(lags if lags is not None else int(4 * (n / 100) ** (2 / 9)), n - 1)
+    min_lags = max(0, int(horizon) - 1)
+    base_lags = int(4 * (n / 100) ** (2 / 9)) if lags is None else int(lags)
+    lag_count = min(max(base_lags, min_lags), n - 1)
     variance = sum(x * x for x in centered) / n
     for lag in range(1, lag_count + 1):
         gamma = sum(centered[i] * centered[i - lag] for i in range(lag, n)) / n
@@ -79,9 +100,10 @@ def _nw_t_stat(values: list[float], lags: int | None = None) -> float | None:
     return mean / math.sqrt(variance / n)
 
 
-def _metrics(rows: list[dict[str, Any]], cost: float | dict[str, float] = 0.0) -> dict[str, Any]:
+def _metrics(rows: list[dict[str, Any]], cost: float | dict[str, float] = 0.0, horizon: int = 5) -> dict[str, Any]:
     if not rows:
         return {"n": 0, "hit_rate": None, "avg_gross_excess": None, "avg_excess": None, "t_stat": None, "annualized_ir": None}
+    eff_horizon = max(1, int(horizon))
     gross = [float(r["excess"]) for r in rows]
     costs = [float(cost.get(str(r.get("market") or "").upper(), 0.15)) if isinstance(cost, dict) else float(cost) for r in rows]
     net = [x - c for x, c in zip(gross, costs)]
@@ -90,10 +112,10 @@ def _metrics(rows: list[dict[str, Any]], cost: float | dict[str, float] = 0.0) -
         grouped[str(row["trade_date"])].append(value)
     daily = [statistics.fmean(grouped[d]) for d in sorted(grouped)]
     stdev = statistics.stdev(daily) if len(daily) > 1 else 0.0
-    ir = statistics.fmean(daily) / stdev * math.sqrt(252) if stdev > 0 else None
+    ir = statistics.fmean(daily) / stdev * math.sqrt(252.0 / eff_horizon) if stdev > 0 else None
     return {"n": len(rows), "hit_rate": sum(x > 0 for x in gross) / len(gross),
             "avg_gross_excess": statistics.fmean(gross), "avg_excess": statistics.fmean(net),
-            "t_stat": _nw_t_stat(daily), "annualized_ir": ir}
+            "t_stat": _nw_t_stat(daily, horizon=eff_horizon), "annualized_ir": ir}
 
 
 def collect_rows(conn: Any, market: str = "ALL", window_days: int = 90) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -136,7 +158,7 @@ def collect_rows(conn: Any, market: str = "ALL", window_days: int = 90) -> tuple
     for r in rows:
         decision = _dt(r.get("pick_run_time") or r.get("pick_create_time"))
         if decision is None and (d := _day(r.get("trade_date"))):
-            decision = datetime.combine(d, time.max)
+            decision = _market_close_cutoff_utc(d, str(r.get("market") or ""))
         if decision:
             key = (str(r.get("market") or "").upper(), str(r.get("symbol") or "").upper())
             if any(decision - timedelta(hours=24) <= t <= decision for t in by_key.get(key, ())):
@@ -165,12 +187,12 @@ def evaluate(conn: Any, market: str = "ALL", window_days: int = 90, horizon: int
     clean = [r for r in final if not r["high_risk_24h"]] if schema.get("high_risk_filter_available") else []
     market_set = {str(r.get("market") or "").upper() for r in final}
     base_cost = BASE_COST.get(market, 0.15) if market != "ALL" else (statistics.fmean(BASE_COST.get(m, 0.15) for m in market_set) if market_set else 0.15)
-    layers = {"rule_baseline": _metrics(rule, BASE_COST), "ai_override": _metrics(ai, BASE_COST),
-              "debate_final": _metrics(final, BASE_COST),
-              "debate_downgraded": _metrics([r for r in usable if bool(_num(r.get("debate_downgraded")) or 0)], 0.0) if schema.get("has_debate") else None,
-              "high_risk_filtered": _metrics(clean, BASE_COST)}
+    layers = {"rule_baseline": _metrics(rule, BASE_COST, horizon=horizon), "ai_override": _metrics(ai, BASE_COST, horizon=horizon),
+              "debate_final": _metrics(final, BASE_COST, horizon=horizon),
+              "debate_downgraded": _metrics([r for r in usable if bool(_num(r.get("debate_downgraded")) or 0)], 0.0, horizon=horizon) if schema.get("has_debate") else None,
+              "high_risk_filtered": _metrics(clean, BASE_COST, horizon=horizon)}
     cost = {f"{mult:.2f}x": {"multiplier": mult, "base_cost_pct": base_cost,
-             **_metrics(final, {m: c * mult for m, c in BASE_COST.items()})} for mult in (1.0, 1.25, 1.5)}
+             **_metrics(final, {m: c * mult for m, c in BASE_COST.items()}, horizon=horizon)} for mult in (1.0, 1.25, 1.5)}
     return {"market": market, "horizon": horizon, "window_days": window_days, "schema": schema,
             "layers": layers, "cost_sensitivity": cost}
 

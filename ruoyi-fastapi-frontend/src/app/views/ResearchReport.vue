@@ -105,6 +105,7 @@ import { getResearchDetail } from '@/api/market/research'
 import { getAlgoSymbolSentiment, getAlgoRatingChanges } from '@/api/market'
 import { unwrapList } from '@/app/utils/payload'
 import { normalizeResearchDetail } from '@/app/utils/researchHelper'
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
 
 const route = useRoute()
 const router = useRouter()
@@ -188,36 +189,50 @@ const metrics = computed(() => {
 
 // 舆情分 + 最近一次评级变化（只读预计算表）
 const algoLine = ref('')
+const detailReq = useLatestRequest()
+const algoReq = useLatestRequest()
+
 async function loadAlgo() {
+  const { isLatest } = algoReq.next()
   const parts = []
   try {
     const r = unwrapList(await getAlgoSymbolSentiment({ symbol: symbol.value, market: researchMarket.value }))[0]
+    if (!isLatest()) return
     if (r && Number(r.newsCount) > 0) parts.push(`舆情 ${r.score > 0 ? '+' : ''}${Math.round(r.score)} · ${r.newsCount}条/72h`)
   } catch { /* ignore */ }
   try {
     const c = unwrapList(await getAlgoRatingChanges({ symbol: symbol.value }))[0]
+    if (!isLatest()) return
     if (c) parts.push(`${(c.changeTime || '').slice(5, 10)} ${c.oldRating}→${c.newRating}`)
   } catch { /* ignore */ }
-  algoLine.value = parts.join(' · ')
+  if (isLatest()) algoLine.value = parts.join(' · ')
 }
 
 async function load() {
   if (!symbol.value) return
+  const { isLatest } = detailReq.next()
   loadAlgo()
   loading.value = true
   error.value = false
   try {
-    const fallbackIndexCode = ({ HK: 'HK_CORE', CN: 'CSI300', US: 'SP500' })[String(route.query.market || '').toUpperCase()]
+    const fallbackIndexCode = ({ HK: 'HK_CORE', CN: 'CN_CORE', US: 'SP500' })[String(route.query.market || '').toUpperCase()]
     const q = { ...(route.query.batchId ? { batchId: route.query.batchId } : {}), indexCode: route.query.indexCode || fallbackIndexCode }
     const res = await getResearchDetail(symbol.value, q)
+    if (!isLatest()) return
     data.value = res.data
     window.scrollTo(0, 0)
-  } catch (_e) {
+  } catch (e) {
+    if (!isLatest() || isCanceledError(e)) return
     error.value = true
   } finally {
-    loading.value = false
+    if (isLatest()) loading.value = false
   }
 }
+
+onBeforeUnmount(() => {
+  detailReq.cancel()
+  algoReq.cancel()
+})
 
 function back() {
   if (window.history.length > 1) router.back()

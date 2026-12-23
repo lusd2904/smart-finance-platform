@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -66,9 +67,16 @@ func (d *DB) FactorQCReport(ctx context.Context, market string) (map[string]inte
 		mkt = "US"
 	}
 	items, latestAsOf, asOf, engine, symCount, err := queryFactorQCRowsP5(ctx, d.sql, mkt)
-	if err != nil {
+	degraded := false
+	if IsMySQLUnknownColumn(err) {
+		degraded = true
 		items, latestAsOf, asOf, engine, symCount, err = queryFactorQCRowsLegacy(ctx, d.sql, mkt)
-		if err != nil {
+	}
+	if err != nil {
+		if IsMySQLMissingTable(err) || IsMySQLUnknownColumn(err) {
+			degraded = true
+			items = []map[string]interface{}{}
+		} else {
 			return nil, err
 		}
 	}
@@ -114,7 +122,8 @@ func (d *DB) FactorQCReport(ctx context.Context, market string) (map[string]inte
 			"insufficientCount": insuffCnt,
 			"prunedKeys":        prunedKeys,
 		},
-		"trends": trends,
+		"trends":   trends,
+		"degraded": degraded,
 	}
 	if symCount != nil {
 		out["symbolCount"] = symCount
@@ -489,13 +498,6 @@ ORDER BY id DESC LIMIT 1`, fundArgs...).Scan(&tot, &val, &gro, &fin, &moat, &ups
 		if in.GrowthScore <= 5 {
 			in.GrowthScore *= 20
 		}
-		if fin.Valid && moat.Valid {
-			in.QualityScore = (fin.Float64 + moat.Float64) / 2.0
-		} else if fin.Valid {
-			in.QualityScore = fin.Float64
-		} else if moat.Valid {
-			in.QualityScore = moat.Float64
-		}
 		if fin.Valid && fin.Float64 <= 5 {
 			fin.Float64 *= 20
 		}
@@ -532,7 +534,7 @@ ORDER BY as_of DESC LIMIT 1`, sentArgs...).Scan(&sScore, &tsZ, &csR, &div, &absa
 		in.Divergence = div.Float64
 		in.ABSAScore = absaS.Float64
 		in.PropagatedScore = propS.Float64
-	} else if d.sql.QueryRowContext(ctx, `
+	} else if IsMySQLUnknownColumn(err) && d.sql.QueryRowContext(ctx, `
 SELECT score FROM algo_symbol_sentiment
 WHERE market = ? AND symbol IN (`+ph+`)
 ORDER BY as_of DESC LIMIT 1`, sentArgs...).Scan(&sScore) == nil && sScore.Valid {
@@ -561,7 +563,7 @@ ORDER BY trade_date DESC LIMIT 1`, sentArgs...).Scan(&snapHeat, &snapChg, &ind) 
 			err := d.sql.QueryRowContext(ctx, `SELECT turn_weighted_chg FROM market_sector_daily WHERE market=? AND sector_name=? ORDER BY trade_date DESC LIMIT 1`, mkt, ind.String).Scan(&sectorChange)
 			if err == nil && sectorChange.Valid {
 				in.SectorChangePct = sectorChange.Float64
-			} else {
+			} else if errors.Is(err, sql.ErrNoRows) || IsMySQLMissingTable(err) || IsMySQLUnknownColumn(err) {
 				err = d.sql.QueryRowContext(ctx, `SELECT AVG(IFNULL(h.change_pct,0)) FROM market_heat_snapshot h WHERE h.market=? AND h.industry=? AND h.trade_date=(SELECT MAX(trade_date) FROM market_heat_snapshot WHERE market=?)`, mkt, ind.String, mkt).Scan(&sectorChange)
 				if err == nil && sectorChange.Valid {
 					in.SectorChangePct = sectorChange.Float64

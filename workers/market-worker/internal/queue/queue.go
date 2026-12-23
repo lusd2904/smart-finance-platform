@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -41,17 +42,6 @@ type Job struct {
 
 type Handler func(ctx context.Context, job Job) (interface{}, error)
 
-// slowJobTypes run in a separate in-process lane so a long backfill
-// (e.g. a 52-day eod_kline_sync, ~1.5h) cannot starve the 5-minute
-// heat snapshots and other short jobs that share the market queue.
-var slowJobTypes = map[string]bool{
-	"eod_kline_sync":         true,
-	"klines_slow":            true,
-	"listings_sync":          true,
-	"symbol_detail_snapshot": true,
-	"split_adjust":           true,
-}
-
 const slowLaneBuffer = 32
 
 var (
@@ -65,13 +55,37 @@ if v then
 end
 return v
 `)
+	// Atomically removes raw from processing, clears claim & optional running marker,
+	// and pushes newRaw back to queue so crashes between LREM and LPUSH cannot drop jobs.
 	requeueProcessingScript = redis.NewScript(`
 local n = redis.call("LREM", KEYS[1], 1, ARGV[1])
 if n == 1 then
 	if ARGV[3] ~= "" then
 		redis.call("HDEL", KEYS[3], ARGV[3])
 	end
+	if KEYS[4] ~= "" and ARGV[4] ~= "" then
+		redis.call("HDEL", KEYS[4], ARGV[4])
+	end
 	redis.call("LPUSH", KEYS[2], ARGV[2])
+end
+return n
+`)
+	// Atomically removes raw from processing, clears claim/running/active index,
+	// and appends deadRaw to the bounded dead-letter list.
+	deadLetterProcessingScript = redis.NewScript(`
+local n = redis.call("LREM", KEYS[1], 1, ARGV[1])
+if n == 1 then
+	if ARGV[3] ~= "" then
+		redis.call("HDEL", KEYS[3], ARGV[3])
+		if KEYS[5] ~= "" then
+			redis.call("HDEL", KEYS[5], ARGV[3])
+		end
+	end
+	if KEYS[4] ~= "" and ARGV[4] ~= "" then
+		redis.call("HDEL", KEYS[4], ARGV[4])
+	end
+	redis.call("LPUSH", KEYS[2], ARGV[2])
+	redis.call("LTRIM", KEYS[2], 0, tonumber(ARGV[5]))
 end
 return n
 `)
@@ -79,7 +93,8 @@ return n
 
 type redisQueueClient interface {
 	PopClaim(ctx context.Context, src, dst, claimsKey string, nowUnix int64) (string, error)
-	RequeueFromProcessing(ctx context.Context, procKey, queueKey, claimsKey, oldRaw, newRaw, jobID string) (int64, error)
+	RequeueFromProcessing(ctx context.Context, procKey, queueKey, claimsKey, runningKey, oldRaw, newRaw, jobID, jobType string) (int64, error)
+	DeadLetterFromProcessing(ctx context.Context, procKey, deadKey, claimsKey, runningKey, activeIdxKey, oldRaw, deadRaw, jobID, jobType string, maxDead int64) (int64, error)
 	LRem(ctx context.Context, key string, count int64, value interface{}) *redis.IntCmd
 	LPush(ctx context.Context, key string, values ...interface{}) *redis.IntCmd
 	LTrim(ctx context.Context, key string, start, stop int64) *redis.StatusCmd
@@ -88,6 +103,7 @@ type redisQueueClient interface {
 	HSet(ctx context.Context, key string, values ...interface{}) *redis.IntCmd
 	HDel(ctx context.Context, key string, fields ...string) *redis.IntCmd
 	HGetAll(ctx context.Context, key string) *redis.MapStringStringCmd
+	Get(ctx context.Context, key string) *redis.StringCmd
 	SetEx(ctx context.Context, key string, value interface{}, expiration time.Duration) *redis.StatusCmd
 }
 
@@ -99,8 +115,12 @@ func (g goQueueRedis) PopClaim(ctx context.Context, src, dst, claimsKey string, 
 	return popClaimScript.Run(ctx, g.rdb, []string{src, dst, claimsKey}, nowUnix).Text()
 }
 
-func (g goQueueRedis) RequeueFromProcessing(ctx context.Context, procKey, qKey, claimsKey, oldRaw, newRaw, jobID string) (int64, error) {
-	return requeueProcessingScript.Run(ctx, g.rdb, []string{procKey, qKey, claimsKey}, oldRaw, newRaw, jobID).Int64()
+func (g goQueueRedis) RequeueFromProcessing(ctx context.Context, procKey, qKey, claimsKey, runningKey, oldRaw, newRaw, jobID, jobType string) (int64, error) {
+	return requeueProcessingScript.Run(ctx, g.rdb, []string{procKey, qKey, claimsKey, runningKey}, oldRaw, newRaw, jobID, jobType).Int64()
+}
+
+func (g goQueueRedis) DeadLetterFromProcessing(ctx context.Context, procKey, dKey, claimsKey, runningKey, activeIdxKey, oldRaw, deadRaw, jobID, jobType string, maxDead int64) (int64, error) {
+	return deadLetterProcessingScript.Run(ctx, g.rdb, []string{procKey, dKey, claimsKey, runningKey, activeIdxKey}, oldRaw, deadRaw, jobID, jobType, maxDead-1).Int64()
 }
 
 func (g goQueueRedis) LRem(ctx context.Context, key string, count int64, value interface{}) *redis.IntCmd {
@@ -126,6 +146,9 @@ func (g goQueueRedis) HDel(ctx context.Context, key string, fields ...string) *r
 }
 func (g goQueueRedis) HGetAll(ctx context.Context, key string) *redis.MapStringStringCmd {
 	return g.rdb.HGetAll(ctx, key)
+}
+func (g goQueueRedis) Get(ctx context.Context, key string) *redis.StringCmd {
+	return g.rdb.Get(ctx, key)
 }
 func (g goQueueRedis) SetEx(ctx context.Context, key string, value interface{}, expiration time.Duration) *redis.StatusCmd {
 	return g.rdb.SetEx(ctx, key, value, expiration)
@@ -254,7 +277,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		}
 		if job, derr := Decode(raw); derr == nil && job != nil {
 			if rem := job.NotBefore - time.Now().UnixMilli(); rem > 0 {
-				_, _ = c.redis.RequeueFromProcessing(ctx, processingKey(), queueKey(), ClaimsKey, raw, raw, job.JobID)
+				_, _ = c.redis.RequeueFromProcessing(ctx, processingKey(), queueKey(), ClaimsKey, "", raw, raw, job.JobID, "")
 				sleep := c.pollInterval
 				if d := time.Duration(rem) * time.Millisecond; d < sleep {
 					sleep = d
@@ -266,7 +289,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 				}
 				continue
 			}
-			if slowJobTypes[job.Type] {
+			if jobspec.IsSlowMarketJob(job.Type) {
 				if job.JobID != "" {
 					c.inflight.Store(job.JobID, struct{}{})
 					_ = c.redis.HSet(ctx, ClaimsKey, job.JobID, time.Now().Unix()).Err()
@@ -313,7 +336,7 @@ func (c *Consumer) drainSlowLane() {
 			if job, err := Decode(raw); err == nil && job != nil {
 				jid = job.JobID
 			}
-			_, _ = c.redis.RequeueFromProcessing(drainCtx, processingKey(), queueKey(), ClaimsKey, raw, raw, jid)
+			_, _ = c.redis.RequeueFromProcessing(drainCtx, processingKey(), queueKey(), ClaimsKey, "", raw, raw, jid, "")
 			if jid != "" {
 				c.inflight.Delete(jid)
 			}
@@ -347,16 +370,19 @@ func (c *Consumer) heartbeat(ctx context.Context) {
 	}
 }
 
-// safeHandle 捕获任务 panic（R3），转为永久失败，避免整个 worker 进程退出。
-func (c *Consumer) safeHandle(ctx context.Context, job Job) (result interface{}, err error) {
+// safeHandle 捕获任务 panic（R3），转为不可重试错误并标记 panicked=true 以便落入 DLQ，
+// 避免整个 worker 进程退出或静默丢弃崩溃任务。
+func (c *Consumer) safeHandle(ctx context.Context, job Job) (result interface{}, err error, panicked bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			c.logger.Error("job panicked", "type", job.Type, "jobId", job.JobID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
 			result = nil
-			err = jobspec.Permanent(fmt.Errorf("job panic: %v", r))
+			err = fmt.Errorf("job panic: %v", r)
+			panicked = true
 		}
 	}()
-	return c.handler(ctx, job)
+	result, err = c.handler(ctx, job)
+	return result, err, false
 }
 
 func processingKey() string {
@@ -386,16 +412,63 @@ func extractRawJobID(raw string) string {
 	return strings.TrimSpace(partial.JobID)
 }
 
+func buildDeadLetterJSON(job *Job, errText string) string {
+	dead := map[string]interface{}{
+		"job":      job,
+		"payload":  job.Payload,
+		"error":    truncate(errText, 500),
+		"retries":  job.Retries,
+		"failedAt": time.Now().Format("2006-01-02 15:04:05"),
+	}
+	deadRaw, _ := json.Marshal(dead)
+	return string(deadRaw)
+}
+
+func buildRawDeadLetterJSON(raw, jobID, errText string) string {
+	dead := map[string]interface{}{
+		"raw":      truncate(raw, 2000),
+		"jobId":    jobID,
+		"error":    truncate(errText, 500),
+		"failedAt": time.Now().Format("2006-01-02 15:04:05"),
+	}
+	deadRaw, _ := json.Marshal(dead)
+	return string(deadRaw)
+}
+
+func (c *Consumer) deadLetterUnparseable(ctx context.Context, raw string, decErr error) {
+	badID := extractRawJobID(raw)
+	errText := "decode failed"
+	if decErr != nil {
+		errText = "decode failed: " + decErr.Error()
+	}
+	deadRaw := buildRawDeadLetterJSON(raw, badID, errText)
+	moved, err := c.redis.DeadLetterFromProcessing(
+		ctx,
+		processingKey(),
+		deadKey(),
+		ClaimsKey,
+		"",
+		jobspec.ActiveIndexKey(jobspec.QueueMarket),
+		raw,
+		deadRaw,
+		badID,
+		"",
+		maxDeadLetters,
+	)
+	if err != nil {
+		c.logger.Error("atomic dead-letter for unparseable job failed", "jobId", badID, "err", err)
+		return
+	}
+	if moved == 1 {
+		c.logger.Warn("dead-lettered unparseable job", "jobId", badID, "err", decErr)
+	}
+}
+
 func (c *Consumer) runOne(ctx context.Context, raw string, manageInflight bool) {
 	job, err := Decode(raw)
 	if err != nil || job == nil {
-		c.logger.Warn("dropping unparseable job", "err", err)
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_ = c.redis.LRem(cleanCtx, processingKey(), 1, raw).Err()
-		if badID := extractRawJobID(raw); badID != "" {
-			_ = c.redis.HDel(cleanCtx, ClaimsKey, badID).Err()
-			_ = c.redis.HDel(cleanCtx, jobspec.ActiveIndexKey(jobspec.QueueMarket), badID).Err()
-		}
+		c.deadLetterUnparseable(cleanCtx, raw, err)
 		cancel()
 		return
 	}
@@ -410,26 +483,26 @@ func (c *Consumer) runOne(ctx context.Context, raw string, manageInflight bool) 
 	c.writeTicket(ctx, job, "running", "", nil)
 
 	jobTimeout := 20 * time.Minute
-	if slowJobTypes[job.Type] {
+	if jobspec.IsSlowMarketJob(job.Type) {
 		jobTimeout = 2 * time.Hour
 	}
 	jobCtx, jobCancel := context.WithTimeout(ctx, jobTimeout)
-	result, runErr := c.safeHandle(jobCtx, *job)
+	result, runErr, panicked := c.safeHandle(jobCtx, *job)
 	jobCancel()
 
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
-	if runErr != nil && !jobspec.IsPermanent(runErr) {
+	if runErr != nil && !panicked && !jobspec.IsPermanent(runErr) {
 		retries := job.Retries + 1
 		if retries <= c.maxRetries {
 			job.Retries = retries
 			job.NotBefore = time.Now().Add(retryBackoff(retries)).UnixMilli()
 			retryRaw, _ := json.Marshal(job)
-			moved, rqErr := c.redis.RequeueFromProcessing(cleanCtx, processingKey(), queueKey(), ClaimsKey, raw, string(retryRaw), job.JobID)
-			_ = c.redis.HDel(cleanCtx, RunningKey, job.Type).Err()
+			moved, rqErr := c.redis.RequeueFromProcessing(cleanCtx, processingKey(), queueKey(), ClaimsKey, RunningKey, raw, string(retryRaw), job.JobID, job.Type)
 			if rqErr != nil {
 				c.logger.Error("atomic retry requeue failed", "type", job.Type, "jobId", job.JobID, "err", rqErr)
+				_ = c.redis.HDel(cleanCtx, RunningKey, job.Type).Err()
 				if job.JobID != "" {
 					_ = c.redis.HDel(cleanCtx, jobspec.ActiveIndexKey(jobspec.QueueMarket), job.JobID).Err()
 				}
@@ -446,27 +519,28 @@ func (c *Consumer) runOne(ctx context.Context, raw string, manageInflight bool) 
 		}
 	}
 
-	removed, remErr := c.redis.LRem(cleanCtx, processingKey(), 1, raw).Result()
-	if job.JobID != "" {
-		_ = c.redis.HDel(cleanCtx, ClaimsKey, job.JobID).Err()
-	}
-	_ = c.redis.HDel(cleanCtx, RunningKey, job.Type).Err()
-
 	if runErr == nil {
+		_, _ = c.redis.LRem(cleanCtx, processingKey(), 1, raw).Result()
 		if job.JobID != "" {
+			_ = c.redis.HDel(cleanCtx, ClaimsKey, job.JobID).Err()
 			_ = c.redis.HDel(cleanCtx, jobspec.ActiveIndexKey(jobspec.QueueMarket), job.JobID).Err()
 		}
+		_ = c.redis.HDel(cleanCtx, RunningKey, job.Type).Err()
 		c.writeTicket(cleanCtx, job, "done", "", result)
 		c.logger.Info("job completed", "type", job.Type, "jobId", job.JobID)
 		return
 	}
 
-	if remErr != nil || removed != 1 {
-		c.logger.Warn("skipping dead-letter because processing entry already removed", "type", job.Type, "jobId", job.JobID, "removed", removed, "err", remErr)
-		return
-	}
-
-	if jobspec.IsPermanent(runErr) {
+	if !panicked && jobspec.IsPermanent(runErr) {
+		removed, remErr := c.redis.LRem(cleanCtx, processingKey(), 1, raw).Result()
+		if job.JobID != "" {
+			_ = c.redis.HDel(cleanCtx, ClaimsKey, job.JobID).Err()
+		}
+		_ = c.redis.HDel(cleanCtx, RunningKey, job.Type).Err()
+		if remErr != nil || removed != 1 {
+			c.logger.Warn("skipping permanent failure update because processing entry already removed", "type", job.Type, "jobId", job.JobID, "removed", removed, "err", remErr)
+			return
+		}
 		if job.JobID != "" {
 			_ = c.redis.HDel(cleanCtx, jobspec.ActiveIndexKey(jobspec.QueueMarket), job.JobID).Err()
 		}
@@ -475,47 +549,53 @@ func (c *Consumer) runOne(ctx context.Context, raw string, manageInflight bool) 
 		return
 	}
 
-	if job.JobID != "" {
-		_ = c.redis.HDel(cleanCtx, jobspec.ActiveIndexKey(jobspec.QueueMarket), job.JobID).Err()
+	// Panicked jobs and retry-exhausted jobs are atomically moved to DLQ.
+	deadRaw := buildDeadLetterJSON(job, runErr.Error())
+	moved, dlqErr := c.redis.DeadLetterFromProcessing(
+		cleanCtx,
+		processingKey(),
+		deadKey(),
+		ClaimsKey,
+		RunningKey,
+		jobspec.ActiveIndexKey(jobspec.QueueMarket),
+		raw,
+		deadRaw,
+		job.JobID,
+		job.Type,
+		maxDeadLetters,
+	)
+	if dlqErr != nil || moved != 1 {
+		c.logger.Warn("skipping dead-letter because processing entry already removed", "type", job.Type, "jobId", job.JobID, "removed", moved, "err", dlqErr)
+		return
 	}
 	c.writeTicket(cleanCtx, job, "failed", runErr.Error(), nil)
-	c.pushDeadLetter(cleanCtx, job, runErr.Error())
-	c.logger.Error("job dead-lettered", "type", job.Type, "jobId", job.JobID, "err", runErr)
-}
-
-func (c *Consumer) pushDeadLetter(ctx context.Context, job *Job, errText string) {
-	dead := map[string]interface{}{
-		"job":      job,
-		"payload":  job.Payload,
-		"error":    truncate(errText, 500),
-		"retries":  job.Retries,
-		"failedAt": time.Now().Format("2006-01-02 15:04:05"),
-	}
-	deadRaw, _ := json.Marshal(dead)
-	_ = c.redis.LPush(ctx, deadKey(), deadRaw).Err()
-	_ = c.redis.LTrim(ctx, deadKey(), 0, maxDeadLetters-1).Err()
+	c.logger.Error("job dead-lettered", "type", job.Type, "jobId", job.JobID, "panicked", panicked, "err", runErr)
 }
 
 func (c *Consumer) writeTicket(ctx context.Context, job *Job, status, errText string, result interface{}) {
-	if job.JobID == "" {
+	if job == nil || job.JobID == "" {
 		return
 	}
-	ticket := map[string]interface{}{
-		"accepted":   true,
-		"jobId":      job.JobID,
-		"type":       job.Type,
-		"queue":      group,
-		"status":     status,
-		"enqueuedAt": job.EnqueuedAt,
-	}
-	if result != nil {
-		ticket["resultPreview"] = truncate(fmt.Sprint(result), 240)
-	}
-	if errText != "" {
-		ticket["error"] = truncate(errText, 500)
-	}
-	raw, _ := json.Marshal(ticket)
 	key := fmt.Sprintf(TicketKeyFmt, job.JobID)
+	var existingUserID string
+	if prevRaw, err := c.redis.Get(ctx, key).Result(); err == nil {
+		existingUserID = jobspec.ExtractTicketUserID(prevRaw)
+	}
+	qName := strings.TrimSpace(job.Queue)
+	if qName == "" {
+		qName = group
+	}
+	specJob := &jobspec.Job{
+		Type:       job.Type,
+		Payload:    job.Payload,
+		JobID:      job.JobID,
+		Queue:      qName,
+		EnqueuedAt: job.EnqueuedAt,
+		Retries:    job.Retries,
+		NotBefore:  job.NotBefore,
+	}
+	ticket := jobspec.BuildTicketPayload(specJob, status, errText, result, existingUserID)
+	raw, _ := json.Marshal(ticket)
 	_ = c.redis.SetEx(ctx, key, raw, time.Duration(TicketTTLSeconds)*time.Second).Err()
 }
 
@@ -533,11 +613,7 @@ func (c *Consumer) recoverStale(ctx context.Context) error {
 	for _, raw := range entries {
 		job, decErr := Decode(raw)
 		if decErr != nil || job == nil {
-			_ = c.redis.LRem(ctx, processingKey(), 1, raw).Err()
-			if badID := extractRawJobID(raw); badID != "" {
-				_ = c.redis.HDel(ctx, ClaimsKey, badID).Err()
-				_ = c.redis.HDel(ctx, jobspec.ActiveIndexKey(jobspec.QueueMarket), badID).Err()
-			}
+			c.deadLetterUnparseable(ctx, raw, decErr)
 			continue
 		}
 		if job.JobID != "" {
@@ -567,30 +643,51 @@ func (c *Consumer) recoverStale(ctx context.Context) error {
 }
 
 func (c *Consumer) requeueOrDead(ctx context.Context, raw string, job *Job, reason string) bool {
-	removed, err := c.redis.LRem(ctx, processingKey(), 1, raw).Result()
-	if err != nil || removed != 1 {
-		return false
-	}
-	if job.JobID != "" {
-		_ = c.redis.HDel(ctx, ClaimsKey, job.JobID).Err()
-	}
-	_ = c.redis.HDel(ctx, RunningKey, job.Type).Err()
 	next := job.Retries + 1
 	if next > c.maxRetries {
-		if job.JobID != "" {
-			_ = c.redis.HDel(ctx, jobspec.ActiveIndexKey(jobspec.QueueMarket), job.JobID).Err()
+		deadRaw := buildDeadLetterJSON(job, reason)
+		moved, err := c.redis.DeadLetterFromProcessing(
+			ctx,
+			processingKey(),
+			deadKey(),
+			ClaimsKey,
+			RunningKey,
+			jobspec.ActiveIndexKey(jobspec.QueueMarket),
+			raw,
+			deadRaw,
+			job.JobID,
+			job.Type,
+			maxDeadLetters,
+		)
+		if err != nil || moved != 1 {
+			if err != nil && !errors.Is(err, context.Canceled) {
+				c.logger.Error("stale job atomic dead-letter failed", "jobId", job.JobID, "type", job.Type, "err", err)
+			}
+			return false
 		}
 		c.writeTicket(ctx, job, "failed", reason, nil)
-		c.pushDeadLetter(ctx, job, reason)
 		c.logger.Error("stale job dead-lettered", "jobId", job.JobID, "type", job.Type, "retries", job.Retries, "error", reason)
 		return true
 	}
 	job.Retries = next
 	job.NotBefore = time.Now().Add(retryBackoff(next)).UnixMilli()
 	retryRaw, _ := json.Marshal(job)
-	if err := c.redis.LPush(ctx, queueKey(), retryRaw).Err(); err != nil {
-		c.logger.Error("stale job requeue push failed", "jobId", job.JobID, "type", job.Type, "err", err)
-		return true
+	moved, err := c.redis.RequeueFromProcessing(
+		ctx,
+		processingKey(),
+		queueKey(),
+		ClaimsKey,
+		RunningKey,
+		raw,
+		string(retryRaw),
+		job.JobID,
+		job.Type,
+	)
+	if err != nil || moved != 1 {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			c.logger.Error("stale job atomic requeue failed", "jobId", job.JobID, "type", job.Type, "err", err)
+		}
+		return false
 	}
 	c.writeTicket(ctx, job, "retrying", reason, nil)
 	c.logger.Warn("stale job requeued", "jobId", job.JobID, "type", job.Type, "retries", job.Retries, "error", reason)

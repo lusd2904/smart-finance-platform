@@ -20,37 +20,163 @@
         </div>
       </el-col>
     </el-row>
-    <el-alert v-if="riskDataUnavailable" type="warning" show-icon :closable="false" title="风险数据接口暂不可用；相关风险状态显示为未知，请先恢复数据后再判断组合风险。" class="mb16" />
+    <el-alert
+      v-if="riskDataUnavailable"
+      type="warning"
+      show-icon
+      :closable="false"
+      title="部分风险数据接口请求失败；相关风险状态显示为未知，请点击下方对应模块或右上角刷新重试。"
+      class="mb16"
+    />
+
     <el-row :gutter="12" class="mb16">
-      <el-col :xs="24" :lg="12"><el-card shadow="never"><template #header><div class="panel-header"><span>近期高影响宏观事件</span><el-tag type="warning">{{ macroRows.length }} 条</el-tag></div></template><el-table :data="macroRows" size="small"><el-table-column prop="eventDate" label="日期" width="120"/><el-table-column label="事件" min-width="180"><template #default="{ row }">{{ row.title || '--' }}</template></el-table-column><el-table-column prop="market" label="市场" width="90"/><el-table-column prop="impactLevel" label="影响" width="90"/></el-table><el-empty v-if="!macroRows.length" :description="macroUnavailable ? '宏观日历暂不可用' : '暂无近期高影响事件'" :image-size="48"/></el-card></el-col>
-      <el-col :xs="24" :lg="12"><el-card shadow="never"><template #header><span class="panel-header">选股逻辑证伪 / 止损触发</span></template><el-table :data="triggeredRows" size="small"><el-table-column prop="symbol" label="标的" width="100"/><el-table-column label="触发项" min-width="180"><template #default="{ row }">{{ row.reason || row.triggerMetric || '--' }}</template></el-table-column><el-table-column prop="checkDate" label="核验日期" width="150"/></el-table><el-empty v-if="!triggeredRows.length" :description="falsificationUnavailable ? '证伪数据暂不可用' : '近期无已触发预警'" :image-size="48"/></el-card></el-col>
+      <el-col :xs="24" :lg="12">
+        <el-card shadow="never">
+          <template #header>
+            <div class="panel-header">
+              <span>近期高影响宏观事件</span>
+              <div class="header-right">
+                <el-tag :type="macroError ? 'danger' : 'warning'">{{ macroError ? '加载失败' : `${macroRows.length} 条` }}</el-tag>
+                <el-button v-if="macroError" link type="primary" size="small" @click="loadData">重试</el-button>
+              </div>
+            </div>
+          </template>
+          <el-table v-if="macroRows.length" :data="macroRows" size="small">
+            <el-table-column prop="eventDate" label="日期" width="120" />
+            <el-table-column label="事件" min-width="180">
+              <template #default="{ row }">{{ row.title || '--' }}</template>
+            </el-table-column>
+            <el-table-column prop="market" label="市场" width="90" />
+            <el-table-column prop="impactLevel" label="影响" width="90" />
+          </el-table>
+          <el-empty v-else :description="macroError ? `宏观日历加载失败：${macroError}` : '暂无近期高影响事件'" :image-size="48">
+            <el-button v-if="macroError" size="small" type="primary" plain @click="loadData">重新加载</el-button>
+          </el-empty>
+        </el-card>
+      </el-col>
+      <el-col :xs="24" :lg="12">
+        <el-card shadow="never">
+          <template #header>
+            <div class="panel-header">
+              <span>选股逻辑证伪 / 止损触发</span>
+              <el-button v-if="falsificationError" link type="primary" size="small" @click="loadData">重试</el-button>
+            </div>
+          </template>
+          <el-table v-if="triggeredRows.length" :data="triggeredRows" size="small">
+            <el-table-column prop="symbol" label="标的" width="100" />
+            <el-table-column label="触发项" min-width="180">
+              <template #default="{ row }">{{ row.reason || row.triggerMetric || '--' }}</template>
+            </el-table-column>
+            <el-table-column prop="checkDate" label="核验日期" width="150" />
+          </el-table>
+          <el-empty v-else :description="falsificationError ? `证伪数据加载失败：${falsificationError}` : '近期无已触发预警'" :image-size="48">
+            <el-button v-if="falsificationError" size="small" type="primary" plain @click="loadData">重新加载</el-button>
+          </el-empty>
+        </el-card>
+      </el-col>
     </el-row>
 
     <el-row :gutter="12" class="mb16">
-      <el-col :xs="24" :lg="12"><el-card shadow="never" v-loading="loading">
-        <template #header><div class="panel-header"><span>24h 高危事件与熔断</span><el-tag :type="eventsUnavailable ? 'warning' : circuitRows.length ? 'danger' : 'success'">{{ eventsUnavailable ? '状态未知' : circuitRows.length ? `${circuitRows.length} 条高危` : '无活跃高危' }}</el-tag></div></template>
-        <el-table :data="circuitRows" size="small"><el-table-column prop="symbol" label="标的" width="100"/><el-table-column prop="eventType" label="事件" min-width="120"/><el-table-column prop="burstZscore" label="Burst Z" width="90"/><el-table-column prop="verificationState" label="核验" width="100"/></el-table>
-        <el-empty v-if="!circuitRows.length" :description="eventsUnavailable ? '风险数据不可用，无法确认熔断状态' : '最近24小时没有高危熔断事件'" :image-size="50"/>
-      </el-card></el-col>
-      <el-col :xs="24" :lg="12"><el-card shadow="never">
-        <template #header><div class="panel-header"><span>ML 漂移趋势</span><span>{{ mlTrendAsOf || '--' }}</span></div></template>
-        <el-table :data="mlTrendRows" size="small"><el-table-column prop="asOf" label="日期" width="110"/><el-table-column prop="market" label="市场" width="70"/><el-table-column prop="psiMax" label="PSI" width="85"/><el-table-column prop="rankIcMean" label="RankIC" width="90"/><el-table-column label="概念漂移" width="100"><template #default="{ row }">{{ row.conceptDrift ? '是' : '否' }}</template></el-table-column><el-table-column label="门控" width="90"><template #default="{ row }">{{ row.gatePassed === true ? '通过' : row.gatePassed === false ? '失败' : '未知' }}</template></el-table-column><el-table-column prop="status" label="漂移状态" min-width="100"/></el-table>
-        <el-empty v-if="!mlTrendRows.length" description="暂无模型漂移趋势" :image-size="50"/>
-      </el-card></el-col>
-      <el-col :xs="24"><el-card shadow="never">
-        <template #header><div class="panel-header"><span>系统治理与 A/B 降级</span><el-tag :type="governanceUnavailable || governanceDegraded ? 'warning' : 'success'">{{ governanceUnavailable ? '状态未知' : governanceDegraded ? '降级中' : '正常' }}</el-tag></div></template>
-        <el-descriptions :column="isPhone ? 1 : 3" border size="small"><el-descriptions-item label="治理状态">{{ governanceUnavailable ? '状态未知（数据不完整）' : governance.status || governance.state || '--' }}</el-descriptions-item><el-descriptions-item label="A/B 状态">{{ governance.abStatus || governance.ab?.status || '--' }}</el-descriptions-item><el-descriptions-item label="降级原因">{{ governance.degradeReason || governance.ab?.degradeReason || '--' }}</el-descriptions-item><el-descriptions-item label="组合 CVaR95">{{ fmtRisk(governance.cvar95 ?? governance.portfolio?.cvar95) }}</el-descriptions-item><el-descriptions-item label="Regime">{{ governance.regime || governance.portfolio?.regime || '--' }}</el-descriptions-item><el-descriptions-item label="治理记录">Rollout {{ governance.rollout?.length || 0 }} · 情绪评估 {{ governance.sentimentEvaluations?.length || 0 }} · Universe {{ governance.universe?.length || 0 }}</el-descriptions-item><el-descriptions-item label="数据时间">{{ governance.asOf || governance.updateTime || '--' }}</el-descriptions-item></el-descriptions>
-      </el-card></el-col>
+      <el-col :xs="24" :lg="12">
+        <el-card shadow="never" v-loading="loading">
+          <template #header>
+            <div class="panel-header">
+              <span>24h 高危事件与熔断</span>
+              <div class="header-right">
+                <el-tag :type="eventsError ? 'warning' : circuitRows.length ? 'danger' : 'success'">
+                  {{ eventsError ? '加载失败' : circuitRows.length ? `${circuitRows.length} 条高危` : '无活跃高危' }}
+                </el-tag>
+                <el-button v-if="eventsError" link type="primary" size="small" @click="loadData">重试</el-button>
+              </div>
+            </div>
+          </template>
+          <el-table v-if="circuitRows.length" :data="circuitRows" size="small">
+            <el-table-column prop="symbol" label="标的" width="105" />
+            <el-table-column prop="market" label="市场" width="68" />
+            <el-table-column label="事件" min-width="140" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.repTitle || row.eventType || '--' }}</template>
+            </el-table-column>
+            <el-table-column label="Burst Z" width="84" align="right">
+              <template #default="{ row }">{{ fmtNum(row.burstZscore) }}</template>
+            </el-table-column>
+            <el-table-column label="核验" width="96">
+              <template #default="{ row }">{{ row.verificationState || '--' }}</template>
+            </el-table-column>
+          </el-table>
+          <el-empty v-else :description="eventsError ? `高危事件加载失败：${eventsError}` : '最近24小时没有高危熔断事件'" :image-size="50">
+            <el-button v-if="eventsError" size="small" type="primary" plain @click="loadData">重新加载</el-button>
+          </el-empty>
+        </el-card>
+      </el-col>
+      <el-col :xs="24" :lg="12">
+        <el-card shadow="never">
+          <template #header>
+            <div class="panel-header">
+              <span>ML 漂移趋势</span>
+              <div class="header-right">
+                <span>{{ mlTrendAsOf || '--' }}</span>
+                <el-button v-if="mlTrendError" link type="primary" size="small" @click="loadData">重试</el-button>
+              </div>
+            </div>
+          </template>
+          <el-table v-if="mlTrendRows.length" :data="mlTrendRows" size="small">
+            <el-table-column prop="asOf" label="日期" width="110" />
+            <el-table-column prop="market" label="市场" width="70" />
+            <el-table-column prop="psiMax" label="PSI" width="85" />
+            <el-table-column prop="rankIcMean" label="RankIC" width="90" />
+            <el-table-column label="概念漂移" width="100">
+              <template #default="{ row }">{{ row.conceptDrift ? '是' : '否' }}</template>
+            </el-table-column>
+            <el-table-column label="门控" width="90">
+              <template #default="{ row }">{{ row.gatePassed === true ? '通过' : row.gatePassed === false ? '失败' : '未知' }}</template>
+            </el-table-column>
+            <el-table-column prop="status" label="漂移状态" min-width="100" />
+          </el-table>
+          <el-empty v-else :description="mlTrendError ? `ML 漂移趋势加载失败：${mlTrendError}` : '暂无模型漂移趋势'" :image-size="50">
+            <el-button v-if="mlTrendError" size="small" type="primary" plain @click="loadData">重新加载</el-button>
+          </el-empty>
+        </el-card>
+      </el-col>
+      <el-col :xs="24" class="mt12">
+        <el-card shadow="never">
+          <template #header>
+            <div class="panel-header">
+              <span>系统治理与 A/B 降级</span>
+              <div class="header-right">
+                <el-tag :type="governanceError || governanceDegraded ? 'warning' : 'success'">
+                  {{ governanceError ? '加载失败' : governanceDegraded ? '降级中' : '正常' }}
+                </el-tag>
+                <el-button v-if="governanceError" link type="primary" size="small" @click="loadData">重试</el-button>
+              </div>
+            </div>
+          </template>
+          <el-empty v-if="governanceError" :description="`系统治理接口请求失败：${governanceError}`" :image-size="48">
+            <el-button size="small" type="primary" plain @click="loadData">重新加载</el-button>
+          </el-empty>
+          <el-descriptions v-else :column="isPhone ? 1 : 3" border size="small">
+            <el-descriptions-item label="治理状态">{{ governance.status || governance.state || (hasGovernanceRecords ? '正常' : '暂无治理记录') }}</el-descriptions-item>
+            <el-descriptions-item label="A/B 状态">{{ governance.abStatus || governance.ab?.status || '--' }}</el-descriptions-item>
+            <el-descriptions-item label="降级原因">{{ governance.degradeReason || governance.ab?.degradeReason || '--' }}</el-descriptions-item>
+            <el-descriptions-item label="组合 CVaR95">{{ fmtRisk(governance.cvar95 ?? governance.portfolio?.cvar95) }}</el-descriptions-item>
+            <el-descriptions-item label="Regime">{{ governance.regime || governance.portfolio?.regime || '--' }}</el-descriptions-item>
+            <el-descriptions-item label="治理记录">Rollout {{ governance.rollout?.length || 0 }} · 情绪评估 {{ governance.sentimentEvaluations?.length || 0 }} · Universe {{ governance.universe?.length || 0 }}</el-descriptions-item>
+            <el-descriptions-item label="数据时间">{{ governance.asOf || governance.updateTime || '--' }}</el-descriptions-item>
+          </el-descriptions>
+        </el-card>
+      </el-col>
     </el-row>
 
     <el-card shadow="never" v-loading="loading">
       <template #header>
         <div class="panel-header">
           <span>最近策略信号</span>
-          <el-button link type="primary" @click="$router.push('/quant/scan-result')">扫描结果</el-button>
+          <div class="header-right">
+            <el-button v-if="signalsError" link type="primary" size="small" @click="loadData">重试</el-button>
+            <el-button link type="primary" @click="$router.push('/quant/scan-result')">扫描结果</el-button>
+          </div>
         </div>
       </template>
-        <el-table :data="signals" stripe>
+      <el-table v-if="signals.length" :data="signals" stripe>
         <el-table-column prop="runId" label="运行ID" width="120" />
         <el-table-column prop="cycleId" label="周期" width="110" />
         <el-table-column prop="strategyProfile" label="策略配置" width="150" />
@@ -58,7 +184,9 @@
         <el-table-column prop="signalCount" label="信号数" width="90" />
         <el-table-column prop="createTime" label="运行时间" width="170" />
       </el-table>
-      <el-empty v-if="!loading && !signals.length" description="暂无信号，请先运行策略扫描" />
+      <el-empty v-else-if="!loading" :description="signalsError ? `策略信号加载失败：${signalsError}` : '暂无信号，请先运行策略扫描'">
+        <el-button v-if="signalsError" size="small" type="primary" plain @click="loadData">重新加载</el-button>
+      </el-empty>
     </el-card>
   </div>
 </template>
@@ -68,6 +196,8 @@ import { listStrategyHistory } from '@/api/quant'
 import { getAlgoEventClusters, getAlgoMlEvalTrend, getAlgoGovernance } from '@/api/market/phase4Insights'
 import { getMacroCalendar, getPickFalsification, field, isTriggered } from '@/api/market/phase5Signals'
 import { useIsPhone } from '@/composables/useIsPhone'
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
+import { expandEventClusterImpacts, fmtRatioAsPct } from '@/utils/symbolKey'
 
 const loading = ref(false)
 const isPhone = useIsPhone()
@@ -76,62 +206,113 @@ const circuitRows = ref([])
 const mlTrendRows = ref([])
 const mlTrendAsOf = ref('')
 const governance = ref({})
-const eventsUnavailable = ref(false)
-const governanceUnavailable = ref(false)
 const macroRows = ref([])
 const triggeredRows = ref([])
-const macroUnavailable = ref(false)
-const falsificationUnavailable = ref(false)
-const riskDataUnavailable = computed(() => eventsUnavailable.value || governanceUnavailable.value)
-const governanceDegraded = computed(() => governanceUnavailable.value || Boolean(governance.value.degraded || governance.value.ab?.degraded || governance.value.rollout?.some(row => row.gatePassed === false) || /degrad|fallback|降级/i.test(String(governance.value.status || governance.value.state || ''))))
+
+const eventsError = ref('')
+const governanceError = ref('')
+const macroError = ref('')
+const falsificationError = ref('')
+const mlTrendError = ref('')
+const signalsError = ref('')
+
+const latestReq = useLatestRequest()
+
+const riskDataUnavailable = computed(() => Boolean(eventsError.value || governanceError.value))
+const hasGovernanceRecords = computed(() =>
+  Boolean((governance.value.rollout || []).length || (governance.value.sentimentEvaluations || []).length || (governance.value.universe || []).length)
+)
+const governanceDegraded = computed(() =>
+  Boolean(
+    governance.value.degraded ||
+    governance.value.ab?.degraded ||
+    governance.value.rollout?.some(row => row.gatePassed === false) ||
+    /degrad|fallback|降级/i.test(String(governance.value.status || governance.value.state || ''))
+  )
+)
 
 const cards = computed(() => {
   return [
-    { label: '组合 CVaR95', value: fmtRisk(governance.value.cvar95 ?? governance.value.portfolio?.cvar95), tone: 't-blue' },
-    { label: 'Regime', value: governance.value.regime || governance.value.portfolio?.regime || '--', tone: 't-purple' },
-    { label: '24h 高危熔断', value: circuitRows.value.length, tone: 't-red' },
-    { label: '模型漂移状态', value: governanceUnavailable.value ? '未知' : governanceDegraded.value ? '需关注' : '监控中', tone: governanceDegraded.value ? 't-red' : 't-green' }
+    { label: '组合 CVaR95', value: governanceError.value ? '未知' : fmtRisk(governance.value.cvar95 ?? governance.value.portfolio?.cvar95), tone: 't-blue' },
+    { label: 'Regime', value: governanceError.value ? '未知' : (governance.value.regime || governance.value.portfolio?.regime || '--'), tone: 't-purple' },
+    { label: '24h 高危熔断', value: eventsError.value ? '未知' : circuitRows.value.length, tone: 't-red' },
+    { label: '模型漂移状态', value: governanceError.value ? '未知' : governanceDegraded.value ? '需关注' : '监控中', tone: governanceDegraded.value ? 't-red' : 't-green' }
   ]
 })
 
-function fmtRisk(v) { if (v == null || v === '' || !Number.isFinite(Number(v))) return '--'; const n = Number(v); return `${(Math.abs(n) <= 1 ? n * 100 : n).toFixed(2)}%` }
-function rowsOf(res) { const d = res?.data; return Array.isArray(d) ? d : (d?.items || d?.rows || d?.records || []) }
+function fmtRisk(v) {
+  return fmtRatioAsPct(v, 2)
+}
+function fmtNum(v) {
+  if (v == null || v === '') return '--'
+  const n = Number(v)
+  return Number.isFinite(n) ? n.toFixed(2) : '--'
+}
+function rowsOf(res) {
+  const d = res?.data
+  return Array.isArray(d) ? d : (d?.items || d?.rows || d?.records || [])
+}
+function errText(result) {
+  if (result.status !== 'rejected') return ''
+  if (isCanceledError(result.reason)) return ''
+  return result.reason?.message || '接口请求异常'
+}
 
 async function loadData() {
+  const { signal, isLatest } = latestReq.next()
   loading.value = true
+  const opts = { signal, silent: true }
   try {
     const [histResult, eventsResult, mlResult, govResult, macroResult, falsificationResult] = await Promise.allSettled([
       listStrategyHistory({ pageNum: 1, pageSize: 20 }),
-      getAlgoEventClusters({ highRiskOnly: 1, hours: 24, limit: 50 }),
-      getAlgoMlEvalTrend({ limit: 30 }),
-      getAlgoGovernance(),
-      getMacroCalendar({ highImpactOnly: 1, limit: 30 }),
-      getPickFalsification({ onlyTriggered: 1, days: 5, limit: 50 })
+      getAlgoEventClusters({ highRiskOnly: 1, hours: 24, limit: 50 }, opts),
+      getAlgoMlEvalTrend({ limit: 30 }, opts),
+      getAlgoGovernance(undefined, opts),
+      getMacroCalendar({ highImpactOnly: 1, limit: 30 }, opts),
+      getPickFalsification({ onlyTriggered: 1, days: 5, limit: 50 }, opts)
     ])
-    const hist = histResult.status === 'fulfilled' ? histResult.value : { rows: [] }
-    const events = eventsResult.status === 'fulfilled' ? eventsResult.value : { data: [] }
-    const ml = mlResult.status === 'fulfilled' ? mlResult.value : { data: [] }
-    const gov = govResult.status === 'fulfilled' ? govResult.value : { data: {} }
-    eventsUnavailable.value = eventsResult.status !== 'fulfilled'
-    governanceUnavailable.value = govResult.status !== 'fulfilled'
-    macroUnavailable.value = macroResult.status !== 'fulfilled'
-    falsificationUnavailable.value = falsificationResult.status !== 'fulfilled'
-    signals.value = hist.rows || []
-    circuitRows.value = rowsOf(events)
-    const mlData = ml?.data || {}
-    mlTrendRows.value = rowsOf(ml)
+    if (!isLatest()) return
+
+    signalsError.value = errText(histResult)
+    eventsError.value = errText(eventsResult)
+    mlTrendError.value = errText(mlResult)
+    governanceError.value = errText(govResult)
+    macroError.value = errText(macroResult)
+    falsificationError.value = errText(falsificationResult)
+
+    signals.value = histResult.status === 'fulfilled' ? (histResult.value?.rows || []) : []
+    circuitRows.value = eventsResult.status === 'fulfilled'
+      ? expandEventClusterImpacts(rowsOf(eventsResult.value), { onlyHighRisk: true })
+      : []
+
+    const mlData = mlResult.status === 'fulfilled' ? (mlResult.value?.data || {}) : {}
+    mlTrendRows.value = mlResult.status === 'fulfilled' ? rowsOf(mlResult.value) : []
     mlTrendAsOf.value = mlData.asOf || mlTrendRows.value[0]?.asOf || ''
-    const govData = gov?.data || {}
-    governance.value = { ...govData, rollout: govData.rollout || [], sentimentEvaluations: govData.sentimentEvaluations || [], universe: govData.universe || [] }
-    governanceUnavailable.value ||= !governance.value.rollout.length || !governance.value.sentimentEvaluations.length || !governance.value.universe.length
-    macroRows.value = rowsOf(macroResult.status === 'fulfilled' ? macroResult.value : {}).filter(row => ['high', 'critical'].includes(String(field(row, 'impactLevel') || '').toLowerCase()) || Number(field(row, 'impactLevel')) >= 3)
-    triggeredRows.value = rowsOf(falsificationResult.status === 'fulfilled' ? falsificationResult.value : {}).filter(row => isTriggered(field(row, 'triggered')))
+
+    const govData = govResult.status === 'fulfilled' ? (govResult.value?.data || {}) : {}
+    governance.value = {
+      ...govData,
+      rollout: govData.rollout || [],
+      sentimentEvaluations: govData.sentimentEvaluations || [],
+      universe: govData.universe || []
+    }
+
+    macroRows.value = macroResult.status === 'fulfilled'
+      ? rowsOf(macroResult.value).filter(row =>
+        ['high', 'critical'].includes(String(field(row, 'impactLevel') || '').toLowerCase()) ||
+        Number(field(row, 'impactLevel')) >= 3
+      )
+      : []
+    triggeredRows.value = falsificationResult.status === 'fulfilled'
+      ? rowsOf(falsificationResult.value).filter(row => isTriggered(field(row, 'triggered')))
+      : []
   } finally {
-    loading.value = false
+    if (isLatest()) loading.value = false
   }
 }
 
 onMounted(loadData)
+onBeforeUnmount(() => latestReq.cancel())
 </script>
 
 <style scoped lang="scss">
@@ -141,6 +322,7 @@ onMounted(loadData)
   p { margin: 0; color: #909399; font-size: 13px; }
 }
 .mb16 { margin-bottom: 16px; }
+.mt12 { margin-top: 12px; }
 .risk-card {
   border-radius: 12px; padding: 14px;
   background: var(--surface-card, #fff);
@@ -154,5 +336,6 @@ onMounted(loadData)
 }
 .page-hero h2, .panel-header { color: var(--text-emphasis); }
 .page-hero p { color: var(--text-muted); }
-.panel-header { display: flex; justify-content: space-between; align-items: center; font-weight: 600; }
+.panel-header { display: flex; justify-content: space-between; align-items: center; font-weight: 600; gap: 8px; }
+.header-right { display: inline-flex; align-items: center; gap: 8px; }
 </style>

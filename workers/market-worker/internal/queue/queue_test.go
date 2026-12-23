@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,9 +57,11 @@ func TestMarketJobTypes(t *testing.T) {
 }
 
 type memQueueRedis struct {
-	lists  map[string][]string
-	hashes map[string]map[string]string
-	kv     map[string]string
+	lists        map[string][]string
+	hashes       map[string]map[string]string
+	kv           map[string]string
+	requeueCalls int
+	dlqCalls     int
 }
 
 func newMemQueueRedis() *memQueueRedis {
@@ -87,7 +90,8 @@ func (m *memQueueRedis) PopClaim(ctx context.Context, src, dst, claimsKey string
 	return val, nil
 }
 
-func (m *memQueueRedis) RequeueFromProcessing(ctx context.Context, procKey, qKey, claimsKey, oldRaw, newRaw, jobID string) (int64, error) {
+func (m *memQueueRedis) RequeueFromProcessing(ctx context.Context, procKey, qKey, claimsKey, runningKey, oldRaw, newRaw, jobID, jobType string) (int64, error) {
+	m.requeueCalls++
 	arr := m.lists[procKey]
 	var out []string
 	var removed int64
@@ -103,7 +107,43 @@ func (m *memQueueRedis) RequeueFromProcessing(ctx context.Context, procKey, qKey
 		if m.hashes[claimsKey] != nil && jobID != "" {
 			delete(m.hashes[claimsKey], jobID)
 		}
+		if runningKey != "" && jobType != "" && m.hashes[runningKey] != nil {
+			delete(m.hashes[runningKey], jobType)
+		}
 		m.lists[qKey] = append([]string{newRaw}, m.lists[qKey]...)
+	}
+	return removed, nil
+}
+
+func (m *memQueueRedis) DeadLetterFromProcessing(ctx context.Context, procKey, dKey, claimsKey, runningKey, activeIdxKey, oldRaw, deadRaw, jobID, jobType string, maxDead int64) (int64, error) {
+	m.dlqCalls++
+	arr := m.lists[procKey]
+	var out []string
+	var removed int64
+	for _, item := range arr {
+		if item == oldRaw && removed == 0 {
+			removed++
+			continue
+		}
+		out = append(out, item)
+	}
+	m.lists[procKey] = out
+	if removed == 1 {
+		if jobID != "" {
+			if m.hashes[claimsKey] != nil {
+				delete(m.hashes[claimsKey], jobID)
+			}
+			if activeIdxKey != "" && m.hashes[activeIdxKey] != nil {
+				delete(m.hashes[activeIdxKey], jobID)
+			}
+		}
+		if runningKey != "" && jobType != "" && m.hashes[runningKey] != nil {
+			delete(m.hashes[runningKey], jobType)
+		}
+		m.lists[dKey] = append([]string{deadRaw}, m.lists[dKey]...)
+		if maxDead > 0 && int64(len(m.lists[dKey])) > maxDead {
+			m.lists[dKey] = m.lists[dKey][:maxDead]
+		}
 	}
 	return removed, nil
 }
@@ -207,6 +247,14 @@ func (m *memQueueRedis) HGetAll(ctx context.Context, key string) *redis.MapStrin
 	return redis.NewMapStringStringResult(cp, nil)
 }
 
+func (m *memQueueRedis) Get(ctx context.Context, key string) *redis.StringCmd {
+	v, ok := m.kv[key]
+	if !ok {
+		return redis.NewStringResult("", redis.Nil)
+	}
+	return redis.NewStringResult(v, nil)
+}
+
 func (m *memQueueRedis) SetEx(ctx context.Context, key string, value interface{}, expiration time.Duration) *redis.StatusCmd {
 	switch v := value.(type) {
 	case string:
@@ -233,7 +281,7 @@ func TestRunOneSkipsRequeueWhenProcessingAlreadyRemoved(t *testing.T) {
 	}
 }
 
-func TestRecoverStaleDeadLetterAndTrim1000AndCleanClaims(t *testing.T) {
+func TestRecoverStaleDeadLetterAndTrim1000AndCleanClaimsAtomicLua(t *testing.T) {
 	rc := newMemQueueRedis()
 	staleMax, _ := json.Marshal(Job{Type: "market_sync", JobID: "job-max", Queue: "market", Retries: 2})
 	staleRetry, _ := json.Marshal(Job{Type: "market_heat_collect", JobID: "job-retry", Queue: "market", Retries: 0})
@@ -249,6 +297,9 @@ func TestRecoverStaleDeadLetterAndTrim1000AndCleanClaims(t *testing.T) {
 		"market_sync":         "now",
 		"market_heat_collect": "now",
 	}
+	rc.hashes[jobspec.ActiveIndexKey(jobspec.QueueMarket)] = map[string]string{
+		"job-max": "market_sync",
+	}
 	for i := 0; i < 1005; i++ {
 		rc.lists[deadKey()] = append(rc.lists[deadKey()], fmt.Sprintf(`{"n":%d}`, i))
 	}
@@ -258,8 +309,14 @@ func TestRecoverStaleDeadLetterAndTrim1000AndCleanClaims(t *testing.T) {
 	if err := c.recoverStale(context.Background()); err != nil {
 		t.Fatalf("recoverStale err: %v", err)
 	}
+	if rc.dlqCalls != 1 || rc.requeueCalls != 1 {
+		t.Fatalf("expected atomic Lua calls (dlq=1, requeue=1), got dlq=%d requeue=%d", rc.dlqCalls, rc.requeueCalls)
+	}
 	if _, ok := rc.hashes[ClaimsKey]["job-max"]; ok {
 		t.Fatal("stale claim job-max was not cleaned")
+	}
+	if _, ok := rc.hashes[jobspec.ActiveIndexKey(jobspec.QueueMarket)]["job-max"]; ok {
+		t.Fatal("stale active index job-max was not cleaned")
 	}
 	if _, ok := rc.hashes[ClaimsKey]["job-retry"]; ok {
 		t.Fatal("stale claim job-retry was not cleaned")
@@ -269,6 +326,9 @@ func TestRecoverStaleDeadLetterAndTrim1000AndCleanClaims(t *testing.T) {
 	}
 	if _, ok := rc.hashes[RunningKey]["market_sync"]; ok {
 		t.Fatal("RunningKey should be cleared for reclaimed job")
+	}
+	if _, ok := rc.hashes[RunningKey]["market_heat_collect"]; ok {
+		t.Fatal("RunningKey should be cleared for requeued job")
 	}
 	if len(rc.lists[deadKey()]) != maxDeadLetters {
 		t.Fatalf("dead letter length=%d want %d", len(rc.lists[deadKey()]), maxDeadLetters)
@@ -303,5 +363,90 @@ func TestRunOneSkipsRetryAndDLQOnPermanentError(t *testing.T) {
 	}
 	if _, ok := rc.hashes[jobspec.ActiveIndexKey(jobspec.QueueMarket)]["m-perm"]; ok {
 		t.Fatal("expected active index entry cleared on permanent error")
+	}
+}
+
+func TestRunOnePanicWritesToDLQWithoutRetry(t *testing.T) {
+	rc := newMemQueueRedis()
+	raw, _ := json.Marshal(Job{Type: "market_heat_collect", JobID: "m-panic", Queue: "market", Retries: 0})
+	rc.lists[processingKey()] = []string{string(raw)}
+	rc.hashes[jobspec.ActiveIndexKey(jobspec.QueueMarket)] = map[string]string{"m-panic": "market_heat_collect"}
+
+	c := newConsumerWithClient(rc, func(ctx context.Context, job Job) (interface{}, error) {
+		panic("nil pointer boom")
+	}, 60*time.Second, 3, time.Second, time.Second, slog.Default())
+
+	c.runOne(context.Background(), string(raw), true)
+	if len(rc.lists[queueKey()]) != 0 {
+		t.Fatalf("panicked job must not retry, queue=%v", rc.lists[queueKey()])
+	}
+	if len(rc.lists[deadKey()]) != 1 || !strings.Contains(rc.lists[deadKey()][0], "nil pointer boom") {
+		t.Fatalf("panicked job must be written to DLQ, dead=%v", rc.lists[deadKey()])
+	}
+	if _, ok := rc.hashes[jobspec.ActiveIndexKey(jobspec.QueueMarket)]["m-panic"]; ok {
+		t.Fatal("expected active index cleared after panic DLQ")
+	}
+}
+
+func TestRunOneDecodeFailureWritesToDLQ(t *testing.T) {
+	rc := newMemQueueRedis()
+	badRaw := `{"jobId":"bad-1","type":"unknown_type"}`
+	rc.lists[processingKey()] = []string{badRaw}
+	rc.hashes[ClaimsKey] = map[string]string{"bad-1": "100"}
+	rc.hashes[jobspec.ActiveIndexKey(jobspec.QueueMarket)] = map[string]string{"bad-1": "unknown_type"}
+
+	c := newConsumerWithClient(rc, nil, 60*time.Second, 2, time.Second, time.Second, slog.Default())
+	c.runOne(context.Background(), badRaw, true)
+
+	if len(rc.lists[processingKey()]) != 0 {
+		t.Fatalf("unparseable job must be removed from processing: %v", rc.lists[processingKey()])
+	}
+	if len(rc.lists[deadKey()]) != 1 || !strings.Contains(rc.lists[deadKey()][0], "decode failed") {
+		t.Fatalf("unparseable job must be written to DLQ, dead=%v", rc.lists[deadKey()])
+	}
+	if _, ok := rc.hashes[ClaimsKey]["bad-1"]; ok {
+		t.Fatal("claims must be cleaned on decode failure")
+	}
+	if _, ok := rc.hashes[jobspec.ActiveIndexKey(jobspec.QueueMarket)]["bad-1"]; ok {
+		t.Fatal("active index must be cleaned on decode failure")
+	}
+}
+
+func TestWriteTicketPreservesUserID(t *testing.T) {
+	rc := newMemQueueRedis()
+	// Pre-seed existing ticket written by API gateway with userId=42.
+	key := fmt.Sprintf(TicketKeyFmt, "t-owner-1")
+	rc.kv[key] = `{"accepted":true,"jobId":"t-owner-1","userId":42,"status":"queued"}`
+
+	c := newConsumerWithClient(rc, nil, 60*time.Second, 2, time.Second, time.Second, slog.Default())
+	c.writeTicket(context.Background(), &Job{
+		Type:    "market_heat_collect",
+		JobID:   "t-owner-1",
+		Queue:   "market",
+		Payload: map[string]interface{}{"market": "CN"},
+	}, "done", "", "ok")
+
+	var decoded map[string]interface{}
+	if err := json.Unmarshal([]byte(rc.kv[key]), &decoded); err != nil {
+		t.Fatalf("unmarshal ticket: %v", err)
+	}
+	if decoded["userId"] != float64(42) || decoded["status"] != "done" {
+		t.Fatalf("existing userId must be preserved across worker ticket updates, got %#v", decoded)
+	}
+
+	// Also verify fallback extraction from job.Payload["ownerUserId"] when no prior ticket exists.
+	key2 := fmt.Sprintf(TicketKeyFmt, "t-owner-2")
+	c.writeTicket(context.Background(), &Job{
+		Type:    "market_heat_collect",
+		JobID:   "t-owner-2",
+		Queue:   "market",
+		Payload: map[string]interface{}{"ownerUserId": 99},
+	}, "running", "", nil)
+	var decoded2 map[string]interface{}
+	if err := json.Unmarshal([]byte(rc.kv[key2]), &decoded2); err != nil {
+		t.Fatalf("unmarshal ticket2: %v", err)
+	}
+	if decoded2["userId"] != float64(99) {
+		t.Fatalf("ownerUserId from payload must be written to ticket, got %#v", decoded2)
 	}
 }

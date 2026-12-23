@@ -9,10 +9,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/symnorm"
 )
 
 const detailSnapDDL = `CREATE TABLE IF NOT EXISTS market_symbol_detail_snapshot (
@@ -208,32 +211,78 @@ func sessionMinus(session string, days int) string {
 	return t.AddDate(0, 0, -days).Format("2006-01-02")
 }
 
+// loadDetailBars reads daily bars and applies dynamic QFQ total-return adjustment
+// matching klineread.SQLStore (AdjQFQTotal): skips rows already adjusted in place
+// (source containing '|'), queries market_adj_factor with left-edge anchor (< from),
+// backward-anchors dates earlier than the earliest known factor, and scales OHLC
+// by total_adj_factor while scaling volume by split_factor only.
 func (s *Service) loadDetailBars(ctx context.Context, market string, syms []string, from, to string) (map[string][]dBar, error) {
-	args := make([]any, 0, len(syms)+3)
-	ph := make([]string, len(syms))
-	for i, sym := range syms {
+	if s == nil || s.db == nil || len(syms) == 0 {
+		return map[string][]dBar{}, nil
+	}
+	mkt := symnorm.NormalizeMarket(market)
+	if mkt == "" {
+		mkt = "US"
+	}
+	candSet := map[string]struct{}{}
+	cands := make([]string, 0, len(syms)*2)
+	lookupBySym := make(map[string][]string, len(syms))
+	for _, sym := range syms {
+		aliases := detailSymbolLookupOrder(sym, mkt)
+		lookupBySym[sym] = aliases
+		for _, c := range aliases {
+			if _, ok := candSet[c]; !ok {
+				candSet[c] = struct{}{}
+				cands = append(cands, c)
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return map[string][]dBar{}, nil
+	}
+
+	args := make([]any, 0, len(cands)+3)
+	ph := make([]string, len(cands))
+	for i, sym := range cands {
 		ph[i] = "?"
 		args = append(args, sym)
 	}
-	args = append(args, from, to, market)
-	q := `SELECT symbol,trade_date,open_price,high_price,low_price,close_price,volume,turnover FROM market_price_history_daily
-WHERE symbol IN (` + strings.Join(ph, ",") + `) AND trade_date>=? AND trade_date<=? AND market=? ORDER BY symbol,trade_date`
+	args = append(args, from, to, mkt)
+	inClause := strings.Join(ph, ",")
+	q := `SELECT symbol,trade_date,open_price,high_price,low_price,close_price,volume,IFNULL(turnover,0),IFNULL(source,'') FROM market_price_history_daily
+WHERE symbol IN (` + inClause + `) AND trade_date>=? AND trade_date<=? AND market=? ORDER BY symbol,trade_date`
 	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		qLegacy := `SELECT symbol,trade_date,open_price,high_price,low_price,close_price,volume,IFNULL(source,'') FROM market_price_history_daily
+WHERE symbol IN (` + inClause + `) AND trade_date>=? AND trade_date<=? AND market=? ORDER BY symbol,trade_date`
+		rows, err = s.db.QueryContext(ctx, qLegacy, args...)
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string][]dBar{}
+
+	byCand := map[string][]dBar{}
+	byCandAdj := map[string][]bool{}
+	cols, _ := rows.Columns()
+	hasTurnover := len(cols) >= 9
 	for rows.Next() {
-		var sym, d string
+		var sym, src string
+		var rawDate any
 		var o, h, l, c, v, t sql.NullFloat64
-		if err := rows.Scan(&sym, &d, &o, &h, &l, &c, &v, &t); err != nil {
-			return nil, err
+		var scanErr error
+		if hasTurnover {
+			scanErr = rows.Scan(&sym, &rawDate, &o, &h, &l, &c, &v, &t, &src)
+		} else {
+			scanErr = rows.Scan(&sym, &rawDate, &o, &h, &l, &c, &v, &src)
+		}
+		if scanErr != nil {
+			return nil, scanErr
 		}
 		if !c.Valid || c.Float64 <= 0 {
 			continue
 		}
-		b := dBar{D: d, O: o.Float64, H: h.Float64, L: l.Float64, C: c.Float64, V: v.Float64, T: t.Float64}
+		b := dBar{D: coerceTradeDate(rawDate), O: o.Float64, H: h.Float64, L: l.Float64, C: c.Float64, V: v.Float64, T: t.Float64}
 		if b.O <= 0 {
 			b.O = b.C
 		}
@@ -243,9 +292,257 @@ WHERE symbol IN (` + strings.Join(ph, ",") + `) AND trade_date>=? AND trade_date
 		if b.L <= 0 {
 			b.L = math.Min(b.O, b.C)
 		}
-		out[sym] = append(out[sym], b)
+		byCand[sym] = append(byCand[sym], b)
+		byCandAdj[sym] = append(byCandAdj[sym], strings.Contains(src, "|"))
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make(map[string][]dBar, len(syms))
+	flagsBySym := make(map[string][]bool, len(syms))
+	needAdj := make([]string, 0, len(syms))
+	for _, sym := range syms {
+		for _, cand := range lookupBySym[sym] {
+			bars := byCand[cand]
+			if len(bars) == 0 {
+				continue
+			}
+			flags := byCandAdj[cand]
+			out[sym] = bars
+			flagsBySym[sym] = flags
+			for _, done := range flags {
+				if !done {
+					needAdj = append(needAdj, sym)
+					break
+				}
+			}
+			break
+		}
+	}
+
+	if len(needAdj) > 0 {
+		pfMap, sfMap := s.queryDetailAdjFactorsMany(ctx, mkt, needAdj, from, to)
+		for _, sym := range needAdj {
+			if len(pfMap[sym]) > 0 || len(sfMap[sym]) > 0 {
+				out[sym] = applyDetailAdjFactorsSafe(out[sym], flagsBySym[sym], pfMap[sym], sfMap[sym])
+			}
+		}
+	}
+	return out, nil
+}
+
+func detailSymbolLookupOrder(symbol, market string) []string {
+	raw := strings.TrimSpace(symbol)
+	if raw == "" {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	out := make([]string, 0, 6)
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	add(raw)
+	for _, alias := range symnorm.Aliases(raw, market) {
+		add(alias)
+	}
+	return out
+}
+
+func (s *Service) queryDetailAdjFactorsMany(ctx context.Context, market string, symbols []string, startDate, endDate string) (map[string]map[string]float64, map[string]map[string]float64) {
+	priceOut := map[string]map[string]float64{}
+	splitOut := map[string]map[string]float64{}
+	if s == nil || s.db == nil || len(symbols) == 0 {
+		return priceOut, splitOut
+	}
+	candSet := map[string]struct{}{}
+	cands := make([]string, 0, len(symbols)*2)
+	lookupBySym := make(map[string][]string, len(symbols))
+	for _, sym := range symbols {
+		order := detailSymbolLookupOrder(sym, market)
+		lookupBySym[sym] = order
+		for _, c := range order {
+			if _, ok := candSet[c]; !ok {
+				candSet[c] = struct{}{}
+				cands = append(cands, c)
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return priceOut, splitOut
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(cands)), ",")
+
+	byCandPrice := map[string]map[string]float64{}
+	byCandSplit := map[string]map[string]float64{}
+	collect := func(query string, args []any) bool {
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			if !strings.Contains(err.Error(), "1146") && !isMissingTable(err) {
+				slog.Warn("detail_snapshot: query market_adj_factor failed", "market", market, "err", err)
+			}
+			return false
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var sym string
+			var rawDate any
+			var pVal, sVal sql.NullFloat64
+			if err := rows.Scan(&sym, &rawDate, &pVal, &sVal); err != nil {
+				return false
+			}
+			d := coerceTradeDate(rawDate)
+			if d == "" {
+				continue
+			}
+			if pVal.Valid && pVal.Float64 > 0 {
+				if byCandPrice[sym] == nil {
+					byCandPrice[sym] = map[string]float64{}
+				}
+				byCandPrice[sym][d] = pVal.Float64
+			} else if sVal.Valid && sVal.Float64 > 0 {
+				if byCandPrice[sym] == nil {
+					byCandPrice[sym] = map[string]float64{}
+				}
+				byCandPrice[sym][d] = sVal.Float64
+			}
+			if sVal.Valid && sVal.Float64 > 0 {
+				if byCandSplit[sym] == nil {
+					byCandSplit[sym] = map[string]float64{}
+				}
+				byCandSplit[sym][d] = sVal.Float64
+			}
+		}
+		return rows.Err() == nil
+	}
+
+	rangeSQL := fmt.Sprintf(`SELECT symbol, trade_date, total_adj_factor, split_factor FROM market_adj_factor
+WHERE market=? AND symbol IN (%s) AND trade_date>=? AND trade_date<=?`, ph)
+	rangeArgs := make([]any, 0, len(cands)+3)
+	rangeArgs = append(rangeArgs, market)
+	for _, c := range cands {
+		rangeArgs = append(rangeArgs, c)
+	}
+	rangeArgs = append(rangeArgs, startDate, endDate)
+	if !collect(rangeSQL, rangeArgs) {
+		return priceOut, splitOut
+	}
+
+	anchorSQL := fmt.Sprintf(`SELECT symbol, trade_date, total_adj_factor, split_factor FROM (
+SELECT symbol, trade_date, total_adj_factor, split_factor, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
+FROM market_adj_factor WHERE market=? AND symbol IN (%s) AND trade_date<?
+) t WHERE rn = 1`, ph)
+	anchorArgs := make([]any, 0, len(cands)+2)
+	anchorArgs = append(anchorArgs, market)
+	for _, c := range cands {
+		anchorArgs = append(anchorArgs, c)
+	}
+	anchorArgs = append(anchorArgs, startDate)
+	if !collect(anchorSQL, anchorArgs) {
+		return priceOut, splitOut
+	}
+
+	for _, sym := range symbols {
+		for _, cand := range lookupBySym[sym] {
+			pf := byCandPrice[cand]
+			sf := byCandSplit[cand]
+			if len(pf) > 0 || len(sf) > 0 {
+				priceOut[sym] = pf
+				splitOut[sym] = sf
+				break
+			}
+		}
+	}
+	return priceOut, splitOut
+}
+
+// applyDetailAdjFactorsSafe mirrors klineread.ApplyAdjFactorsSafe (AdjQFQTotal):
+// forward-adjusts unadjusted bars using priceFactors (total_adj_factor) for OHLC
+// and splitFactors (split_factor) for volume, backward-anchoring dates earlier
+// than the first known factor.
+func applyDetailAdjFactorsSafe(bars []dBar, alreadyAdjusted []bool, priceFactors, splitFactors map[string]float64) []dBar {
+	if len(bars) == 0 || len(priceFactors) == 0 {
+		return bars
+	}
+	validFactor := func(v float64) bool { return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) }
+	buildLookup := func(m map[string]float64) func(string) (float64, bool) {
+		dates := make([]string, 0, len(m))
+		for d, v := range m {
+			if validFactor(v) {
+				dates = append(dates, d)
+			}
+		}
+		if len(dates) == 0 {
+			return nil
+		}
+		sort.Strings(dates)
+		return func(date string) (float64, bool) {
+			if v, ok := m[date]; ok && validFactor(v) {
+				return v, true
+			}
+			if i := sort.SearchStrings(dates, date); i > 0 {
+				return m[dates[i-1]], true
+			}
+			// Anchor dates strictly earlier than dates[0] backward to dates[0].
+			return m[dates[0]], true
+		}
+	}
+	lookupPrice := buildLookup(priceFactors)
+	if lookupPrice == nil {
+		return bars
+	}
+	lookupSplit := buildLookup(splitFactors)
+
+	lastDate := bars[0].D
+	for _, b := range bars {
+		if b.D > lastDate {
+			lastDate = b.D
+		}
+	}
+	latestPrice, ok := lookupPrice(lastDate)
+	if !ok || latestPrice <= 0 {
+		return bars
+	}
+	var latestSplit float64
+	if lookupSplit != nil {
+		latestSplit, _ = lookupSplit(lastDate)
+	}
+
+	out := make([]dBar, len(bars))
+	for i, b := range bars {
+		if i < len(alreadyAdjusted) && alreadyAdjusted[i] {
+			out[i] = b
+			continue
+		}
+		nb := b
+		if pf, found := lookupPrice(b.D); found {
+			ratio := pf / latestPrice
+			if math.Abs(ratio-1.0) > 1e-9 {
+				nb.O = roundN(b.O*ratio, 4)
+				nb.H = roundN(b.H*ratio, 4)
+				nb.L = roundN(b.L*ratio, 4)
+				nb.C = roundN(b.C*ratio, 4)
+			}
+		}
+		if b.V > 0 && lookupSplit != nil && latestSplit > 0 {
+			if sf, found := lookupSplit(b.D); found {
+				splitRatio := sf / latestSplit
+				if splitRatio > 0 && math.Abs(splitRatio-1.0) > 1e-9 {
+					nb.V = b.V / splitRatio
+				}
+			}
+		}
+		out[i] = nb
+	}
+	return out
 }
 
 type detailRow struct {

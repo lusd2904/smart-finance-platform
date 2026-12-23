@@ -1,7 +1,12 @@
 package heatsnap
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"io"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -59,5 +64,169 @@ func TestScoreRowsMissingIndicatorsRenormalizesWeightsNoOrderBias(t *testing.T) 
 	}
 	if rows[3].Heat != 0 {
 		t.Fatalf("lowest row across all present dims should get 0, got %v", rows[3].Heat)
+	}
+}
+
+func TestFinalCoverageRequires85Percent(t *testing.T) {
+	if hasFinalCoverage(84, 100) {
+		t.Fatal("84/100 must NOT pass 85% final coverage threshold")
+	}
+	if !hasFinalCoverage(85, 100) {
+		t.Fatal("85/100 must pass 85% final coverage threshold")
+	}
+	if hasFinalCoverage(0, 0) {
+		t.Fatal("empty universe must NOT pass final coverage threshold")
+	}
+}
+
+func TestIntradayActivityScalesByPace(t *testing.T) {
+	// Early session (progress=0.25 -> vp=0.25^0.72≈0.3686): turnover equal to avg5*vp
+	// is on exact normal pace (ratio=1.0) -> activity must be 50.0, not depressed!
+	vp := intradayVolumeProgress(0.25)
+	intraday := activityScore(1000*vp, 1000, 0.25, false)
+	if math.Abs(intraday-50.0) > 0.1 {
+		t.Fatalf("intraday on-pace activity=%v want ~50.0", intraday)
+	}
+	// Final session uses full avg5 (no pace scaling).
+	finalLow := activityScore(1000*vp, 1000, 0.25, true)
+	if finalLow >= 30.0 {
+		t.Fatalf("final session with low cumulative turnover should score low, got %v", finalLow)
+	}
+}
+
+func TestDivergencesTopAndBottomAreMutuallyExclusive(t *testing.T) {
+	chgUp := 1.5
+	chg20 := 3.0
+	pace := -15.0
+	idxUp := IndexFact{ChangePct: &chgUp, Chg20: &chg20}
+	weakBreadth := Breadth{Advance: 1000, Decline: 3500, ProfitEffect: 30, BigUp: 10, BigDown: 80}
+	divs := detectDivergences(idxUp, weakBreadth, TurnoverFact{Pace: &pace}, false)
+	hasTop, hasBottom, hasLowVol := false, false, false
+	for _, d := range divs {
+		switch d {
+		case "赚指数不赚钱顶背离":
+			hasTop = true
+		case "恐慌衰竭底背离":
+			hasBottom = true
+		case "缩量新高":
+			hasLowVol = true
+		}
+	}
+	if !hasTop || hasBottom || !hasLowVol {
+		t.Fatalf("top divergence must NEVER co-fire with bottom divergence; got %v", divs)
+	}
+
+	chgDown := -1.5
+	idxDown := IndexFact{ChangePct: &chgDown}
+	strongBreadth := Breadth{Advance: 3200, Decline: 1200, ProfitEffect: 65, BigUp: 90, BigDown: 15}
+	divs2 := detectDivergences(idxDown, strongBreadth, TurnoverFact{}, true)
+	if len(divs2) != 1 || divs2[0] != "恐慌衰竭底背离" {
+		t.Fatalf("expected only bottom divergence on index drop + strong breadth, got %v", divs2)
+	}
+}
+
+type heatInspectDriver struct {
+	queries     []string
+	execs       []string
+	deleteSizes []int64
+	deleteIdx   int
+}
+
+func (d *heatInspectDriver) Connect(context.Context) (driver.Conn, error) {
+	return &heatInspectConn{d: d}, nil
+}
+func (d *heatInspectDriver) Driver() driver.Driver { return nil }
+
+type heatInspectConn struct{ d *heatInspectDriver }
+
+func (c *heatInspectConn) Prepare(string) (driver.Stmt, error) { return nil, nil }
+func (c *heatInspectConn) Close() error                        { return nil }
+func (c *heatInspectConn) Begin() (driver.Tx, error)           { return nil, driver.ErrSkip }
+func (c *heatInspectConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.d.queries = append(c.d.queries, query)
+	if strings.Contains(query, "FROM market_sector_daily") {
+		return &heatInspectRows{
+			cols: []string{"sector_name", "turn_weighted_chg", "turnover_share", "main_net_inflow", "consec_inflow_days"},
+			rows: [][]driver.Value{
+				{"AI", 2.0, 0.15, 500.0, int64(3)},
+				{"AI", 1.0, 0.12, 200.0, int64(2)},
+				{"Bank", -1.0, 0.10, -50.0, int64(0)},
+			},
+		}, nil
+	}
+	return &heatInspectRows{cols: []string{"heat_score"}}, nil
+}
+func (c *heatInspectConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.d.execs = append(c.d.execs, query)
+	var affected int64
+	if c.d.deleteIdx < len(c.d.deleteSizes) {
+		affected = c.d.deleteSizes[c.d.deleteIdx]
+		c.d.deleteIdx++
+	}
+	return driver.RowsAffected(affected), nil
+}
+
+type heatInspectRows struct {
+	cols []string
+	rows [][]driver.Value
+	idx  int
+}
+
+func (r *heatInspectRows) Columns() []string { return r.cols }
+func (r *heatInspectRows) Close() error      { return nil }
+func (r *heatInspectRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestEnrichSectorDailiesSingleQueryEliminatesNPlusOne(t *testing.T) {
+	drv := &heatInspectDriver{}
+	db := sql.OpenDB(drv)
+	defer db.Close()
+
+	rows := []*Row{
+		{Symbol: "A1", Industry: "AI", Volume: 100, Turnover: 1000, ChangePct: 3.0},
+		{Symbol: "A2", Industry: "AI", Volume: 100, Turnover: 1000, ChangePct: 2.0},
+		{Symbol: "B1", Industry: "Bank", Volume: 100, Turnover: 1000, ChangePct: 1.0},
+		{Symbol: "B2", Industry: "Bank", Volume: 100, Turnover: 1000, ChangePct: 1.0},
+	}
+	dailies := enrichSectorDailies(context.Background(), db, "CN", "2026-12-23", rows)
+	if len(drv.queries) != 1 {
+		t.Fatalf("enrichSectorDailies must run exactly 1 query (no N+1), got %d: %v", len(drv.queries), drv.queries)
+	}
+	byName := map[string]sectorDaily{}
+	for _, d := range dailies {
+		byName[d.name] = d
+	}
+	if byName["AI"].consecInflowDays != 4 {
+		t.Fatalf("AI consecInflowDays=%d want 4 (prior 3 + 1)", byName["AI"].consecInflowDays)
+	}
+	if byName["Bank"].consecInflowDays != 1 {
+		t.Fatalf("Bank consecInflowDays=%d want 1 (prior negative -> reset to 1)", byName["Bank"].consecInflowDays)
+	}
+}
+
+func TestApplyHeatHistoryFiltersZeroRowsAndPruneIsBounded(t *testing.T) {
+	drv := &heatInspectDriver{deleteSizes: []int64{5000, 5000, 5000, 5000}}
+	db := sql.OpenDB(drv)
+	defer db.Close()
+
+	s := &Summary{Heat: HeatFact{Score: 60}}
+	applyHeatHistory(context.Background(), db, "CN", "2026-12-23", s)
+	if len(drv.queries) != 1 || !strings.Contains(drv.queries[0], "heat_score>0 AND total>0") {
+		t.Fatalf("applyHeatHistory must filter heat_score>0 AND total>0, got %v", drv.queries)
+	}
+
+	// Bounded to maxBatches=3 even if every batch deletes full 5000 rows.
+	deleted, err := pruneOldHeatSnapshots(context.Background(), db, "CN", "2026-11-01", 5000, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 15000 || len(drv.execs) != 3 {
+		t.Fatalf("expected bounded 3 batches (15000 rows), got deleted=%d execs=%d", deleted, len(drv.execs))
 	}
 }

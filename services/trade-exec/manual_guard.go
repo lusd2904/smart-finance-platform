@@ -4,18 +4,21 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 )
 
 // ManualEvalInput is the portal manual-order guard context.
 type ManualEvalInput struct {
-	Symbol   string
-	Side     string
-	Quantity float64
-	Price    float64
-	Market   string
-	Settings UserSettings
-	Fx       FxRates
-	Halted   HaltState
+	Symbol         string
+	Side           string
+	Quantity       float64
+	Price          float64
+	Market         string
+	Settings       UserSettings
+	Fx             FxRates
+	Halted         HaltState
+	MaxDailyOrders int               // optional override; <=0 defaults to DefaultMaxDailyOrders
+	TodayExposure  *TodayBuyExposure // optional merged broker+DB daily exposure (Wave 2)
 }
 
 // ManualEvalResult matches Python evaluate_manual_order return shape.
@@ -45,9 +48,18 @@ func EvaluateManualOrder(
 	if !account.Configured {
 		return RejectManual("长桥凭据未配置")
 	}
+	if strings.TrimSpace(in.Symbol) == "" {
+		return RejectManual("标的代码不能为空")
+	}
+	// D1-01: Reject explicit symbol market suffix vs in.Market conflicts (Fail-Closed)
+	// and never overwrite the suffix-derived market with in.Market.
+	if conflict := ValidateSymbolMarketConflict(in.Symbol, in.Market); conflict != "" {
+		return RejectManual(conflict)
+	}
 	code, mkt := ParseSymbolMarket(in.Symbol, in.Market)
-	if in.Market != "" {
-		mkt = in.Market
+	mkt = NormalizeMarket(mkt)
+	if mkt == "" {
+		mkt = "US"
 	}
 	// Fat-finger price collar: reject limit orders deviating > 15% from live reference price.
 	if lastPrice > 0 && in.Price > 0 {
@@ -83,19 +95,42 @@ func EvaluateManualOrder(
 	if fx.USDHKD <= 0 || fx.USDCNY <= 0 {
 		fx = NewFxRates()
 	}
-	_, todayNotionalUSD := TodayBuyNotionalFromOrdersUSD(todayOrders, fx)
+	todayCount, todayNotionalUSD := TodayBuyNotionalFromOrdersUSD(todayOrders, fx)
+	if in.TodayExposure != nil {
+		if in.TodayExposure.OrderCount > todayCount {
+			todayCount = in.TodayExposure.OrderCount
+		}
+		if in.TodayExposure.BuyNotionalUSD > todayNotionalUSD {
+			todayNotionalUSD = in.TodayExposure.BuyNotionalUSD
+		}
+	}
 	netAssets := PickNetAssets(account, fx)
 	availableCash := PickAvailableCash(account, fx)
+	lbSymbol := ToLongbridgeSymbol(code, mkt)
 	lastPrices := map[string]float64{}
 	if lastPrice > 0 {
-		lastPrices[code] = lastPrice
+		lastPrices[lbSymbol] = lastPrice
 	} else if px > 0 {
-		lastPrices[code] = px
+		lastPrices[lbSymbol] = px
 	}
 	totalMV := TotalPositionMarketValue(positions, &fx, lastPrices)
 	pos := MatchPosition(positions, code, mkt)
-	existingMV := ExistingPositionMarketValue(pos, lastPrices[code], &fx)
+	existingMV := ExistingPositionMarketValue(pos, lastPrice, &fx)
 	notionalUSD := fx.OrderNotionalUSD(in.Quantity, px, mkt)
+	if notionalUSD <= 0 {
+		return RejectManual("无法估算买入金额（需要有效价格与数量）")
+	}
+	if netAssets <= 0 {
+		return RejectManual("账户净资产为 0，无法计算仓位上限")
+	}
+	maxDailyOrders := in.MaxDailyOrders
+	if maxDailyOrders <= 0 {
+		maxDailyOrders = DefaultMaxDailyOrders
+	}
+	maxDaily := DailyBuyCap(netAssets, ClampDailyBuyRatio(in.Settings.DailyBuyRatio))
+	if reason := CheckDailyLimits(todayCount, maxDailyOrders, todayNotionalUSD, maxDaily); reason != "" {
+		return RejectManual(reason)
+	}
 	if reason := BuyBlockedReason(
 		notionalUSD, netAssets, availableCash, totalMV, existingMV, todayNotionalUSD,
 		in.Settings.DailyBuyRatio, in.Settings.MaxSymbolPositionPct,

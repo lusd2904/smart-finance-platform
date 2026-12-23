@@ -520,7 +520,15 @@ func (e *Engine) fireDue(ctx context.Context, now time.Time) {
 }
 
 func (e *Engine) runningMarkerTTL(job *scheduledJob) time.Duration {
-	if job != nil && jobspec.SlowLLMJobTypes[job.spec.JobType] {
+	if job == nil {
+		return runningKeyTTL
+	}
+	// Align marker TTL with worker execution budgets: market slow-lane jobs run up to 2h
+	// (add 15m buffer so markers do not expire mid-run), and slow LLM jobs run up to 2h.
+	if jobspec.IsSlowMarketJob(job.spec.JobType) {
+		return 2*time.Hour + 15*time.Minute
+	}
+	if jobspec.IsSlowLLMJob(job.spec.JobType) {
 		return 2 * time.Hour
 	}
 	return runningKeyTTL

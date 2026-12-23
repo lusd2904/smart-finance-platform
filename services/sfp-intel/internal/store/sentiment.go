@@ -45,6 +45,13 @@ func New(cfg *config.Config) (*Store, error) {
 	return &Store{db: db, cfg: cfg}, nil
 }
 
+func NewWithDB(db *sql.DB, cfg *config.Config) *Store {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	return &Store{db: db, cfg: cfg}
+}
+
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) DB() *sql.DB {

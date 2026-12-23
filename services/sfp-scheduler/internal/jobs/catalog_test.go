@@ -29,6 +29,7 @@ func TestResolveEnabledProductionJobs(t *testing.T) {
 		{122, "module_task.market_task.eod_kline_sync_hk_job", "eod_kline_sync", QueueMarket, map[string]any{"market": "HK"}},
 		{123, "module_task.market_task.eod_kline_sync_us_job", "eod_kline_sync", QueueMarket, map[string]any{"market": "US"}},
 		{124, "module_task.quant_task.run_reconcile_unknown_orders_job", "reconcile_unknown_orders", QueueQuant, map[string]any{}},
+		{169, "module_task.trade_task.run_bark_push_job", "bark_push", QueueLLM, map[string]any{}},
 	}
 	seen := map[int]bool{}
 	for _, tc := range cases {
@@ -89,6 +90,7 @@ func TestResolveGoNativeAliasesMatchPythonPaths(t *testing.T) {
 		{"module_task.market_task.refresh_finance_briefings_job", "finance_briefings", "", ""},
 		{"module_task.quant_task.run_indicator_refresh_job", "indicator_refresh", "", ""},
 		{"module_task.trade_task.run_feishu_push_job", "feishu_push", "", ""},
+		{"module_task.trade_task.run_bark_push_job", "bark_push", "", ""},
 		{"module_task.market_task.sync_market_job", "market_sync", "", ""},
 		{"module_task.market_task.refresh_symbol_content_job", "symbol_content", "", ""},
 		{"module_task.market_task.collect_market_heat_us_job", "market_heat_collect", "", `{"market":"US"}`},
@@ -122,6 +124,7 @@ func TestResolveEnabledProductionJobsGoKeys(t *testing.T) {
 		117: "feishu_push",
 		119: "stock_pick_run",
 		124: "reconcile_unknown_orders",
+		169: "bark_push",
 	}
 	kwargs := map[int]string{
 		113: `{"market":"CN"}`,

@@ -19,12 +19,12 @@ x-go-env-file: &go-env-file
   - path: ./.env.dockersentiment
     required: false
 
-# FIX 2026-11-22 (E4b): 统一日志轮转，避免 json-file 日志无限增长占满磁盘。
+# FIX 2026-11-22 (E4b) / 2026-12-23 (ARCH-05): 统一日志轮转瘦盘（14 容器理论上限从 3.5GB 压至 420MB）。
 x-logging: &default-logging
   driver: json-file
   options:
-    max-size: "50m"
-    max-file: "5"
+    max-size: "10m"
+    max-file: "3"
 
 services:
   # 前端服务（Vue 3 桌面端 + 新版 /app H5 + Nginx 网关）
@@ -58,6 +58,7 @@ services:
       timeout: 5s
       retries: 10
       start_period: 15s
+    mem_limit: 128m
     networks:
       - sentiment-network
 
@@ -84,6 +85,7 @@ services:
       INTEL_JOBS_URL: http://sfp-intel:8080
       STRATEGY_EVAL_URL: ""
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
     depends_on: *core-depends
     mem_limit: 256m
     cpus: 0.5
@@ -118,6 +120,8 @@ services:
       INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN:?请在 .env 中设置 INTERNAL_JOB_TOKEN}
       # S7b: AI 模型 API Key 使用独立的凭据加密密钥（未设置时才回退 JWT 派生，仅兼容历史数据）
       CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      LLM_ALLOWED_PRIVATE_HOSTS: ${LLM_ALLOWED_PRIVATE_HOSTS:-}
     depends_on: *core-depends
     mem_limit: 320m
     cpus: 0.5
@@ -149,6 +153,7 @@ services:
       REDIS_HOST: ruoyi-redis
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
     depends_on: *core-depends
     mem_limit: 320m
     cpus: 0.5
@@ -183,6 +188,7 @@ services:
       CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
       INTERNAL_JOBS_URL: http://sfp-backend:9099/internal/jobs/run
       INTERNAL_JOB_TOKEN: ${INTERNAL_JOB_TOKEN:?请在 .env 中设置 INTERNAL_JOB_TOKEN}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
     depends_on: *core-depends
     mem_limit: 384m
     cpus: 0.5
@@ -208,11 +214,15 @@ services:
     stop_grace_period: 30s
     env_file: *go-env-file
     environment:
+      TZ: Asia/Shanghai
       LISTEN_ADDR: ":8081"
       DB_HOST: sentiment-mysql
       REDIS_HOST: ruoyi-redis
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      LLM_ALLOWED_PRIVATE_HOSTS: ${LLM_ALLOWED_PRIVATE_HOSTS:-}
     depends_on: *core-depends
     mem_limit: 256m
     cpus: 0.5
@@ -250,6 +260,7 @@ services:
       DB_USERNAME: ${DB_USERNAME:-root}
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       DB_DATABASE: sentiment-ai
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
     depends_on: *core-depends
     networks:
       - sentiment-network
@@ -291,6 +302,9 @@ services:
       LONGPORT_APP_SECRET: ${LONGPORT_APP_SECRET:-}
       LONGPORT_ACCESS_TOKEN: ${LONGPORT_ACCESS_TOKEN:-}
       LONGPORT_REGION: ${LONGPORT_REGION:-cn}
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      LLM_ALLOWED_PRIVATE_HOSTS: ${LLM_ALLOWED_PRIVATE_HOSTS:-}
       KLINE_SYMBOL_INTERVAL: "0.4"
       JOB_VISIBILITY_TIMEOUT_S: "900"
       JOB_MAX_RETRIES: "3"
@@ -334,6 +348,7 @@ services:
       INTERNAL_JOBS_URL: http://sfp-backend:9099/internal/jobs/run
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
       CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
       JOB_VISIBILITY_TIMEOUT_S: "900"
       # R4: 仅对非交易类任务生效；auto_trade_scan / daily_list_open / position_monitor 在代码中强制不重试
       JOB_MAX_RETRIES: "3"
@@ -375,6 +390,8 @@ services:
       DB_DATABASE: sentiment-ai
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
       CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      LLM_ALLOWED_PRIVATE_HOSTS: ${LLM_ALLOWED_PRIVATE_HOSTS:-}
       JOB_VISIBILITY_TIMEOUT_S: "900"
       JOB_MAX_RETRIES: "3"
     depends_on: *core-depends
@@ -413,6 +430,18 @@ services:
     restart: unless-stopped
     mem_limit: 512m
     cpus: 0.50
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, sys, time; p='/tmp/algo_heartbeat'; sys.exit(0 if os.path.exists(p) and (time.time() - os.path.getmtime(p)) <= 5400 else 1)",
+        ]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
 
   # MySQL 主库（已全面承接 K 线读写与业务表，充足分配 Buffer Pool 与连接数）
   sentiment-mysql:

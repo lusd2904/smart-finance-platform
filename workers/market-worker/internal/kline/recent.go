@@ -1,8 +1,11 @@
 package kline
 
 import (
+	"context"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 )
 
 // FetchRecent returns daily bars with from <= trade_date <= to (YYYY-MM-DD).
@@ -12,7 +15,10 @@ import (
 // Bars after `to` (e.g. Tencent's still-forming intraday bar) are dropped.
 // If the primary source has no bar for `to` yet (Sina publishes US bars
 // ~3h after the close), the secondary source is asked for that day only.
-func (c *Client) FetchRecent(symbol, market, from, to string) ([]Row, []string) {
+func (c *Client) FetchRecent(ctx context.Context, symbol, market, from, to string) ([]Row, []string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	mkt := strings.ToUpper(market)
 	order := []string{"sina", "tencent"}
 	if mkt == "HK" {
@@ -21,13 +27,18 @@ func (c *Client) FetchRecent(symbol, market, from, to string) ([]Row, []string) 
 	merged := map[string]Row{}
 	var used []string
 	for i, src := range order {
+		if ctx.Err() != nil {
+			break
+		}
 		if i > 0 {
 			if _, ok := merged[to]; ok {
 				break
 			}
-			time.Sleep(time.Duration(c.interval * float64(time.Second)))
+			if err := ctxutil.Sleep(ctx, time.Duration(c.interval*float64(time.Second))); err != nil {
+				break
+			}
 		}
-		rows, err := c.fetchSource(src, symbol, mkt, 1)
+		rows, err := c.fetchSource(ctx, src, symbol, mkt, 1)
 		if err != nil || len(rows) == 0 {
 			continue
 		}

@@ -201,8 +201,9 @@ func TestFetchAndSyncUSCompanyFactsXBRL(t *testing.T) {
 	if latest.FreeCashFlow == nil || math.Abs(*latest.FreeCashFlow-27000000000.0) > 1.0 {
 		t.Fatalf("expected FCF=27B, got %+v", latest.FreeCashFlow)
 	}
-	if latest.EPSSurprisePct == nil || math.Abs(*latest.EPSSurprisePct-20.0) > 0.1 {
-		t.Fatalf("expected EPSSurprisePct=20.0%%, got %+v", latest.EPSSurprisePct)
+	// 缺外部分析师一致预期时 eps_estimate / eps_surprise_pct 必须置空，严禁用去年同期 EPS 冒充。
+	if latest.EPSEstimate != nil || latest.EPSSurprisePct != nil {
+		t.Fatalf("expected nil EPSEstimate and EPSSurprisePct without external consensus, got est=%v surp=%v", latest.EPSEstimate, latest.EPSSurprisePct)
 	}
 	if len(evs) == 0 || !strings.Contains(evs[0].Summary, "FCF=") {
 		t.Fatalf("expected XBRL evidence summary containing FCF, got %+v", evs)
@@ -358,5 +359,44 @@ func TestFetchHKEXAndCNINFOLatestFilingsAndGuard(t *testing.T) {
 	}
 	if conn.financialUpserts != 2 {
 		t.Fatalf("expected 2 financial upserts (HK+CN), got %d", conn.financialUpserts)
+	}
+}
+
+func TestFetchHKEXAndCNINFOFailClosedWhenBodyTooShort(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search/titleSearchServlet.do":
+			itemsJSON, _ := json.Marshal([]map[string]string{
+				{"TITLE": "2026年中期业绩公告", "FILE_LINK": "/hkex/empty.pdf", "DATE_TIME": "15/08/2026 18:00"},
+			})
+			_ = json.NewEncoder(w).Encode(map[string]string{"result": string(itemsJSON)})
+		case "/hkex/empty.pdf":
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write([]byte("%PDF-1.4\n%%EOF")) // unreadable/empty PDF
+		case "/new/hisAnnouncement/query":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"announcements": []map[string]interface{}{
+					{"announcementTitle": "2026年年度报告", "adjunctUrl": "/cn/short.htm", "announcementTime": 1793404800000},
+				},
+			})
+		case "/cn/short.htm":
+			_, _ = w.Write([]byte("<html><body>简短标题</body></html>"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	oldHK, oldCN, oldStatic, oldHTTP := hkexSearchBaseURL, cninfoAPIBaseURL, cninfoStaticDomain, hkcnHTTPClient
+	hkexSearchBaseURL, cninfoAPIBaseURL, cninfoStaticDomain, hkcnHTTPClient = srv.URL, srv.URL, srv.URL, srv.Client()
+	defer func() {
+		hkexSearchBaseURL, cninfoAPIBaseURL, cninfoStaticDomain, hkcnHTTPClient = oldHK, oldCN, oldStatic, oldHTTP
+	}()
+
+	if _, err := FetchHKEXLatestFiling(context.Background(), nil, "0700.HK", 20000); err == nil {
+		t.Fatal("expected HKEX fail-closed when filing body is empty/unreadable")
+	}
+	if _, err := FetchCNINFOLatestFiling(context.Background(), nil, "600519.SH", 20000); err == nil {
+		t.Fatal("expected CNINFO fail-closed when filing body is too short")
 	}
 }

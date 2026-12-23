@@ -784,9 +784,11 @@ func ComputeReportWithWeights(p Panel, market string, weights map[string]float64
 	}
 	items := make([]Item, 0, (len(coreFamilySpecs)+len(singleFactorSpecs()))*len(Periods))
 	corePanels := computeCorePanels(p, market, weights)
+	openMasked := maskActive(p, p.Open)
+	closeMasked := maskedClose(p)
 	for _, meta := range coreFamilySpecs {
 		fac := corePanels[meta.Key]
-		for _, row := range EvaluateFactor(maskActive(p, fac), maskedClose(p), Periods) {
+		for _, row := range EvaluateFactor(maskActive(p, fac), openMasked, closeMasked, Periods) {
 			items = append(items, Item{
 				FactorKey: meta.Key, FactorLabel: meta.Label, Family: meta.Family,
 				HorizonRow: row,
@@ -795,7 +797,7 @@ func ComputeReportWithWeights(p Panel, market string, weights map[string]float64
 	}
 	for _, spec := range singleFactorSpecs() {
 		fac := spec.Func(p)
-		for _, row := range EvaluateFactor(maskActive(p, fac), maskedClose(p), Periods) {
+		for _, row := range EvaluateFactor(maskActive(p, fac), openMasked, closeMasked, Periods) {
 			items = append(items, Item{
 				FactorKey: spec.Key, FactorLabel: spec.Label, Family: spec.Family,
 				HorizonRow: row,

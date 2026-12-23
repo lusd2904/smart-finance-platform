@@ -200,6 +200,44 @@ export function currencyOf(market) {
   return 'USD'
 }
 
+/**
+ * 解析每手交易股数；若缺失或非法则按市场规则兜底：CN=100、HK=100、US=1。
+ * @param {*} rawLotSize 如 400 / "400股" / "--"
+ * @param {string} [market='US']
+ * @returns {number}
+ */
+export function parseLotSize(rawLotSize, market = 'US') {
+  if (rawLotSize != null && rawLotSize !== '' && rawLotSize !== '--') {
+    const match = String(rawLotSize).match(/\d+/)
+    if (match) {
+      const n = Number(match[0])
+      if (Number.isInteger(n) && n > 0) return n
+    }
+  }
+  const m = String(market || 'US').toUpperCase()
+  if (m === 'CN' || m === 'SH' || m === 'SZ') return 100
+  if (m === 'HK') return 100
+  return 1
+}
+
+/**
+ * 按盘口卖一与买一实时计算买卖价差（asks 按价格降序，卖一在末项；bids 按价格降序，买一在首项）。
+ * @param {Array} asks
+ * @param {Array} bids
+ * @returns {number|null}
+ */
+export function calcOrderbookSpread(asks, bids) {
+  const askList = Array.isArray(asks) ? asks : []
+  const bidList = Array.isArray(bids) ? bids : []
+  const askPrices = askList.map((a) => Number(a?.price)).filter((n) => Number.isFinite(n) && n > 0)
+  const bidPrices = bidList.map((b) => Number(b?.price)).filter((n) => Number.isFinite(n) && n > 0)
+  if (!askPrices.length || !bidPrices.length) return null
+  const bestAsk = Math.min(...askPrices)
+  const bestBid = Math.max(...bidPrices)
+  const spread = bestAsk - bestBid
+  return Number.isFinite(spread) ? Number(spread.toFixed(4)) : null
+}
+
 export function splitBrokerSymbol(raw) {
   const text = String(raw || '').trim()
   const m = text.match(/^(.*)\.(US|HK|SH|SZ|CN)$/i)
@@ -216,6 +254,8 @@ export function blankStock(r = {}) {
     name: r.name || r.symbol || '',
     market,
     currency: r.currency || currencyOf(market),
+    watchId: r.id ?? r.watchId ?? null,
+    inWatchlist: r.inWatchlist === true,
     category: r.category || '',
     groups: Array.isArray(r.groups)
       ? r.groups.map((g) => String(g).trim()).filter(Boolean)
@@ -246,7 +286,8 @@ export function blankStock(r = {}) {
     dividendTTM: '--',
     dividendYield: '--',
     dividendYieldTTM: '--',
-    lotSize: '--',
+    lotSize: r.lotSize != null && r.lotSize !== '' ? (typeof r.lotSize === 'number' ? `${r.lotSize}股` : r.lotSize) : '--',
+    lotSizeRaw: Number.isFinite(Number(r.lotSize)) && Number(r.lotSize) > 0 ? Number(r.lotSize) : null,
     avgPrice: 0,
     beta: '--',
     historyHigh: 0,
@@ -378,6 +419,9 @@ export function applyBrokerSnapshot(s, snap) {
   fillIfEmpty(s, 'dividendYieldTTM', fmtRate(snap.dividendYield))
   fillIfEmpty(s, 'dividendTTM', snap.dividendTtm != null && Number.isFinite(Number(snap.dividendTtm)) ? Number(snap.dividendTtm).toFixed(3) : null)
   fillIfEmpty(s, 'lotSize', snap.lotSize != null ? `${snap.lotSize}股` : null)
+  if (snap.lotSize != null && Number.isFinite(Number(snap.lotSize)) && Number(snap.lotSize) > 0) {
+    s.lotSizeRaw = Number(snap.lotSize)
+  }
   fillIfEmpty(s, 'totalShares', fmtCap(snap.static?.totalShares))
   fillIfEmpty(s, 'floatShares', fmtCap(snap.static?.circulatingShares))
   fillIfEmpty(s, 'high52', snap.high52)

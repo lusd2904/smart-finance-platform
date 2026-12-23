@@ -25,11 +25,36 @@ import (
 )
 
 type memOpenKV struct {
-	mu   sync.Mutex
-	vals map[string]string
+	mu       sync.Mutex
+	vals     map[string]string
+	sessions map[int64]map[string]bool
 }
 
-func newMemOpenKV() *memOpenKV { return &memOpenKV{vals: map[string]string{}} }
+func newMemOpenKV() *memOpenKV {
+	return &memOpenKV{
+		vals:     map[string]string{},
+		sessions: map[int64]map[string]bool{},
+	}
+}
+
+func (m *memOpenKV) TrackUserSession(_ context.Context, userID int64, tokenKey string, _ time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sessions[userID] == nil {
+		m.sessions[userID] = map[string]bool{}
+	}
+	m.sessions[userID][tokenKey] = true
+	return nil
+}
+
+func (m *memOpenKV) revokeUserSessions(userID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k := range m.sessions[userID] {
+		delete(m.vals, k)
+	}
+	delete(m.sessions, userID)
+}
 
 func (m *memOpenKV) Get(_ context.Context, key string) (string, error) {
 	m.mu.Lock()
@@ -158,6 +183,15 @@ func TestOpenTokenRateLimitAndUniformErrors(t *testing.T) {
 	reqAuth.Header.Set("Authorization", "Bearer "+tok)
 	if err := srv.verifyOpenBearer(reqAuth); err != nil {
 		t.Fatalf("verifyOpenBearer failed on freshly issued token: %v", err)
+	}
+
+	// D1-15: open_token must be tracked in user_sessions:<uid> so user session revocation kills it immediately.
+	if len(kv.sessions[1]) == 0 {
+		t.Fatal("expected open_token tracked under user_sessions for user_id=1")
+	}
+	kv.revokeUserSessions(1)
+	if err := srv.verifyOpenBearer(reqAuth); err == nil {
+		t.Fatal("expected open_token rejected after user_sessions revocation")
 	}
 }
 
@@ -407,5 +441,21 @@ func TestOneshotRepairAndSentimentGuardAndFailover(t *testing.T) {
 	}
 	if !shouldFailoverChatErr(fmt.Errorf("stream timeout")) {
 		t.Fatal("network/timeout error must failover")
+	}
+}
+
+func TestTrimHistoryMessagesByBudget(t *testing.T) {
+	history := []llm.ChatMessage{
+		{Role: "user", Content: strings.Repeat("旧", 200)},
+		{Role: "assistant", Content: strings.Repeat("中", 200)},
+		{Role: "user", Content: strings.Repeat("新", 150)},
+		{Role: "assistant", Content: "最新回复"},
+	}
+	trimmed := trimHistoryMessagesByBudget(history, 260, 120)
+	if len(trimmed) != 2 {
+		t.Fatalf("expected newest 2 messages within budget, got %d: %+v", len(trimmed), trimmed)
+	}
+	if !strings.Contains(trimmed[0].Content, "[已截断]") || trimmed[1].Content != "最新回复" {
+		t.Fatalf("unexpected trimmed history order/truncation: %+v", trimmed)
 	}
 }

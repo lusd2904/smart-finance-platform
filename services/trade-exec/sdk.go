@@ -1,13 +1,16 @@
 package tradeexec
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -221,40 +224,190 @@ func (s *SDKBroker) TodayOrders(ctx context.Context, creds Creds) ([]Order, erro
 	return out, nil
 }
 
+const (
+	// DefaultHistoryOrdersDays is the default lookback window for HistoryOrders.
+	DefaultHistoryOrdersDays = 14
+	// DefaultHistoryOrdersLimit is the default max order count returned by HistoryOrders.
+	DefaultHistoryOrdersLimit = 500
+	// MaxHistoryOrdersLimit caps paginated history order pulls to prevent unbounded memory growth.
+	MaxHistoryOrdersLimit = 1000
+	maxHistoryOrderPages  = 10
+)
+
+func parseOrderTimestamp(raw string) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+		if n > 1_000_000_000_000 {
+			return n / 1000
+		}
+		return n
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05", "2006-01-02T15:04:05"} {
+		if ts, err := time.Parse(layout, s); err == nil {
+			return ts.Unix()
+		}
+	}
+	return 0
+}
+
+func orderSortTimestamp(o Order) int64 {
+	if ts := parseOrderTimestamp(o.SubmittedAt); ts > 0 {
+		return ts
+	}
+	return parseOrderTimestamp(o.UpdatedAt)
+}
+
+type historyOrdersPageFunc func(ctx context.Context, startAt, endAt int64) ([]Order, bool, error)
+
+// fetchHistoryOrdersWindow pulls paginated history orders across [startAt, endAt],
+// deduplicates by OrderID, sorts newest-first, and caps at maxCount (<=0 defaults
+// to MaxHistoryOrdersLimit so time-window callers never silently truncate early).
+func fetchHistoryOrdersWindow(
+	ctx context.Context,
+	fetch historyOrdersPageFunc,
+	startAt, endAt time.Time,
+	maxCount int,
+) ([]Order, error) {
+	if fetch == nil {
+		return nil, nil
+	}
+	if endAt.IsZero() {
+		endAt = time.Now()
+	}
+	if startAt.IsZero() || !startAt.Before(endAt) {
+		startAt = endAt.Add(-DefaultHistoryOrdersDays * 24 * time.Hour)
+	}
+	capLimit := maxCount
+	if capLimit <= 0 || capLimit > MaxHistoryOrdersLimit {
+		capLimit = MaxHistoryOrdersLimit
+	}
+	curStart := startAt.Unix()
+	curEnd := endAt.Unix()
+	if curEnd <= curStart {
+		return nil, nil
+	}
+
+	seen := make(map[string]struct{})
+	collected := make([]Order, 0, min(capLimit, 128))
+	for page := 0; page < maxHistoryOrderPages; page++ {
+		rows, hasMore, err := fetch(ctx, curStart, curEnd)
+		if err != nil {
+			return nil, err
+		}
+		if len(rows) == 0 {
+			break
+		}
+		added := 0
+		var minTS int64
+		for _, o := range rows {
+			if ts := orderSortTimestamp(o); ts > 0 && (minTS == 0 || ts < minTS) {
+				minTS = ts
+			}
+			oid := strings.TrimSpace(o.OrderID)
+			if oid != "" {
+				if _, dup := seen[oid]; dup {
+					continue
+				}
+				seen[oid] = struct{}{}
+			}
+			collected = append(collected, o)
+			added++
+		}
+		if !hasMore || added == 0 || len(collected) >= capLimit {
+			break
+		}
+		if minTS <= 0 {
+			break
+		}
+		nextEnd := minTS
+		if nextEnd >= curEnd {
+			nextEnd = curEnd - 1
+		}
+		if nextEnd < curStart {
+			break
+		}
+		curEnd = nextEnd
+	}
+
+	sort.SliceStable(collected, func(i, j int) bool {
+		ti := orderSortTimestamp(collected[i])
+		tj := orderSortTimestamp(collected[j])
+		if ti != tj {
+			return ti > tj
+		}
+		return false
+	})
+	if len(collected) > capLimit {
+		collected = collected[:capLimit]
+	}
+	return collected, nil
+}
+
+// HistoryOrders returns recent broker history orders over the past 14 days.
+// Parameter limit is the maximum number of orders to return (NOT days):
+// <=0 defaults to DefaultHistoryOrdersLimit (500), capped at MaxHistoryOrdersLimit (1000).
+// For explicit day/time-window reconciliation without premature truncation, use
+// HistoryOrdersWindow or HistoryOrdersDays.
 func (s *SDKBroker) HistoryOrders(ctx context.Context, creds Creds, limit int) ([]Order, error) {
 	if !creds.Configured() {
 		return nil, nil
 	}
 	if limit <= 0 {
-		limit = 50
+		limit = DefaultHistoryOrdersLimit
 	}
-	if limit > 1000 {
-		limit = 1000
+	if limit > MaxHistoryOrdersLimit {
+		limit = MaxHistoryOrdersLimit
+	}
+	now := time.Now()
+	return s.HistoryOrdersWindow(ctx, creds, now.Add(-DefaultHistoryOrdersDays*24*time.Hour), now, limit)
+}
+
+// HistoryOrdersWindow fetches history orders within [startAt, endAt], following
+// broker hasMore pagination up to maxCount (<=0 pulls up to MaxHistoryOrdersLimit).
+func (s *SDKBroker) HistoryOrdersWindow(ctx context.Context, creds Creds, startAt, endAt time.Time, maxCount int) ([]Order, error) {
+	if !creds.Configured() {
+		return nil, nil
 	}
 	tctx, err := acquireTradeCtxCtx(ctx, creds)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
-	rows, hasMore, err := tctx.HistoryOrders(ctx, &trade.GetHistoryOrders{
-		StartAt: now.Add(-14 * 24 * time.Hour).Unix(),
-		EndAt:   now.Unix(),
-	})
-	if err != nil {
-		return nil, err
-	}
-	_ = hasMore
-	if len(rows) > limit {
-		rows = rows[:limit]
-	}
-	out := make([]Order, 0, len(rows))
-	for _, o := range rows {
-		if o == nil {
-			continue
+	return fetchHistoryOrdersWindow(ctx, func(c context.Context, sAt, eAt int64) ([]Order, bool, error) {
+		rows, hasMore, qerr := tctx.HistoryOrders(c, &trade.GetHistoryOrders{
+			StartAt: sAt,
+			EndAt:   eAt,
+		})
+		if qerr != nil {
+			return nil, false, qerr
 		}
-		out = append(out, mapSDKOrder(o))
+		out := make([]Order, 0, len(rows))
+		for _, o := range rows {
+			if o == nil {
+				continue
+			}
+			out = append(out, mapSDKOrder(o))
+		}
+		return out, hasMore, nil
+	}, startAt, endAt, maxCount)
+}
+
+// HistoryOrdersDays fetches history orders over the last `days` days (1..90,
+// default 14) with up to maxCount entries (<=0 defaults to DefaultHistoryOrdersLimit).
+func (s *SDKBroker) HistoryOrdersDays(ctx context.Context, creds Creds, days, maxCount int) ([]Order, error) {
+	if days <= 0 {
+		days = DefaultHistoryOrdersDays
 	}
-	return out, nil
+	if days > 90 {
+		days = 90
+	}
+	if maxCount <= 0 {
+		maxCount = DefaultHistoryOrdersLimit
+	}
+	now := time.Now()
+	return s.HistoryOrdersWindow(ctx, creds, now.Add(-time.Duration(days)*24*time.Hour), now, maxCount)
 }
 
 func (s *SDKBroker) FindOrder(ctx context.Context, creds Creds, orderID string) (Order, string, bool, error) {
@@ -271,7 +424,7 @@ func (s *SDKBroker) FindOrder(ctx context.Context, creds Creds, orderID string) 
 			return o, "today", true, nil
 		}
 	}
-	history, err := s.HistoryOrders(ctx, creds, 100)
+	history, err := s.HistoryOrders(ctx, creds, DefaultHistoryOrdersLimit)
 	if err != nil {
 		return Order{}, "", false, err
 	}
@@ -365,6 +518,9 @@ func (s *SDKBroker) SubmitOrder(ctx context.Context, creds Creds, req SubmitReq)
 	}
 	if !creds.Configured() {
 		return SubmitResult{Configured: false, OK: false, Message: "长桥凭据未配置"}
+	}
+	if conflict := ValidateSymbolMarketConflict(req.Symbol, req.Market); conflict != "" {
+		return SubmitResult{Configured: true, OK: false, Message: conflict}
 	}
 	ot := NormalizeOrderType(req.OrderType)
 	price := req.Price
@@ -507,21 +663,164 @@ func isOpenStatus(status string) bool {
 }
 
 // HaltState is the Redis sfp:trade:halt payload.
+// By keeps type `any` for source compatibility with callers passing int userIDs
+// or string actors; MarshalJSON always encodes `by` as a JSON string so payloads
+// remain 100% interoperable with services/sfpshared/halt.State, and UnmarshalJSON
+// accepts both legacy JSON numbers (e.g. 1) and strings (e.g. "1"/"admin").
 type HaltState struct {
 	Halted bool   `json:"halted"`
 	Reason string `json:"reason"`
-	By     any    `json:"by"`
-	At     string `json:"at"`
+	By     any    `json:"by,omitempty"`
+	At     string `json:"at,omitempty"`
+}
+
+type haltStateWire struct {
+	Halted bool   `json:"halted"`
+	Reason string `json:"reason"`
+	By     string `json:"by,omitempty"`
+	At     string `json:"at,omitempty"`
+}
+
+func formatHaltBy(v any) (string, error) {
+	switch x := v.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return strings.TrimSpace(x), nil
+	case int:
+		return strconv.Itoa(x), nil
+	case int8:
+		return strconv.FormatInt(int64(x), 10), nil
+	case int16:
+		return strconv.FormatInt(int64(x), 10), nil
+	case int32:
+		return strconv.FormatInt(int64(x), 10), nil
+	case int64:
+		return strconv.FormatInt(x, 10), nil
+	case uint:
+		return strconv.FormatUint(uint64(x), 10), nil
+	case uint8:
+		return strconv.FormatUint(uint64(x), 10), nil
+	case uint16:
+		return strconv.FormatUint(uint64(x), 10), nil
+	case uint32:
+		return strconv.FormatUint(uint64(x), 10), nil
+	case uint64:
+		return strconv.FormatUint(x, 10), nil
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return "", errors.New("invalid non-finite halt actor")
+		}
+		if x == math.Trunc(x) && x >= math.MinInt64 && x <= math.MaxInt64 {
+			return strconv.FormatInt(int64(x), 10), nil
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64), nil
+	case float32:
+		return formatHaltBy(float64(x))
+	case json.Number:
+		return strings.TrimSpace(x.String()), nil
+	case fmt.Stringer:
+		return strings.TrimSpace(x.String()), nil
+	default:
+		return strings.TrimSpace(fmt.Sprint(v)), nil
+	}
+}
+
+// ByString returns the normalized string representation of HaltState.By.
+func (h HaltState) ByString() string {
+	s, err := formatHaltBy(h.By)
+	if err != nil {
+		return ""
+	}
+	return s
+}
+
+// MarshalJSON always emits `by` as a string (omitted when empty) with the exact
+// wire schema expected by sfpshared/halt.State.
+func (h HaltState) MarshalJSON() ([]byte, error) {
+	byStr, err := formatHaltBy(h.By)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(haltStateWire{
+		Halted: h.Halted,
+		Reason: h.Reason,
+		By:     byStr,
+		At:     h.At,
+	})
+}
+
+// UnmarshalJSON parses halt JSON with strict unknown-field rejection (matching
+// sfpshared/halt.Parse) while normalizing numeric or string `by` into a string.
+func (h *HaltState) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("halt state payload must be a JSON object")
+	}
+	type haltStateRaw struct {
+		Halted bool            `json:"halted"`
+		Reason string          `json:"reason"`
+		By     json.RawMessage `json:"by"`
+		At     string          `json:"at"`
+	}
+	var raw haltStateRaw
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("unexpected trailing data in halt payload")
+	}
+	byStr := ""
+	byTrim := bytes.TrimSpace(raw.By)
+	if len(byTrim) > 0 && !bytes.Equal(byTrim, []byte("null")) {
+		switch {
+		case byTrim[0] == '"':
+			var s string
+			if err := json.Unmarshal(byTrim, &s); err != nil {
+				return err
+			}
+			byStr = strings.TrimSpace(s)
+		case byTrim[0] == '-' || (byTrim[0] >= '0' && byTrim[0] <= '9'):
+			var num json.Number
+			ndec := json.NewDecoder(bytes.NewReader(byTrim))
+			ndec.UseNumber()
+			if err := ndec.Decode(&num); err != nil {
+				return err
+			}
+			if err := ndec.Decode(&struct{}{}); err != io.EOF {
+				return errors.New("invalid numeric by field in halt payload")
+			}
+			if i, err := num.Int64(); err == nil {
+				byStr = strconv.FormatInt(i, 10)
+			} else if f, err := num.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				byStr = strconv.FormatFloat(f, 'f', -1, 64)
+			} else {
+				return errors.New("non-finite numeric by field in halt payload")
+			}
+		default:
+			return fmt.Errorf("unsupported halt by type: %s", string(byTrim))
+		}
+	}
+	*h = HaltState{
+		Halted: raw.Halted,
+		Reason: raw.Reason,
+		By:     byStr,
+		At:     raw.At,
+	}
+	return nil
 }
 
 // ParseHalt parses sfp:trade:halt JSON with Fail-Closed semantics:
 // corrupt non-empty payloads are treated as halted instead of silently allowing orders.
 func ParseHalt(raw string) HaltState {
-	if strings.TrimSpace(raw) == "" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return HaltState{}
 	}
 	var h HaltState
-	if err := json.Unmarshal([]byte(raw), &h); err != nil {
+	if err := json.Unmarshal([]byte(trimmed), &h); err != nil {
 		return HaltState{Halted: true, Reason: "停机配置解析异常(Fail-Closed)"}
 	}
 	return h

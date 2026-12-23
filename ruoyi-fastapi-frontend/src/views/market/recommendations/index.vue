@@ -51,7 +51,26 @@
       :title="mood.hint || (moodFailed ? '舆情加载超时，可点击「刷新情绪」重试。' : '定时任务可在「任务中心 / 自动分析任务」改 cron 与启停。')"
     />
     <el-alert v-if="highImpactMacro.length" class="mb16" type="warning" show-icon :closable="false" :title="`宏观事件防御提示：${highImpactMacro.slice(0, 2).map(event => `${event.eventDate || '--'} ${event.title || '高影响事件'} (${event.impactLevel || '防御激活'})`).join('；')}，请关注波动与仓位风险。`" />
-    <el-card shadow="never" class="panel-card mb16"><template #header><span class="panel-title">近 5 日逻辑证伪追踪</span></template><el-table v-if="triggeredFalsifications.length" :data="triggeredFalsifications" size="small"><el-table-column prop="symbol" label="标的" width="110"/><el-table-column label="触发预警" min-width="220"><template #default="{ row }">{{ row.reason || row.triggerMetric || '选股逻辑已触发' }}</template></el-table-column><el-table-column label="核验日期" width="160"><template #default="{ row }">{{ row.checkDate || row.updateTime || '--' }}</template></el-table-column></el-table><el-empty v-else :image-size="42" :description="falsificationUnavailable ? '证伪追踪暂不可用' : '近 5 日暂无已触发预警'" /></el-card>
+    <el-card shadow="never" class="panel-card mb16">
+      <template #header>
+        <div class="panel-header">
+          <span class="panel-title">近 5 日逻辑证伪追踪</span>
+          <el-button v-if="falsificationUnavailable" link type="primary" size="small" @click="loadPhase5Signals">重试</el-button>
+        </div>
+      </template>
+      <el-table v-if="triggeredFalsifications.length" :data="triggeredFalsifications" size="small">
+        <el-table-column prop="symbol" label="标的" width="110" />
+        <el-table-column label="触发预警" min-width="220">
+          <template #default="{ row }">{{ row.reason || row.triggerMetric || '选股逻辑已触发' }}</template>
+        </el-table-column>
+        <el-table-column label="核验日期" width="160">
+          <template #default="{ row }">{{ row.checkDate || row.updateTime || '--' }}</template>
+        </el-table-column>
+      </el-table>
+      <el-empty v-else :image-size="42" :description="falsificationUnavailable ? '证伪追踪加载失败，请点击重试' : '近 5 日暂无已触发预警'">
+        <el-button v-if="falsificationUnavailable" size="small" type="primary" plain @click="loadPhase5Signals">重新加载</el-button>
+      </el-empty>
+    </el-card>
 
     <el-row :gutter="12" class="mb16">
       <el-col :xs="24" :sm="8" v-for="card in marketCards" :key="card.market">
@@ -67,136 +86,155 @@
       </el-col>
     </el-row>
 
-    <el-card v-if="btRows.length" shadow="never" class="panel-card mb16">
-      <template #header>
-        <div class="panel-header">
-          <span class="panel-title">选股回测</span>
-          <span class="panel-sub">新版 = 10-28 起按市场分开；收益为入选后收盘价复利，超额 = 减同市场指数</span>
-        </div>
-      </template>
-      <el-table :data="btRows" size="small" border>
-        <el-table-column prop="ver" label="版本" width="70" />
-        <el-table-column prop="market" label="市场" width="70" />
-        <el-table-column prop="recommendation" label="建议" width="100" />
-      <el-table-column v-for="h in [1, 5, 10, 20]" :key="h" :label="h + '日 命中/超额'" align="right">
-          <template #default="{ row }">
-          <template v-if="row['h' + h]">
-              <span class="mono">{{ row['h' + h].n }}只 · {{ Math.round(row['h' + h].hitRate) }}% · </span>
-              <span class="mono" :class="chgClass(row['h' + h].avgExcess ?? row['h' + h].avgRet)">{{ fmtPct(row['h' + h].avgExcess ?? row['h' + h].avgRet) }}</span>
-            <span class="mono"> · 盈亏比 {{ fmtNum2(row['h' + h].profitLossRatio ?? row['h' + h].profitFactor) }} · 中位 {{ fmtPct(row['h' + h].medianRet ?? row['h' + h].medianReturnPct ?? row['h' + h].medianReturn) }} · IR {{ fmtNum2(row['h' + h].excessIr ?? row['h' + h].excessIR) }}</span>
-            </template>
-            <span v-else class="mono">--</span>
-          </template>
-        </el-table-column>
-      </el-table>
-    </el-card>
-
-    <el-card v-if="performanceRows.length || attributionRows.length || attributionReady" shadow="never" class="panel-card mb16">
-      <template #header><span class="panel-title">推荐后表现与多维归因</span></template>
-      <el-table v-if="performanceRows.length" :data="performanceRows" size="small" border class="mb16">
-        <el-table-column prop="symbol" label="标的" width="130" />
-        <el-table-column prop="tradeDate" label="推荐日" width="115" />
-        <el-table-column label="毛收益" align="right"><template #default="{ row }">{{ fmtPct(row.returnPct ?? row.grossReturnPct) }}</template></el-table-column>
-        <el-table-column label="净收益" align="right"><template #default="{ row }"><span :class="chgClass(row.netReturnPct)">{{ fmtPct(row.netReturnPct) }}</span></template></el-table-column>
-        <el-table-column label="毛/净超额" align="right"><template #default="{ row }">{{ fmtPct(row.excessPct) }} / {{ fmtPct(row.netExcessPct) }}</template></el-table-column>
-      </el-table>
-      <el-table v-if="attributionRows.length" :data="attributionRows" size="small" border>
-        <el-table-column prop="factor" label="归因维度" min-width="130"><template #default="{ row }">{{ row.factor || row.name || row.dimension || '--' }}</template></el-table-column>
-        <el-table-column prop="contribution" label="贡献" align="right"><template #default="{ row }">{{ fmtPct(row.contribution ?? row.contributionPct ?? row.value) }}</template></el-table-column>
-        <el-table-column prop="sampleCount" label="样本数" width="100" />
-      </el-table>
-      <el-empty v-if="attributionReady && !attributionRows.length" :image-size="48" description="当前无可用多维归因数据" />
-    </el-card>
-
-    <el-card v-if="lrnRows.length" shadow="never" class="panel-card mb16">
-      <template #header>
-        <div class="panel-header">
-          <div>
-            <span class="panel-title">自学习权重</span>
-            <span class="panel-sub" style="margin-left: 8px">Purged+Embargo Walk-Forward CV + DSR + BH-FDR 多重检验门控（每周六 09:00 调优，扣成本）</span>
+    <el-card shadow="never" class="panel-card mb16">
+      <el-tabs v-model="insightTab" @tab-change="onInsightTabChange">
+        <el-tab-pane label="ML 模型与 A/B 监控" name="ml">
+          <div v-loading="mlLoading">
+            <el-alert
+              v-if="mlError"
+              type="warning"
+              show-icon
+              :closable="false"
+              class="mb16"
+              :title="`ML 模型监控加载失败：${mlError}`"
+            >
+              <template #default>
+                <el-button link type="primary" size="small" @click="loadMlAndAb(true)">重新加载</el-button>
+              </template>
+            </el-alert>
+            <div v-if="aiAbFiltered.length" class="ab-strip mb16">
+              <div v-for="ab in aiAbFiltered" :key="ab.market + '|' + ab.horizon" class="ab-chip" :class="{ degraded: ab.aiDegraded }">
+                <span class="ab-mkt">{{ marketLabel(ab.market) }} {{ ab.horizon }}D A/B</span>
+                <span class="mono">
+                  AI覆写 {{ ab.overrideCount || 0 }}/{{ ab.samplePicks || 0 }}期 ·
+                  ΔAlpha <b :class="chgClass(ab.deltaAlpha)">{{ fmtPct(ab.deltaAlpha) }}</b>
+                  <template v-if="ab.tStat != null"> (t={{ Number(ab.tStat).toFixed(2) }})</template>
+                </span>
+                <el-tag v-if="ab.aiDegraded" size="small" type="danger" effect="dark">已降级为仅解释</el-tag>
+                <el-tag v-else size="small" type="success" effect="plain">增量有效</el-tag>
+              </div>
+            </div>
+            <el-table v-if="mlEvalFiltered.length" :data="mlEvalFiltered" size="small" border>
+              <el-table-column type="expand"><template #default="{ row }"><div class="ml-eval-expand mono"><span>净Top5/10超额：{{ fmtPct(row.netTop5Excess ?? row.netTop5ExcessPct) }} / {{ fmtPct(row.netTop10Excess ?? row.netTop10ExcessPct) }}</span><span>最大回撤：{{ fmtPct(row.maxDrawdown) }}</span><span>成交率：{{ fmtPct(row.fillRate) }}</span><span>PIT 校验：{{ row.pitVerified === true ? '通过' : row.pitVerified === false ? '失败' : '--' }}</span><span>成本敏感性：{{ fmtPct(row.sensitivity) }}</span><span>单调性 Spearman：{{ fmtNum3(row.monoSpearman) }}</span><span>Top-Bottom Spread：{{ fmtPct(row.topBottomSpread) }}</span><span>概念漂移：{{ row.conceptDrift === true ? '是' : row.conceptDrift === false ? '否' : fmtNum2(row.weightedPsi) }}</span><span>Shadow Mode：{{ (row.shadowMode ?? (row.gatePassed === false)) ? '启用（影子评估）' : '关闭' }}</span></div></template></el-table-column>
+              <el-table-column label="市场/周期" width="110">
+                <template #default="{ row }"><span class="mono">{{ marketLabel(row.market) }} · {{ row.horizon }}D</span></template>
+              </el-table-column>
+              <el-table-column label="模型" width="110">
+                <template #default="{ row }">{{ mlModelText(row.modelName) }}</template>
+              </el-table-column>
+              <el-table-column label="OOS RankIC/IR" width="145" align="right">
+                <template #default="{ row }">
+                  <span class="mono">{{ fmtNum3(row.rankIcMean) }} / {{ fmtNum2(row.rankIcIr) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="DSR / BH-FDR" width="145" align="right">
+                <template #default="{ row }">
+                  <span class="mono">{{ fmtNum2(row.dsr) }} / {{ fmtNum3(row.bhFdrP) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="校准 Brier (原→校)" width="175" align="right">
+                <template #default="{ row }">
+                  <span class="mono">{{ fmtNum3(row.rawBrier) }} → {{ fmtNum3(row.calibratedBrier) }} ({{ row.calibrationMethod || 'none' }})</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="特征 PSI" width="120" align="center">
+                <template #default="{ row }">
+                  <el-tag size="small" :type="psiTagType(row.psiStatus)" effect="plain">
+                    {{ psiText(row.psiStatus) }} {{ fmtNum2(row.psiMax) }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="净Top5/10超额" width="150" align="right"><template #default="{ row }">{{ fmtPct(row.netTop5Excess ?? row.netTop5ExcessPct) }} / {{ fmtPct(row.netTop10Excess ?? row.netTop10ExcessPct) }}</template></el-table-column>
+              <el-table-column label="回撤/成交率" width="130" align="right"><template #default="{ row }">{{ fmtPct(row.maxDrawdown) }} / {{ fmtPct(row.fillRate) }}</template></el-table-column>
+              <el-table-column label="PIT / 成本" width="125" align="center"><template #default="{ row }"><el-tag size="small" :type="row.pitVerified === false ? 'danger' : row.pitVerified === true ? 'success' : 'info'">PIT {{ row.pitVerified === false ? '失败' : row.pitVerified === true ? '通过' : '--' }}</el-tag><span> {{ fmtPct(row.sensitivity) }}</span></template></el-table-column>
+              <el-table-column label="单调性 / 漂移" width="160" align="right"><template #default="{ row }">{{ fmtNum3(row.monoSpearman) }} / {{ fmtPct(row.topBottomSpread) }} · {{ row.conceptDrift ? '有漂移' : fmtNum2(row.weightedPsi) }}</template></el-table-column>
+              <el-table-column label="影子模式" width="90" align="center"><template #default="{ row }"><el-tag v-if="row.shadowMode ?? (row.gatePassed === false)" size="small" type="warning">Shadow</el-tag><span v-else>--</span></template></el-table-column>
+              <el-table-column label="门控状态" min-width="200" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <el-tag size="small" :type="row.gatePassed === false ? 'warning' : 'success'" effect="plain" style="margin-right: 6px">
+                    {{ row.gatePassed === false ? '未通过' : '通过' }}
+                  </el-tag>
+                  <span>{{ row.gateReason || '--' }}</span>
+                </template>
+              </el-table-column>
+            </el-table>
+            <el-empty v-else-if="!mlLoading && !mlError" :image-size="48" description="暂无 ML 排序模型监控数据" />
+            <div v-if="mlTrendRows.length" ref="mlTrendRef" class="ml-trend-chart" />
           </div>
-          <el-button v-if="lrnHistory.length" size="small" plain @click="lrnLogOpen = true">运行日志 ({{ lrnHistory.length }})</el-button>
-        </div>
-      </template>
-      <el-table :data="lrnRows" size="small" border>
-        <el-table-column prop="market" label="市场" width="70" />
-        <el-table-column label="当前版本" width="90"><template #default="{ row }"><span class="mono">v{{ row.version }}</span></template></el-table-column>
-        <el-table-column prop="preset" label="权重" width="130" />
-        <el-table-column prop="rule" label="打分规则" width="88" />
-        <el-table-column prop="activatedAt" label="生效" width="140" />
-        <el-table-column label="回测表现" min-width="190">
-          <template #default="{ row }"><span class="mono">{{ row.perfText || '--' }}</span></template>
-        </el-table-column>
-        <el-table-column label="最近一次" min-width="240">
-          <template #default="{ row }"><span class="mono">{{ row.runAt || '--' }} {{ row.decision || '' }}</span> {{ row.reason || '' }}</template>
-        </el-table-column>
-      </el-table>
-    </el-card>
+        </el-tab-pane>
 
-    <el-card v-if="mlEvalFiltered.length || aiAbFiltered.length" shadow="never" class="panel-card mb16">
-      <template #header>
-        <div class="panel-header">
-          <span class="panel-title">ML 排序模型监控与 AI 增量 Alpha 归因</span>
-          <span class="panel-sub">时间衰减 Ridge + 轻量 LightGBM Ranker（Purged/Embargo CV、DSR、Brier 校准、PSI 漂移及 A/B 门控）</span>
-        </div>
-      </template>
-      <div v-if="aiAbFiltered.length" class="ab-strip mb16">
-        <div v-for="ab in aiAbFiltered" :key="ab.market + '|' + ab.horizon" class="ab-chip" :class="{ degraded: ab.aiDegraded }">
-          <span class="ab-mkt">{{ marketLabel(ab.market) }} {{ ab.horizon }}D A/B</span>
-          <span class="mono">
-            AI覆写 {{ ab.overrideCount || 0 }}/{{ ab.samplePicks || 0 }}期 ·
-            ΔAlpha <b :class="chgClass(ab.deltaAlpha)">{{ fmtPct(ab.deltaAlpha) }}</b>
-            <template v-if="ab.tStat != null"> (t={{ Number(ab.tStat).toFixed(2) }})</template>
-          </span>
-          <el-tag v-if="ab.aiDegraded" size="small" type="danger" effect="dark">已降级为仅解释</el-tag>
-          <el-tag v-else size="small" type="success" effect="plain">增量有效</el-tag>
-        </div>
-      </div>
-      <el-table v-if="mlEvalFiltered.length" :data="mlEvalFiltered" size="small" border>
-        <el-table-column type="expand"><template #default="{ row }"><div class="ml-eval-expand mono"><span>净Top5/10超额：{{ fmtPct(row.netTop5Excess ?? row.netTop5ExcessPct) }} / {{ fmtPct(row.netTop10Excess ?? row.netTop10ExcessPct) }}</span><span>最大回撤：{{ fmtPct(row.maxDrawdown) }}</span><span>成交率：{{ fmtPct(row.fillRate) }}</span><span>PIT 校验：{{ row.pitVerified === true ? '通过' : row.pitVerified === false ? '失败' : '--' }}</span><span>成本敏感性：{{ fmtPct(row.sensitivity) }}</span><span>单调性 Spearman：{{ fmtNum3(row.monoSpearman) }}</span><span>Top-Bottom Spread：{{ fmtPct(row.topBottomSpread) }}</span><span>概念漂移：{{ row.conceptDrift === true ? '是' : row.conceptDrift === false ? '否' : fmtNum2(row.weightedPsi) }}</span><span>Shadow Mode：{{ (row.shadowMode ?? (row.gatePassed === false)) ? '启用（影子评估）' : '关闭' }}</span></div></template></el-table-column>
-        <el-table-column label="市场/周期" width="110">
-          <template #default="{ row }"><span class="mono">{{ marketLabel(row.market) }} · {{ row.horizon }}D</span></template>
-        </el-table-column>
-        <el-table-column label="模型" width="110">
-          <template #default="{ row }">{{ mlModelText(row.modelName) }}</template>
-        </el-table-column>
-        <el-table-column label="OOS RankIC/IR" width="145" align="right">
-          <template #default="{ row }">
-            <span class="mono">{{ fmtNum3(row.rankIcMean) }} / {{ fmtNum2(row.rankIcIr) }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="DSR / BH-FDR" width="145" align="right">
-          <template #default="{ row }">
-            <span class="mono">{{ fmtNum2(row.dsr) }} / {{ fmtNum3(row.bhFdrP) }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="校准 Brier (原→校)" width="175" align="right">
-          <template #default="{ row }">
-            <span class="mono">{{ fmtNum3(row.rawBrier) }} → {{ fmtNum3(row.calibratedBrier) }} ({{ row.calibrationMethod || 'none' }})</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="特征 PSI" width="120" align="center">
-          <template #default="{ row }">
-            <el-tag size="small" :type="psiTagType(row.psiStatus)" effect="plain">
-              {{ psiText(row.psiStatus) }} {{ fmtNum2(row.psiMax) }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="净Top5/10超额" width="150" align="right"><template #default="{ row }">{{ fmtPct(row.netTop5Excess ?? row.netTop5ExcessPct) }} / {{ fmtPct(row.netTop10Excess ?? row.netTop10ExcessPct) }}</template></el-table-column>
-        <el-table-column label="回撤/成交率" width="130" align="right"><template #default="{ row }">{{ fmtPct(row.maxDrawdown) }} / {{ fmtPct(row.fillRate) }}</template></el-table-column>
-        <el-table-column label="PIT / 成本" width="125" align="center"><template #default="{ row }"><el-tag size="small" :type="row.pitVerified === false ? 'danger' : row.pitVerified === true ? 'success' : 'info'">PIT {{ row.pitVerified === false ? '失败' : row.pitVerified === true ? '通过' : '--' }}</el-tag><span> {{ fmtPct(row.sensitivity) }}</span></template></el-table-column>
-        <el-table-column label="单调性 / 漂移" width="160" align="right"><template #default="{ row }">{{ fmtNum3(row.monoSpearman) }} / {{ fmtPct(row.topBottomSpread) }} · {{ row.conceptDrift ? '有漂移' : fmtNum2(row.weightedPsi) }}</template></el-table-column>
-        <el-table-column label="影子模式" width="90" align="center"><template #default="{ row }"><el-tag v-if="row.shadowMode ?? (row.gatePassed === false)" size="small" type="warning">Shadow</el-tag><span v-else>--</span></template></el-table-column>
-        <el-table-column label="门控状态" min-width="200" show-overflow-tooltip>
-          <template #default="{ row }">
-            <el-tag size="small" :type="row.gatePassed === false ? 'warning' : 'success'" effect="plain" style="margin-right: 6px">
-              {{ row.gatePassed === false ? '未通过' : '通过' }}
-            </el-tag>
-            <span>{{ row.gateReason || '--' }}</span>
-          </template>
-        </el-table-column>
-      </el-table>
-      <div v-if="mlTrendRows.length" ref="mlTrendRef" class="ml-trend-chart" />
+        <el-tab-pane label="选股回测" name="backtest">
+          <div v-loading="btLoading">
+            <div class="panel-sub mb16">新版 = 10-28 起按市场分开；收益为入选后收盘价复利，超额 = 减同市场指数</div>
+            <el-table v-if="btRows.length" :data="btRows" size="small" border>
+              <el-table-column prop="ver" label="版本" width="70" />
+              <el-table-column prop="market" label="市场" width="70" />
+              <el-table-column prop="recommendation" label="建议" width="100" />
+              <el-table-column v-for="h in [1, 5, 10, 20]" :key="h" :label="h + '日 命中/超额'" align="right">
+                <template #default="{ row }">
+                  <template v-if="row['h' + h]">
+                    <span class="mono">{{ row['h' + h].n }}只 · {{ Math.round(row['h' + h].hitRate) }}% · </span>
+                    <span class="mono" :class="chgClass(row['h' + h].avgExcess ?? row['h' + h].avgRet)">{{ fmtPct(row['h' + h].avgExcess ?? row['h' + h].avgRet) }}</span>
+                    <span class="mono"> · 盈亏比 {{ fmtNum2(row['h' + h].profitLossRatio ?? row['h' + h].profitFactor) }} · 中位 {{ fmtPct(row['h' + h].medianRet ?? row['h' + h].medianReturnPct ?? row['h' + h].medianReturn) }} · IR {{ fmtNum2(row['h' + h].excessIr ?? row['h' + h].excessIR) }}</span>
+                  </template>
+                  <span v-else class="mono">--</span>
+                </template>
+              </el-table-column>
+            </el-table>
+            <el-empty v-else-if="!btLoading" :image-size="48" :description="btError ? `选股回测加载失败：${btError}` : '暂无选股回测统计'">
+              <el-button v-if="btError" size="small" type="primary" plain @click="loadBacktest(true)">重新加载</el-button>
+            </el-empty>
+          </div>
+        </el-tab-pane>
+
+        <el-tab-pane label="推荐后表现与归因" name="perf">
+          <div v-loading="perfLoading">
+            <el-alert v-if="perfError" type="warning" show-icon :closable="false" class="mb16" :title="`表现与归因加载失败：${perfError}`">
+              <template #default>
+                <el-button link type="primary" size="small" @click="loadPerformanceAndAttribution(true)">重新加载</el-button>
+              </template>
+            </el-alert>
+            <el-table v-if="performanceRows.length" :data="performanceRows" size="small" border class="mb16">
+              <el-table-column prop="symbol" label="标的" width="130" />
+              <el-table-column prop="tradeDate" label="推荐日" width="115" />
+              <el-table-column label="毛收益" align="right"><template #default="{ row }">{{ fmtPct(row.returnPct ?? row.grossReturnPct) }}</template></el-table-column>
+              <el-table-column label="净收益" align="right"><template #default="{ row }"><span :class="chgClass(row.netReturnPct)">{{ fmtPct(row.netReturnPct) }}</span></template></el-table-column>
+              <el-table-column label="毛/净超额" align="right"><template #default="{ row }">{{ fmtPct(row.excessPct) }} / {{ fmtPct(row.netExcessPct) }}</template></el-table-column>
+            </el-table>
+            <el-table v-if="attributionRows.length" :data="attributionRows" size="small" border>
+              <el-table-column prop="factor" label="归因维度" min-width="130"><template #default="{ row }">{{ row.factor || row.name || row.dimension || '--' }}</template></el-table-column>
+              <el-table-column prop="contribution" label="贡献" align="right"><template #default="{ row }">{{ fmtPct(row.contribution ?? row.contributionPct ?? row.value) }}</template></el-table-column>
+              <el-table-column prop="sampleCount" label="样本数" width="100" />
+            </el-table>
+            <el-empty v-if="!perfLoading && !perfError && !performanceRows.length && !attributionRows.length" :image-size="48" description="当前无可用表现与多维归因数据" />
+          </div>
+        </el-tab-pane>
+
+        <el-tab-pane label="自学习权重" name="learner">
+          <div v-loading="lrnLoading">
+            <div class="panel-header mb16">
+              <span class="panel-sub">Purged+Embargo Walk-Forward CV + DSR + BH-FDR 多重检验门控（每周六 09:00 调优，扣成本）</span>
+              <el-button v-if="lrnHistory.length" size="small" plain @click="lrnLogOpen = true">运行日志 ({{ lrnHistory.length }})</el-button>
+            </div>
+            <el-table v-if="lrnRows.length" :data="lrnRows" size="small" border>
+              <el-table-column prop="market" label="市场" width="70" />
+              <el-table-column label="当前版本" width="90"><template #default="{ row }"><span class="mono">v{{ row.version }}</span></template></el-table-column>
+              <el-table-column prop="preset" label="权重" width="130" />
+              <el-table-column prop="rule" label="打分规则" width="88" />
+              <el-table-column prop="activatedAt" label="生效" width="140" />
+              <el-table-column label="回测表现" min-width="190">
+                <template #default="{ row }"><span class="mono">{{ row.perfText || '--' }}</span></template>
+              </el-table-column>
+              <el-table-column label="最近一次" min-width="240">
+                <template #default="{ row }"><span class="mono">{{ row.runAt || '--' }} {{ row.decision || '' }}</span> {{ row.reason || '' }}</template>
+              </el-table-column>
+            </el-table>
+            <el-empty v-else-if="!lrnLoading" :image-size="48" :description="lrnError ? `自学习权重加载失败：${lrnError}` : '暂无自学习权重记录'">
+              <el-button v-if="lrnError" size="small" type="primary" plain @click="loadLearner(true)">重新加载</el-button>
+            </el-empty>
+          </div>
+        </el-tab-pane>
+      </el-tabs>
     </el-card>
 
     <el-card v-if="headlines.length" shadow="never" class="panel-card mb16">
@@ -376,7 +414,16 @@
         <p><b>舆情</b> {{ detail.sentimentReview || '--' }}</p>
         <p><b>操作</b> {{ detail.operationAdvice || '--' }}</p>
         <p><b>风险</b> {{ detail.riskWarning || '--' }}</p>
-        <div class="drawer-ml-box mb16"><div class="drawer-ml-title">ML 置信区间与新信号</div><div class="drawer-ml-grid mono"><span>预测区间：{{ fmtNum(mlForRow(detail)?.predCiLow) }} ~ {{ fmtNum(mlForRow(detail)?.predCiHigh) }}</span><span>不确定度：{{ fmtNum2(mlForRow(detail)?.predUncertainty) }}</span><span>聪明钱：{{ smartMoneyMap[detail.symbol]?.score ?? detail.smartMoneyScore ?? '--' }}</span><span>微观结构：{{ microstructureMap[detail.symbol]?.score ?? detail.microstructureScore ?? '--' }}</span><span>F-Score：{{ detail.fScore ?? '--' }}</span></div></div>
+        <div class="drawer-ml-box mb16">
+          <div class="drawer-ml-title">ML 置信区间与新信号</div>
+          <div class="drawer-ml-grid mono">
+            <span>预测区间：{{ fmtNum(mlForRow(detail)?.predCiLow) }} ~ {{ fmtNum(mlForRow(detail)?.predCiHigh) }}</span>
+            <span>不确定度：{{ fmtNum2(mlForRow(detail)?.predUncertainty) }}</span>
+            <span>聪明钱：{{ smartMoneyFor(detail)?.smartMoneyScore ?? detail.smartMoneyScore ?? '--' }}</span>
+            <span>微观结构：{{ microFor(detail)?.microScore ?? detail.microScore ?? detail.microstructureScore ?? '--' }}</span>
+            <span>F-Score：{{ detail.piotroskiFScore ?? detail.fScore ?? detail.metrics?.fScore ?? '--' }}</span>
+          </div>
+        </div>
         <div v-if="detail.upcomingEarningsDate || detail.atrStopLoss != null || detail.atrTakeProfit1 != null || detail.rr20 != null" class="drawer-ml-box mb16">
           <div class="drawer-ml-title">财报与 ATR 风控位</div>
           <div class="drawer-ml-grid mono"><span>下次财报：{{ detail.upcomingEarningsDate || '--' }}</span><span>ATR 止损：{{ fmtNum(detail.atrStopLoss) }}</span><span>ATR 止盈1：{{ fmtNum(detail.atrTakeProfit1) }}</span><span>20日盈亏比：{{ fmtNum2(detail.rr20) }}</span></div>
@@ -478,9 +525,11 @@ import {
   getAlgoAiAb,
   getAlgoDebateAb
 } from '@/api/market'
-import * as echarts from 'echarts'
+import echarts from '@/utils/echarts'
 import ShapWaterfallChart from '@/components/ShapWaterfallChart/index.vue'
 import { useIsPhone } from '@/composables/useIsPhone'
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
+import { symbolKey, fmtRatioAsPct, getPickRecommendationTagType } from '@/utils/symbolKey'
 import { formatEntryBadge, formatMlResonanceBadge, formatDebateGuardBadge, groupDroppedItems } from '@/utils/pickStreakHelper'
 
 const router = useRouter()
@@ -509,11 +558,57 @@ const falsificationUnavailable = ref(false)
 const smartMoneyMap = ref({})
 const microstructureMap = ref({})
 const detailTitle = computed(() => (detail.value ? `${detail.value.name || ''} ${detail.value.symbol || ''}` : '研判'))
-function signalKey(row) { return `${row?.market || ''}:${String(row?.symbol || '').toUpperCase()}` }
-function smartMoneyFor(row) { return smartMoneyMap.value[signalKey(row)] || {} }
-function microFor(row) { return microstructureMap.value[signalKey(row)] || {} }
-function mlForRow(row) { const ml = row?.ml || {}; return { ...(mlPredMap.value[signalKey(row)] || {}), ...ml, predCiLow: ml.mlCiLow ?? ml.predCiLow ?? mlPredMap.value[signalKey(row)]?.predCiLow, predCiHigh: ml.mlCiHigh ?? ml.predCiHigh ?? mlPredMap.value[signalKey(row)]?.predCiHigh, predUncertainty: ml.mlUncertainty ?? ml.predUncertainty ?? mlPredMap.value[signalKey(row)]?.predUncertainty } }
-function hasPhase5RowSignal(row) { return Object.keys(smartMoneyFor(row)).length || Object.keys(microFor(row)).length || row.smartMoneyScore != null || row.microScore != null || row.piotroskiFScore != null || row.fScore != null || row.metrics?.fScore != null }
+const insightTab = ref('ml')
+const loadedTabs = reactive({ ml: false, backtest: false, perf: false, learner: false })
+const btLoading = ref(false)
+const btError = ref('')
+const perfLoading = ref(false)
+const perfError = ref('')
+const lrnLoading = ref(false)
+const lrnError = ref('')
+const mlLoading = ref(false)
+const mlError = ref('')
+
+const latestListReq = useLatestRequest()
+const debateReq = useLatestRequest()
+const phase5Req = useLatestRequest()
+const perfReq = useLatestRequest()
+const mlReq = useLatestRequest()
+let refreshMoodTimer = null
+let runReloadTimer = null
+
+function signalKey(row) {
+  return symbolKey(row?.market, row?.symbol)
+}
+function smartMoneyFor(row) {
+  return smartMoneyMap.value[signalKey(row)] || {}
+}
+function microFor(row) {
+  return microstructureMap.value[signalKey(row)] || {}
+}
+function mlForRow(row) {
+  const key = signalKey(row)
+  const cached = mlPredMap.value[key] || {}
+  const ml = row?.ml || {}
+  return {
+    ...cached,
+    ...ml,
+    predCiLow: ml.mlCiLow ?? ml.predCiLow ?? cached.predCiLow,
+    predCiHigh: ml.mlCiHigh ?? ml.predCiHigh ?? cached.predCiHigh,
+    predUncertainty: ml.mlUncertainty ?? ml.predUncertainty ?? cached.predUncertainty
+  }
+}
+function hasPhase5RowSignal(row) {
+  return Boolean(
+    smartMoneyFor(row)?.smartMoneyScore != null ||
+    microFor(row)?.microScore != null ||
+    row.smartMoneyScore != null ||
+    row.microScore != null ||
+    row.piotroskiFScore != null ||
+    row.fScore != null ||
+    row.metrics?.fScore != null
+  )
+}
 const portfolioSummary = computed(() => latest.value?.portfolio || latest.value?.runs?.find((run) => run?.portfolio)?.portfolio || null)
 const debateABSummary = computed(() => {
   const rows = debateABRows.value
@@ -606,10 +701,7 @@ function fmtPct(v) {
   return `${n > 0 ? '+' : ''}${n.toFixed(2)}%`
 }
 function fmtRiskPct(v) {
-  if (v == null || v === '') return '--'
-  const n = Number(v)
-  if (!Number.isFinite(n)) return '--'
-  return `${(Math.abs(n) <= 1 ? n * 100 : n).toFixed(1)}%`
+  return fmtRatioAsPct(v, 1)
 }
 function isRetained(row) {
   return row?.portfolio?.retained === true || row?.metrics?.retained === true
@@ -632,9 +724,7 @@ function chgClass(v) {
   return n > 0 ? 'up' : 'down'
 }
 function recoType(v) {
-  if (v === '买入' || v === '关注') return 'danger'
-  if (v === '回避') return 'success'
-  return 'info'
+  return getPickRecommendationTagType(v)
 }
 function hasNegativeSentimentAlert(row) {
   if (!row) return false
@@ -650,7 +740,7 @@ function goDetail(row) {
 function openDetail(row) {
   detail.value = row
   detailOpen.value = true
-  const key = `${row.market || ''}|${row.symbol || ''}`
+  const key = symbolKey(row?.market, row?.symbol)
   if (!mlPredMap.value[key] && row.symbol) {
     getAlgoMlPredictions({ symbol: row.symbol, market: row.market || undefined, horizon: 5 })
       .then((res) => {
@@ -717,6 +807,7 @@ async function loadDates() {
 }
 
 async function loadLatest() {
+  const { isLatest } = latestListReq.next()
   loading.value = true
   try {
     const requestedDate = tradeDate.value
@@ -725,37 +816,49 @@ async function loadLatest() {
       tradeDate: tradeDate.value || undefined,
       pickId: (market.value && pickId.value) || undefined
     })
+    if (!isLatest()) return
     latest.value = res.data || { items: [], empty: true }
     versionOptions.value = latest.value.versions || []
     pickId.value = market.value ? (latest.value.pickId || null) : null
     if (!requestedDate && latest.value.tradeDate) {
       tradeDate.value = latest.value.tradeDate
     }
-  } catch {
+  } catch (err) {
+    if (!isLatest() || isCanceledError(err)) return
     latest.value = { items: [], empty: true, message: '选股单加载失败，请重试。' }
   } finally {
-    loading.value = false
+    if (isLatest()) loading.value = false
   }
+}
+
+function onInsightTabChange(tabName) {
+  if (tabName === 'ml' && !loadedTabs.ml) loadMlAndAb()
+  else if (tabName === 'backtest' && !loadedTabs.backtest) loadBacktest()
+  else if (tabName === 'perf' && !loadedTabs.perf) loadPerformanceAndAttribution()
+  else if (tabName === 'learner' && !loadedTabs.learner) loadLearner()
+  if (tabName === 'ml') nextTick(renderMlTrend)
 }
 
 function onDateChange() {
   pickId.value = null
   loadLatest()
   loadDebateAB()
-  loadPerformanceAndAttribution()
   loadPhase5Signals()
+  if (loadedTabs.perf || insightTab.value === 'perf') loadPerformanceAndAttribution(true)
 }
 function onMarketChange() {
   pickId.value = null
   loadLatest()
   loadDebateAB()
-  loadPerformanceAndAttribution()
   loadPhase5Signals()
+  if (loadedTabs.perf || insightTab.value === 'perf') loadPerformanceAndAttribution(true)
+  if (loadedTabs.ml || insightTab.value === 'ml') loadMlAndAb(true)
 }
 
 async function loadAll() {
   await loadDates()
-  await Promise.allSettled([loadMood(), loadLatest(), loadDebateAB()])
+  await Promise.allSettled([loadMood(), loadLatest(), loadDebateAB(), loadPhase5Signals()])
+  onInsightTabChange(insightTab.value)
 }
 
 async function refreshMood() {
@@ -764,7 +867,11 @@ async function refreshMood() {
     const res = await refreshStockPickMood()
     proxy?.$modal?.msgSuccess?.(res.msg || '已排队刷新舆情')
     moodFailed.value = false
-    setTimeout(loadMood, 2500)
+    if (refreshMoodTimer) clearTimeout(refreshMoodTimer)
+    refreshMoodTimer = setTimeout(() => {
+      refreshMoodTimer = null
+      loadMood()
+    }, 2500)
   } finally {
     moodLoading.value = false
   }
@@ -779,7 +886,11 @@ async function handleRun() {
       latest.value = res.data
       if (res.data.tradeDate) tradeDate.value = res.data.tradeDate
     } else {
-      setTimeout(loadAll, 3000)
+      if (runReloadTimer) clearTimeout(runReloadTimer)
+      runReloadTimer = setTimeout(() => {
+        runReloadTimer = null
+        loadAll()
+      }, 3000)
     }
   } finally {
     runLoading.value = false
@@ -799,11 +910,19 @@ const btRows = computed(() => {
   }
   return Object.values(map).sort((a, b) => (a.v < b.v ? 1 : a.v > b.v ? -1 : a.recommendation === '全部' ? -1 : 1))
 })
-async function loadBacktest() {
+async function loadBacktest(force = false) {
+  if (loadedTabs.backtest && !force) return
+  btLoading.value = true
+  btError.value = ''
   try {
     const res = await getAlgoBacktest()
     btRaw.value = Array.isArray(res?.data) ? res.data : []
-  } catch { /* ignore */ }
+    loadedTabs.backtest = true
+  } catch (err) {
+    if (!isCanceledError(err)) btError.value = err?.message || '接口请求失败'
+  } finally {
+    btLoading.value = false
+  }
 }
 // 2026-11-02 自学习权重（读 algo_model_versions / algo_learner_runs）
 const lrnRows = ref([])
@@ -827,7 +946,10 @@ function formatBtMetrics(raw) {
   if (Number.isFinite(Number(ir))) parts.push(`IR ${Number(ir).toFixed(2)}`)
   return parts.length ? parts.join(' · ') : '--'
 }
-async function loadLearner() {
+async function loadLearner(force = false) {
+  if (loadedTabs.learner && !force) return
+  lrnLoading.value = true
+  lrnError.value = ''
   try {
     const [m, r] = await Promise.all([getAlgoLearnerModels(), getAlgoLearnerRuns({ limit: 30 })])
     const runs = Array.isArray(r?.data) ? r.data : []
@@ -852,7 +974,12 @@ async function loadLearner() {
     }
     const order = { CN: 0, HK: 1, US: 2 }
     lrnRows.value = rows.sort((a, b) => order[a.market] - order[b.market])
-  } catch { /* ignore */ }
+    loadedTabs.learner = true
+  } catch (err) {
+    if (!isCanceledError(err)) lrnError.value = err?.message || '接口请求失败'
+  } finally {
+    lrnLoading.value = false
+  }
 }
 // 2026-12-06 ML 排序模型、SHAP 归因与 AI A/B 增量 Alpha 监控
 const shapChartRef = ref(null)
@@ -862,7 +989,6 @@ const mlEvalRows = ref([])
 const mlTrendRows = ref([])
 const performanceRows = ref([])
 const attributionRows = ref([])
-const attributionReady = ref(false)
 const aiAbRows = ref([])
 const debateABRows = ref([])
 const mlPredMap = ref({})
@@ -878,7 +1004,7 @@ const aiAbFiltered = computed(() => {
 const detailMlMeta = computed(() => {
   const d = detail.value
   if (!d) return null
-  const key = `${d.market || ''}|${d.symbol || ''}`
+  const key = symbolKey(d.market, d.symbol)
   const pred = mlPredMap.value[key]
   if (pred) return pred
   if (d.ml && typeof d.ml === 'object') {
@@ -912,7 +1038,7 @@ const detailAttribution = computed(() => {
 
 function rowMlProbText(row) {
   if (!row) return ''
-  const key = `${row.market || ''}|${row.symbol || ''}`
+  const key = symbolKey(row.market, row.symbol)
   const p = row.ml?.mlCalibratedProb ?? mlPredMap.value[key]?.calibratedProb
   const n = Number(p)
   return Number.isFinite(n) && n > 0 ? `${(n * 100).toFixed(0)}%` : ''
@@ -939,7 +1065,11 @@ function fmtNum3(v) {
   return Number.isFinite(n) ? n.toFixed(3) : '--'
 }
 
-async function loadMlAndAb() {
+async function loadMlAndAb(force = false) {
+  if (loadedTabs.ml && !force) return
+  const { isLatest } = mlReq.next()
+  mlLoading.value = true
+  mlError.value = ''
   try {
     const [evalRes, abRes, predRes, trendRes] = await Promise.all([
       getAlgoMlEval(),
@@ -947,61 +1077,112 @@ async function loadMlAndAb() {
       getAlgoMlPredictions({ horizon: 5, limit: 100 }),
       getAlgoMlEvalTrend().catch(() => ({ data: [] }))
     ])
+    if (!isLatest()) return
     mlEvalRows.value = Array.isArray(evalRes?.data) ? evalRes.data : evalRes?.data?.items || []
     aiAbRows.value = Array.isArray(abRes?.data) ? abRes.data : []
     const trendItems = Array.isArray(trendRes?.data?.items) ? trendRes.data.items : Array.isArray(trendRes?.data) ? trendRes.data : []
-    mlTrendRows.value = trendItems.filter(row => (!market.value || row.market === market.value) && (Number(row.horizon || row.days || 5) === 5) && (!row.model || row.model === 'ensemble')).sort((a, b) => String(a.asOf || '').localeCompare(String(b.asOf || '')))
+    mlTrendRows.value = trendItems
+      .filter((row) => {
+        const model = row.modelName || row.model
+        return (!market.value || row.market === market.value) &&
+          (Number(row.horizon || row.days || 5) === 5) &&
+          (!model || model === 'ensemble')
+      })
+      .sort((a, b) => String(a.asOf || a.tradeDate || '').localeCompare(String(b.asOf || b.tradeDate || '')))
     nextTick(renderMlTrend)
     const map = {}
     for (const p of (Array.isArray(predRes?.data) ? predRes.data : [])) {
       if (p?.symbol) {
-        map[`${p.market || ''}:${String(p.symbol).toUpperCase()}`] = p
+        map[symbolKey(p.market, p.symbol)] = p
       }
     }
     mlPredMap.value = map
-  } catch { /* ignore */ }
+    loadedTabs.ml = true
+  } catch (err) {
+    if (!isLatest() || isCanceledError(err)) return
+    mlError.value = err?.message || '接口请求失败'
+  } finally {
+    if (isLatest()) mlLoading.value = false
+  }
 }
 async function loadDebateAB() {
+  const { isLatest } = debateReq.next()
   try {
-    const res = await getAlgoDebateAb({ market: market.value || undefined, horizon: 5 }).catch(() => null)
+    const res = await getAlgoDebateAb({ market: market.value || undefined, horizon: 5 })
+    if (!isLatest()) return
     const data = res?.data
     debateABRows.value = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : (data && typeof data === 'object' ? [data] : [])
-  } catch {
+  } catch (err) {
+    if (!isLatest() || isCanceledError(err)) return
     debateABRows.value = []
   }
 }
 function phase5Rows(res) { const data = res?.data ?? res; return Array.isArray(data) ? data : data?.items || data?.rows || data?.events || data?.signals || (data && typeof data === 'object' ? [data] : []) }
 async function loadPhase5Signals() {
-  const results = await Promise.allSettled([getMacroCalendar({ highImpactOnly: 1, limit: 20 }), getPickFalsification({ onlyTriggered: 1, days: 5, market: market.value || undefined }), getSmartMoneySignals({ market: market.value || undefined, limit: 100 }), getMicrostructureSignals({ market: market.value || undefined, limit: 100 })])
+  const { signal, isLatest } = phase5Req.next()
+  const opts = { signal, silent: true }
+  const results = await Promise.allSettled([
+    getMacroCalendar({ highImpactOnly: 1, limit: 20 }, opts),
+    getPickFalsification({ onlyTriggered: 1, days: 5, market: market.value || undefined }, opts),
+    getSmartMoneySignals({ market: market.value || undefined, limit: 100 }, opts),
+    getMicrostructureSignals({ market: market.value || undefined, limit: 100 }, opts)
+  ])
+  if (!isLatest()) return
   const macroRows = results[0].status === 'fulfilled' ? phase5Rows(results[0].value) : []
   const macroData = results[0].status === 'fulfilled' ? (results[0].value?.data || {}) : {}
   highImpactMacro.value = macroRows.filter(row => ['high', 'critical'].includes(String(field(row, 'impactLevel') || '').toLowerCase()) || Number(field(row, 'impactLevel')) >= 3)
   if (macroData.defenseActive && !highImpactMacro.value.length) highImpactMacro.value = [{ title: '宏观防御已激活', defenseActive: true }]
-  falsificationUnavailable.value = results[1].status !== 'fulfilled'
+  falsificationUnavailable.value = results[1].status !== 'fulfilled' && !isCanceledError(results[1].reason)
   triggeredFalsifications.value = results[1].status === 'fulfilled' ? phase5Rows(results[1].value).filter(row => isTriggered(field(row, 'triggered'))) : []
-  const keyed = (result) => Object.fromEntries((result.status === 'fulfilled' ? phase5Rows(result.value) : []).filter(row => row.symbol).map(row => [`${row.market || ''}:${String(row.symbol).toUpperCase()}`, row]))
+  const keyed = (result) => Object.fromEntries(
+    (result.status === 'fulfilled' ? phase5Rows(result.value) : [])
+      .filter(row => row.symbol)
+      .map(row => [symbolKey(row.market, row.symbol), row])
+  )
   smartMoneyMap.value = keyed(results[2])
   microstructureMap.value = keyed(results[3])
 }
-async function loadPerformanceAndAttribution() {
+async function loadPerformanceAndAttribution(force = false) {
+  if (loadedTabs.perf && !force) return
+  const { isLatest } = perfReq.next()
+  perfLoading.value = true
+  perfError.value = ''
   const query = { market: market.value || undefined, tradeDate: tradeDate.value || undefined }
-  const results = await Promise.allSettled([getStockPickPerformance(query), getStockPickAttribution(query).catch(() => null)])
-  const perf = results[0].status === 'fulfilled' ? results[0].value?.data : null
-  const attrib = results[1].status === 'fulfilled' ? results[1].value?.data : null
+  const results = await Promise.allSettled([getStockPickPerformance(query), getStockPickAttribution(query)])
+  if (!isLatest()) return
+  const perfOk = results[0].status === 'fulfilled'
+  const attribOk = results[1].status === 'fulfilled'
+  const perf = perfOk ? results[0].value?.data : null
+  const attrib = attribOk ? results[1].value?.data : null
   performanceRows.value = Array.isArray(perf?.items) ? perf.items : Array.isArray(perf) ? perf : []
   attributionRows.value = Array.isArray(attrib?.items) ? attrib.items : Array.isArray(attrib) ? attrib : []
-  attributionReady.value = true
+  if (!perfOk && !attribOk) {
+    perfError.value = results[0].reason?.message || results[1].reason?.message || '接口请求失败'
+  } else {
+    loadedTabs.perf = true
+  }
+  perfLoading.value = false
 }
 function renderMlTrend() {
   if (!mlTrendRef.value || !mlTrendRows.value.length) return
   if (!mlTrendChart || mlTrendChart.isDisposed?.() || mlTrendChart.getDom?.() !== mlTrendRef.value) mlTrendChart = echarts.init(mlTrendRef.value)
   const rows = mlTrendRows.value
-  const dates = rows.map(row => row.tradeDate || row.evalDate || row.date || '')
+  const dates = rows.map(row => row.asOf || row.tradeDate || row.evalDate || row.date || '')
   mlTrendChart.setOption({ tooltip: { trigger: 'axis' }, legend: { data: ['净Top5超额', '净Top10超额'] }, grid: { left: 55, right: 20, top: 30, bottom: 30 }, xAxis: { type: 'category', data: dates }, yAxis: { type: 'value', axisLabel: { formatter: '{value}%' } }, series: [{ name: '净Top5超额', type: 'line', smooth: true, data: rows.map(row => row.netTop5ExcessPct ?? row.netTop5Excess ?? null) }, { name: '净Top10超额', type: 'line', smooth: true, data: rows.map(row => row.netTop10ExcessPct ?? row.netTop10Excess ?? null) }] }, true)
 }
 
-onMounted(() => { loadAll(); loadBacktest(); loadLearner(); loadMlAndAb(); loadPerformanceAndAttribution(); loadPhase5Signals() })
-onBeforeUnmount(() => { if (mlTrendChart && !mlTrendChart.isDisposed?.()) mlTrendChart.dispose(); mlTrendChart = null })
+onMounted(() => { loadAll() })
+onBeforeUnmount(() => {
+  latestListReq.cancel()
+  debateReq.cancel()
+  phase5Req.cancel()
+  perfReq.cancel()
+  mlReq.cancel()
+  if (refreshMoodTimer) { clearTimeout(refreshMoodTimer); refreshMoodTimer = null }
+  if (runReloadTimer) { clearTimeout(runReloadTimer); runReloadTimer = null }
+  if (mlTrendChart && !mlTrendChart.isDisposed?.()) mlTrendChart.dispose()
+  mlTrendChart = null
+})
 </script>
 
 <style scoped>

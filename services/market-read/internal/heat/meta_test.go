@@ -11,4 +11,7 @@ func TestNormalizeMarket(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error for unsupported market")
 	}
+	if got := MarketMeta["CN"].IndexSymbol; got != "000001.SH" {
+		t.Fatalf("CN IndexSymbol=%q want 000001.SH", got)
+	}
 }

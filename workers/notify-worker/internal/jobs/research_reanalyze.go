@@ -398,7 +398,11 @@ func rrP4UnknownMarketColumn(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "unknown column") && strings.Contains(strings.ToLower(err.Error()), "market")
 }
 
+const rrProcessDeadline = 12 * time.Minute
+
 func (s *Service) rrProcess(ctx context.Context, t rrTask) (map[string]interface{}, rrUsage, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, rrProcessDeadline)
+	defer cancel()
 	var usage rrUsage
 	p, err := s.rrLoadPrompt(ctx)
 	if err != nil {
@@ -639,13 +643,28 @@ func wrapUntrustedSECFiling(text string) (wrapped string, systemGuard string) {
 
 var rrVarRe = regexp.MustCompile(`\{\{\s*([a-zA-Z0-9_]+)\s*\}\}`)
 
+// rrRender expands template variables while strictly preventing second-pass
+// template evaluation on untrusted external filing text ("press_release").
 func rrRender(tpl string, vars map[string]string) string {
-	// 两遍：style_example 等参数里也可能带占位符
+	// 第一遍：仅展开可信参数（如 style_example 等可能嵌套其他可信占位符），跳过 press_release。
 	for i := 0; i < 2; i++ {
 		tpl = rrVarRe.ReplaceAllStringFunc(tpl, func(m string) string {
 			k := rrVarRe.FindStringSubmatch(m)[1]
+			if k == "press_release" {
+				return m
+			}
 			if v, ok := vars[k]; ok {
 				return v
+			}
+			return m
+		})
+	}
+	// 最后单遍注入 press_release，严禁对 press_release 内容做任何二次模板求值。
+	if pr, ok := vars["press_release"]; ok {
+		tpl = rrVarRe.ReplaceAllStringFunc(tpl, func(m string) string {
+			k := rrVarRe.FindStringSubmatch(m)[1]
+			if k == "press_release" {
+				return pr
 			}
 			return m
 		})

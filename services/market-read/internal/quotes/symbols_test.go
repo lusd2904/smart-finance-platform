@@ -12,8 +12,16 @@ func TestNormalizeSymbolSuffixes(t *testing.T) {
 		t.Fatalf("got %+v ok=%v", pair, ok)
 	}
 	pair, ok = NormalizeSymbolMarket("600519.SS", "")
-	if !ok || pair != (Pair{Symbol: "600519", Market: "CN"}) {
+	if !ok || pair != (Pair{Symbol: "600519.SH", Market: "CN"}) {
 		t.Fatalf("got %+v ok=%v", pair, ok)
+	}
+	pair, ok = NormalizeSymbolMarket("000001.SH", "CN")
+	if !ok || pair != (Pair{Symbol: "000001.SH", Market: "CN"}) {
+		t.Fatalf("SSE composite must retain .SH suffix, got %+v ok=%v", pair, ok)
+	}
+	pair, ok = NormalizeSymbolMarket("000001.SZ", "CN")
+	if !ok || pair != (Pair{Symbol: "000001.SZ", Market: "CN"}) {
+		t.Fatalf("Ping An Bank must retain .SZ suffix, got %+v ok=%v", pair, ok)
 	}
 	if _, ok = NormalizeSymbolMarket("", ""); ok {
 		t.Fatal("empty should fail")
@@ -59,16 +67,18 @@ func TestParseSubscribePreservesDotAndMapsCNExchanges(t *testing.T) {
 	pairs := ParseSubscribeSymbols([]interface{}{
 		"BRK.B",
 		"600519.SH",
+		"000001.SH",
 		"000001.SZ",
 		"830799.BJ",
 		"920001:BJ",
 	})
 	want := []Pair{
 		{Symbol: "BRK.B", Market: "US"},
-		{Symbol: "600519", Market: "CN"},
-		{Symbol: "000001", Market: "CN"},
-		{Symbol: "830799", Market: "CN"},
-		{Symbol: "920001", Market: "CN"},
+		{Symbol: "600519.SH", Market: "CN"},
+		{Symbol: "000001.SH", Market: "CN"},
+		{Symbol: "000001.SZ", Market: "CN"},
+		{Symbol: "830799.BJ", Market: "CN"},
+		{Symbol: "920001.BJ", Market: "CN"},
 	}
 	if len(pairs) != len(want) {
 		t.Fatalf("len=%d want %d: %#v", len(pairs), len(want), pairs)

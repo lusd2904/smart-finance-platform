@@ -175,16 +175,45 @@ def _t_stat(values: list[float]) -> float | None:
 
 
 def _half_life_hours(avg_1d: float | None, avg_5d: float | None, avg_10d: float | None) -> int:
-    """Estimate decay after day five, then snap to the supported hour buckets."""
-    if avg_5d is None or avg_10d is None or abs(avg_5d) < 1e-12:
+    """Estimate directional signal decay from disjoint marginal window returns (0->1d, 1->5d, 5->10d)."""
+    if avg_1d is None or avg_5d is None or avg_10d is None:
         return 24
-    ratio = abs(avg_10d) / abs(avg_5d)
-    if ratio >= 1.0:
-        estimate = 720.0
-    elif ratio <= 0.0:
-        estimate = 6.0
+    # Disjoint directional marginal returns across W1=(0,24h], W2=(24h,120h], W3=(120h,240h].
+    p1 = max(0.0, float(avg_1d))
+    p2 = max(0.0, float(avg_5d) - float(avg_1d))
+    p3 = max(0.0, float(avg_10d) - float(avg_5d))
+    total = p1 + p2 + p3
+    if total <= 1e-12:
+        return 6
+
+    m1 = p1 / 1.0
+    m2 = p2 / 4.0
+    m3 = p3 / 5.0
+
+    if m3 > 1e-12:
+        if m2 > 1e-12:
+            ratio = m3 / m2
+            # Midpoint distance between W2 (72h) and W3 (180h) is 108h.
+            estimate = 720.0 if ratio >= 1.0 else 108.0 * math.log(0.5) / math.log(ratio)
+        elif m1 > 1e-12:
+            ratio = m3 / m1
+            # Midpoint distance between W1 (12h) and W3 (180h) is 168h.
+            estimate = 720.0 if ratio >= 1.0 else 168.0 * math.log(0.5) / math.log(ratio)
+        else:
+            estimate = 360.0
+    elif m2 > 1e-12:
+        half_target = 0.5 * (p1 + p2)
+        if p1 >= half_target:
+            ratio = m2 / m1
+            # Midpoint distance between W1 (12h) and W2 (72h) is 60h.
+            estimate = 60.0 * math.log(0.5) / math.log(ratio) if 0.0 < ratio < 1.0 else 24.0 * (half_target / p1)
+        else:
+            estimate = 24.0 + 96.0 * (half_target - p1) / p2
     else:
-        estimate = 120.0 * math.log(0.5) / math.log(ratio)
+        # All directional excess occurs on day 1 with zero continuation in days 2..10.
+        estimate = 6.0
+
+    estimate = min(720.0, max(6.0, estimate))
     return min(HALF_LIFE_BUCKETS, key=lambda bucket: abs(math.log(max(estimate, 1e-9) / bucket)))
 
 
@@ -192,9 +221,9 @@ def _industry_returns(
     market: str, industry: str | None, symbol: str, entry_day: date, exit_day: date,
     prices: dict[tuple[str, str, date], dict[str, Any]],
     symbols_by_industry: dict[tuple[str, str], set[str]],
-) -> float:
+) -> float | None:
     if not industry:
-        return 0.0
+        return None
     peers = symbols_by_industry.get((market, industry), set()) - {symbol}
     returns: list[float] = []
     for peer in peers:
@@ -204,7 +233,7 @@ def _industry_returns(
         close = _finite_number(end.get("close_price")) if end else None
         if op and close is not None and op > 0:
             returns.append(close / op - 1.0)
-    return statistics.fmean(returns) if returns else 0.0
+    return statistics.fmean(returns) if returns else None
 
 
 def collect_event_returns(
@@ -237,6 +266,8 @@ def collect_event_returns(
         if not market or not symbol or event_day is None or sentiment is None or event_day >= as_of:
             continue
         sign = (sentiment > 0) - (sentiment < 0)
+        if sign == 0:
+            continue
         market_days = sorted(day for day in dates_by_market.get(market, ()) if day > event_day)
         if len(market_days) < 10:
             continue
@@ -246,6 +277,8 @@ def collect_event_returns(
         if open_price is None or open_price <= 0:
             continue
         industry = industries.get((market, symbol))
+        if not industry:
+            continue
         horizons: dict[int, float] = {}
         for horizon in (1, 5, 10):
             exit_day = market_days[horizon - 1]
@@ -255,6 +288,8 @@ def collect_event_returns(
                 continue
             stock_return = close_price / open_price - 1.0
             sector_return = _industry_returns(market, industry, symbol, entry_day, exit_day, prices, symbols_by_industry)
+            if sector_return is None:
+                continue
             horizons[horizon] = sign * (stock_return - sector_return)
         if len(horizons) == 3:
             out.append({

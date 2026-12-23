@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -11,6 +12,13 @@ import (
 )
 
 const alphaInsertBatchSize = 200
+
+// shouldPersistAlphaLibrary gates bulk writes to quant_alpha101_value / quant_alpha158_value.
+// Q-06: 默认跳过无人消费的全量 Alpha101/158 明细写库，仅在显式开启 ENABLE_ALPHA_LIBRARY_PERSIST=1 时写入。
+func shouldPersistAlphaLibrary() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("ENABLE_ALPHA_LIBRARY_PERSIST")))
+	return v == "1" || v == "true" || v == "yes"
+}
 
 type sqlExecer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
@@ -328,17 +336,19 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
 		if err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `DELETE FROM quant_alpha101_value WHERE symbol=? AND market=?`, sn.symbol, sn.market); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `DELETE FROM quant_alpha158_value WHERE symbol=? AND market=?`, sn.symbol, sn.market); err != nil {
-			return err
-		}
-		if err = batchInsertAlphaValues(ctx, tx, "quant_alpha101_value", sn.symbol, sn.market, asOf, sn.metrics.Alpha101); err != nil {
-			return err
-		}
-		if err = batchInsertAlphaValues(ctx, tx, "quant_alpha158_value", sn.symbol, sn.market, asOf, sn.metrics.Alpha158); err != nil {
-			return err
+		if shouldPersistAlphaLibrary() {
+			if _, err = tx.ExecContext(ctx, `DELETE FROM quant_alpha101_value WHERE symbol=? AND market=?`, sn.symbol, sn.market); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `DELETE FROM quant_alpha158_value WHERE symbol=? AND market=?`, sn.symbol, sn.market); err != nil {
+				return err
+			}
+			if err = batchInsertAlphaValues(ctx, tx, "quant_alpha101_value", sn.symbol, sn.market, asOf, sn.metrics.Alpha101); err != nil {
+				return err
+			}
+			if err = batchInsertAlphaValues(ctx, tx, "quant_alpha158_value", sn.symbol, sn.market, asOf, sn.metrics.Alpha158); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
@@ -400,6 +410,9 @@ func (s *Service) buildOverview(ctx context.Context, factorScan map[string]any) 
 }
 
 func replaceAlphaForSignalExec(ctx context.Context, exec sqlExecer, symbol, market, asOf string, a101, a158 map[string]float64) error {
+	if !shouldPersistAlphaLibrary() {
+		return nil
+	}
 	if len(asOf) > 16 {
 		asOf = asOf[:16]
 	}

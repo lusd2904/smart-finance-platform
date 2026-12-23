@@ -1,0 +1,61 @@
+{
+  "cluster_name": "sfp-prod",
+  "oracle": {
+    "name": "lustone",
+    "tailscale_ip": "<ORACLE_TS_IP>",
+    "nginx_upstream_conf": "/etc/nginx/conf.d/sfp-upstream.conf",
+    "leader_file": "/var/run/sfp_leader",
+    "mysql_host": "<ORACLE_TS_IP>",
+    "mysql_port": 3306,
+    "mysql_database": "sentiment-ai"
+  },
+  "nodes": [
+    {
+      "name": "v6",
+      "tailscale_ip": "<V6_TS_IP>",
+      "app_dir": "/workspace/smart-finance-platform",
+      "data_root": "/workspace/sfp-data",
+      "backend_port": 19099,
+      "frontend_port": 12580,
+      "scheduler_port": 19098,
+      "priority": 1
+    },
+    {
+      "name": "v7",
+      "tailscale_ip": "<V7_TS_IP>",
+      "app_dir": "/workspace/smart-finance-platform",
+      "data_root": "/workspace/sfp-data",
+      "backend_port": 19099,
+      "frontend_port": 12580,
+      "scheduler_port": 19098,
+      "priority": 2
+    },
+    {
+      "name": "v8",
+      "tailscale_ip": "<V8_TS_IP>",
+      "app_dir": "/workspace/smart-finance-platform",
+      "data_root": "/workspace/sfp-data",
+      "backend_port": 19099,
+      "frontend_port": 12580,
+      "scheduler_port": 19098,
+      "priority": 3
+    }
+  ],
+  "rotation": {
+    "health_path": "/health",
+    "ready_path": "/readyz",
+    "probe_timeout_sec": 5,
+    "probe_retries": 3,
+    "probe_retry_interval_sec": 2,
+    "nginx_test_cmd": ["nginx", "-t"],
+    "nginx_reload_cmd": ["systemctl", "reload", "nginx"],
+    "state_file": "/var/lib/sfp-rotate/state.json",
+    "lock_file": "/var/lock/sfp-rotate.lock"
+  },
+  "alert": {
+    "env_file": "/etc/sfp-alert.env",
+    "bark_group": "SFP-运维告警",
+    "bark_level": "timeSensitive",
+    "timeout_sec": 8
+  }
+}

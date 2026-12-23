@@ -4,13 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 )
@@ -300,5 +304,101 @@ func TestPerfFactorsFallback(t *testing.T) {
 				t.Fatalf("降级失败：%v，%v", got, err)
 			}
 		})
+	}
+}
+
+func TestPerfBarsMarketGroupedINAndDedupHints(t *testing.T) {
+	var seenQueries []string
+	var seenArgs [][]driver.NamedValue
+	db := perfTestDB(t, func(q string, args []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(q, "FROM market_price_history_daily") {
+			seenQueries = append(seenQueries, q)
+			seenArgs = append(seenArgs, args)
+			if strings.Contains(q, " OR ") {
+				t.Fatalf("perfBars must not build OR chains when market hints exist: %s", q)
+			}
+			if !strings.Contains(q, "WHERE market = ? AND symbol IN (") {
+				t.Fatalf("perfBars must group by market IN clause: %s", q)
+			}
+			return &perfTestRows{n: 9}, nil
+		}
+		return &perfTestRows{n: 3}, nil
+	})
+	hints := map[string][]string{
+		"AAPL":    {"US", "US", "us", "US"},
+		"MSFT":    {"US", "US"},
+		"0700.HK": {"HK", "HK", "hk"},
+	}
+	if _, err := db.perfBars(context.Background(), []string{"AAPL", "MSFT", "0700.HK"}, "2026-11-01", hints); err != nil {
+		t.Fatal(err)
+	}
+	if len(seenQueries) != 2 {
+		t.Fatalf("expected 2 market-grouped queries (HK + US), got %d: %v", len(seenQueries), seenQueries)
+	}
+	// HK batch: market="HK", symbol="0700.HK", from="2026-11-01" (3 args)
+	if len(seenArgs[0]) != 3 || seenArgs[0][0].Value != "HK" {
+		t.Fatalf("unexpected HK args: %#v", seenArgs[0])
+	}
+	// US batch: market="US", symbols=["AAPL","MSFT"], from="2026-11-01" (4 args)
+	if len(seenArgs[1]) != 4 || seenArgs[1][0].Value != "US" {
+		t.Fatalf("unexpected US args: %#v", seenArgs[1])
+	}
+
+	// Non-1054 DB error on perfBars must NOT retry 5-column query
+	errCalls := 0
+	dbErr := perfTestDB(t, func(q string, args []driver.NamedValue) (driver.Rows, error) {
+		errCalls++
+		return nil, errors.New("connection refused")
+	})
+	if _, err := dbErr.perfBars(context.Background(), []string{"AAPL"}, "2026-11-01", hints); err == nil || errCalls != 1 {
+		t.Fatalf("non-1054 error must not retry legacy query: err=%v calls=%d", err, errCalls)
+	}
+}
+
+func TestPerfCacheSingleflightAndBatchEviction(t *testing.T) {
+	perfMu.Lock()
+	perfCache = map[string]perfCacheEntry{}
+	perfMu.Unlock()
+
+	var runs int32
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, err := perfCachedOrCompute(context.Background(), "sf-key", func(ctx context.Context) (map[string]interface{}, error) {
+				atomic.AddInt32(&runs, 1)
+				time.Sleep(25 * time.Millisecond)
+				return map[string]interface{}{"ok": true}, nil
+			})
+			if err != nil || got["ok"] != true {
+				t.Errorf("unexpected perf singleflight result: %v %v", got, err)
+			}
+			// Mutate returned map to ensure caller isolation under -race.
+			got["callerMut"] = 1
+		}()
+	}
+	wg.Wait()
+	if atomic.LoadInt32(&runs) != 1 {
+		t.Fatalf("expected 1 singleflight computation, got %d", runs)
+	}
+
+	// Verify batch eviction trims oldest batch without full wipe.
+	perfMu.Lock()
+	perfCache = map[string]perfCacheEntry{}
+	base := time.Now()
+	for i := 0; i < perfCacheMax; i++ {
+		perfCache[fmt.Sprintf("p-%d", i)] = perfCacheEntry{
+			at:   base.Add(time.Duration(i) * time.Millisecond),
+			data: json.RawMessage(`{}`),
+		}
+	}
+	evictPerfCacheLocked(base.Add(time.Second))
+	gotLen := len(perfCache)
+	_, oldestKept := perfCache["p-0"]
+	_, newestKept := perfCache[fmt.Sprintf("p-%d", perfCacheMax-1)]
+	perfMu.Unlock()
+	if gotLen != perfCacheMax-perfCacheEvictBatch || oldestKept || !newestKept {
+		t.Fatalf("unexpected perfCache batch eviction: len=%d oldestKept=%v newestKept=%v", gotLen, oldestKept, newestKept)
 	}
 }

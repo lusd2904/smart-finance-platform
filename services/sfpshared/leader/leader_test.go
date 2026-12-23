@@ -80,14 +80,15 @@ func (c *leaderConn) ExecContext(_ context.Context, query string, args []driver.
 			return driver.RowsAffected(1), nil
 		}
 		return driver.RowsAffected(0), nil
-	case strings.Contains(q, "DELETE FROM SFP_CLUSTER_LEADER"):
+	case strings.Contains(q, "SET LEASE_UNTIL = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 SECOND)"):
 		holder, _ := args[1].Value.(string)
 		if c.st.holder == holder {
-			c.st.holder = ""
-			c.st.leaseUntil = time.Time{}
+			c.st.leaseUntil = time.Now().UTC().Add(-time.Second)
 			return driver.RowsAffected(1), nil
 		}
 		return driver.RowsAffected(0), nil
+	case strings.Contains(q, "DELETE FROM SFP_CLUSTER_LEADER"):
+		return nil, errors.New("DELETE FROM sfp_cluster_leader must not be used (breaks monotonic epoch)")
 	}
 	return driver.RowsAffected(0), nil
 }
@@ -99,7 +100,7 @@ func (c *leaderConn) QueryContext(_ context.Context, _ string, _ []driver.NamedV
 		return &leaderRows{}, nil
 	}
 	valid := int64(0)
-	if c.st.leaseUntil.After(time.Now()) {
+	if c.st.leaseUntil.After(time.Now().UTC()) {
 		valid = 1
 	}
 	return &leaderRows{
@@ -192,7 +193,30 @@ func TestLockerAcquireRenewTakeoverRelease(t *testing.T) {
 	if err := b.Release(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if cur, err := b.Inspect(ctx); err != nil || cur.HolderID != "" {
-		t.Fatalf("owner Release should clear row: %+v err=%v", cur, err)
+	// Release must expire lease_until in place (NOT DELETE row) so epoch stays intact and strictly monotonic.
+	cur, err := b.Inspect(ctx)
+	if err != nil || cur.Held || cur.HolderID != "node-b" || cur.Epoch != 3 {
+		t.Fatalf("owner Release must expire lease while preserving row & epoch=3: %+v err=%v", cur, err)
+	}
+	if ok, rerr := b.Renew(ctx); rerr != nil || ok {
+		t.Fatalf("released owner Renew must return false, ok=%v err=%v", ok, rerr)
+	}
+
+	// Next takeover after graceful Release must advance epoch 3 -> 4 (never reset to 1).
+	leaseA3, err := a.TryAcquire(ctx)
+	if err != nil || !leaseA3.Held || leaseA3.HolderID != "node-a" || leaseA3.Epoch != 4 {
+		t.Fatalf("post-Release takeover must advance epoch to 4: %+v err=%v", leaseA3, err)
+	}
+
+	// Same-holder graceful Release followed by re-acquire must also advance epoch 4 -> 5.
+	if err := a.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	leaseA4, err := a.TryAcquire(ctx)
+	if err != nil || !leaseA4.Held || leaseA4.HolderID != "node-a" || leaseA4.Epoch != 5 {
+		t.Fatalf("same-holder post-Release reacquire must advance epoch to 5: %+v err=%v", leaseA4, err)
+	}
+	if err := (*Locker)(nil).Release(ctx); err != nil {
+		t.Fatalf("nil locker Release must be nil, got %v", err)
 	}
 }

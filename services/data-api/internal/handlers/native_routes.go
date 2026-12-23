@@ -33,6 +33,7 @@ type dailyTradeStore interface {
 	LoadTradeSettings(ctx context.Context, userID int64) tradeexec.UserSettings
 	ListConfiguredLongbridgeUsers(ctx context.Context) ([]int64, error)
 	LoadLongbridgeCreds(ctx context.Context, userID int64, credKey, jwtSecret, appEnv string) (tradeexec.Creds, error)
+	CheckSentimentGuard(ctx context.Context, userID int64, symbol, market string) (bool, string)
 }
 
 func (s *Server) MarketIndicators(w http.ResponseWriter, r *http.Request) {
@@ -135,7 +136,8 @@ func (s *Server) MarketAIAnalyzeStream(w http.ResponseWriter, r *http.Request) {
 		if t != nil {
 			status := strings.ToLower(jsonString(t["status"]))
 			if status == "failed" || status == "error" {
-				_ = writeSSE(jsonError(jsonString(t["message"])))
+				errMsg := firstNonEmpty(jsonString(t["error"]), jsonString(t["message"]), "分析任务执行失败")
+				_ = writeSSE(jsonError(errMsg))
 				return
 			}
 			if status == "done" || status == "success" || status == "completed" {
@@ -158,6 +160,7 @@ func (s *Server) MarketAIAnalyzeStream(w http.ResponseWriter, r *http.Request) {
 		_ = writeSSE(jsonError("分析结果暂不可用，请稍后重试"))
 		return
 	}
+	flattenAI(data)
 	sections := []struct{ title, body string }{
 		{"建议", fmt.Sprintf("%v · %v · 置信度 %v", data["recommendation"], data["stance"], data["confidence"])},
 		{"综合", jsonString(data["summary"])},
@@ -183,6 +186,10 @@ func (s *Server) SymbolContent(w http.ResponseWriter, r *http.Request) {
 	contentType := defaultStr(q.Get("type"), "news")
 	limit := clampInt(intQuery(q.Get("limit"), 20), 1, 100)
 	refresh := strings.EqualFold(q.Get("refresh"), "true") || q.Get("refresh") == "1"
+	if refresh && !s.allowJobRateLimit(r.Context(), r, "symbol_content_refresh", 10, time.Minute) {
+		response.Error(w, "资讯刷新过于频繁，请稍后再试")
+		return
+	}
 	data, err := s.DB.GetSymbolContent(r.Context(), symbol, market, contentType, limit, refresh)
 	if err != nil {
 		response.Error(w, httpx.PublicErrorMsg("data-api", err))

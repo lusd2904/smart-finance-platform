@@ -154,13 +154,17 @@ WHERE lock_name = ? AND holder_id = ? AND lease_until > UTC_TIMESTAMP()`
 	return n > 0, nil
 }
 
-// Release voluntarily gives up the lease on graceful shutdown.
+// Release voluntarily expires the lease on graceful shutdown while keeping the
+// lock row intact so the fencing epoch remains strictly monotonic across handovers.
 func (l *Locker) Release(ctx context.Context) error {
 	if l == nil || l.db == nil {
 		return nil
 	}
 	_, err := l.db.ExecContext(ctx, `
-DELETE FROM sfp_cluster_leader WHERE lock_name = ? AND holder_id = ?`,
+UPDATE sfp_cluster_leader
+SET lease_until = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 SECOND),
+    updated_at = UTC_TIMESTAMP()
+WHERE lock_name = ? AND holder_id = ?`,
 		l.lockName, l.holderID,
 	)
 	return err

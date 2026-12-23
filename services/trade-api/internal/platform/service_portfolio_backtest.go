@@ -190,8 +190,8 @@ func (s *Service) RunPortfolioBacktest(ctx context.Context, userID int, in Portf
 	if lim > 1200 {
 		lim = 1200
 	}
-	endDate := time.Now().Format("2006-01-02")
-	startDate := time.Now().AddDate(0, 0, -(lim*2 + 60)).Format("2006-01-02")
+	endDate := time.Now().UTC().Format("2006-01-02")
+	startDate := time.Now().UTC().AddDate(0, 0, -(lim*2 + 60)).Format("2006-01-02")
 
 	industries := s.loadPortfolioIndustries(ctx, cleanSpecs)
 	assets := make([]backtest.PortfolioAssetInput, 0, len(cleanSpecs))

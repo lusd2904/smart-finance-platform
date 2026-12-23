@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -21,10 +22,14 @@ import (
 
 const (
 	minConfidenceDefault = 65
+	maxCustomSymbols     = 50
 	userLockTTL          = 60 * time.Second
 	unlockLuaScript      = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end`
 	renewLuaScript       = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("PEXPIRE", KEYS[1], ARGV[2]) else return 0 end`
 )
+
+// autoscanLockRenewInterval controls the lock-renewal cadence (overridable in unit tests).
+var autoscanLockRenewInterval = userLockTTL / 3
 
 type pendingDecisionStore interface {
 	InsertPendingDecision(ctx context.Context, userID int, cycleID, symbol, market, side string, qty int, price float64, confidence int, reason, source, errText string) (int64, error)
@@ -35,27 +40,56 @@ type sentimentGuardStore interface {
 	CheckSentimentGuard(ctx context.Context, userID int, symbol, market string) (bool, string)
 }
 
-func acquireAutoscanUserLock(ctx context.Context, rdb *redis.Client, userID int, lockToken string) (bool, func(), error) {
+type haltStateStore interface {
+	ReadHaltState(ctx context.Context, haltKey string) (sharedhalt.State, bool, error)
+}
+
+type localExposureStore interface {
+	LoadTodayLocalBuyRecords(ctx context.Context, userID int) ([]tradeexec.LocalBuyRecord, error)
+}
+
+func acquireAutoscanUserLock(ctx context.Context, rdb *redis.Client, userID int, lockToken string) (context.Context, bool, func(), error) {
 	lockKey := fmt.Sprintf("sfp:trade:lock:user:%d", userID)
 	locked, err := rdb.SetNX(ctx, lockKey, lockToken, userLockTTL).Result()
 	if err != nil || !locked {
-		return false, func() {}, err
+		return ctx, false, func() {}, err
 	}
+	lockCtx, cancel := context.WithCancel(ctx)
 	stopCh := make(chan struct{})
+	interval := autoscanLockRenewInterval
+	if interval <= 0 {
+		interval = userLockTTL / 3
+	}
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		ticker := time.NewTicker(userLockTTL / 3)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		failCount := 0
 		for {
 			select {
 			case <-stopCh:
 				return
+			case <-lockCtx.Done():
+				return
 			case <-ticker.C:
 				rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = rdb.Eval(rCtx, renewLuaScript, []string{lockKey}, lockToken, userLockTTL.Milliseconds()).Err()
+				val, rerr := rdb.Eval(rCtx, renewLuaScript, []string{lockKey}, lockToken, userLockTTL.Milliseconds()).Int64()
 				rCancel()
+				if rerr == nil {
+					if val != 1 {
+						cancel()
+						return
+					}
+					failCount = 0
+					continue
+				}
+				failCount++
+				if failCount >= 2 {
+					cancel()
+					return
+				}
 			}
 		}
 	}()
@@ -64,12 +98,13 @@ func acquireAutoscanUserLock(ctx context.Context, rdb *redis.Client, userID int,
 		once.Do(func() {
 			close(stopCh)
 			wg.Wait()
+			cancel()
 			uCtx, uCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer uCancel()
 			_, _ = rdb.Eval(uCtx, unlockLuaScript, []string{lockKey}, lockToken).Result()
 		})
 	}
-	return true, release, nil
+	return lockCtx, true, release, nil
 }
 
 type Keys struct {
@@ -258,6 +293,9 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 	if userID <= 0 {
 		return nil, fmt.Errorf("无法识别用户，禁止执行自动扫描")
 	}
+	if len(in.CustomSymbols) > maxCustomSymbols {
+		return nil, fmt.Errorf("单次自动扫描标的数不能超过 %d 个", maxCustomSymbols)
+	}
 	profile := store.BoundProfile(ctx, userID, in.Profile)
 	settings, setErr := store.LoadSettings(ctx, userID)
 	if setErr != nil {
@@ -266,12 +304,15 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 	cycleID := fmt.Sprintf("cycle_%s_%s", started.Format("20060102_150405"), uuid.NewString()[:6])
 	cfg := tradeexec.MergeRuntimeConfig(in.CustomConfig)
 	cfg["strategy_profile"] = profile
-	creds, _ := store.LoadCreds(ctx, userID, keys.CredentialKey, keys.JWTSecret, keys.AppEnv)
+	creds, credsErr := store.LoadCreds(ctx, userID, keys.CredentialKey, keys.JWTSecret, keys.AppEnv)
+	if credsErr != nil {
+		return nil, fmt.Errorf("加载券商凭据失败(Fail-Closed): %w", credsErr)
+	}
 
 	targets := resolveTargets(ctx, store, userID, in.CustomSymbols)
 	if len(targets) == 0 {
 		msg := fmt.Sprintf("用户 %d 扫描池为空（美/港热度 Top50 且无可用自选）。A 股不参与自动交易。", userID)
-		finished := time.Now()
+		finished := time.Now().UTC()
 		_ = store.InsertRunLog(ctx, userID, map[string]interface{}{
 			"cycle_id": cycleID, "source": in.Source, "strategy_profile": profile,
 			"target_count": 0, "evaluated_count": 0, "opportunity_count": 0, "submitted_orders_count": 0,
@@ -318,7 +359,11 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 	}
 	configured := creds.Configured()
 	canSubmit, submitBlock := tradeexec.ResolveSubmitPermission(shouldExecute, configured, settings.AutoTradeEnabled)
-	haltState := readHalt(ctx, rdb, userID)
+	var dbHaltRead sharedhalt.DBReadFunc
+	if hs, ok := store.(haltStateStore); ok {
+		dbHaltRead = hs.ReadHaltState
+	}
+	haltState := readHalt(ctx, rdb, dbHaltRead, userID)
 	haltMsg := tradeexec.HaltBlockReason(haltState)
 	skipped := make([]map[string]string, 0)
 	if haltMsg != "" {
@@ -327,6 +372,7 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 		skipped = append(skipped, map[string]string{"symbol": "*", "reason": haltMsg})
 	}
 
+	lockCtx := ctx
 	// Acquire user-level distributed lock when execution is permitted so concurrent manual/auto trades serialize cleanly.
 	if canSubmit && len(opportunities) > 0 {
 		if rdb == nil {
@@ -335,12 +381,13 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 			skipped = append(skipped, map[string]string{"symbol": "*", "reason": submitBlock})
 		} else {
 			lockToken := uuid.NewString()
-			locked, releaseLock, lerr := acquireAutoscanUserLock(ctx, rdb, userID, lockToken)
+			derivedCtx, locked, releaseLock, lerr := acquireAutoscanUserLock(ctx, rdb, userID, lockToken)
 			if lerr != nil || !locked {
 				canSubmit = false
 				submitBlock = "该账户正在处理另一笔交易，跳过本轮自动下单"
 				skipped = append(skipped, map[string]string{"symbol": "*", "reason": submitBlock})
 			} else {
+				lockCtx = derivedCtx
 				defer releaseLock()
 			}
 		}
@@ -379,21 +426,32 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 	}
 	todayOrders := dbTodayOrders
 	todayNotional := dbTodayNotional
+	var localExposureRecords []tradeexec.LocalBuyRecord
+	if canSubmit && len(opportunities) > 0 {
+		if expStore, ok := store.(localExposureStore); ok {
+			recs, lerr := expStore.LoadTodayLocalBuyRecords(lockCtx, userID)
+			if lerr != nil {
+				riskBlock("当日委托敞口读取失败(Fail-Closed)，已阻断本轮自动交易")
+			} else {
+				localExposureRecords = recs
+			}
+		}
+	}
 
 	if canSubmit && len(opportunities) > 0 {
-		if pos, perr := broker.Positions(ctx, creds); perr == nil {
+		if pos, perr := broker.Positions(lockCtx, creds); perr == nil {
 			positions = pos
 		} else {
 			riskBlock("持仓查询失败(Fail-Closed)，已阻断本轮自动交易")
 		}
-		if orders, oerr := broker.TodayOrders(ctx, creds); oerr == nil {
+		if orders, oerr := broker.TodayOrders(lockCtx, creds); oerr == nil {
 			todayOrdersList = orders
-			bCount, bNotional := tradeexec.TodayBuyNotionalFromOrdersUSD(orders, fx)
-			if bCount > todayOrders {
-				todayOrders = bCount
+			exp := tradeexec.MergeTodayBuyExposure(orders, localExposureRecords, fx)
+			if exp.OrderCount > todayOrders {
+				todayOrders = exp.OrderCount
 			}
-			if bNotional > todayNotional {
-				todayNotional = bNotional
+			if exp.BuyNotionalUSD > todayNotional {
+				todayNotional = exp.BuyNotionalUSD
 			}
 		} else {
 			riskBlock("当日委托查询失败(Fail-Closed)，已阻断本轮自动交易")
@@ -418,7 +476,7 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 			posByMkt[mkt] = append(posByMkt[mkt], lb)
 		}
 		for mkt, syms := range posByMkt {
-			if qs, qerr := broker.RealtimeQuotes(ctx, creds, syms, mkt); qerr == nil {
+			if qs, qerr := broker.RealtimeQuotes(lockCtx, creds, syms, mkt); qerr == nil {
 				for _, q := range qs {
 					px := q.LastDone
 					if px <= 0 {
@@ -454,9 +512,19 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 	}
 
 	submitted := 0
-	todayBought, boughtErr := store.TodayBought(ctx, userID)
+	todayBought, boughtErr := store.TodayBought(lockCtx, userID)
 	if boughtErr != nil {
 		riskBlock("当日已买标的读取失败(Fail-Closed)，已阻断本轮自动交易")
+	} else if len(localExposureRecords) > 0 || len(todayOrdersList) > 0 {
+		exp := tradeexec.MergeTodayBuyExposure(todayOrdersList, localExposureRecords, fx)
+		if len(exp.BoughtSymbols) > 0 {
+			if todayBought == nil {
+				todayBought = map[string]struct{}{}
+			}
+			for symKey := range exp.BoughtSymbols {
+				todayBought[symKey] = struct{}{}
+			}
+		}
 	}
 	maxSymbols := asCfgInt(cfg["max_symbols"], 3)
 	source := in.Source
@@ -490,7 +558,7 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "A股不参与自动交易"})
 				continue
 			}
-			if tradeexec.ShouldSkipDuplicateBuy(symbol, todayBought) {
+			if tradeexec.ShouldSkipDuplicateBuyMarket(symbol, market, todayBought) {
 				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "今日已买入该标的，跳过重复加仓"})
 				continue
 			}
@@ -500,7 +568,7 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 				continue
 			}
 			if sg, ok := store.(sentimentGuardStore); ok {
-				if blocked, guardReason := sg.CheckSentimentGuard(ctx, userID, symbol, market); blocked {
+				if blocked, guardReason := sg.CheckSentimentGuard(lockCtx, userID, symbol, market); blocked {
 					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": guardReason})
 					continue
 				}
@@ -529,7 +597,7 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 		}
 		var allQuotes []tradeexec.Quote
 		for mkt, syms := range byMarket {
-			if quotes, qerr := broker.RealtimeQuotes(ctx, creds, syms, mkt); qerr == nil {
+			if quotes, qerr := broker.RealtimeQuotes(lockCtx, creds, syms, mkt); qerr == nil {
 				allQuotes = append(allQuotes, quotes...)
 			}
 		}
@@ -605,7 +673,7 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": fmt.Sprintf("剩余额度不足 ($%.2f)：日内/单票/总仓位/现金", target)})
 					continue
 				}
-				lot := tradeexec.ResolveLotSize(ctx, broker, creds, symbol, market)
+				lot := tradeexec.ResolveLotSize(lockCtx, broker, creds, symbol, market)
 				quantity = tradeexec.BuyQuantityWithLot(target, orderPrice, market, lot, fx)
 				if quantity <= 0 {
 					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "可买数量不足1手，跳过下单"})
@@ -618,6 +686,13 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 				}
 			}
 
+			if lockCtx.Err() != nil {
+				reason := "账户交易锁续期失效或请求已取消(Fail-Closed)，已终止自动下单"
+				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": reason})
+				submitBlock = reason
+				canSubmit = false
+				break
+			}
 			code, _ := tradeexec.ParseSymbolMarket(symbol, market)
 			clientOrderID := fmt.Sprintf("auto_%s_%s", cycleID, code)
 			conf := int(asFloat(opp["confidence"]))
@@ -625,7 +700,7 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 			var decisionID int64
 			if pstore, ok := store.(pendingDecisionStore); ok {
 				var derr error
-				decisionID, derr = pstore.InsertPendingDecision(ctx, userID, cycleID, symbol, market, side, quantity, orderPrice, conf, reasonStr, source, "cid="+clientOrderID)
+				decisionID, derr = pstore.InsertPendingDecision(lockCtx, userID, cycleID, symbol, market, side, quantity, orderPrice, conf, reasonStr, source, "cid="+clientOrderID)
 				if derr != nil {
 					skipped = append(skipped, map[string]string{"symbol": symbol, "reason": "委托意向落库失败(Fail-Closed)，已终止自动下单"})
 					submitBlock = "委托意向落库失败(Fail-Closed)，已阻断本轮后续下单"
@@ -633,7 +708,19 @@ func runWatchlistCycle(ctx context.Context, store CycleStore, broker tradeexec.B
 					break
 				}
 			}
-			submitCtx, submitCancel := context.WithTimeout(context.WithoutCancel(tradeexec.WithHaltUserID(ctx, int64(userID))), 30*time.Second)
+			if lockCtx.Err() != nil {
+				reason := "账户交易锁续期失效或请求已取消(Fail-Closed)，已终止自动下单"
+				skipped = append(skipped, map[string]string{"symbol": symbol, "reason": reason})
+				submitBlock = reason
+				canSubmit = false
+				if pstore, ok := store.(pendingDecisionStore); ok && decisionID > 0 {
+					finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					_ = pstore.FinalizeDecision(finCtx, decisionID, userID, cycleID, symbol, market, side, quantity, orderPrice, conf, "cancelled", reasonStr, source, "", reason)
+					finCancel()
+				}
+				break
+			}
+			submitCtx, submitCancel := context.WithTimeout(context.WithoutCancel(tradeexec.WithHaltUserID(lockCtx, int64(userID))), 30*time.Second)
 			res := broker.SubmitOrder(submitCtx, creds, tradeexec.SubmitReq{
 				Symbol: symbol, Side: side, Quantity: float64(quantity), OrderType: "LO", Price: orderPrice, Market: market,
 				ClientOrderID: clientOrderID,
@@ -800,17 +887,24 @@ func asFloat(v interface{}) float64 {
 	}
 }
 
-// readHalt enforces Fail-Closed semantics across global and per-user halt keys.
-// Only redis.Nil counts as unhalted; Redis errors or nil client block order submission.
-func readHalt(ctx context.Context, rdb *redis.Client, userID int) tradeexec.HaltState {
-	if rdb == nil {
-		return tradeexec.HaltState{Halted: true, Reason: "停机状态校验异常(Redis未初始化，Fail-Closed)"}
+// readHalt enforces Fail-Closed semantics across global and per-user halt keys
+// via sfpshared/halt.ReadFailClosedWithDB (Redis cache + MySQL trade_halt_state fallback).
+func readHalt(ctx context.Context, rdb *redis.Client, dbRead sharedhalt.DBReadFunc, userID int) tradeexec.HaltState {
+	var readFn sharedhalt.ReadFunc
+	if rdb != nil {
+		readFn = func(c context.Context, k string) (string, error) {
+			return rdb.Get(c, k).Result()
+		}
 	}
-	st, _ := sharedhalt.ReadFailClosed(ctx, func(c context.Context, k string) (string, error) {
-		return rdb.Get(c, k).Result()
-	}, func(err error) bool {
-		return err == redis.Nil
-	}, int64(userID))
+	isMiss := func(err error) bool {
+		return errors.Is(err, redis.Nil)
+	}
+	var st sharedhalt.State
+	if userID > 0 {
+		st, _ = sharedhalt.ReadFailClosedWithDB(ctx, readFn, isMiss, dbRead, int64(userID))
+	} else {
+		st, _ = sharedhalt.ReadFailClosedWithDB(ctx, readFn, isMiss, dbRead)
+	}
 	return tradeexec.HaltState{Halted: st.Halted, Reason: st.Reason, By: st.By, At: st.At}
 }
 

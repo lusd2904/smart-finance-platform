@@ -45,8 +45,14 @@
 
     <el-card shadow="never" class="panel mb16">
       <template #header><div class="panel-header"><span class="panel-title">聪明钱 · 分钟微观结构 · 财报文本变化度</span><el-button size="small" :loading="phase5Loading" @click="loadPhase5Signals">{{ phase5Loaded ? '刷新信号' : '加载信号' }}</el-button></div></template>
-      <div v-if="phase5Loaded && !smartMoney && !microstructure && !filingDiff" class="muted">暂无可用信号数据</div>
-      <el-row v-else-if="phase5Loaded" :gutter="12"><el-col :xs="24" :md="8"><div class="phase5-signal"><b>聪明钱</b><span>龙虎榜净买入 {{ fmt(signalValue(smartMoney, 'lhbInstNetBuy')) }}</span><span>内部人买入30日 {{ fmt(signalValue(smartMoney, 'insiderBuyUsd30d')) }}</span><span>南向5日变化 {{ fmt(signalValue(smartMoney, 'southboundChg5d')) }} · 评分 {{ fmt(signalValue(smartMoney, 'smartMoneyScore')) }}</span></div></el-col><el-col :xs="24" :md="8"><div class="phase5-signal"><b>分钟微观结构</b><span>评分 {{ fmt(signalValue(microstructure, 'microScore')) }}</span><span>开收盘背离 {{ fmt(signalValue(microstructure, 'openCloseDiv')) }}</span><span>VWAP 偏离 {{ fmt(signalValue(microstructure, 'vwapDevPct')) }}</span></div></el-col><el-col :xs="24" :md="8"><div class="phase5-signal"><b>财报文本变化度</b><span>变化分 {{ fmt(field(filingDiff, 'textChangeScore')) }}</span><span>相似度 {{ fmt(field(filingDiff, 'cosineSimilarity')) }} · 风险语调 {{ fmt(field(filingDiff, 'riskToneDelta')) }}</span></div></el-col></el-row>
+      <el-alert v-if="phase5Error" type="warning" show-icon :closable="false" class="mb12" :title="`新信号加载失败：${phase5Error}`">
+        <template #default>
+          <el-button link type="primary" size="small" @click="loadPhase5Signals">重试</el-button>
+        </template>
+      </el-alert>
+      <div v-if="!phase5Loaded && !phase5Loading && !phase5Error" class="muted">点击右上角「加载信号」按需查询聪明钱、分钟微观结构与财报文本变化度</div>
+      <div v-else-if="phase5Loaded && !phase5Error && !smartMoney && !microstructure && !filingDiff" class="muted">暂无可用信号数据</div>
+      <el-row v-else-if="phase5Loaded && (smartMoney || microstructure || filingDiff)" :gutter="12"><el-col :xs="24" :md="8"><div class="phase5-signal"><b>聪明钱</b><span>龙虎榜净买入 {{ fmt(signalValue(smartMoney, 'lhbInstNetBuy')) }}</span><span>内部人买入30日 {{ fmt(signalValue(smartMoney, 'insiderBuyUsd30d')) }}</span><span>南向5日变化 {{ fmt(signalValue(smartMoney, 'southboundChg5d')) }} · 评分 {{ fmt(signalValue(smartMoney, 'smartMoneyScore')) }}</span></div></el-col><el-col :xs="24" :md="8"><div class="phase5-signal"><b>分钟微观结构</b><span>评分 {{ fmt(signalValue(microstructure, 'microScore')) }}</span><span>开收盘背离 {{ fmt(signalValue(microstructure, 'openCloseDiv')) }}</span><span>VWAP 偏离 {{ fmt(signalValue(microstructure, 'vwapDevPct')) }}</span></div></el-col><el-col :xs="24" :md="8"><div class="phase5-signal"><b>财报文本变化度</b><span>变化分 {{ fmt(field(filingDiff, 'textChangeScore')) }}</span><span>相似度 {{ fmt(field(filingDiff, 'cosineSimilarity')) }} · 风险语调 {{ fmt(field(filingDiff, 'riskToneDelta')) }}</span></div></el-col></el-row>
     </el-card>
 
     <!-- 技术快照 -->
@@ -275,18 +281,18 @@
 
     <el-drawer v-model="drawerOpen" :size="isPhone ? '85%' : '50%'" :direction="isPhone ? 'btt' : 'rtl'" :title="drawerTitle || '内容详情'">
       <div v-if="drawerContent" class="drawer-body">{{ drawerContent }}</div>
-      <el-empty v-else-if="!drawerUrl" description="暂无正文" :image-size="60" />
-      <div v-if="safeDrawerUrl" class="drawer-link">
-        <el-link type="primary" :href="safeDrawerUrl" target="_blank" rel="noopener noreferrer">打开原文链接</el-link>
-      </div>
-      <!-- 有正文时不强制 iframe（很多站点禁止嵌入）；仅无正文时尝试预览 -->
-      <iframe
-        v-if="safeDrawerUrl && !drawerContent"
-        :src="safeDrawerUrl"
-        sandbox="allow-same-origin allow-scripts allow-popups"
-        referrerpolicy="no-referrer"
-        class="iframe-box"
+      <el-alert
+        v-else-if="safeDrawerUrl"
+        type="info"
+        show-icon
+        :closable="false"
+        class="mb16"
+        title="该资讯未缓存完整正文，出于安全策略已禁用内嵌预览，请点击下方安全外链在新窗口阅读原文。"
       />
+      <el-empty v-else description="暂无正文" :image-size="60" />
+      <div v-if="safeDrawerUrl" class="drawer-link">
+        <el-link type="primary" :href="safeDrawerUrl" target="_blank" rel="noopener noreferrer">在新窗口打开原文链接</el-link>
+      </div>
     </el-drawer>
   </div>
 </template>
@@ -299,6 +305,7 @@ import ShapWaterfallChart from '@/components/ShapWaterfallChart/index.vue'
 import { getSmartMoneySignals, getMicrostructureSignals, getFilingDiff, field } from '@/api/market/phase5Signals'
 import { getQuotesHub } from '@/composables/useMarketQuotesWs'
 import { useIsPhone } from '@/composables/useIsPhone'
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
 
 const { proxy } = getCurrentInstance()
 const route = useRoute()
@@ -319,9 +326,15 @@ const entityLinkage = ref([])
 const mlGate = ref(null)
 const phase5Loaded = ref(false)
 const phase5Loading = ref(false)
+const phase5Error = ref('')
 const smartMoney = ref(null)
 const microstructure = ref(null)
 const filingDiff = ref(null)
+const overviewReq = useLatestRequest()
+const algoReq = useLatestRequest()
+const mlReq = useLatestRequest()
+const phase5Req = useLatestRequest()
+const contentReq = useLatestRequest()
 const latestAi = ref(null)
 const mlHorizon = ref(5)
 const mlLoading = ref(false)
@@ -430,16 +443,24 @@ function loadInstruments() {
   })
 }
 
-function onSymbolChange(val) {
-  const [s, m] = String(val).split('|')
-  symbol.value = s
-  market.value = m || 'US'
+function resetSymbolTransientState() {
   contentList.value = []
+  contentMsg.value = ''
   smartMoney.value = null
   microstructure.value = null
   filingDiff.value = null
   phase5Loaded.value = false
   phase5Loading.value = false
+  phase5Error.value = ''
+}
+
+function onSymbolChange(val) {
+  const [s, m] = String(val).split('|')
+  if (!s) return
+  symbol.value = s
+  market.value = m || 'US'
+  symbolKey.value = `${symbol.value}|${market.value}`
+  resetSymbolTransientState()
   router.replace({ path: '/market/symbol', query: { symbol: s, market: m || 'US' } })
   loadAll()
 }
@@ -496,38 +517,51 @@ function applyAll(data) {
 }
 
 function loadAll() {
+  const { isLatest } = overviewReq.next()
   coreLoading.value = true
-  loadPhase5Signals()
+  allLoading.value = true
   loadMlPredictions()
   loadAlgoContext()
-  getSymbolOverview(symbol.value, { market: market.value, include: 'core' })
+  getSymbolOverview(symbol.value, { market: market.value, include: 'all', historyLimit: 120 })
     .then(res => {
-      applyCore(res.data || {})
-      allLoading.value = true
-      return getSymbolOverview(symbol.value, { market: market.value, include: 'all', historyLimit: 120 })
+      if (!isLatest()) return
+      const data = res?.data || {}
+      applyCore(data)
+      applyAll(data)
     })
-    .then(res => {
-      if (res && res.data) applyAll(res.data)
+    .catch((err) => {
+      if (!isLatest() || isCanceledError(err)) return
     })
     .finally(() => {
-      coreLoading.value = false
-      allLoading.value = false
+      if (isLatest()) {
+        coreLoading.value = false
+        allLoading.value = false
+      }
     })
 }
 async function loadAlgoContext() {
+  const { isLatest } = algoReq.next()
   const query = { symbol: symbol.value, market: market.value, hours: 48 }
-  const results = await Promise.allSettled([getAlgoEventClusters(query), getAlgoEntityGraphLinkage(query), getAlgoMlEval({ market: market.value, horizon: mlHorizon.value })])
+  const results = await Promise.allSettled([
+    getAlgoEventClusters(query),
+    getAlgoEntityGraphLinkage(query),
+    getAlgoMlEval({ market: market.value, horizon: mlHorizon.value })
+  ])
+  if (!isLatest()) return
   const dataOf = (result) => result.status === 'fulfilled' ? result.value?.data : null
   const clusters = dataOf(results[0]); eventClusters.value = Array.isArray(clusters?.items) ? clusters.items : Array.isArray(clusters) ? clusters : []
   const linkage = dataOf(results[1]); entityLinkage.value = Array.isArray(linkage?.items) ? linkage.items : Array.isArray(linkage) ? linkage : []
   const gates = dataOf(results[2]); mlGate.value = (Array.isArray(gates) ? gates : gates?.items || [gates]).find(row => row && (!row.symbol || row.symbol === symbol.value)) || null
 }
 async function loadMlGate() {
+  const curSymbol = symbol.value
+  const curMarket = market.value
   try {
-    const res = await getAlgoMlEval({ market: market.value, horizon: mlHorizon.value })
+    const res = await getAlgoMlEval({ market: curMarket, horizon: mlHorizon.value })
+    if (curSymbol !== symbol.value || curMarket !== market.value) return
     const data = res?.data
     const rows = Array.isArray(data) ? data : data?.items || (data ? [data] : [])
-    mlGate.value = rows.find(row => row && (!row.symbol || String(row.symbol).toUpperCase() === String(symbol.value).toUpperCase())) || null
+    mlGate.value = rows.find(row => row && (!row.symbol || String(row.symbol).toUpperCase() === String(curSymbol).toUpperCase())) || null
   } catch { mlGate.value = null }
 }
 function signalRecord(res, symbolCode) {
@@ -537,9 +571,23 @@ function signalRecord(res, symbolCode) {
 }
 function signalValue(row, ...keys) { return keys.map((key) => field(row, key)).find((value) => value != null) }
 async function loadPhase5Signals() {
+  const { signal, isLatest } = phase5Req.next()
   phase5Loading.value = true
+  phase5Error.value = ''
   const params = { symbol: symbol.value, market: market.value }
-  const results = await Promise.allSettled([getSmartMoneySignals(params), getMicrostructureSignals(params), getFilingDiff(params)])
+  const opts = { signal, silent: true }
+  const results = await Promise.allSettled([
+    getSmartMoneySignals(params, opts),
+    getMicrostructureSignals(params, opts),
+    getFilingDiff(params, opts)
+  ])
+  if (!isLatest()) return
+  const allRejected = results.every((r) => r.status === 'rejected' && !isCanceledError(r.reason))
+  if (allRejected) {
+    phase5Error.value = results[0].reason?.message || '信号接口暂不可用'
+    phase5Loading.value = false
+    return
+  }
   smartMoney.value = results[0].status === 'fulfilled' ? signalRecord(results[0].value, symbol.value) : null
   microstructure.value = results[1].status === 'fulfilled' ? signalRecord(results[1].value, symbol.value) : null
   filingDiff.value = results[2].status === 'fulfilled' ? signalRecord(results[2].value, symbol.value) : null
@@ -595,6 +643,7 @@ async function handleAi() {
 }
 
 function loadContent(refresh = false) {
+  const { isLatest } = contentReq.next()
   contentLoading.value = true
   getSymbolContent(symbol.value, {
     market: market.value,
@@ -604,14 +653,17 @@ function loadContent(refresh = false) {
     related: contentTab.value === 'news'
   })
     .then(res => {
+      if (!isLatest()) return
       contentList.value = (res.data && res.data.items) || []
       contentMsg.value = (res.data && res.data.message) || ''
     })
-    .catch(() => {
+    .catch((err) => {
+      if (!isLatest() || isCanceledError(err)) return
       contentList.value = []
+      contentMsg.value = '资讯加载失败，请稍后点击强制刷新重试'
     })
     .finally(() => {
-      contentLoading.value = false
+      if (isLatest()) contentLoading.value = false
     })
 }
 
@@ -653,16 +705,19 @@ function psiText(st) {
 }
 function loadMlPredictions() {
   if (!symbol.value) return
+  const { isLatest } = mlReq.next()
   mlLoading.value = true
   getAlgoMlPredictions({ symbol: symbol.value, market: market.value })
     .then(res => {
+      if (!isLatest()) return
       mlPreds.value = Array.isArray(res?.data) ? res.data : []
     })
-    .catch(() => {
+    .catch((err) => {
+      if (!isLatest() || isCanceledError(err)) return
       mlPreds.value = []
     })
     .finally(() => {
-      mlLoading.value = false
+      if (isLatest()) mlLoading.value = false
     })
 }
 
@@ -670,13 +725,46 @@ function handleResize() {
   chart && chart.resize()
 }
 
+watch(
+  () => [route.path, route.query.symbol, route.query.market],
+  ([p, qSym, qMkt]) => {
+    if (p !== '/market/symbol' || !qSym) return
+    const nextSym = String(qSym).trim()
+    const nextMkt = String(qMkt || 'US').trim().toUpperCase()
+    if (nextSym !== symbol.value || nextMkt !== market.value) {
+      symbol.value = nextSym
+      market.value = nextMkt
+      symbolKey.value = `${nextSym}|${nextMkt}`
+      resetSymbolTransientState()
+      loadAll()
+    }
+  }
+)
+
 onMounted(() => {
   loadInstruments()
   loadAll()
   window.addEventListener('resize', handleResize)
 })
+onActivated(() => {
+  syncQuoteSub()
+  nextTick(handleResize)
+})
+onDeactivated(() => {
+  dropQuoteSub()
+  overviewReq.cancel()
+  algoReq.cancel()
+  mlReq.cancel()
+  phase5Req.cancel()
+  contentReq.cancel()
+})
 onBeforeUnmount(() => {
   dropQuoteSub()
+  overviewReq.cancel()
+  algoReq.cancel()
+  mlReq.cancel()
+  phase5Req.cancel()
+  contentReq.cancel()
   window.removeEventListener('resize', handleResize)
   if (chart) {
     chart.dispose()

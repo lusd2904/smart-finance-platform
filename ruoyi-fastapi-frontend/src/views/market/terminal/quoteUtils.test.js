@@ -6,6 +6,7 @@ import {
   applyQuoteMath,
   blankStock,
   calc52WeekPosition,
+  calcOrderbookSpread,
   collectWatchGroupNames,
   computeWatchStats,
   currencyOf,
@@ -32,6 +33,7 @@ import {
   mergeMarketIndices,
   normalizeBook,
   normalizeTrades,
+  parseLotSize,
   renderSparklinePath,
   sortWatchStocks,
   splitBrokerSymbol,
@@ -64,6 +66,12 @@ describe('terminal quoteUtils formatters', () => {
     assert.equal(currencyOf('HK'), 'HKD')
     assert.equal(currencyOf('SZ'), 'CNY')
     assert.equal(currencyOf('US'), 'USD')
+    assert.equal(parseLotSize('400股', 'HK'), 400)
+    assert.equal(parseLotSize('--', 'HK'), 100)
+    assert.equal(parseLotSize(null, 'CN'), 100)
+    assert.equal(parseLotSize(undefined, 'US'), 1)
+    assert.equal(calcOrderbookSpread([{ price: 102 }, { price: 101.25 }], [{ price: 101.1 }, { price: 100.5 }]), 0.15)
+    assert.equal(calcOrderbookSpread([], [{ price: 100 }]), null)
     assert.equal(guessNewsSentiment('业绩超预期获机构upgrade'), 'bull')
     assert.equal(guessNewsSentiment('指引下调引发大跌'), 'bear')
     assert.equal(guessNewsSentiment('例行股东大会公告'), 'neutral')

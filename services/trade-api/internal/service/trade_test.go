@@ -3,6 +3,8 @@ package service
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/repo"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/redis/go-redis/v9"
@@ -165,6 +168,12 @@ type fakeRepo struct {
 	exitStates     []repo.PositionExitState
 	exitStatesErr  error
 	exitStatesUser int
+	localBuyRecs   []tradeexec.LocalBuyRecord
+	localBuyErr    error
+}
+
+func (f *fakeRepo) LoadTodayLocalBuyRecords(context.Context, int) ([]tradeexec.LocalBuyRecord, error) {
+	return f.localBuyRecs, f.localBuyErr
 }
 
 func (f *fakeRepo) LoadCreds(context.Context, int) (tradeexec.Creds, error) { return f.creds, nil }
@@ -399,5 +408,179 @@ func TestSubmitOrderSentimentGuardBlocksBuyAllowsSell(t *testing.T) {
 	}
 	if sellRes["ok"] != true || len(broker.submitted) != 1 || broker.submitted[0].Side != "SELL" {
 		t.Fatalf("expected SELL allowed even under sentiment_guard, got %+v submitted=%+v", sellRes, broker.submitted)
+	}
+}
+
+type fakeHaltDB struct {
+	mu       sync.Mutex
+	rows     map[string]sharedhalt.State
+	failRead bool
+	failSave bool
+}
+
+func (f *fakeHaltDB) ReadHaltState(_ context.Context, haltKey string) (sharedhalt.State, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failRead {
+		return sharedhalt.State{Halted: true, Reason: "db error"}, false, errors.New("mysql read timeout")
+	}
+	st, ok := f.rows[haltKey]
+	return st, ok, nil
+}
+
+func (f *fakeHaltDB) WriteHaltState(_ context.Context, haltKey string, st sharedhalt.State) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failSave {
+		return errors.New("mysql write denied")
+	}
+	if f.rows == nil {
+		f.rows = map[string]sharedhalt.State{}
+	}
+	f.rows[haltKey] = st
+	return nil
+}
+
+func TestHaltMySQLSourceOfTruthRoundTripAndRedisMiss(t *testing.T) {
+	rdb, mem := newMemRedis(t)
+	hdb := &fakeHaltDB{rows: map[string]sharedhalt.State{}}
+	svc := &Trade{Redis: rdb, HaltDB: hdb}
+	ctx := context.Background()
+
+	// 1. WriteHalt writes to MySQL (with string by="42") AND Redis cache.
+	wrote, err := svc.WriteHalt(ctx, true, "风控熔断", 42, true)
+	if err != nil {
+		t.Fatalf("WriteHalt failed: %v", err)
+	}
+	if !wrote.Halted || wrote.By != "42" {
+		t.Fatalf("expected Halted=true By=\"42\", got %+v", wrote)
+	}
+	mem.mu.Lock()
+	rawRedis := mem.kv[sharedhalt.GlobalKey]
+	mem.mu.Unlock()
+	var wire map[string]interface{}
+	if err := json.Unmarshal([]byte(rawRedis), &wire); err != nil {
+		t.Fatalf("invalid redis halt json %q: %v", rawRedis, err)
+	}
+	if byStr, ok := wire["by"].(string); !ok || byStr != "42" {
+		t.Fatalf("expected JSON string by=\"42\", got %#v (%s)", wire["by"], rawRedis)
+	}
+
+	// 2. Simulate Redis eviction (redis.Nil) -> ReadGlobalHalt / CheckHalt MUST recover halted=true from MySQL!
+	mem.mu.Lock()
+	delete(mem.kv, sharedhalt.GlobalKey)
+	mem.mu.Unlock()
+	gh, err := svc.ReadGlobalHalt(ctx)
+	if err != nil || !gh.Halted || gh.Reason != "风控熔断" || gh.By != "42" {
+		t.Fatalf("expected Redis miss to fall back to MySQL halted=true, got %+v err=%v", gh, err)
+	}
+
+	// Empty string in Redis must also fall back to MySQL.
+	mem.mu.Lock()
+	mem.kv[sharedhalt.GlobalKey] = ""
+	mem.mu.Unlock()
+	ch, err := svc.CheckHalt(ctx, 99)
+	if err != nil || !ch.Halted {
+		t.Fatalf("expected empty Redis value to fall back to MySQL halted=true, got %+v err=%v", ch, err)
+	}
+
+	// 3. Unhalt round-trip: WriteHalt(false) -> clear Redis -> CheckHalt returns Halted=false.
+	if _, err := svc.WriteHalt(ctx, false, "恢复交易", 42, true); err != nil {
+		t.Fatalf("WriteHalt unhalt failed: %v", err)
+	}
+	mem.mu.Lock()
+	delete(mem.kv, sharedhalt.GlobalKey)
+	mem.mu.Unlock()
+	ch, err = svc.CheckHalt(ctx, 99)
+	if err != nil || ch.Halted {
+		t.Fatalf("expected unhalted after DB update + Redis miss, got %+v err=%v", ch, err)
+	}
+
+	// 4. User-level halt survives Redis miss and isolates other users.
+	if _, err := svc.WriteHalt(ctx, true, "账户止损", 15, false); err != nil {
+		t.Fatalf("WriteHalt user failed: %v", err)
+	}
+	mem.mu.Lock()
+	delete(mem.kv, sharedhalt.UserKey(15))
+	mem.mu.Unlock()
+	if h15, err := svc.CheckHalt(ctx, 15); err != nil || !h15.Halted {
+		t.Fatalf("expected user 15 halted from DB on Redis miss, got %+v err=%v", h15, err)
+	}
+	if h16, err := svc.CheckHalt(ctx, 16); err != nil || h16.Halted {
+		t.Fatalf("expected user 16 unaffected by user 15 halt, got %+v err=%v", h16, err)
+	}
+
+	// 5. MySQL write failure fails closed and does NOT mutate Redis.
+	hdb.failSave = true
+	if _, err := svc.WriteHalt(ctx, true, "should fail", 1, true); err == nil {
+		t.Fatal("expected WriteHalt to fail when MySQL write fails")
+	}
+	mem.mu.Lock()
+	_, redisWritten := mem.kv[sharedhalt.GlobalKey]
+	mem.mu.Unlock()
+	if redisWritten {
+		t.Fatal("Redis must not be written when MySQL source-of-truth write fails")
+	}
+	hdb.failSave = false
+
+	// 6. Redis miss + MySQL read error fails closed (Halted=true).
+	hdb.failRead = true
+	if failH, err := svc.ReadGlobalHalt(ctx); err == nil || !failH.Halted {
+		t.Fatalf("expected Fail-Closed Halted=true on DB read error, got %+v err=%v", failH, err)
+	}
+}
+
+func TestSubmitOrderSymbolMarketConflictAndMergedLocalExposure(t *testing.T) {
+	rdb, _ := newMemRedis(t)
+	rp := &fakeRepo{
+		creds:    tradeexec.Creds{UserID: 21, AppKey: "ak", AppSecret: "sk", AccessToken: "tok"},
+		settings: tradeexec.UserSettings{UserID: 21, DailyBuyRatio: 0.20, MaxSymbolPositionPct: 0.30},
+	}
+	broker := &fakeTradeBroker{
+		account: tradeexec.Account{
+			Configured: true,
+			Balances:   []tradeexec.Balance{{Currency: "USD", NetAssets: 10000, AvailableCash: 10000}},
+		},
+		quotes: []tradeexec.Quote{
+			{Symbol: "AAPL.US", LastDone: 100.0},
+		},
+	}
+	svc := &Trade{Broker: broker, Repo: rp, Redis: rdb}
+
+	// 1. Symbol/market conflict rejected immediately before broker calls.
+	conflictRes, err := svc.SubmitManualOrder(context.Background(), 21, SubmitInput{
+		Symbol: "00700.HK", Side: "BUY", Quantity: 100, OrderType: "LO", Price: 300, HasPrice: true, Market: "US",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conflictRes["ok"] != false || conflictRes["blocked"] != true || !strings.Contains(fmt.Sprint(conflictRes["message"]), "冲突") {
+		t.Fatalf("expected symbol/market conflict rejection, got %+v", conflictRes)
+	}
+
+	// 2. Local DB pending/unknown buy exposure ($1800) + new buy ($500) exceeds daily cap ($2000 = 20% of $10000)
+	// even though broker TodayOrders is empty!
+	rp.localBuyRecs = []tradeexec.LocalBuyRecord{
+		{Source: "manual_intent", ClientOrderID: "cid-pending-1", Symbol: "MSFT", Market: "US", Side: "BUY", Status: "unknown", Quantity: 18, Price: 100},
+	}
+	blockedRes, err := svc.SubmitManualOrder(context.Background(), 21, SubmitInput{
+		Symbol: "AAPL", Side: "BUY", Quantity: 5, OrderType: "LO", Price: 100, HasPrice: true, Market: "US", ClientOrderID: "buy-exceed-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blockedRes["ok"] != false || blockedRes["blocked"] != true || len(broker.submitted) != 0 {
+		t.Fatalf("expected merged local exposure to block buy over daily cap, got %+v submitted=%d", blockedRes, len(broker.submitted))
+	}
+
+	// 3. Local exposure DB failure on BUY fails closed.
+	rp.localBuyErr = errors.New("exposure db unavailable")
+	if _, err := svc.SubmitManualOrder(context.Background(), 21, SubmitInput{
+		Symbol: "AAPL", Side: "BUY", Quantity: 1, OrderType: "LO", Price: 100, HasPrice: true, Market: "US", ClientOrderID: "buy-dberr-1",
+	}); err == nil {
+		t.Fatal("expected BUY to fail closed when local exposure DB read fails")
+	}
+	if len(broker.submitted) != 0 {
+		t.Fatalf("failed exposure check must not submit to broker")
 	}
 }

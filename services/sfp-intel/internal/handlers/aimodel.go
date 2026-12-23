@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +11,57 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
+
+func isAdminUser(user *auth.User) bool {
+	if user == nil {
+		return false
+	}
+	return user.UserID == 1 || user.HasPerm("*:*:*")
+}
+
+func (s *Server) canManageAiModel(ctx context.Context, user *auth.User, existing *store.AiModelDetail) (bool, error) {
+	if user == nil || existing == nil {
+		return false, nil
+	}
+	if isAdminUser(user) {
+		return true, nil
+	}
+	if existing.UserID.Valid && existing.UserID.Int64 > 0 && existing.UserID.Int64 == user.UserID {
+		return true, nil
+	}
+	if (!existing.UserID.Valid || existing.UserID.Int64 == 0) && existing.CreateBy != "" && strings.EqualFold(strings.TrimSpace(existing.CreateBy), strings.TrimSpace(user.UserName)) {
+		return true, nil
+	}
+	if existing.DeptID.Valid && existing.DeptID.Int64 > 0 && s.Store != nil {
+		deptID, err := s.Store.GetUserDeptID(ctx, user.UserID)
+		if err != nil {
+			return false, err
+		}
+		if deptID > 0 && deptID == existing.DeptID.Int64 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func extractModelIDField(body map[string]interface{}) int64 {
+	if body == nil {
+		return 0
+	}
+	switch v := body["modelId"].(type) {
+	case float64:
+		return int64(v)
+	case int:
+		return int64(v)
+	case int64:
+		return v
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return n
+	default:
+		return 0
+	}
+}
 
 func (s *Server) AiModelList(w http.ResponseWriter, r *http.Request) {
 	q := store.AiModelQuery{
@@ -34,6 +86,8 @@ func (s *Server) AiModelList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) AiModelAll(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFrom(r.Context())
+	admin := isAdminUser(user)
 	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
 	q := store.AiModelQuery{Status: "0"}
 	if scope != "" && !strings.EqualFold(scope, "chat") {
@@ -50,7 +104,11 @@ func (s *Server) AiModelAll(w http.ResponseWriter, r *http.Request) {
 		if filterChat && !store.IsChatUsableScope(row.Scope) {
 			continue
 		}
-		out = append(out, store.FormatAiModel(row, true))
+		item := store.FormatAiModel(row, true)
+		if !admin {
+			delete(item, "baseUrl")
+		}
+		out = append(out, item)
 	}
 	response.Success(w, out)
 }
@@ -85,7 +143,7 @@ func (s *Server) AiModelAdd(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "invalid json")
 		return
 	}
-	deptID := int64(0)
+	deptID, _ := s.Store.GetUserDeptID(r.Context(), user.UserID)
 	if err := s.Store.InsertAiModel(r.Context(), body, user.UserName, user.UserID, deptID); err != nil {
 		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
 		return
@@ -111,6 +169,25 @@ func (s *Server) AiModelEdit(w http.ResponseWriter, r *http.Request) {
 	if body == nil {
 		body = map[string]interface{}{}
 	}
+	modelID := extractModelIDField(body)
+	if modelID <= 0 {
+		response.Error(w, "AI模型不存在")
+		return
+	}
+	existing, err := s.Store.GetAiModel(r.Context(), modelID)
+	if err != nil || existing == nil {
+		response.Error(w, "AI模型不存在")
+		return
+	}
+	allowed, perr := s.canManageAiModel(r.Context(), user, existing)
+	if perr != nil {
+		response.Error(w, "权限校验失败")
+		return
+	}
+	if !allowed {
+		response.Forbidden(w, "无权修改该AI模型配置")
+		return
+	}
 	body["updateBy"] = user.UserName
 	if err := s.Store.UpdateAiModel(r.Context(), body, user.UserName); err != nil {
 		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))
@@ -122,6 +199,11 @@ func (s *Server) AiModelEdit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) AiModelDelete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
 		http.NotFound(w, r)
+		return
+	}
+	user := auth.UserFrom(r.Context())
+	if user == nil {
+		response.Unauthorized(w, "用户未登录，请先完成登录")
 		return
 	}
 	idRaw := strings.TrimPrefix(r.URL.Path, "/ai/model/")
@@ -137,6 +219,28 @@ func (s *Server) AiModelDelete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		response.Error(w, "传入模型id为空")
+		return
+	}
+	if !isAdminUser(user) {
+		for _, id := range ids {
+			existing, err := s.Store.GetAiModel(r.Context(), id)
+			if err != nil || existing == nil {
+				response.Error(w, "AI模型不存在")
+				return
+			}
+			allowed, perr := s.canManageAiModel(r.Context(), user, existing)
+			if perr != nil {
+				response.Error(w, "权限校验失败")
+				return
+			}
+			if !allowed {
+				response.Forbidden(w, "无权删除该AI模型配置")
+				return
+			}
+		}
 	}
 	if err := s.Store.DeleteAiModels(r.Context(), ids); err != nil {
 		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))

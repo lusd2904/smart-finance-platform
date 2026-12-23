@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 )
 
@@ -123,6 +124,13 @@ func (s *Store) ToolEntityGraphImpact(ctx context.Context, symbol, market string
 }
 
 func (s *Store) ToolEventClusters(ctx context.Context, market, eventType string, highRisk bool, hours, limit int) map[string]interface{} {
+	out, _ := s.OpenEventClusters(ctx, market, eventType, highRisk, hours, limit)
+	return out
+}
+
+// OpenEventClusters queries recent sentiment event clusters and surfaces DB errors
+// so HTTP cache layers never cache empty fallback payloads on transient failures.
+func (s *Store) OpenEventClusters(ctx context.Context, market, eventType string, highRisk bool, hours, limit int) (map[string]interface{}, error) {
 	mkt := normalizeContextMarket(market)
 	if hours < 1 || hours > 720 {
 		hours = 72
@@ -132,7 +140,7 @@ func (s *Store) ToolEventClusters(ctx context.Context, market, eventType string,
 	}
 	out := map[string]interface{}{"market": mkt, "items": []map[string]interface{}{}}
 	if s == nil || s.db == nil {
-		return out
+		return out, errors.New("store unavailable")
 	}
 	q := "SELECT c.cluster_id,c.event_type,c.rep_title,c.rep_source,c.sentiment,c.surprise,c.novelty,c.horizon_hours,c.news_count,c.source_count,c.last_seen_at FROM sentiment_event_cluster c WHERE c.last_seen_at>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL ? HOUR)"
 	args := []interface{}{hours}
@@ -151,13 +159,12 @@ func (s *Store) ToolEventClusters(ctx context.Context, market, eventType string,
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
-		if highRisk || eventType != "" || mkt == "US" || mkt == "HK" || mkt == "CN" {
-			return out
+		if !highRisk && eventType == "" && mkt != "US" && mkt != "HK" && mkt != "CN" && strings.Contains(strings.ToLower(err.Error()), "unknown column") {
+			rows, err = s.db.QueryContext(ctx, "SELECT cluster_id,event_type,rep_title,rep_source,sentiment,surprise,novelty,horizon_hours,news_count,source_count,last_seen_at FROM sentiment_event_cluster WHERE last_seen_at>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL ? HOUR) ORDER BY last_seen_at DESC LIMIT ?", hours, limit)
 		}
-		rows, err = s.db.QueryContext(ctx, "SELECT cluster_id,event_type,rep_title,rep_source,sentiment,surprise,novelty,horizon_hours,news_count,source_count,last_seen_at FROM sentiment_event_cluster WHERE last_seen_at>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL ? HOUR) ORDER BY last_seen_at DESC LIMIT ?", hours, limit)
 	}
 	if err != nil {
-		return out
+		return out, err
 	}
 	defer rows.Close()
 	items := []map[string]interface{}{}
@@ -167,12 +174,16 @@ func (s *Store) ToolEventClusters(ctx context.Context, market, eventType string,
 		var sent, surp, nov, hor float64
 		var nc, sc int
 		var at sql.NullTime
-		if rows.Scan(&id, &typ, &title, &src, &sent, &surp, &nov, &hor, &nc, &sc, &at) == nil {
-			items = append(items, map[string]interface{}{"clusterId": id, "eventType": typ, "title": title, "source": src, "sentiment": sent, "surprise": surp, "novelty": nov, "horizonHours": hor, "newsCount": nc, "sourceCount": sc, "lastSeenAt": at.Time})
+		if scanErr := rows.Scan(&id, &typ, &title, &src, &sent, &surp, &nov, &hor, &nc, &sc, &at); scanErr != nil {
+			return out, scanErr
 		}
+		items = append(items, map[string]interface{}{"clusterId": id, "eventType": typ, "title": title, "source": src, "sentiment": sent, "surprise": surp, "novelty": nov, "horizonHours": hor, "newsCount": nc, "sourceCount": sc, "lastSeenAt": at.Time})
+	}
+	if err := rows.Err(); err != nil {
+		return out, err
 	}
 	out["items"] = items
-	return out
+	return out, nil
 }
 
 func (s *Store) ToolMarketHeatAnomalies(ctx context.Context, market string, limit int) map[string]interface{} {
@@ -372,6 +383,13 @@ func (s *Store) queryToolImpacts(ctx context.Context, symbol, market string, lim
 }
 
 func (s *Store) ToolRecentImpacts(ctx context.Context, market string, hours, limit int) map[string]interface{} {
+	out, _ := s.OpenRecentImpacts(ctx, market, hours, limit)
+	return out
+}
+
+// OpenRecentImpacts queries recent entity impacts and returns DB errors rather
+// than silently yielding empty results that callers could mistakenly cache.
+func (s *Store) OpenRecentImpacts(ctx context.Context, market string, hours, limit int) (map[string]interface{}, error) {
 	mkt := normalizeContextMarket(market)
 	if hours < 1 || hours > 720 {
 		hours = 72
@@ -381,7 +399,7 @@ func (s *Store) ToolRecentImpacts(ctx context.Context, market string, hours, lim
 	}
 	out := map[string]interface{}{"market": mkt, "items": []map[string]interface{}{}}
 	if s == nil || s.db == nil {
-		return out
+		return out, errors.New("store unavailable")
 	}
 	q := "SELECT symbol,market,event_type,IFNULL(summary,''),sentiment,surprise,high_risk,event_time FROM sentiment_entity_impact WHERE event_time>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL ? HOUR) AND COALESCE(revoked,0)=0"
 	args := []interface{}{hours}
@@ -397,7 +415,7 @@ func (s *Store) ToolRecentImpacts(ctx context.Context, market string, hours, lim
 		rows, err = s.db.QueryContext(ctx, q, args...)
 	}
 	if err != nil {
-		return out
+		return out, err
 	}
 	defer rows.Close()
 	items := []map[string]interface{}{}
@@ -406,12 +424,16 @@ func (s *Store) ToolRecentImpacts(ctx context.Context, market string, hours, lim
 		var sent, surp float64
 		var risk int
 		var at sql.NullTime
-		if rows.Scan(&sym, &m, &typ, &summary, &sent, &surp, &risk, &at) == nil {
-			items = append(items, map[string]interface{}{"symbol": sym, "market": m, "eventType": typ, "summary": summary, "sentiment": sent, "surprise": surp, "highRisk": risk == 1, "eventTime": at.Time})
+		if scanErr := rows.Scan(&sym, &m, &typ, &summary, &sent, &surp, &risk, &at); scanErr != nil {
+			return out, scanErr
 		}
+		items = append(items, map[string]interface{}{"symbol": sym, "market": m, "eventType": typ, "summary": summary, "sentiment": sent, "surprise": surp, "highRisk": risk == 1, "eventTime": at.Time})
+	}
+	if err := rows.Err(); err != nil {
+		return out, err
 	}
 	out["items"] = items
-	return out
+	return out, nil
 }
 
 func truncateToolText(s string, max int) string {

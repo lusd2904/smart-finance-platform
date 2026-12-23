@@ -1,9 +1,9 @@
 <template>
   <div class="m-page">
     <header class="a-top">
-        <div class="m-underline-tabs">
-          <button v-for="m in markets" :key="m.key" type="button" :class="{ 'is-on': market === m.key }" @click="switchMarket(m.key)">{{ m.label }}</button>
-        </div>
+      <div class="m-underline-tabs">
+        <button v-for="m in markets" :key="m.key" type="button" :class="{ 'is-on': market === m.key }" @click="switchMarket(m.key)">{{ m.label }}</button>
+      </div>
     </header>
     <PullRefresh :refreshing="refreshing" @refresh="refresh">
       <div v-if="indexes.length" class="m-strip">
@@ -32,11 +32,28 @@
       </div>
       <section v-if="board === 'top'" class="heat-snapshot">
         <div class="heat-snapshot__line">赚钱效应 <b>{{ snapshotMeta.advance ?? '--' }}</b> 涨 / <b>{{ snapshotMeta.decline ?? '--' }}</b> 跌 · 涨停 {{ snapshotMeta.limitUp ?? '--' }} · 快照 {{ snapshotMeta.snapTime || '--' }}</div>
-        <div class="heat-quantiles"><span v-for="q in quantiles" :key="q.label">{{ q.label }} <b>{{ q.value }}</b></span></div>
         <div v-if="heatDimensions.length" class="heat-dimensions"><span v-for="item in heatDimensions" :key="item.key">{{ item.label }} <b>{{ item.value ?? '--' }}</b></span></div>
         <div class="heat-regime">热度分位 {{ heatSummary.heatPctile ?? '--' }} · Z-score {{ heatSummary.heatZscore ?? '--' }} · {{ heatSummary.heatRegime || '--' }}<span v-if="heatSummary.divergences?.length"> · 背离 {{ heatSummary.divergences.join('、') }}</span></div>
-        <div class="m-chip-row heat-flags"><button v-for="f in heatFlags" :key="f.key" type="button" class="m-chip" :class="{ 'is-on': heatFlag === f.key }" @click="setHeatFlag(f.key)">{{ f.label }}</button></div>
-        <div v-if="sectors.length" class="sector-strip"><b>领涨主线板块</b><button v-for="sector in sectors.slice(0, 5)" :key="sector.sectorName || sector.sector || sector.industry || sector.name" type="button" @click="openSector(sector)">{{ sector.sectorName || sector.sector || sector.industry || sector.name }} <strong>{{ fmtPct(sector.turnWeightedChg ?? sector.changePct ?? sector.returnPct) }}</strong> · 主线 {{ sector.mainlineScore ?? '--' }} · 动量 {{ sector.momAccel ?? '--' }} · 扩散 {{ sector.breadthDiffusion ?? '--' }}</button></div>
+        <div class="m-chip-row heat-flags">
+          <button v-for="f in heatFlags" :key="f.key" type="button" class="m-chip" :class="{ 'is-on': heatFlag === f.key }" @click="setHeatFlag(f.key)">{{ f.label }}</button>
+          <button v-if="selectedSector" type="button" class="m-chip is-on" @click="clearSectorFilter">板块：{{ selectedSector }} ×</button>
+        </div>
+        <div v-if="sectors.length" class="sector-strip">
+          <b>领涨主线板块（点击筛选或查看龙头）</b>
+          <button
+            v-for="sector in sectors.slice(0, 5)"
+            :key="sectorNameOf(sector)"
+            type="button"
+            :class="{ 'is-selected': selectedSector === sectorNameOf(sector) }"
+            @click="openSector(sector)"
+          >
+            <span>{{ sectorNameOf(sector) }}</span>
+            <span>
+              <strong>{{ fmtPct(sector.turnWeightedChg ?? sector.changePct ?? sector.returnPct) }}</strong>
+              · 主线 {{ sector.mainlineScore ?? '--' }} · 动量 {{ sector.momAccel ?? '--' }}
+            </span>
+          </button>
+        </div>
       </section>
       <div class="m-underline-tabs">
         <button type="button" :class="{ 'is-on': board === 'top' }" @click="board = 'top'">Top</button>
@@ -66,7 +83,7 @@
           <div class="m-watch-tools">
             <button type="button" class="m-watch-manage" @click="goSearch">管理</button>
             <button type="button" class="m-watch-search" aria-label="搜索加自选" @click="goSearch">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="6.5"/><path d="M16.5 16.5L21 21"/></svg>
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="6.5" /><path d="M16.5 16.5L21 21" /></svg>
             </button>
           </div>
         </div>
@@ -88,7 +105,7 @@
         <button type="button" class="m-retry" @click="goSearch">添加</button>
       </EmptyState>
       <EmptyState v-else-if="!loading && board === 'watch' && !rows.length" message="暂无数据" />
-      <EmptyState v-else-if="!loading && board === 'top' && !rows.length" message="暂无热度榜" retry @retry="load" />
+      <EmptyState v-else-if="!loading && board === 'top' && !rows.length" :message="selectedSector ? `「${selectedSector}」暂无匹配股票` : '暂无热度榜'" retry @retry="load" />
 
       <template v-if="board === 'watch'">
         <div v-if="pendingDelete" class="a-inline-confirm">
@@ -140,6 +157,7 @@ import { changeTone, fmtAmount, fmtPct, fmtTime } from '@/app/utils/format'
 import { unwrapData, unwrapList, num, str } from '@/app/utils/payload'
 import { inferMarket } from '@/app/utils/ticketQty'
 import { filterItemsByGroup, isWatchlisted, itemGroups, overviewGroups, overviewStats, sameWatch, watchIdsParam } from '@/app/utils/watchlist'
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
 
 const markets = [
   { key: 'US', label: '美股' },
@@ -148,12 +166,14 @@ const markets = [
 ]
 
 const router = useRouter()
+const route = useRoute()
 const market = ref('US')
 const board = ref('top')
 const heat = ref({})
 const snapshotMeta = ref({})
 const sectors = ref([])
 const heatFlag = ref('')
+const selectedSector = ref('')
 const heatFlags = [{ key: '', label: '全部' }, { key: 'limitUp', label: '涨停' }, { key: 'volSpike', label: '放量' }]
 const top50 = ref([])
 const watchItems = ref([])
@@ -165,16 +185,15 @@ const refreshing = ref(false)
 const error = ref('')
 const pendingDelete = ref(null)
 
+const loadReq = useLatestRequest()
+const heatReq = useLatestRequest()
+
 const stats = computed(() => overviewStats(watchOverview.value))
 const heatSummary = computed(() => snapshotMeta.value.summary?.heat || {})
 const heatDimensions = computed(() => {
   const components = heatSummary.value.components || {}
-  return [['breadth', '广度'], ['activity', '活跃度'], ['momentum', '动量'], ['strength', '强度'], ['structure', '结构']].map(([key, label]) => ({ key, label, value: components[key] }))
-})
-const quantiles = computed(() => {
-  const s = snapshotMeta.value.summary || {}
-  const raw = s.quantiles || s.percentiles || s.dimensions || {}
-  return ['changePct', 'turnoverRate', 'volumeRatio', 'amplitude', 'from52wHigh'].map((key, i) => ({ label: ['涨幅', '换手', '量比', '振幅', '距52周高'][i], value: raw[key]?.percentile ?? raw[key] ?? s[['changePct', 'turnoverRate', 'volumeRatio', 'amplitude', 'from52wHigh'][i]] ?? '--' }))
+  return [['breadth', '广度'], ['activity', '活跃度'], ['momentum', '动量'], ['strength', '强度'], ['structure', '结构']]
+    .map(([key, label]) => ({ key, label, value: components[key] }))
 })
 const groups = computed(() => overviewGroups(watchOverview.value))
 const rows = computed(() => {
@@ -182,9 +201,20 @@ const rows = computed(() => {
   return filterItemsByGroup(watchItems.value, activeGroup.value)
 })
 
+function sectorNameOf(sector) {
+  return sector?.sectorName || sector?.sector || sector?.industry || sector?.name || '--'
+}
+
 function switchMarket(next) {
   if (next === market.value) return
   market.value = next
+  heatFlag.value = ''
+  selectedSector.value = ''
+  heat.value = {}
+  snapshotMeta.value = {}
+  sectors.value = []
+  top50.value = []
+  error.value = ''
   load()
 }
 
@@ -238,11 +268,12 @@ async function toggleWatch(row) {
   router.push({ path: '/app/watch/add', query: { symbol: row.symbol, market: row.market || market.value, name: row.name || '' } })
 }
 
-async function loadIndexes() {
+async function loadIndexes(targetMarket, isLatest) {
   try {
     const res = await getMarketIndexQuotes()
+    if (isLatest && !isLatest()) return
     const items = unwrapList(res, ['items', 'data'])
-    const m = market.value.toUpperCase()
+    const m = targetMarket.toUpperCase()
     const matched = items.filter((q) => String(q.market || '').toUpperCase() === m)
     indexes.value = (matched.length ? matched : items).map((q) => ({
       ...q,
@@ -250,29 +281,87 @@ async function loadIndexes() {
       indexChangePct: num(q.indexChangePct ?? q.changePct)
     }))
   } catch {
-    indexes.value = []
+    if (!isLatest || isLatest()) indexes.value = []
   }
 }
 
 async function loadHeat() {
-  const params = { market: market.value, pageNum: 1, pageSize: 50, flag: heatFlag.value || undefined }
-  const [metaResult, listResult, sectorResult] = await Promise.allSettled([getHeatSnapshotMeta({ market: market.value }), listHeatSnapshot(params), getSectorRotation({ market: market.value, limit: 10 })])
+  const targetMarket = market.value
+  const { signal, isLatest } = heatReq.next()
+  const opts = { signal, silent: true }
+  const params = {
+    market: targetMarket,
+    pageNum: 1,
+    pageSize: 50,
+    flag: heatFlag.value || undefined,
+    industry: selectedSector.value || undefined
+  }
+  const [metaResult, listResult, sectorResult] = await Promise.allSettled([
+    getHeatSnapshotMeta({ market: targetMarket }, opts),
+    listHeatSnapshot(params, opts),
+    getSectorRotation({ market: targetMarket, limit: 10 }, opts)
+  ])
+  if (!isLatest()) return
+
+  if (metaResult.status === 'rejected' && listResult.status === 'rejected') {
+    if (!isCanceledError(listResult.reason)) {
+      error.value = listResult.reason?.message || metaResult.reason?.message || '热度数据加载失败，请重试'
+    }
+    top50.value = []
+    return
+  }
+
   const meta = metaResult.status === 'fulfilled' ? unwrapData(metaResult.value) : {}
   snapshotMeta.value = meta
-  heat.value = { heatScore: meta.summary?.heat?.score ?? meta.heatScore, advanceCount: meta.advance, declineCount: meta.decline, totalTurnover: meta.turnoverTotal, asOfTime: meta.snapTime }
+  heat.value = {
+    heatScore: meta.summary?.heat?.score ?? meta.heatScore,
+    advanceCount: meta.advance,
+    declineCount: meta.decline,
+    totalTurnover: meta.turnoverTotal,
+    asOfTime: meta.snapTime
+  }
   const payload = listResult.status === 'fulfilled' ? unwrapData(listResult.value) : {}
   const list = Array.isArray(payload) ? payload : payload.rows || payload.items || []
   top50.value = list.map((r) => ({
     ...r,
-    market: r.market || market.value,
+    market: r.market || targetMarket,
     last: num(r.last ?? r.price ?? r.close),
     changePct: num(r.changePct ?? r.changeRate),
     inWatchlist: !!r.inWatchlist
   }))
   sectors.value = sectorResult.status === 'fulfilled' ? unwrapList(sectorResult.value) : []
+  if (listResult.status === 'rejected' && !isCanceledError(listResult.reason)) {
+    error.value = listResult.reason?.message || '热度列表加载失败，请重试'
+  }
 }
-function setHeatFlag(value) { if (heatFlag.value !== value) { heatFlag.value = value; loadHeat().catch(() => { top50.value = [] }) } }
-function openSector(row) { const symbol = row.symbol || row.leaderSymbol; if (!symbol) return; router.push({ path: `/app/symbol/${encodeURIComponent(symbol)}`, query: { market: row.market || market.value } }) }
+
+function setHeatFlag(value) {
+  if (heatFlag.value !== value) {
+    heatFlag.value = value
+    error.value = ''
+    loadHeat()
+  }
+}
+
+function clearSectorFilter() {
+  if (!selectedSector.value) return
+  selectedSector.value = ''
+  error.value = ''
+  loadHeat()
+}
+
+function openSector(row) {
+  const symbol = row.symbol || row.leaderSymbol
+  if (symbol) {
+    router.push({ path: `/app/symbol/${encodeURIComponent(symbol)}`, query: { market: row.market || market.value } })
+    return
+  }
+  const name = sectorNameOf(row)
+  if (!name || name === '--') return
+  selectedSector.value = selectedSector.value === name ? '' : name
+  error.value = ''
+  loadHeat()
+}
 
 async function loadWatch() {
   try {
@@ -313,15 +402,20 @@ function normalizeWatch(row) {
 }
 
 async function load() {
+  const targetMarket = market.value
+  const { isLatest } = loadReq.next()
   loading.value = true
   error.value = ''
   try {
-    await Promise.all([loadIndexes(), loadHeat(), loadWatch()])
+    await Promise.all([loadIndexes(targetMarket, isLatest), loadHeat(), loadWatch()])
   } catch (e) {
+    if (!isLatest() || isCanceledError(e)) return
     error.value = (e && e.message) || '加载失败，请重试'
   } finally {
-    loading.value = false
-    refreshing.value = false
+    if (isLatest()) {
+      loading.value = false
+      refreshing.value = false
+    }
   }
 }
 
@@ -331,13 +425,17 @@ async function refresh() {
 }
 
 onMounted(load)
-const route = useRoute()
+onBeforeUnmount(() => {
+  loadReq.cancel()
+  heatReq.cancel()
+})
+
 watch(() => route.meta?.tab, (tab) => {
   if (tab !== 'heat') return
   if (sessionStorage.getItem('app-watch-dirty')) {
     sessionStorage.removeItem('app-watch-dirty')
     loadWatch()
-    if (board.value === 'top') loadHeat().catch(() => {})
+    if (board.value === 'top') loadHeat()
     return
   }
   if (board.value === 'watch') loadWatch()
@@ -347,7 +445,7 @@ watch(() => route.path, (p) => {
   if (p === '/app' && sessionStorage.getItem('app-watch-dirty')) {
     sessionStorage.removeItem('app-watch-dirty')
     loadWatch()
-    if (board.value === 'top') loadHeat().catch(() => {})
+    if (board.value === 'top') loadHeat()
   }
 })
 </script>
@@ -360,12 +458,14 @@ watch(() => route.path, (p) => {
 .heat-snapshot { margin: 8px 12px; padding: 10px; border: 1px solid #ececef; border-radius: 12px; background: #fff; }
 .heat-snapshot__line { color: #6b7280; font-size: 12px; line-height: 1.5; }
 .heat-snapshot__line b { color: #111827; }
-.heat-quantiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; margin-top: 9px; }
-.heat-quantiles span { display: flex; flex-direction: column; gap: 3px; color: #8b8d98; font-size: 10px; text-align: center; }
-.heat-quantiles b { color: #374151; font-size: 11px; }
+.heat-dimensions { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; margin-top: 8px; }
+.heat-dimensions span { display: flex; flex-direction: column; gap: 2px; color: #8b8d98; font-size: 10px; text-align: center; }
+.heat-dimensions b { color: #111827; font-size: 12px; }
+.heat-regime { margin-top: 6px; font-size: 11px; color: #6b7280; }
 .heat-flags { padding: 8px 0 0; }
 .sector-strip { display: flex; flex-direction: column; gap: 5px; margin-top: 8px; color: #6b7280; font-size: 12px; }
-.sector-strip button { display: flex; justify-content: space-between; min-height: 36px; padding: 0 8px; border: 1px solid #f0f1f3; border-radius: 8px; background: #fafafa; text-align: left; }
+.sector-strip button { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 36px; padding: 4px 8px; border: 1px solid #f0f1f3; border-radius: 8px; background: #fafafa; text-align: left; }
+.sector-strip button.is-selected { border-color: #2563eb; background: #eff6ff; color: #1d4ed8; }
 .sector-strip strong { color: #e5484d; }
 .m-strip {
   display: flex;

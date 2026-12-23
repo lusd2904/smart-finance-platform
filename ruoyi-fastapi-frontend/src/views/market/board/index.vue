@@ -106,7 +106,12 @@ const sorted=computed(()=>{
   const p=sortProp.value, o=sortOrder.value
   if(!p||!o) return arr
   arr.sort((a,b)=>{
-    const av=a[p]==null?-999:Number(a[p]); const bv=b[p]==null?-999:Number(b[p])
+    if(p==='symbol'){
+      const cmp=String(a.symbol||'').localeCompare(String(b.symbol||''), undefined, { numeric: true, sensitivity: 'base' })
+      return o==='ascending'?cmp:-cmp
+    }
+    const av=a[p]==null||Number.isNaN(Number(a[p]))?-Infinity:Number(a[p])
+    const bv=b[p]==null||Number.isNaN(Number(b[p]))?-Infinity:Number(b[p])
     return o==='ascending'?av-bv:bv-av
   })
   return arr

@@ -26,6 +26,9 @@ type sectorHistory struct {
 	changes          []float64
 	previousShare    float64
 	hasPreviousShare bool
+	hasPriorInflow   bool
+	priorMainNetFlow sql.NullFloat64
+	priorConsecDays  sql.NullInt64
 }
 
 func buildSectorDailies(rows []*Row) []sectorDaily {
@@ -139,15 +142,19 @@ func sectorRPS(changes []float64, window int) float64 {
 
 func loadSectorHistory(ctx context.Context, db *sql.DB, market, before string) map[string]sectorHistory {
 	out := map[string]sectorHistory{}
-	rows, err := db.QueryContext(ctx, `SELECT sector_name,turn_weighted_chg,turnover_share FROM market_sector_daily WHERE market=? AND sector_type='industry' AND trade_date<? ORDER BY trade_date DESC LIMIT 20000`, market, before)
+	if db == nil {
+		return out
+	}
+	rows, err := db.QueryContext(ctx, `SELECT sector_name,turn_weighted_chg,turnover_share,main_net_inflow,consec_inflow_days FROM market_sector_daily WHERE market=? AND sector_type='industry' AND trade_date<? ORDER BY trade_date DESC LIMIT 20000`, market, before)
 	if err != nil {
 		return out
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var name string
-		var chg, share sql.NullFloat64
-		if rows.Scan(&name, &chg, &share) == nil {
+		var chg, share, inflow sql.NullFloat64
+		var consec sql.NullInt64
+		if rows.Scan(&name, &chg, &share, &inflow, &consec) == nil {
 			h := out[name]
 			if chg.Valid {
 				h.changes = append(h.changes, chg.Float64)
@@ -155,6 +162,11 @@ func loadSectorHistory(ctx context.Context, db *sql.DB, market, before string) m
 			if !h.hasPreviousShare && share.Valid {
 				h.previousShare = share.Float64
 				h.hasPreviousShare = true
+			}
+			if !h.hasPriorInflow {
+				h.priorMainNetFlow = inflow
+				h.priorConsecDays = consec
+				h.hasPriorInflow = true
 			}
 			out[name] = h
 		}
@@ -168,7 +180,7 @@ func enrichSectorDailies(ctx context.Context, db *sql.DB, market, date string, r
 	r5, r20, r60, accel, shareDelta := make([]float64, len(dailies)), make([]float64, len(dailies)), make([]float64, len(dailies)), make([]float64, len(dailies)), make([]float64, len(dailies))
 	for i := range dailies {
 		old := history[dailies[i].name]
-		dailies[i].consecInflowDays = sectorConsecutiveInflow(ctx, db, market, date, dailies[i].name, dailies[i].mainNetInflow)
+		dailies[i].consecInflowDays = nextSectorInflowStreak(dailies[i].mainNetInflow, old.priorMainNetFlow, old.priorConsecDays, old.hasPriorInflow)
 		changes := append([]float64{dailies[i].turnWeighted}, old.changes...)
 		r5[i] = sectorRPS(changes, 5)
 		r20[i] = sectorRPS(changes, 20)
@@ -198,13 +210,6 @@ func sectorMainNetInflow(rows []*Row, name string) float64 {
 		}
 	}
 	return total
-}
-
-func sectorConsecutiveInflow(ctx context.Context, db *sql.DB, market, date, name string, inflow float64) int {
-	var priorFlow sql.NullFloat64
-	var priorDays sql.NullInt64
-	err := db.QueryRowContext(ctx, `SELECT main_net_inflow,consec_inflow_days FROM market_sector_daily WHERE market=? AND sector_type='industry' AND sector_name=? AND trade_date<? ORDER BY trade_date DESC LIMIT 1`, market, name, date).Scan(&priorFlow, &priorDays)
-	return nextSectorInflowStreak(inflow, priorFlow, priorDays, err == nil)
 }
 
 func nextSectorInflowStreak(inflow float64, priorFlow sql.NullFloat64, priorDays sql.NullInt64, hasPrior bool) int {

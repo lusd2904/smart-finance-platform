@@ -1,8 +1,25 @@
-# FIX 2026-11-22 (E3a): Alertmanager 投递配置。
-# 1) 把下方 webhook url 替换为实际告警通道（飞书/钉钉/企业微信需经适配器，例如 prometheus-webhook-dingtalk、
-#    alertmanager-feishu-webhook 等，或自建一个把 Alertmanager JSON 转成飞书卡片的小服务）；
-# 2) 也可改用 email_configs；
-# 3) 修改后执行：docker compose -f docker-compose.monitor.yml up -d alertmanager
+# FIX 2026-11-22 (E3a) / 2026-12-23 (ARCH-03): Alertmanager 告警投递配置模板。
+#
+# ⚠️ 外部占位 Webhook 风险警示（务必在生产上线前替换）：
+#   下方 `http://alert-webhook:8080/...` 仅为占位地址，默认编排栈中并不运行 `alert-webhook` 容器。
+#   若未经替换直接启用，所有 Prometheus 告警将在投递阶段持续失败（静默丢失），可通过 Alertmanager
+#   的 `alertmanager_notifications_failed_total` 指标与容器日志观测到连接失败。
+#
+# 推荐生产接法（任选其一或双通道并存；严禁把真实 Webhook Token / Bark Device Key 提交到 Git）：
+#   1) 飞书自定义机器人（推荐团队群告警）：
+#      - 在同网络部署轻量转换适配器（如 `alertmanager-feishu-webhook` / `prometheus-webhook-dingtalk`
+#        或自建将 Alertmanager v4 JSON 转为飞书卡片并带 HMAC 签名的转发服务），并将下方 url 指向该内网适配器；
+#      - 飞书 Webhook URL 与签名密钥通过宿主机独立 env 文件（chmod 600）注入适配器容器。
+#   2) Bark 推送（推荐个人 iOS/macOS P0 实时强提醒）：
+#      - 通过轻量 Alertmanager→Bark 转发器调用 `POST <BARK_SERVER_URL>/push`（关键告警携带
+#        `level="timeSensitive"`, `group="SFP-运维告警"`）；
+#      - 宿主机级巡检与主备轮换告警已内置原生 Bark + 飞书双通道，配置见 `deploy/prod/alert.env.example`
+#        （生产落盘 `/etc/sfp-alert.env`，chmod 600）。
+#   3) 邮件兜底：可在 receiver 中额外补充 `email_configs`。
+#
+# 变更生效与上线前自检：
+#   docker compose -f docker-compose.monitor.yml exec alertmanager amtool check-config /etc/alertmanager/alertmanager.yml
+#   docker compose -f docker-compose.monitor.yml up -d alertmanager
 global:
   resolve_timeout: 5m
 
@@ -21,11 +38,13 @@ route:
 receivers:
   - name: default
     webhook_configs:
-      - url: "http://alert-webhook:8080/alerts"   # TODO: 替换为实际告警适配器地址
+      # PLACEHOLDER: 生产上线前必须替换为真实内网飞书/Bark 告警适配器地址，否则告警会静默丢失！
+      - url: "http://alert-webhook:8080/alerts"
         send_resolved: true
   - name: critical
     webhook_configs:
-      - url: "http://alert-webhook:8080/alerts/critical"   # TODO: 替换为实际告警适配器地址
+      # PLACEHOLDER: 建议对接飞书 @所有人 + Bark timeSensitive 双通道告警适配器！
+      - url: "http://alert-webhook:8080/alerts/critical"
         send_resolved: true
 
 inhibit_rules:

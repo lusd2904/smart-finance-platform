@@ -58,3 +58,29 @@ func TestDynamicDirectoryCrossLanguageAnchorsSupportClustering(t *testing.T) {
 		}
 	}
 }
+
+func TestClusterNeverMergesOpposingGuidanceOrRating(t *testing.T) {
+	now := time.Now().UTC()
+	upTitle := "英伟达宣布上调四季度营收指引，业绩展望强劲 ($NVDA)"
+	downTitle := "英伟达宣布下调四季度营收指引，业绩展望承压 ($NVDA)"
+	cluster := &activeEventCluster{
+		ClusterID:     1,
+		LastSeen:      now,
+		EntityAnchors: llm.ExtractEntityAnchors(upTitle),
+		TopicTags:     llm.ExtractEventTopicTags(upTitle),
+		SparseVec:     llm.SparseNgramVector(upTitle),
+		SimHash:       llm.ComputeSimHash64(upTitle),
+	}
+	matched, score := matchBestClusterWithAnchors(
+		[]*activeEventCluster{cluster},
+		nil,
+		llm.SparseNgramVector(downTitle),
+		llm.ComputeSimHash64(downTitle),
+		llm.ExtractEntityAnchors(downTitle),
+		llm.ExtractEventTopicTags(downTitle),
+		now.Add(10*time.Minute),
+	)
+	if matched != nil || score != 0 {
+		t.Fatalf("opposing guidance stories must not merge even with high textual overlap: matched=%+v score=%.3f", matched, score)
+	}
+}

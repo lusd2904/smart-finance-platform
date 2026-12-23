@@ -23,6 +23,10 @@
           <label><input v-model="highRiskOnly" type="checkbox" @change="loadClusters">仅高危</label>
         </div>
         <p v-if="eventLoading && !clusters.length" class="event-empty">加载事件簇…</p>
+        <div v-else-if="eventError && !clusters.length" class="event-empty">
+          <p>{{ eventError }}</p>
+          <button type="button" class="event-retry" @click="loadClusters">重试</button>
+        </div>
         <p v-else-if="!clusters.length" class="event-empty">暂无 48 小时 ABSA 事件簇</p>
         <article v-for="row in clusters" :key="row.clusterId || row.id" class="event-card">
           <div class="event-card__title"><b>{{ row.repTitle || row.summary || '语义事件' }}</b><span v-if="row.hasHighRisk" class="risk">高危</span></div>
@@ -42,6 +46,7 @@ import AnalysisPanel from '../components/sentiment/AnalysisPanel.vue'
 import { getAlgoEventClusters } from '../utils/phase4Api'
 import { unwrapList } from '../utils/payload'
 import { ABSA_EVENT_LABEL, eventLabel } from '../components/sentiment/direction'
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
 
 const tabs = [
   { key: 'dashboard', label: '大盘' },
@@ -80,13 +85,24 @@ const eventMarket = ref('')
 const eventType = ref('')
 const highRiskOnly = ref(false)
 const eventLoading = ref(false)
+const eventError = ref('')
 const clusters = ref([])
+const clusterReq = useLatestRequest()
 async function loadClusters() {
+  const { signal, isLatest } = clusterReq.next()
   eventLoading.value = true
+  eventError.value = ''
   try {
-    clusters.value = unwrapList(await getAlgoEventClusters({ hours: 48, limit: 100, market: eventMarket.value || undefined, eventType: eventType.value || undefined, highRiskOnly: highRiskOnly.value || undefined }))
-  } catch { clusters.value = [] } finally { eventLoading.value = false }
+    clusters.value = unwrapList(await getAlgoEventClusters({ hours: 48, limit: 100, market: eventMarket.value || undefined, eventType: eventType.value || undefined, highRiskOnly: highRiskOnly.value || undefined }, { signal, silent: true }))
+  } catch (e) {
+    if (!isLatest() || isCanceledError(e)) return
+    clusters.value = []
+    eventError.value = e?.message || '事件簇加载失败，请重试'
+  } finally {
+    if (isLatest()) eventLoading.value = false
+  }
 }
+onBeforeUnmount(() => clusterReq.cancel())
 function openSymbol(row) {
   const symbol = row.symbol
   if (!symbol) return
@@ -147,6 +163,7 @@ watch(
 .event-filters select { min-width: 0; height: 40px; padding: 0 8px; border: 1px solid #e5e7eb; border-radius: 9px; background: #fff; }
 .event-filters label { display: flex; align-items: center; gap: 4px; color: #6b7280; font-size: 11px; }
 .event-empty { padding: 24px 8px; color: #8b8d98; text-align: center; font-size: 13px; }
+.event-retry { margin-top: 8px; padding: 6px 14px; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; color: #2563eb; font-size: 13px; }
 .event-card { margin-top: 9px; padding: 12px; border: 1px solid #ececef; border-radius: 12px; background: #fff; }
 .event-card__title { display: flex; align-items: flex-start; gap: 8px; justify-content: space-between; font-size: 14px; line-height: 1.45; }
 .event-card__title b { min-width: 0; }

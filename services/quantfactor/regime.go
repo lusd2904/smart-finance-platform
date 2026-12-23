@@ -155,11 +155,10 @@ func DetectRegime(in RegimeInput) RegimeState {
 
 	regime := RegimeLowVolTrend
 	label := "低波趋势"
-	expMult := 1.00
 	mults := map[string]float64{
 		"trend": 1.15, "momentum": 1.15, "breakout": 1.15, "reversion": 0.85,
 	}
-	reason := fmt.Sprintf("指数站在均线之上且年化波动 %.1f%%(分位%.0f%%)，处于低波顺势区间", vol20*100, volPct*100)
+	regimeCap := 1.00
 
 	isBear := (!aboveMA20 && !aboveMA60) ||
 		(!aboveMA60 && ma20Slope < -0.003) ||
@@ -172,35 +171,29 @@ func DetectRegime(in RegimeInput) RegimeState {
 	case isBear:
 		regime = RegimeBear
 		label = "弱势熊市"
-		expMult = 0.45
+		regimeCap = 0.50
 		mults = map[string]float64{
 			"momentum": 0.65, "breakout": 0.65, "volatility": 1.35, "fundamental": 1.35, "reversion": 1.15,
 		}
-		reason = fmt.Sprintf("跌破均线压制(MA20=%v,MA60=%v,斜率%.2f%%)，收缩总仓位至45%%并强化低波与基本面防守",
-			aboveMA20, aboveMA60, ma20Slope*100)
 	case isHighVol:
 		regime = RegimeHighVolChop
 		label = "高波震荡"
-		expMult = 0.70
+		regimeCap = 0.85
 		mults = map[string]float64{
 			"reversion": 1.30, "volatility": 1.30, "momentum": 0.80, "breakout": 0.80, "liquidity": 1.15,
 		}
-		reason = fmt.Sprintf("20日波动 %.1f%%(分位%.0f%%)偏高，降仓至70%%并提高反转与低波防御暴露",
-			vol20*100, volPct*100)
 	}
 
 	st := RegimeState{
-		Regime:             regime,
-		Label:              label,
-		Vol20:              roundN(vol20, 4),
-		VolPercentile:      roundN(volPct, 4),
-		AboveMA20:          aboveMA20,
-		AboveMA60:          aboveMA60,
-		MA20Slope:          roundN(ma20Slope, 4),
-		Breadth:            roundN(breadth, 4),
-		ExposureMultiplier: expMult,
-		FactorMultipliers:  mults,
-		Reason:             reason,
+		Regime:            regime,
+		Label:             label,
+		Vol20:             roundN(vol20, 4),
+		VolPercentile:     roundN(volPct, 4),
+		AboveMA20:         aboveMA20,
+		AboveMA60:         aboveMA60,
+		MA20Slope:         roundN(ma20Slope, 4),
+		Breadth:           roundN(breadth, 4),
+		FactorMultipliers: mults,
 	}
 
 	if len(rets) >= 5 {
@@ -209,13 +202,9 @@ func DetectRegime(in RegimeInput) RegimeState {
 	if len(rets) >= 20 && st.Vol20 > 0 {
 		st.VolTermRatio = roundN(st.Vol5/math.Max(st.Vol20, 0.05), 3)
 	}
-	if st.Regime != RegimeBear && st.VolTermRatio >= 1.60 && st.Vol5 >= 0.26 {
-		st.ExposureMultiplier = math.Max(0.35, roundN(st.ExposureMultiplier*0.85, 2))
-		st.Reason += "；短端波动率快速放大(Vol5/Vol20倒挂)"
-	}
+	volPulse := st.Regime != RegimeBear && st.VolTermRatio >= 1.60 && st.Vol5 >= 0.26
 	if st.AboveMA20 && in.HasBreadth && in.BreadthRatio > 0 && in.BreadthRatio < 0.30 {
 		st.BreadthDivergence = true
-		st.ExposureMultiplier = math.Max(0.35, roundN(st.ExposureMultiplier-0.10, 2))
 		for _, factor := range []string{"volatility", "liquidity"} {
 			multiplier := st.FactorMultipliers[factor]
 			if multiplier <= 0 {
@@ -223,19 +212,43 @@ func DetectRegime(in RegimeInput) RegimeState {
 			}
 			st.FactorMultipliers[factor] = roundN(multiplier*1.10, 2)
 		}
-		st.Reason += "；指数-市场广度顶背离"
 	}
-	// Continuous exposure blends trend, volatility target, breadth and top divergence.
+
+	// Single unified continuous exposure model blending trend, volatility targeting (sigma_target / sigma_realized),
+	// market breadth, breadth top-divergence, and short-term volatility pulse, bounded by regimeCap.
 	trendSignal := sigmoid(7.0*(0.55*boolScore(st.AboveMA20)+0.45*boolScore(st.AboveMA60)-0.5) + 22*st.MA20Slope)
-	volScale := clamp(math.Sqrt(0.16/math.Max(st.Vol20, 0.04)), 0.45, 1.20)
+	volScale := clamp(0.16/math.Max(st.Vol20, 0.08), 0.35, 1.20)
 	breadthScale := 0.72 + 0.28*sigmoid(10*(st.Breadth-0.45))
 	topDamp := 1.0
 	if st.BreadthDivergence {
 		topDamp = 1.0 - 0.22*sigmoid(16*(0.30-st.Breadth))
 	}
-	pulseDamp := 1.0 - 0.18*sigmoid(8*(st.VolTermRatio-1.60))
+	pulseDamp := 1.0
+	if volPulse {
+		pulseDamp = 1.0 - 0.18*sigmoid(8*(st.VolTermRatio-1.60))
+	}
 	continuous := 0.30 + 0.70*0.97*trendSignal*volScale*breadthScale*topDamp*pulseDamp
-	st.ExposureMultiplier = roundN(clamp(continuous, 0.30, 1.00), 2)
+	st.ExposureMultiplier = roundN(clamp(math.Min(continuous, regimeCap), 0.30, 1.00), 2)
+
+	// Build Reason strictly from the final computed ExposureMultiplier and active triggers.
+	expPct := st.ExposureMultiplier * 100
+	switch st.Regime {
+	case RegimeBear:
+		st.Reason = fmt.Sprintf("跌破均线压制(MA20=%v,MA60=%v,斜率%.2f%%)，收缩总仓位至%.0f%%并强化低波与基本面防守",
+			aboveMA20, aboveMA60, ma20Slope*100, expPct)
+	case RegimeHighVolChop:
+		st.Reason = fmt.Sprintf("20日波动 %.1f%%(分位%.0f%%)偏高，降仓至%.0f%%并提高反转与低波防御暴露",
+			vol20*100, volPct*100, expPct)
+	default:
+		st.Reason = fmt.Sprintf("指数站在均线之上且年化波动 %.1f%%(分位%.0f%%)，处于低波顺势区间，目标仓位%.0f%%",
+			vol20*100, volPct*100, expPct)
+	}
+	if volPulse {
+		st.Reason += "；短端波动率快速放大(Vol5/Vol20倒挂)"
+	}
+	if st.BreadthDivergence {
+		st.Reason += "；指数-市场广度顶背离"
+	}
 
 	return st
 }

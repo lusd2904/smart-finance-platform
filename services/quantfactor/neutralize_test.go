@@ -337,3 +337,154 @@ func TestRiskPenaltyNoDoubleVolatilityDeduction(t *testing.T) {
 		t.Fatalf("expected RiskLevel=medium on elevated volatility, got %q", comp.RiskLevel)
 	}
 }
+
+func TestScoreCrossSection30StocksNoLowdinCollapse(t *testing.T) {
+	industries := []string{"Tech", "Finance", "Healthcare", "Energy", "Consumer"}
+	rows := make([]quantfactor.CrossSectionInput, 30)
+	for i := 0; i < 30; i++ {
+		// 22 stocks with full 11-factor coverage, 8 stocks missing multi-source channels.
+		full := i < 22
+		rank := float64(i)
+		if !full {
+			rank = float64(i-22) * 2.8
+		}
+		// Add orthogonal modulations across dimensions so the 11-factor matrix is well-conditioned.
+		f := float64(i)
+		comp := quantfactor.FamilyScore{
+			Profile:     "balanced",
+			Trend:       -35 + rank*3.2 + 4*math.Sin(f*0.7),
+			PriceAction: -28 + rank*2.5 + 5*math.Cos(f*1.1),
+			Momentum:    -32 + rank*2.9 + 4*math.Sin(f*1.3+0.5),
+			Breakout:    -25 + rank*2.4 + 5*math.Cos(f*1.7),
+			VolumeFlow:  -22 + rank*2.1 + 4*math.Sin(f*2.1),
+			Reversion:   -15 + rank*1.5 + 6*math.Cos(f*2.3),
+			Volatility:  -18 + rank*1.8 + 5*math.Sin(f*2.9),
+			Liquidity:   -16 + rank*1.6 + 4*math.Cos(f*3.1),
+		}
+		multi := quantfactor.MultiSourceInputs{}
+		if full {
+			multi = quantfactor.MultiSourceInputs{
+				HasFundamental:  true,
+				RatingScore:     32 + rank*2.6 + 3*math.Sin(f*1.9),
+				ValuationScore:  35 + rank*2.2,
+				GrowthScore:     35 + rank*2.4,
+				QualityScore:    40 + rank*2.0,
+				TargetUpside:    -15 + rank*2.5,
+				HasSentiment:    true,
+				SentimentScore:  -60 + rank*6.0,
+				ABSAScore:       -60 + rank*5.5 + 8*math.Cos(f*1.5),
+				TSZScore:        -1.8 + rank*0.18,
+				CSRank:          -0.8 + rank*0.08,
+				HasSectorFlow:   true,
+				SectorChangePct: -2.8 + rank*0.28 + 0.4*math.Sin(f*2.5),
+				SectorHeatScore: 22 + rank*2.6,
+				AnomalyScore:    -20 + rank*4.0,
+				TurnoverZ:       -1.0 + rank*0.16,
+			}
+		}
+		rows[i] = quantfactor.CrossSectionInput{
+			Symbol:     fmt.Sprintf("STK%02d", i),
+			Market:     "US",
+			Industry:   industries[i%len(industries)],
+			MarketCap:  5e9 * math.Pow(1.18, float64(i%10)),
+			Components: comp,
+			Multi:      multi,
+		}
+	}
+
+	out := quantfactor.ScoreCrossSection(rows, nil, quantfactor.CrossSectionOptions{Mode: quantfactor.ModeCSNeutralV1})
+	if len(out) != 30 {
+		t.Fatalf("expected 30 outputs, got %d", len(out))
+	}
+
+	fullTotals := make([]float64, 0, 22)
+	maxFull := 0.0
+	minFull := 100.0
+	topFullIdx := 0
+	for i := 0; i < 22; i++ {
+		tot := out[i].Score.Total
+		fullTotals = append(fullTotals, tot)
+		if tot > maxFull {
+			maxFull = tot
+			topFullIdx = i
+		}
+		if tot < minFull {
+			minFull = tot
+		}
+		if out[i].MultiCovered != 3 {
+			t.Fatalf("row %d expected 3 multi-source channels, got %d", i, out[i].MultiCovered)
+		}
+	}
+	for i := 22; i < 30; i++ {
+		if out[i].Score.Fundamental != nil || out[i].Score.Sentiment != nil || out[i].Score.SectorFlow != nil {
+			t.Fatalf("uncovered row %d should keep nil multi-source channels", i)
+		}
+	}
+
+	stdFull := sampleStdForTest(fullTotals)
+	if stdFull < 6.0 {
+		t.Fatalf("full 11-factor stocks collapsed in scale: std=%.3f range=[%.2f, %.2f]", stdFull, minFull, maxFull)
+	}
+	if minFull >= 48.0 || maxFull <= 62.0 {
+		t.Fatalf("full 11-factor stocks range=[%.2f, %.2f] collapsed or cannot breach 62 BUY threshold", minFull, maxFull)
+	}
+	dec := quantfactor.DecideSignal(out[topFullIdx].Score, "balanced", nil)
+	if dec.Signal != "BUY" {
+		t.Fatalf("top full-coverage stock (total=%.2f) should trigger BUY, got %+v", out[topFullIdx].Score.Total, dec)
+	}
+}
+
+func TestApplyQCDynamicWeightsBoundedSimplexNormalization(t *testing.T) {
+	base := quantfactor.DefaultMultiSourceWeights("US")
+
+	// 1. Prune 8 of 11 factors: remaining 3 must stay non-negative, <= 0.35, and sum to 1.0.
+	states := []quantfactor.FactorQCState{
+		{FactorKey: "fam_priceAction", QCStatus: quantfactor.QCStatusPruned},
+		{FactorKey: "fam_momentum", QCStatus: quantfactor.QCStatusPruned},
+		{FactorKey: "fam_breakout", QCStatus: quantfactor.QCStatusPruned},
+		{FactorKey: "fam_volumeFlow", QCStatus: quantfactor.QCStatusPruned},
+		{FactorKey: "fam_reversion", QCStatus: quantfactor.QCStatusPruned},
+		{FactorKey: "fam_volatility", QCStatus: quantfactor.QCStatusPruned},
+		{FactorKey: "fam_sentiment", QCStatus: quantfactor.QCStatusPruned},
+		{FactorKey: "fam_sectorFlow", QCStatus: quantfactor.QCStatusPruned},
+		{FactorKey: "fam_trend", QCStatus: quantfactor.QCStatusActive, WeightMult: 1.25},
+		{FactorKey: "fam_fundamental", QCStatus: quantfactor.QCStatusActive, WeightMult: 1.20},
+		{FactorKey: "fam_liquidity", QCStatus: quantfactor.QCStatusDecayed, WeightMult: 0.25},
+	}
+	eff, pruned := quantfactor.ApplyQCDynamicWeights(base, states)
+	if len(pruned) != 8 || len(eff) != 3 {
+		t.Fatalf("expected 8 pruned and 3 active weights, got pruned=%d eff=%v", len(pruned), eff)
+	}
+	sum := 0.0
+	for k, w := range eff {
+		if w <= 0 || math.IsNaN(w) || math.IsInf(w, 0) {
+			t.Fatalf("weight %s invalid: %v", k, w)
+		}
+		if w > 0.35+1e-9 {
+			t.Fatalf("weight %s=%v exceeded 0.35 cap after normalization", k, w)
+		}
+		sum += w
+	}
+	if math.Abs(sum-1.0) > 1e-9 {
+		t.Fatalf("bounded QC weights must sum to 1.0, got %.12f (eff=%v)", sum, eff)
+	}
+
+	// 2. Duplicate factor keys and NaN/Inf/negative WeightMult must stay bounded and normalized.
+	edgeStates := []quantfactor.FactorQCState{
+		{FactorKey: "trend", QCStatus: quantfactor.QCStatusActive, WeightMult: math.Inf(1)},
+		{FactorKey: "fam_trend", QCStatus: quantfactor.QCStatusActive, WeightMult: 1.25},
+		{FactorKey: "fam_momentum", QCStatus: quantfactor.QCStatusDecayed, WeightMult: math.NaN()},
+		{FactorKey: "fam_reversion", QCStatus: quantfactor.QCStatusDecayed, WeightMult: -3.0},
+	}
+	effEdge, _ := quantfactor.ApplyQCDynamicWeights(base, edgeStates)
+	sumEdge := 0.0
+	for k, w := range effEdge {
+		if w <= 0 || math.IsNaN(w) || math.IsInf(w, 0) || w > 0.35+1e-9 {
+			t.Fatalf("edge weight %s invalid: %v", k, w)
+		}
+		sumEdge += w
+	}
+	if math.Abs(sumEdge-1.0) > 1e-9 {
+		t.Fatalf("edge QC weights sum=%.12f, want 1.0", sumEdge)
+	}
+}

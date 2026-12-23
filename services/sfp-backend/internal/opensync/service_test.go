@@ -9,20 +9,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/lusd2904/smart-finance-platform/services/klineread"
+	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/config"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/store"
 )
 
 type memKV struct {
-	mu   sync.Mutex
-	vals map[string]string
+	mu       sync.Mutex
+	vals     map[string]string
+	sessions map[string]map[string]bool
 }
 
-func newMemKV() *memKV { return &memKV{vals: map[string]string{}} }
+func newMemKV() *memKV {
+	return &memKV{vals: map[string]string{}, sessions: map[string]map[string]bool{}}
+}
 
 func (m *memKV) Get(_ context.Context, key string) (string, error) {
 	m.mu.Lock()
@@ -67,8 +73,21 @@ func (m *memKV) Del(_ context.Context, keys ...string) error {
 	return nil
 }
 
+func (m *memKV) TrackUserSession(_ context.Context, userID int64, tokenKey string, _ time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	setKey := auth.UserSessionsKey(userID)
+	if m.sessions[setKey] == nil {
+		m.sessions[setKey] = map[string]bool{}
+	}
+	m.sessions[setKey][tokenKey] = true
+	return nil
+}
+
 type fakeUsers struct {
-	byName map[string]*store.SysUser
+	byName    map[string]*store.SysUser
+	bundles   map[int64]*store.UserBundle
+	bundleErr error
 }
 
 func (f fakeUsers) GetUserByName(_ context.Context, name string) (*store.SysUser, error) {
@@ -76,8 +95,14 @@ func (f fakeUsers) GetUserByName(_ context.Context, name string) (*store.SysUser
 }
 
 func (f fakeUsers) GetUserBundle(_ context.Context, userID int64) (*store.UserBundle, error) {
+	if f.bundleErr != nil {
+		return nil, f.bundleErr
+	}
+	if f.bundles != nil {
+		return f.bundles[userID], nil
+	}
 	return &store.UserBundle{
-		User:  store.SysUser{UserID: userID},
+		User:  store.SysUser{UserID: userID, Status: "0", DelFlag: "0"},
 		Roles: []store.SysRole{{RoleID: 1, RoleKey: "admin"}},
 	}, nil
 }
@@ -250,5 +275,162 @@ func TestIssueTokenRateLimitUniformErrorsAndRandomSession(t *testing.T) {
 	}).SignedString(jwt.UnsafeAllowNoneSignatureType)
 	if _, err := svc.VerifyPullToken(context.Background(), "Bearer "+noneTok); !IsAuthError(err) {
 		t.Fatalf("alg:none must be rejected, got %v", err)
+	}
+}
+
+func TestVerifyPullTokenFailClosedAndUserStatusCheck(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("good-pass"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{JWTSecret: "super-secret-key-at-least-32-bytes", JWTAlgorithm: "HS256"}
+	kv := newMemKV()
+	users := &fakeUsers{
+		byName: map[string]*store.SysUser{
+			"admin": {UserID: 10, UserName: "admin", Password: string(hash), Status: "0", DelFlag: "0"},
+		},
+		bundles: map[int64]*store.UserBundle{
+			10: {
+				User:  store.SysUser{UserID: 10, UserName: "admin", Status: "0", DelFlag: "0"},
+				Roles: []store.SysRole{{RoleID: 1, RoleKey: "admin"}},
+			},
+		},
+	}
+	svc := &Service{cfg: cfg, users: users, kv: kv}
+	res, err := svc.IssueTokenFromIP(context.Background(), "admin", "good-pass", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("issue token: %v", err)
+	}
+	tok := res["token"].(string)
+
+	// 1) s.kv == nil must Fail-Closed
+	svcNoKV := &Service{cfg: cfg, users: users, kv: nil}
+	if _, err := svcNoKV.VerifyPullToken(context.Background(), "Bearer "+tok); !IsAuthError(err) {
+		t.Fatalf("expected auth error when kv is nil (fail-closed), got %v", err)
+	}
+
+	// 2) s.users == nil must Fail-Closed
+	svcNoUsers := &Service{cfg: cfg, users: nil, kv: kv}
+	if _, err := svcNoUsers.VerifyPullToken(context.Background(), "Bearer "+tok); !IsAuthError(err) {
+		t.Fatalf("expected auth error when users reader is nil (fail-closed), got %v", err)
+	}
+
+	// 3) User disabled -> rejected
+	users.bundles[10] = &store.UserBundle{
+		User:  store.SysUser{UserID: 10, UserName: "admin", Status: "1", DelFlag: "0"},
+		Roles: []store.SysRole{{RoleID: 1, RoleKey: "admin"}},
+	}
+	if _, err := svc.VerifyPullToken(context.Background(), "Bearer "+tok); !IsAuthError(err) {
+		t.Fatalf("disabled user pull token must be rejected, got %v", err)
+	}
+
+	// 4) User deleted -> rejected
+	users.bundles[10] = &store.UserBundle{
+		User:  store.SysUser{UserID: 10, UserName: "admin", Status: "0", DelFlag: "2"},
+		Roles: []store.SysRole{{RoleID: 1, RoleKey: "admin"}},
+	}
+	if _, err := svc.VerifyPullToken(context.Background(), "Bearer "+tok); !IsAuthError(err) {
+		t.Fatalf("deleted user pull token must be rejected, got %v", err)
+	}
+
+	// 5) User absent (GetUserBundle returns nil, as MySQL does for disabled/deleted users) -> rejected
+	users.bundles[10] = nil
+	if _, err := svc.VerifyPullToken(context.Background(), "Bearer "+tok); !IsAuthError(err) {
+		t.Fatalf("missing user bundle pull token must be rejected, got %v", err)
+	}
+
+	// 6) User demoted from admin -> forbidden
+	users.bundles[10] = &store.UserBundle{
+		User:  store.SysUser{UserID: 10, UserName: "admin", Status: "0", DelFlag: "0"},
+		Roles: []store.SysRole{{RoleID: 2, RoleKey: "viewer"}},
+	}
+	if _, err := svc.VerifyPullToken(context.Background(), "Bearer "+tok); !IsForbiddenError(err) {
+		t.Fatalf("non-admin user pull token must be forbidden, got %v", err)
+	}
+}
+
+func TestIssueTokenTrackedAndRevokedByAuthRevokeUserSessions(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("good-pass"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		JWTSecret:      "super-secret-key-at-least-32-bytes",
+		JWTAlgorithm:   "HS256",
+		JWTExpire:      time.Hour,
+		JWTRedisExpire: time.Hour,
+	}
+	users := fakeUsers{
+		byName: map[string]*store.SysUser{
+			"admin": {UserID: 1, UserName: "admin", Password: string(hash), Status: "0", DelFlag: "0"},
+		},
+	}
+	syncSvc := New(cfg, nil, rdb)
+	syncSvc.users = users
+	authSvc := auth.New(cfg, rdb, nil)
+
+	ctx := context.Background()
+	res, err := syncSvc.IssueTokenFromIP(ctx, "admin", "good-pass", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("issue token: %v", err)
+	}
+	tok := res["token"].(string)
+	claims, err := syncSvc.VerifyPullToken(ctx, "Bearer "+tok)
+	if err != nil {
+		t.Fatalf("verify before revoke: %v", err)
+	}
+	sid := claims["session_id"].(string)
+	isMember, err := rdb.SIsMember(ctx, auth.UserSessionsKey(1), syncRedisKeyPrefix+":"+sid).Result()
+	if err != nil || !isMember {
+		t.Fatalf("expected sync_token:%s tracked in user_sessions:1, err=%v", sid, err)
+	}
+
+	// Revoking user sessions must immediately invalidate the sync pull token.
+	authSvc.RevokeUserSessions(ctx, 1)
+	if _, err := syncSvc.VerifyPullToken(ctx, "Bearer "+tok); !IsAuthError(err) {
+		t.Fatalf("expected revoked sync token rejected, got %v", err)
+	}
+}
+
+func TestIssueTokenGlobalAccountLockoutAcrossIPs(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("good-pass"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{
+		cfg: &config.Config{JWTSecret: "super-secret-key", JWTAlgorithm: "HS256"},
+		users: fakeUsers{byName: map[string]*store.SysUser{
+			"admin": {UserID: 1, UserName: "admin", Password: string(hash), Status: "0"},
+		}},
+		kv: newMemKV(),
+	}
+	for i := 0; i < syncAccountMaxFail; i++ {
+		_, _ = svc.IssueTokenFromIP(context.Background(), "admin", "bad", "192.0.2."+strconv.Itoa(i+1))
+	}
+	if _, err := svc.IssueTokenFromIP(context.Background(), "admin", "good-pass", "198.51.100.77"); err == nil || !strings.Contains(err.Error(), "15分钟") {
+		t.Fatalf("expected global account lockout across distinct IPs, got %v", err)
+	}
+}
+
+func TestBarkSensitiveTablesAndColumnsFiltered(t *testing.T) {
+	for _, tbl := range []string{"plat_bark_subscription", "plat_bark_push_log"} {
+		if !forbiddenTables[tbl] {
+			t.Fatalf("expected %s in forbiddenTables", tbl)
+		}
+		svc := &Service{}
+		if _, err := svc.pullMySQL(context.Background(), []string{"mysql.trade"}, []string{"US"}, "", map[string]interface{}{
+			"dataset": "mysql.trade", "table": tbl, "pk": 0,
+		}, 100); err == nil {
+			t.Fatalf("expected pullMySQL to reject forbidden table %s", tbl)
+		}
+	}
+	for _, col := range []string{"device_key", "DEVICE_KEY", "bark_key", "Bark_Key"} {
+		if got := sanitizeValue(col, "v1:secret-key-value", nil); got != nil {
+			t.Fatalf("expected sensitive column %s redacted to nil, got %#v", col, got)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -23,6 +24,7 @@ const (
 	RunningKey       = "sfp:job:running:quant"
 	TicketTTLSeconds = 3600
 	maxDeadLetters   = 1000
+	slowLaneBuffer   = 32
 	group            = string(jobspec.QueueQuant)
 )
 
@@ -37,6 +39,13 @@ type Job struct {
 }
 
 type Handler func(ctx context.Context, job Job) (interface{}, error)
+
+type panicError struct {
+	err error
+}
+
+func (e *panicError) Error() string { return e.err.Error() }
+func (e *panicError) Unwrap() error { return e.err }
 
 var (
 	popClaimScript = redis.NewScript(`
@@ -72,6 +81,7 @@ type redisQueueClient interface {
 	HSet(ctx context.Context, key string, values ...interface{}) *redis.IntCmd
 	HDel(ctx context.Context, key string, fields ...string) *redis.IntCmd
 	HGetAll(ctx context.Context, key string) *redis.MapStringStringCmd
+	Get(ctx context.Context, key string) *redis.StringCmd
 	SetEx(ctx context.Context, key string, value interface{}, expiration time.Duration) *redis.StatusCmd
 }
 
@@ -111,6 +121,9 @@ func (g goQueueRedis) HDel(ctx context.Context, key string, fields ...string) *r
 func (g goQueueRedis) HGetAll(ctx context.Context, key string) *redis.MapStringStringCmd {
 	return g.rdb.HGetAll(ctx, key)
 }
+func (g goQueueRedis) Get(ctx context.Context, key string) *redis.StringCmd {
+	return g.rdb.Get(ctx, key)
+}
 func (g goQueueRedis) SetEx(ctx context.Context, key string, value interface{}, expiration time.Duration) *redis.StatusCmd {
 	return g.rdb.SetEx(ctx, key, value, expiration)
 }
@@ -124,7 +137,8 @@ type Consumer struct {
 	reclaimInterval   time.Duration
 	logger            *slog.Logger
 
-	inflight sync.Map // jobID -> struct{}; protected from recoverStale while running
+	slow     chan string // dedicated slow lane for factor_scan / factor_qc / strategy_run / daily_list_scan
+	inflight sync.Map    // jobID -> struct{}; protected from recoverStale while running or queued in slow lane
 }
 
 func NewConsumer(rdb *redis.Client, handler Handler, visibility time.Duration, maxRetries int, poll, reclaim time.Duration, logger *slog.Logger) *Consumer {
@@ -145,6 +159,7 @@ func newConsumerWithClient(rc redisQueueClient, handler Handler, visibility time
 	return &Consumer{
 		redis: rc, handler: handler, visibilityTimeout: visibility, maxRetries: maxRetries,
 		pollInterval: poll, reclaimInterval: reclaim, logger: logger,
+		slow: make(chan string, slowLaneBuffer),
 	}
 }
 
@@ -157,6 +172,9 @@ func queueKey() string {
 
 func processingKey() string { return fmt.Sprintf("sfp:job:processing:%s", group) }
 func deadKey() string       { return fmt.Sprintf("sfp:job:dead:%s", group) }
+func ticketKey(jobID string) string {
+	return fmt.Sprintf("sfp:job:ticket:%s", jobID)
+}
 
 // tradingJobTypes 会向券商下单，属于非幂等动作（R4）：失败或可见性超时后不自动重试，
 // 直接进入死信队列由人工核对（下一个调度周期会重新评估，而不是重放本次任务）。
@@ -164,6 +182,32 @@ var tradingJobTypes = map[string]bool{
 	"auto_trade_scan":  true,
 	"daily_list_open":  true,
 	"position_monitor": true,
+}
+
+// fastLaneJobTypes 属于交易/风控/对账快车道，绝不被重计算扫描任务阻塞。
+var fastLaneJobTypes = map[string]bool{
+	"position_monitor":         true,
+	"reconcile_unknown_orders": true,
+	"auto_trade_scan":          true,
+	"daily_list_open":          true,
+	"indicator_refresh":        true,
+}
+
+// slowLaneJobTypes 属于量化扫描/质检/策略重计算慢车道，在独立 goroutine 中串行执行，
+// 防止耗时扫描卡死持仓止损（position_monitor）与异常单对账（reconcile_unknown_orders）。
+var slowLaneJobTypes = map[string]bool{
+	"factor_scan":     true,
+	"factor_qc":       true,
+	"strategy_run":    true,
+	"daily_list_scan": true,
+}
+
+func IsFastLaneJob(jobType string) bool {
+	return fastLaneJobTypes[jobType]
+}
+
+func IsSlowLaneJob(jobType string) bool {
+	return slowLaneJobTypes[jobType]
 }
 
 func isRetryableJob(jobType string) bool {
@@ -189,8 +233,9 @@ func decode(raw string) (*Job, error) {
 }
 
 func (c *Consumer) Run(ctx context.Context) error {
-	c.logger.Info("quant worker consumer started", "queue", queueKey())
+	c.logger.Info("quant worker consumer started", "queue", queueKey(), "slowLane", true)
 	var wg sync.WaitGroup
+	c.goSafe(&wg, "slowLane", func() { c.slowLane(ctx) })
 	c.goSafe(&wg, "heartbeat", func() { c.heartbeat(ctx) })
 	defer wg.Wait()
 	nextReclaim := time.Now()
@@ -221,22 +266,78 @@ func (c *Consumer) Run(ctx context.Context) error {
 			}
 			continue
 		}
-		if job, derr := decode(raw); derr == nil && job != nil {
-			if rem := job.NotBefore - time.Now().UnixMilli(); rem > 0 {
-				_, _ = c.redis.RequeueFromProcessing(ctx, processingKey(), queueKey(), ClaimsKey, raw, raw, job.JobID)
-				sleep := c.pollInterval
-				if d := time.Duration(rem) * time.Millisecond; d < sleep {
-					sleep = d
+		job, derr := decode(raw)
+		if derr != nil || job == nil {
+			c.runOne(ctx, raw)
+			continue
+		}
+		if rem := job.NotBefore - time.Now().UnixMilli(); rem > 0 {
+			_, _ = c.redis.RequeueFromProcessing(ctx, processingKey(), queueKey(), ClaimsKey, raw, raw, job.JobID)
+			sleep := c.pollInterval
+			if d := time.Duration(rem) * time.Millisecond; d < sleep {
+				sleep = d
+			}
+			if sleep > 0 {
+				if err := ctxutil.Sleep(ctx, sleep); err != nil {
+					return err
 				}
-				if sleep > 0 {
-					if err := ctxutil.Sleep(ctx, sleep); err != nil {
-						return err
-					}
+			}
+			continue
+		}
+		if IsSlowLaneJob(job.Type) {
+			if job.JobID != "" {
+				c.inflight.Store(job.JobID, struct{}{})
+				_ = c.redis.HSet(ctx, ClaimsKey, job.JobID, time.Now().Unix()).Err()
+			}
+			select {
+			case c.slow <- raw:
+				c.logger.Info("quant job dispatched to slow lane", "type", job.Type, "jobId", job.JobID)
+				continue
+			default:
+				// Slow lane buffer full: requeue back to queue tail rather than blocking the trading fast lane.
+				if job.JobID != "" {
+					c.inflight.Delete(job.JobID)
+				}
+				_, _ = c.redis.RequeueFromProcessing(ctx, processingKey(), queueKey(), ClaimsKey, raw, raw, job.JobID)
+				c.logger.Warn("quant slow lane full, requeued scan job to protect fast lane", "type", job.Type, "jobId", job.JobID)
+				if err := ctxutil.Sleep(ctx, c.pollInterval); err != nil {
+					return err
 				}
 				continue
 			}
 		}
 		c.runOne(ctx, raw)
+	}
+}
+
+// slowLane executes heavy scan/QC/strategy jobs sequentially in arrival order
+// without starving position_monitor / reconcile_unknown_orders / auto_trade_scan.
+func (c *Consumer) slowLane(ctx context.Context) {
+	defer c.drainSlowLane()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case raw := <-c.slow:
+			c.runOne(ctx, raw)
+		}
+	}
+}
+
+func (c *Consumer) drainSlowLane() {
+	drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		select {
+		case raw := <-c.slow:
+			jid, _ := extractRawMeta(raw)
+			_, _ = c.redis.RequeueFromProcessing(drainCtx, processingKey(), queueKey(), ClaimsKey, raw, raw, jid)
+			if jid != "" {
+				c.inflight.Delete(jid)
+			}
+		default:
+			return
+		}
 	}
 }
 
@@ -255,7 +356,7 @@ func heartbeatInterval(visibility time.Duration) time.Duration {
 }
 
 // heartbeat refreshes claim timestamps for active local jobs so recoverStale
-// never reclaims a job that is still running in this process.
+// never reclaims a job that is still running in this process or queued in slowLane.
 func (c *Consumer) heartbeat(ctx context.Context) {
 	t := time.NewTicker(heartbeatInterval(c.visibilityTimeout))
 	defer t.Stop()
@@ -287,24 +388,39 @@ func retryBackoff(retries int) time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
-func extractRawJobID(raw string) string {
+func extractRawMeta(raw string) (jobID, jobType string) {
 	var partial struct {
 		JobID string `json:"jobId"`
+		Type  string `json:"type"`
 	}
 	_ = json.Unmarshal([]byte(raw), &partial)
-	return strings.TrimSpace(partial.JobID)
+	return strings.TrimSpace(partial.JobID), strings.TrimSpace(partial.Type)
+}
+
+func (c *Consumer) handleDecodeFailure(ctx context.Context, raw string, decErr error) {
+	errMsg := "unparseable quant job"
+	if decErr != nil {
+		errMsg = decErr.Error()
+	}
+	badID, badType := extractRawMeta(raw)
+	c.logger.Error("unparseable quant job dead-lettered", "jobId", badID, "type", badType, "err", errMsg)
+	removed, remErr := c.redis.LRem(ctx, processingKey(), 1, raw).Result()
+	if badID != "" {
+		c.inflight.Delete(badID)
+		_ = c.redis.HDel(ctx, ClaimsKey, badID).Err()
+		_ = c.redis.HDel(ctx, jobspec.ActiveIndexKey(jobspec.QueueQuant), badID).Err()
+		c.writeTicket(ctx, &Job{JobID: badID, Type: badType, Queue: group}, "failed", errMsg, nil)
+	}
+	if remErr == nil && removed == 1 {
+		c.pushRawDeadLetter(ctx, raw, badID, badType, errMsg)
+	}
 }
 
 func (c *Consumer) runOne(ctx context.Context, raw string) {
 	job, err := decode(raw)
 	if err != nil || job == nil {
-		c.logger.Warn("dropping unparseable quant job", "err", err)
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_ = c.redis.LRem(cleanCtx, processingKey(), 1, raw).Err()
-		if badID := extractRawJobID(raw); badID != "" {
-			_ = c.redis.HDel(cleanCtx, ClaimsKey, badID).Err()
-			_ = c.redis.HDel(cleanCtx, jobspec.ActiveIndexKey(jobspec.QueueQuant), badID).Err()
-		}
+		c.handleDecodeFailure(cleanCtx, raw, err)
 		cancel()
 		return
 	}
@@ -317,7 +433,7 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 	c.writeTicket(ctx, job, "running", "", nil)
 
 	jobTimeout := 30 * time.Minute
-	if tradingJobTypes[job.Type] {
+	if tradingJobTypes[job.Type] || job.Type == "reconcile_unknown_orders" {
 		jobTimeout = 15 * time.Minute
 	}
 	jobCtx, jobCancel := context.WithTimeout(ctx, jobTimeout)
@@ -329,7 +445,10 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
-	if runErr != nil && !jobspec.IsPermanent(runErr) {
+	var pe *panicError
+	isPanic := errors.As(runErr, &pe)
+
+	if runErr != nil && !jobspec.IsPermanent(runErr) && !isPanic {
 		retries := job.Retries + 1
 		if retries <= c.maxRetries && isRetryableJob(job.Type) {
 			job.Retries = retries
@@ -377,7 +496,7 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 		return
 	}
 
-	if jobspec.IsPermanent(runErr) {
+	if jobspec.IsPermanent(runErr) && !isPanic {
 		if job.JobID != "" {
 			_ = c.redis.HDel(cleanCtx, jobspec.ActiveIndexKey(jobspec.QueueQuant), job.JobID).Err()
 		}
@@ -391,16 +510,16 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 	}
 	c.writeTicket(cleanCtx, job, "failed", runErr.Error(), nil)
 	c.pushDeadLetter(cleanCtx, job, runErr.Error())
-	c.logger.Error("job dead-lettered", "type", job.Type, "jobId", job.JobID, "err", runErr)
+	c.logger.Error("job dead-lettered", "type", job.Type, "jobId", job.JobID, "panic", isPanic, "err", runErr)
 }
 
-// safeHandle 捕获任务 panic（R3），转为永久失败，避免单个任务崩溃导致整个 worker 进程退出。
+// safeHandle 捕获任务 panic（R3 / D4-11），转为不可重试的 panicError，由 runOne 置 ticket 为 failed 并写入 DLQ。
 func (c *Consumer) safeHandle(ctx context.Context, job Job) (result interface{}, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			c.logger.Error("job panicked", "type", job.Type, "jobId", job.JobID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
 			result = nil
-			err = jobspec.Permanent(fmt.Errorf("job panic: %v", r))
+			err = &panicError{err: fmt.Errorf("job panic: %v", r)}
 		}
 	}()
 	return c.handler(ctx, job)
@@ -418,19 +537,51 @@ func (c *Consumer) pushDeadLetter(ctx context.Context, job *Job, errMsg string) 
 	_ = c.redis.LTrim(ctx, deadKey(), 0, maxDeadLetters-1).Err()
 }
 
+func (c *Consumer) pushRawDeadLetter(ctx context.Context, raw, jobID, jobType, errMsg string) {
+	deadRaw, _ := json.Marshal(map[string]interface{}{
+		"raw":      truncateStr(raw, 2000),
+		"jobId":    jobID,
+		"type":     jobType,
+		"error":    truncateStr(errMsg, 500),
+		"failedAt": time.Now().Format("2006-01-02 15:04:05"),
+	})
+	_ = c.redis.LPush(ctx, deadKey(), deadRaw).Err()
+	_ = c.redis.LTrim(ctx, deadKey(), 0, maxDeadLetters-1).Err()
+}
+
+func toJobspecJob(job *Job) *jobspec.Job {
+	if job == nil {
+		return nil
+	}
+	return &jobspec.Job{
+		Type:       job.Type,
+		Payload:    job.Payload,
+		JobID:      job.JobID,
+		Queue:      group,
+		EnqueuedAt: job.EnqueuedAt,
+		Retries:    job.Retries,
+		NotBefore:  job.NotBefore,
+	}
+}
+
 func (c *Consumer) writeTicket(ctx context.Context, job *Job, status, errText string, result interface{}) {
-	if job.JobID == "" {
+	if job == nil || job.JobID == "" || c.redis == nil {
 		return
 	}
-	ticket := map[string]interface{}{"accepted": true, "jobId": job.JobID, "type": job.Type, "queue": group, "status": status}
-	if result != nil {
-		ticket["resultPreview"] = truncateStr(fmt.Sprint(result), 240)
+	key := ticketKey(job.JobID)
+	existingUserID := ""
+	if prevRaw, err := c.redis.Get(ctx, key).Result(); err == nil && strings.TrimSpace(prevRaw) != "" {
+		existingUserID = jobspec.ExtractTicketUserID(prevRaw)
 	}
-	if errText != "" {
-		ticket["error"] = truncateStr(errText, 500)
+	ticket := jobspec.BuildTicketPayload(toJobspecJob(job), status, errText, result, existingUserID)
+	if ticket == nil {
+		return
 	}
-	raw, _ := json.Marshal(ticket)
-	_ = c.redis.SetEx(ctx, fmt.Sprintf("sfp:job:ticket:%s", job.JobID), raw, time.Duration(TicketTTLSeconds)*time.Second).Err()
+	raw, err := json.Marshal(ticket)
+	if err != nil {
+		return
+	}
+	_ = c.redis.SetEx(ctx, key, raw, time.Duration(TicketTTLSeconds)*time.Second).Err()
 }
 
 func (c *Consumer) recoverStale(ctx context.Context) error {
@@ -447,11 +598,8 @@ func (c *Consumer) recoverStale(ctx context.Context) error {
 	for _, raw := range entries {
 		job, decErr := decode(raw)
 		if decErr != nil || job == nil {
-			_ = c.redis.LRem(ctx, processingKey(), 1, raw).Err()
-			if badID := extractRawJobID(raw); badID != "" {
-				_ = c.redis.HDel(ctx, ClaimsKey, badID).Err()
-				_ = c.redis.HDel(ctx, jobspec.ActiveIndexKey(jobspec.QueueQuant), badID).Err()
-			}
+			c.handleDecodeFailure(ctx, raw, decErr)
+			reclaimed++
 			continue
 		}
 		if job.JobID != "" {

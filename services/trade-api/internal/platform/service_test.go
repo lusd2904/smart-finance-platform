@@ -10,7 +10,10 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/go-sql-driver/mysql"
+	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
@@ -563,4 +566,212 @@ func TestCheckSentimentGuardWithDBPhase3RevokedAndMarketIsolation(t *testing.T) 
 			t.Fatalf("expected legacy 2-step fallback block (calls=%d), got blocked=%v reason=%q", impactCalls, blocked, reason)
 		}
 	})
+}
+
+func TestCheckSentimentGuardFailClosedVsErrNoRows(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Nil DB fails closed
+	if blocked, reason := CheckSentimentGuardWithDB(ctx, nil, 1, "AAPL", "US"); !blocked || !strings.Contains(reason, "Fail-Closed") {
+		t.Fatalf("expected nil DB to fail closed, got blocked=%v reason=%q", blocked, reason)
+	}
+
+	// 2. Both sentiment tables return sql.ErrNoRows -> allow BUY (cold symbol)
+	connNoRows := &phase3HRGuardConn{
+		fn: func(query string, _ []driver.Value) (driver.Rows, error) {
+			switch {
+			case strings.Contains(query, "FROM plat_risk_rule"):
+				return &hrGuardRows{
+					cols: []string{"rule_name", "symbol", "threshold"},
+					vals: [][]driver.Value{{"舆情熔断", "", 50.0}},
+				}, nil
+			case strings.Contains(query, "FROM sentiment_entity_impact"):
+				return &hrGuardRows{cols: []string{"event_type", "summary", "sentiment", "surprise"}}, nil
+			case strings.Contains(query, "FROM algo_symbol_sentiment"):
+				return &hrGuardRows{cols: []string{"score", "news_count", "last_title"}}, nil
+			default:
+				return &hrGuardRows{}, nil
+			}
+		},
+	}
+	dbNoRows := sql.OpenDB(connNoRows)
+	defer dbNoRows.Close()
+	if blocked, reason := CheckSentimentGuardWithDB(ctx, dbNoRows, 1, "AAPL", "US"); blocked {
+		t.Fatalf("expected ErrNoRows to allow BUY, got blocked=%v reason=%q", blocked, reason)
+	}
+
+	// 3. DB error on plat_risk_rule -> Fail-Closed
+	dbRuleErr := sql.OpenDB(&phase3HRGuardConn{
+		fn: func(query string, _ []driver.Value) (driver.Rows, error) {
+			return nil, errors.New("connection refused")
+		},
+	})
+	defer dbRuleErr.Close()
+	if blocked, reason := CheckSentimentGuardWithDB(ctx, dbRuleErr, 1, "AAPL", "US"); !blocked || !strings.Contains(reason, "Fail-Closed") {
+		t.Fatalf("expected rule DB error to fail closed, got blocked=%v reason=%q", blocked, reason)
+	}
+
+	// 4. DB error on sentiment_entity_impact -> Fail-Closed
+	dbImpactErr := sql.OpenDB(&phase3HRGuardConn{
+		fn: func(query string, _ []driver.Value) (driver.Rows, error) {
+			if strings.Contains(query, "FROM plat_risk_rule") {
+				return &hrGuardRows{
+					cols: []string{"rule_name", "symbol", "threshold"},
+					vals: [][]driver.Value{{"舆情熔断", "", 50.0}},
+				}, nil
+			}
+			return nil, errors.New("dial tcp: i/o timeout")
+		},
+	})
+	defer dbImpactErr.Close()
+	if blocked, reason := CheckSentimentGuardWithDB(ctx, dbImpactErr, 1, "AAPL", "US"); !blocked || !strings.Contains(reason, "Fail-Closed") {
+		t.Fatalf("expected impact DB error to fail closed, got blocked=%v reason=%q", blocked, reason)
+	}
+
+	// 5. DB error on algo_symbol_sentiment -> Fail-Closed
+	dbScoreErr := sql.OpenDB(&phase3HRGuardConn{
+		fn: func(query string, _ []driver.Value) (driver.Rows, error) {
+			switch {
+			case strings.Contains(query, "FROM plat_risk_rule"):
+				return &hrGuardRows{
+					cols: []string{"rule_name", "symbol", "threshold"},
+					vals: [][]driver.Value{{"舆情熔断", "", 50.0}},
+				}, nil
+			case strings.Contains(query, "FROM sentiment_entity_impact"):
+				return &hrGuardRows{cols: []string{"event_type", "summary", "sentiment", "surprise"}}, nil
+			default:
+				return nil, errors.New("mysql server has gone away")
+			}
+		},
+	})
+	defer dbScoreErr.Close()
+	if blocked, reason := CheckSentimentGuardWithDB(ctx, dbScoreErr, 1, "AAPL", "US"); !blocked || !strings.Contains(reason, "Fail-Closed") {
+		t.Fatalf("expected score DB error to fail closed, got blocked=%v reason=%q", blocked, reason)
+	}
+}
+
+type haltDBConn struct {
+	rows       map[string]sharedhalt.State
+	queryErr   error
+	execErr    error
+	lastExecQ  string
+	lastQueryQ string
+}
+
+func (c *haltDBConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *haltDBConn) Driver() driver.Driver                        { return nil }
+func (c *haltDBConn) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
+func (c *haltDBConn) Close() error                                 { return nil }
+func (c *haltDBConn) Begin() (driver.Tx, error)                    { return nil, errors.New("unused") }
+func (c *haltDBConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.lastExecQ = query
+	if c.execErr != nil {
+		return nil, c.execErr
+	}
+	if c.rows == nil {
+		c.rows = map[string]sharedhalt.State{}
+	}
+	key := fmt.Sprint(args[0].Value)
+	halted := args[1].Value.(int64) != 0
+	c.rows[key] = sharedhalt.State{
+		Halted: halted,
+		Reason: fmt.Sprint(args[2].Value),
+		By:     fmt.Sprint(args[3].Value),
+		At:     time.Now().UTC().Format(time.RFC3339),
+	}
+	return driver.RowsAffected(1), nil
+}
+func (c *haltDBConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.lastQueryQ = query
+	if c.queryErr != nil {
+		return nil, c.queryErr
+	}
+	key := fmt.Sprint(args[0].Value)
+	cols := []string{"halted", "reason", "by_user", "updated_at"}
+	st, ok := c.rows[key]
+	if !ok {
+		return &hrGuardRows{cols: cols}, nil
+	}
+	hInt := int64(0)
+	if st.Halted {
+		hInt = 1
+	}
+	return &hrGuardRows{
+		cols: cols,
+		vals: [][]driver.Value{{hInt, st.Reason, st.By, time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)}},
+	}, nil
+}
+
+func TestReadWriteHaltStateDBAnd1146Handling(t *testing.T) {
+	conn := &haltDBConn{rows: map[string]sharedhalt.State{}}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+	rp := &Repo{DB: db}
+	ctx := context.Background()
+
+	// 1. Write + Read round-trip with UTC_TIMESTAMP()
+	if err := rp.WriteHaltState(ctx, sharedhalt.GlobalKey, sharedhalt.State{Halted: true, Reason: "emergency", By: "7"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(conn.lastExecQ, "UTC_TIMESTAMP()") {
+		t.Fatalf("expected UTC_TIMESTAMP() in WriteHaltStateToDB: %s", conn.lastExecQ)
+	}
+	st, found, err := rp.ReadHaltState(ctx, sharedhalt.GlobalKey)
+	if err != nil || !found || !st.Halted || st.Reason != "emergency" || st.By != "7" || st.At == "" {
+		t.Fatalf("unexpected ReadHaltState: st=%+v found=%v err=%v", st, found, err)
+	}
+
+	// 2. Missing row returns found=false, err=nil
+	st2, found2, err2 := rp.ReadHaltState(ctx, sharedhalt.UserKey(99))
+	if err2 != nil || found2 || st2.Halted {
+		t.Fatalf("expected missing row to be unhalted, got st=%+v found=%v err=%v", st2, found2, err2)
+	}
+
+	// 3. MySQL 1146 missing table: default (production) MUST Fail-Closed!
+	conn.queryErr = &mysql.MySQLError{Number: 1146, Message: "Table 'sfp.trade_halt_state' doesn't exist"}
+	if st3, _, err3 := rp.ReadHaltState(ctx, sharedhalt.GlobalKey); err3 == nil || !st3.Halted {
+		t.Fatalf("production ReadHaltState must Fail-Closed on 1146, got st=%+v err=%v", st3, err3)
+	}
+	// Only explicit legacy-test toggle allows 1146 to return not-found.
+	rp.AllowMissingHaltTable = true
+	if st4, found4, err4 := rp.ReadHaltState(ctx, sharedhalt.GlobalKey); err4 != nil || found4 || st4.Halted {
+		t.Fatalf("explicit AllowMissingHaltTable should tolerate 1146, got st=%+v found=%v err=%v", st4, found4, err4)
+	}
+	// Non-1146 DB errors MUST still Fail-Closed even with AllowMissingHaltTable=true.
+	conn.queryErr = errors.New("connection reset by peer")
+	if st5, _, err5 := rp.ReadHaltState(ctx, sharedhalt.GlobalKey); err5 == nil || !st5.Halted {
+		t.Fatalf("non-1146 DB errors must always Fail-Closed, got st=%+v err=%v", st5, err5)
+	}
+}
+
+func TestLoadTodayLocalBuyRecordsWithDB(t *testing.T) {
+	conn := &phase3HRGuardConn{
+		fn: func(query string, _ []driver.Value) (driver.Rows, error) {
+			switch {
+			case strings.Contains(query, "FROM trade_order_intent"):
+				return &hrGuardRows{
+					cols: []string{"broker_order_id", "client_order_id", "symbol", "market", "side", "status", "quantity", "price"},
+					vals: [][]driver.Value{{"", "cid-1", "AAPL", "US", "BUY", "unknown", 10.0, 150.0}},
+				}, nil
+			case strings.Contains(query, "FROM plat_auto_trade_decision"):
+				return &hrGuardRows{
+					cols: []string{"order_id", "error", "symbol", "market", "side", "status", "quantity", "price"},
+					vals: [][]driver.Value{{"ORD-2", "cid=auto_1_MSFT", "MSFT", "US", "BUY", "submitted", 5.0, 300.0}},
+				}, nil
+			case strings.Contains(query, "FROM quant_daily_list_item"):
+				return nil, &mysql.MySQLError{Number: 1146, Message: "Table 'sfp.quant_daily_list_item' doesn't exist"}
+			default:
+				return &hrGuardRows{}, nil
+			}
+		},
+	}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+	recs, err := LoadTodayLocalBuyRecordsWithDB(context.Background(), db, 7)
+	if err != nil {
+		t.Fatalf("LoadTodayLocalBuyRecordsWithDB failed: %v", err)
+	}
+	if len(recs) != 2 || recs[0].ClientOrderID != "cid-1" || recs[1].ClientOrderID != "auto_1_MSFT" || recs[1].OrderID != "ORD-2" {
+		t.Fatalf("unexpected local buy records: %+v", recs)
+	}
 }

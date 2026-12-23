@@ -380,6 +380,9 @@ func matchBestClusterWithAnchors(clusters []*activeEventCluster, denseVec []floa
 	var best *activeEventCluster
 	bestScore := 0.0
 	for _, c := range clusters {
+		if llm.HasOpposingTopicTags(topics, c.TopicTags) {
+			continue
+		}
 		classic := 0.0
 		if len(denseVec) > 0 && len(c.DenseVec) == len(denseVec) {
 			classic = llm.CosineSimFloat32(denseVec, c.DenseVec)

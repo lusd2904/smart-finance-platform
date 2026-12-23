@@ -110,6 +110,24 @@ FROM ai_models WHERE ` + clause + ` ORDER BY model_sort, model_id`
 	return out, total, rows.Err()
 }
 
+func (s *Store) GetUserDeptID(ctx context.Context, userID int64) (int64, error) {
+	if s == nil || s.db == nil || userID <= 0 {
+		return 0, nil
+	}
+	var deptID sql.NullInt64
+	err := s.db.QueryRowContext(ctx, "SELECT dept_id FROM sys_user WHERE user_id = ? AND del_flag = '0' LIMIT 1", userID).Scan(&deptID)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if deptID.Valid {
+		return deptID.Int64, nil
+	}
+	return 0, nil
+}
+
 func (s *Store) GetAiModel(ctx context.Context, modelID int64) (*AiModelDetail, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT model_id, model_code, model_name, provider, model_sort, scope, api_key, base_url,

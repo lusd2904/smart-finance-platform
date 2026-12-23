@@ -44,7 +44,7 @@ func upsertDailyBars(ctx context.Context, db dbExecer, rows []kline.Row) (int, e
 		}
 		turnover := r.Turnover
 		if turnover <= 0 && r.Close > 0 && r.Volume > 0 {
-			if strings.EqualFold(r.Market, "CN") {
+			if strings.EqualFold(r.Market, "CN") && !isCNStarBoardSymbol(r.Symbol) {
 				turnover = r.Close * r.Volume * 100
 			} else {
 				turnover = r.Close * r.Volume
@@ -70,6 +70,20 @@ func writeDailyDual(ctx context.Context, w dailyInfluxWriter, db dbExecer, marke
 		return n, mysqlErr
 	}
 	return n, nil
+}
+
+func isCNStarBoardSymbol(symbol string) bool {
+	code := strings.ToUpper(strings.TrimSpace(symbol))
+	for _, suf := range []string{".SH", ".SZ", ".BJ", ".SS", ".CN"} {
+		code = strings.TrimSuffix(code, suf)
+	}
+	for _, pre := range []string{"SH", "SZ", "BJ"} {
+		if strings.HasPrefix(code, pre) && len(code) == 8 {
+			code = code[2:]
+			break
+		}
+	}
+	return strings.HasPrefix(code, "688") || strings.HasPrefix(code, "689")
 }
 
 func toInfluxBars(rows []kline.Row) []influx.Bar {

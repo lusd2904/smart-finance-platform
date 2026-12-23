@@ -1,6 +1,7 @@
 package heat
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -52,7 +53,7 @@ func TestParseTencentQuote(t *testing.T) {
 func TestFetchPublicUniverseReportsOnlySucceededSources(t *testing.T) {
 	orig := getText
 	defer func() { getText = orig }()
-	getText = func(rawURL string) (string, error) {
+	getText = func(_ context.Context, rawURL string) (string, error) {
 		switch {
 		case strings.Contains(rawURL, "qt.gtimg.cn"):
 			return "", errors.New("tencent timeout")
@@ -64,7 +65,7 @@ func TestFetchPublicUniverseReportsOnlySucceededSources(t *testing.T) {
 			return "", errors.New("sina timeout")
 		}
 	}
-	_, extras := FetchPublicUniverse("CN")
+	_, extras := FetchPublicUniverse(context.Background(), "CN")
 	joined := strings.Join(extras.Source, ",")
 	if strings.Contains(joined, "tencent") || strings.Contains(joined, "sina") {
 		t.Fatalf("failed sources must not be reported as succeeded: %v", extras.Source)
@@ -133,7 +134,7 @@ func TestSinaUSRowParsesExtras(t *testing.T) {
 func TestFetchPublicUniverseUsesInjectedHTTP(t *testing.T) {
 	orig := getText
 	defer func() { getText = orig }()
-	getText = func(rawURL string) (string, error) {
+	getText = func(_ context.Context, rawURL string) (string, error) {
 		switch {
 		case strings.Contains(rawURL, "qt.gtimg.cn"):
 			return `v_sh000001="1~idx~000001~3200~3180~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~15:00:00~0~1.10~0~0~0~0~1000000000~0";`, nil
@@ -147,7 +148,7 @@ func TestFetchPublicUniverseUsesInjectedHTTP(t *testing.T) {
 			return `[]`, nil
 		}
 	}
-	cands, extras := FetchPublicUniverse("CN")
+	cands, extras := FetchPublicUniverse(context.Background(), "CN")
 	if extras.IndexChange == nil || *extras.IndexChange != 1.2 {
 		t.Fatalf("index=%v", extras.IndexChange)
 	}
@@ -237,7 +238,7 @@ func TestFetchUSIndexChangeUsesTencentINX(t *testing.T) {
 	orig := getText
 	defer func() { getText = orig }()
 	sawINX := false
-	getText = func(rawURL string) (string, error) {
+	getText = func(_ context.Context, rawURL string) (string, error) {
 		switch {
 		case strings.Contains(rawURL, "qt.gtimg.cn"):
 			if !strings.Contains(rawURL, "usINX") {
@@ -253,7 +254,7 @@ func TestFetchUSIndexChangeUsesTencentINX(t *testing.T) {
 			return `[]`, nil
 		}
 	}
-	_, extras := FetchPublicUniverse("US")
+	_, extras := FetchPublicUniverse(context.Background(), "US")
 	if !sawINX {
 		t.Fatal("expected Tencent usINX quote")
 	}

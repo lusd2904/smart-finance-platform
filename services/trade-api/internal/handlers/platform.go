@@ -134,6 +134,8 @@ func (s *Server) BacktestDetail(w http.ResponseWriter, r *http.Request) {
 	response.Success(w, data)
 }
 
+const maxAutoRunSymbols = 50
+
 func (s *Server) AutoRun(w http.ResponseWriter, r *http.Request) {
 	body, err := readJSON(r)
 	if err != nil {
@@ -154,6 +156,10 @@ func (s *Server) AutoRun(w http.ResponseWriter, r *http.Request) {
 	if raw := body["symbols"]; raw != nil {
 		switch items := raw.(type) {
 		case []interface{}:
+			if len(items) > maxAutoRunSymbols {
+				response.Fail(w, http.StatusBadRequest, fmt.Sprintf("单次自动扫描最多支持 %d 个标的", maxAutoRunSymbols))
+				return
+			}
 			for _, it := range items {
 				switch row := it.(type) {
 				case string:
@@ -166,6 +172,10 @@ func (s *Server) AutoRun(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+	if len(custom) > maxAutoRunSymbols {
+		response.Fail(w, http.StatusBadRequest, fmt.Sprintf("单次自动扫描最多支持 %d 个标的", maxAutoRunSymbols))
+		return
 	}
 	cfg := map[string]interface{}{}
 	if c, ok := body["customConfig"].(map[string]interface{}); ok {
@@ -491,6 +501,89 @@ func (s *Server) TestFeishu(w http.ResponseWriter, r *http.Request) {
 		msg = "已发送"
 	}
 	response.SuccessMsg(w, data, msg)
+}
+
+func (s *Server) GetBarkConfig(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	if uid <= 0 {
+		response.Error(w, "无法识别当前用户")
+		return
+	}
+	data, err := s.Platform.GetBarkConfig(r.Context(), uid)
+	if err != nil {
+		writeSafeErr(w, err)
+		return
+	}
+	response.Success(w, data)
+}
+
+func (s *Server) PutBarkConfig(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	if uid <= 0 {
+		response.Error(w, "无法识别当前用户")
+		return
+	}
+	body, err := readJSON(r)
+	if err != nil {
+		response.Error(w, "请求体无效")
+		return
+	}
+	data, err := s.Platform.SaveBarkConfig(r.Context(), uid, body)
+	if err != nil {
+		writeSafeErr(w, err)
+		return
+	}
+	response.SuccessMsg(w, data, "Bark 推送订阅已保存")
+}
+
+func (s *Server) TestBark(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	if uid <= 0 {
+		response.Error(w, "无法识别当前用户")
+		return
+	}
+	if !s.allowUserRateLimit(r.Context(), "bark_test", uid, 10, time.Minute) {
+		response.Error(w, "Bark 测试推送过于频繁，请稍后再试")
+		return
+	}
+	data, err := s.Platform.TestBark(r.Context(), uid)
+	if err != nil {
+		writeSafeErr(w, err)
+		return
+	}
+	msg := data.Message
+	if msg == "" {
+		msg = "测试推送已发送"
+	}
+	response.SuccessMsg(w, data, msg)
+}
+
+func (s *Server) GetBarkLogs(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	if uid <= 0 {
+		response.Error(w, "无法识别当前用户")
+		return
+	}
+	q := r.URL.Query()
+	page, _ := strconv.Atoi(q.Get("page"))
+	if page <= 0 {
+		page = 1
+	}
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 {
+		limit, _ = strconv.Atoi(q.Get("pageSize"))
+	}
+	if limit <= 0 {
+		limit = 30
+	} else if limit > 100 {
+		limit = 100
+	}
+	data, err := s.Platform.ListBarkLogs(r.Context(), uid, page, limit, q.Get("market"), q.Get("slot"), q.Get("status"))
+	if err != nil {
+		writeSafeErr(w, err)
+		return
+	}
+	response.Success(w, data)
 }
 
 func parseSymbolMarket(symbol, market string) (string, string) {

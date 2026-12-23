@@ -348,7 +348,7 @@ var (
 	lbPrefixRe     = regexp.MustCompile(`^\[([A-Z0-9]{1,8}(?:\.(?:HK|SH|SZ|BJ|US))?)\]`)
 	dollarTickerRe = regexp.MustCompile(`\$([A-Z]{1,5})\b`)
 	aCodeParenRe   = regexp.MustCompile(`[（(]([036][0-9]{5}(?:\.(?:SH|SZ))?)[)）]`)
-	bjCodeRe       = regexp.MustCompile(`\b((?:4|8|92)[0-9]{4,5})(?:\.BJ)?\b`)
+	bjCodeRe       = regexp.MustCompile(`\b((?:43|83|87|88|92)[0-9]{4}\.BJ)\b`)
 )
 
 func extractFallbackEntities(source, title, content string) []struct{ Symbol, Market string } {

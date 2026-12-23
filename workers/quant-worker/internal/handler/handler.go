@@ -127,6 +127,18 @@ func recordOrderMetrics(reg *metrics.Registry, res map[string]interface{}) {
 			reg.IncCounter("sfp_orders_total", "outcome", "submitted")
 		}
 	}
+	if n, ok := res["unknownCount"].(int); ok {
+		for i := 0; i < n; i++ {
+			reg.IncCounter("sfp_orders_total", "outcome", "unknown")
+		}
+	}
+	if decisions, ok := res["decisions"].([]map[string]interface{}); ok {
+		for _, d := range decisions {
+			if unk, _ := d["unknown"].(bool); unk {
+				reg.IncCounter("sfp_orders_total", "outcome", "unknown")
+			}
+		}
+	}
 	if outcomes, ok := res["outcomes"].([]map[string]interface{}); ok {
 		for _, o := range outcomes {
 			if unk, _ := o["unknown"].(bool); unk {

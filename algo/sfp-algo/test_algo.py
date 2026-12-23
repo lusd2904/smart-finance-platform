@@ -241,13 +241,13 @@ class TestBacktest(unittest.TestCase):
         # 验证彻底去 N+1：3 条选股跨越 2 个市场，仅查了 2 次日线 SQL（每个市场 1 次）！
         self.assertEqual(len(daily_queries), 2)
 
-        # 验证 AAPL 按 T+1 开盘价 105.0 -> 110.0 扣除 US 双边成本 0.14%，且基准严格对齐 (11-02, 11-04] = 3.02%！
+        # Q-09: AAPL 11-03 停牌、11-04 开盘入场并收盘离场，基准严格对齐实际持有闭区间 [11-04, 11-04] = 2.0%
         bt_rows = [rows for sql, rows in c.executed_many if "algo_pick_backtest" in sql and "summary" not in sql][0]
         aapl_row = [r for r in bt_rows if r[5] == "AAPL"][0]
         self.assertAlmostEqual(aapl_row[9], 105.0)   # entry_price (T+1 open)
         expected_aapl_ret = round((110.0 / 105.0 - 1.0) * 100.0 - algo.BT_COST_PCT["US"], 4)
         self.assertAlmostEqual(aapl_row[10], expected_aapl_ret, places=4)   # ret_1d 扣成本后净收益
-        self.assertAlmostEqual(aapl_row[13], 3.02, places=2)  # bench_1d 严格对齐到 11-04
+        self.assertAlmostEqual(aapl_row[13], 2.0, places=2)  # bench_1d 严格对齐到实际入场/出场日 11-04
 
         # 验证显式事务原子更新
         self.assertEqual(c.tx_events, ["begin", "commit"])
@@ -506,13 +506,14 @@ class TestSentimentAndEvent(unittest.TestCase):
         self.assertIn("mentions=2", res)  # 3 条新闻去重后只剩 2 条！
 
         saved = {r[0]: r for r in c.executed_many[0][1]}
-        # AAPL: pol=1.0, w=1.0 (eastmoney, age=0) -> 100 * 1.0 / (1.0 + 1.5) = 40.0，绝不是 100.0
+        # Q-10: 直接使用原始有上界单调极性 pol（移除错误 1-2*|pol| 反演）并保留贝叶斯收缩
+        raw_pol = algo.polarity("$AAPL beats estimates and surges")
         self.assertEqual(saved["AAPL"][5], 1)
-        self.assertAlmostEqual(saved["AAPL"][4], 40.0, places=1)
+        self.assertAlmostEqual(saved["AAPL"][4], round(100.0 * raw_pol * 1.0 / (1.0 + 1.5), 1), places=1)
 
-        # NVDA: pol=1.0, w=1.3 * exp(-48/24) = 1.3 * e^-2 ≈ 0.1759 -> 100*w/(w+1.5) ≈ 10.5
+        # NVDA: w=1.3 * exp(-48/24) = 1.3 * e^-2 ≈ 0.1759
         expected_w = 1.3 * math.exp(-2.0)
-        expected_nvda = round(100.0 * expected_w / (expected_w + 1.5), 1)
+        expected_nvda = round(100.0 * raw_pol * expected_w / (expected_w + 1.5), 1)
         self.assertAlmostEqual(saved["NVDA"][4], expected_nvda, places=1)
 
         # 确认清理 SQL 使用 210 天保留窗口，且 match_news 过滤了 skip_analysis=0
@@ -833,7 +834,11 @@ class TestOpsAndEngineering(unittest.TestCase):
             self.assertIn(needle, schema_txt)
 
         dockerfile_txt = (base / "Dockerfile").read_text(encoding="utf-8")
-        self.assertIn("tzdata", dockerfile_txt)
+        req_txt = (base / "requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("tzdata", req_txt)
+        self.assertIn("requirements.txt", dockerfile_txt)
+        self.assertIn("HEALTHCHECK", dockerfile_txt)
+        self.assertIn("/tmp/algo_heartbeat", dockerfile_txt)
 
 
 class TestAuditHardening20261204(unittest.TestCase):

@@ -5,19 +5,22 @@ package handlers
 import (
 	"database/sql"
 	"encoding/json"
-	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 )
 
 func algoUnknownColumn(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unknown column") || strings.Contains(msg, "error 1054") || strings.Contains(msg, "1054 (42s22)")
+	var mysqlErr *mysql.MySQLError
+	return errors.As(err, &mysqlErr) && mysqlErr.Number == 1054
 }
 
 const algoSymbolSentimentCols = `symbol, market, name, score, news_count AS newsCount, last_title AS lastTitle, DATE_FORMAT(as_of,'%Y-%m-%d') AS asOf,
@@ -69,8 +72,13 @@ func (s *Server) algoReply(w http.ResponseWriter, r *http.Request, query string,
 	}
 	rows, err := algoRows(r, s.DB.SQL(), query, args...)
 	if err != nil {
+		if algoMissingTable(err) || algoUnknownColumn(err) {
+			SuccessDegraded(w, []map[string]interface{}{})
+			return
+		}
 		slog.Error("algo query failed", "path", r.URL.Path, "err", err)
-		rows = []map[string]interface{}{}
+		algoInternalError(w, "算法数据查询失败")
+		return
 	}
 	Success(w, rows)
 }
@@ -124,12 +132,23 @@ func (s *Server) AlgoSymbolSentiment(w http.ResponseWriter, r *http.Request) {
 	}
 	extended := cols + `, ` + prefix + `absa_surprise AS absaSurprise, ` + prefix + `absa_novelty AS absaNovelty, ` + prefix + `absa_done_count AS absaDoneCount, ` + prefix + `high_risk_count AS highRiskCount`
 	rows, err := algoRows(r, s.DB.SQL(), "SELECT "+extended+tail, args...)
+	degraded := false
 	if algoUnknownColumn(err) {
+		degraded = true
 		rows, err = algoRows(r, s.DB.SQL(), "SELECT "+cols+tail, args...)
 	}
 	if err != nil {
+		if algoMissingTable(err) || algoUnknownColumn(err) {
+			SuccessDegraded(w, []map[string]interface{}{})
+			return
+		}
 		slog.Error("algo symbol-sentiment query failed", "err", err)
-		rows = []map[string]interface{}{}
+		algoInternalError(w, "个股舆情查询失败")
+		return
+	}
+	if degraded {
+		SuccessDegraded(w, rows)
+		return
 	}
 	Success(w, rows)
 }
@@ -190,7 +209,9 @@ ORDER BY c.last_seen_at`, 1)
 	args = append(args, limit)
 	clusters, err := algoRows(r, s.DB.SQL(), clusterQuery, args...)
 	legacyCluster := false
+	degraded := false
 	if algoUnknownColumn(err) {
+		degraded = true
 		phase2Query := strings.Replace(clusterQuery, ",\nIFNULL(c.entity_anchors_json,'[]') AS entityAnchorsJson, IFNULL(c.multi_source_summary,'') AS multiSourceSummary", "", 1)
 		phase2Query = strings.Replace(phase2Query, "IFNULL(c.verification_state,'') AS verificationState, IFNULL(c.lifecycle_stage,'') AS lifecycleStage, c.burst_zscore AS burstZscore,\n", "", 1)
 		clusters, err = algoRows(r, s.DB.SQL(), phase2Query, args...)
@@ -204,11 +225,19 @@ ORDER BY c.last_seen_at`, 1)
 	}
 
 	if err != nil {
+		if algoMissingTable(err) || algoUnknownColumn(err) {
+			SuccessDegraded(w, []map[string]interface{}{})
+			return
+		}
 		slog.Error("algo event-clusters query failed", "path", r.URL.Path, "err", err)
-		Success(w, []map[string]interface{}{})
+		algoInternalError(w, "舆情事件簇查询失败")
 		return
 	}
 	if len(clusters) == 0 {
+		if degraded {
+			SuccessDegraded(w, clusters)
+			return
+		}
 		Success(w, clusters)
 		return
 	}
@@ -239,17 +268,25 @@ ORDER BY high_risk DESC, ABS(surprise) DESC, ABS(sentiment) DESC, id ASC`
 		}
 		impRows, ierr = algoRows(r, s.DB.SQL(), impactQuery, clusterIDs...)
 		if algoUnknownColumn(ierr) {
+			degraded = true
 			legacyQuery := strings.Replace(impactQuery, ", IFNULL(salience,'') AS salience, confidence", "", 1)
 			impRows, ierr = algoRows(r, s.DB.SQL(), legacyQuery, clusterIDs...)
 		}
 		if algoUnknownColumn(ierr) {
+			degraded = true
 			legacyQuery := strings.Replace(impactQuery, ", analysis_version AS analysisVersion", "", 1)
 			legacyQuery = strings.Replace(legacyQuery, ", IFNULL(salience,'') AS salience, confidence", "", 1)
 			legacyQuery = strings.Replace(legacyQuery, " AND COALESCE(revoked, 0) = 0", "", 1)
 			impRows, ierr = algoRows(r, s.DB.SQL(), legacyQuery, clusterIDs...)
 		}
 		if ierr != nil {
-			slog.Error("algo event-cluster impacts query failed", "path", r.URL.Path, "err", ierr)
+			if algoMissingTable(ierr) || algoUnknownColumn(ierr) {
+				degraded = true
+			} else {
+				slog.Error("algo event-cluster impacts query failed", "path", r.URL.Path, "err", ierr)
+				algoInternalError(w, "舆情实体影响查询失败")
+				return
+			}
 		} else {
 			for _, imp := range impRows {
 				if cid, ok := asInt64(imp["clusterId"]); ok {
@@ -293,6 +330,10 @@ ORDER BY high_risk DESC, ABS(surprise) DESC, ABS(sentiment) DESC, id ASC`
 				}
 			}
 		}
+	}
+	if degraded {
+		SuccessDegraded(w, clusters)
+		return
 	}
 	Success(w, clusters)
 }
@@ -381,13 +422,24 @@ func (s *Server) AlgoRatingChanges(w http.ResponseWriter, r *http.Request) {
 		args = append([]interface{}{m}, symArgs...)
 	}
 	rows, err := algoRows(r, s.DB.SQL(), query, args...)
+	degraded := false
 	if algoUnknownColumn(err) {
+		degraded = true
 		legacy := "SELECT " + cols + " FROM algo_rating_change WHERE " + filter + " ORDER BY change_time DESC LIMIT 50"
 		rows, err = algoRows(r, s.DB.SQL(), legacy, symArgs...)
 	}
 	if err != nil {
+		if algoMissingTable(err) || algoUnknownColumn(err) {
+			SuccessDegraded(w, []map[string]interface{}{})
+			return
+		}
 		slog.Error("algo rating-changes query failed", "err", err)
-		rows = []map[string]interface{}{}
+		algoInternalError(w, "评级变动查询失败")
+		return
+	}
+	if degraded {
+		SuccessDegraded(w, rows)
+		return
 	}
 	Success(w, rows)
 }

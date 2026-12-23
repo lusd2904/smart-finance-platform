@@ -183,7 +183,12 @@ function handleLogin() {
         const safeRedirect = typeof redirect.value === 'string' && redirect.value.startsWith('/') && !redirect.value.startsWith('//') && !redirect.value.includes('\\')
           ? redirect.value
           : '/portal';
-        router.push({ path: safeRedirect, query: otherQueryParams });
+        if (Object.keys(otherQueryParams).length === 0) {
+          router.push(safeRedirect);
+        } else {
+          const resolved = router.resolve(safeRedirect);
+          router.push({ path: resolved.path, query: { ...resolved.query, ...otherQueryParams }, hash: resolved.hash });
+        }
       }).catch(() => {
         loading.value = false;
         // 重新获取验证码

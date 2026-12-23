@@ -1,10 +1,10 @@
 package llm
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +14,9 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/llmwire"
 )
+
+// ErrCircuitOpen is returned when the per-gateway circuit breaker is open.
+var ErrCircuitOpen = errors.New("上游模型服务暂时熔断，请稍后再试")
 
 type HTTPStatusError struct {
 	StatusCode int
@@ -101,6 +104,7 @@ type StreamRequest struct {
 	Reasoning   bool
 	Tools       []ToolDef
 	ToolChoice  interface{}
+	OnUsage     func(llmwire.Usage)
 }
 
 type StreamEvent struct {
@@ -151,6 +155,10 @@ func toolsToAny(tools []ToolDef) []map[string]interface{} {
 }
 
 func (c *Client) postJSON(ctx context.Context, targetURL, apiKey string, payload map[string]interface{}) (int, http.Header, []byte, error) {
+	cb := c.circuitBreakerFor(targetURL)
+	if cb != nil && !cb.Allow() {
+		return 0, nil, nil, ErrCircuitOpen
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return 0, nil, nil, err
@@ -163,9 +171,19 @@ func (c *Client) postJSON(ctx context.Context, targetURL, apiKey string, payload
 	httpReq.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
+		if cb != nil && !errors.Is(err, context.Canceled) {
+			cb.RecordFailure()
+		}
 		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
+	if cb != nil {
+		if llmwire.IsCircuitFailureStatus(resp.StatusCode) {
+			cb.RecordFailure()
+		} else {
+			cb.RecordSuccess()
+		}
+	}
 	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMResponseBytes))
 	if err != nil {
 		return resp.StatusCode, resp.Header, nil, err
@@ -180,10 +198,12 @@ func (c *Client) postChatOrResponses(ctx context.Context, baseURL, apiKey, model
 		return c.postJSON(ctx, llmwire.ResponsesURL(baseURL), apiKey, payload)
 	}
 	chatPayload := map[string]interface{}{
-		"model":       model,
-		"temperature": temperature,
-		"messages":    messages,
-		"stream":      false,
+		"model":    model,
+		"messages": messages,
+		"stream":   false,
+	}
+	if !llmwire.IsReasoningModel(model) {
+		chatPayload["temperature"] = temperature
 	}
 	if maxTokens > 0 {
 		chatPayload["max_tokens"] = maxTokens
@@ -195,6 +215,8 @@ func (c *Client) postChatOrResponses(ctx context.Context, baseURL, apiKey, model
 		} else {
 			chatPayload["tool_choice"] = "auto"
 		}
+	} else if s, ok := toolChoice.(string); ok && strings.EqualFold(strings.TrimSpace(s), "none") {
+		chatPayload["tool_choice"] = "none"
 	}
 	status, hdr, rawBytes, err := c.postJSON(ctx, llmwire.ChatCompletionsURL(baseURL), apiKey, chatPayload)
 	if err != nil {
@@ -208,42 +230,85 @@ func (c *Client) postChatOrResponses(ctx context.Context, baseURL, apiKey, model
 }
 
 func (c *Client) StreamChat(ctx context.Context, req StreamRequest, runID string, emit func(StreamEvent) error) (*StreamResult, error) {
+	return c.streamChatInternal(ctx, req, runID, emit, false, false)
+}
+
+func (c *Client) streamChatInternal(ctx context.Context, req StreamRequest, runID string, emit func(StreamEvent) error, suppressRunInfo, suppressMetrics bool) (*StreamResult, error) {
 	temp := req.Temperature
-	respPayload := llmwire.BuildResponsesPayload(req.Model, chatMessagesToAny(req.Messages), &temp, req.MaxTokens, true, nil, nil)
+	toolsAny := toolsToAny(req.Tools)
+	respPayload := llmwire.BuildResponsesPayload(req.Model, chatMessagesToAny(req.Messages), &temp, req.MaxTokens, true, toolsAny, req.ToolChoice)
+	var (
+		res *StreamResult
+		err error
+	)
 	if llmwire.IsResponsesURL(req.BaseURL) {
-		body, err := json.Marshal(respPayload)
-		if err != nil {
-			return nil, err
-		}
-		res, _, err := c.doStreamHTTP(ctx, llmwire.ResponsesURL(req.BaseURL), req.APIKey, body, req.Reasoning, runID, true, emit)
-		return res, err
-	}
-	payload := map[string]interface{}{
-		"model":       req.Model,
-		"temperature": req.Temperature,
-		"stream":      true,
-		"messages":    req.Messages,
-	}
-	if req.MaxTokens > 0 {
-		payload["max_tokens"] = req.MaxTokens
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	res, fallback, err := c.doStreamHTTP(ctx, chatCompletionsURL(req.BaseURL), req.APIKey, body, req.Reasoning, runID, false, emit)
-	if fallback {
-		rbody, merr := json.Marshal(respPayload)
+		body, merr := json.Marshal(respPayload)
 		if merr != nil {
 			return nil, merr
 		}
-		res, _, err = c.doStreamHTTP(ctx, llmwire.ResponsesURL(req.BaseURL), req.APIKey, rbody, req.Reasoning, runID, true, emit)
+		res, _, err = c.doStreamHTTP(ctx, llmwire.ResponsesURL(req.BaseURL), req.APIKey, body, req.Reasoning, runID, true, suppressRunInfo, suppressMetrics, emit)
+	} else {
+		payload := map[string]interface{}{
+			"model":          req.Model,
+			"stream":         true,
+			"messages":       req.Messages,
+			"stream_options": map[string]interface{}{"include_usage": true},
+		}
+		if !llmwire.IsReasoningModel(req.Model) {
+			payload["temperature"] = req.Temperature
+		}
+		if req.MaxTokens > 0 {
+			payload["max_tokens"] = req.MaxTokens
+		}
+		if len(req.Tools) > 0 {
+			payload["tools"] = req.Tools
+			if req.ToolChoice != nil {
+				payload["tool_choice"] = req.ToolChoice
+			} else {
+				payload["tool_choice"] = "auto"
+			}
+		} else if s, ok := req.ToolChoice.(string); ok && strings.EqualFold(strings.TrimSpace(s), "none") {
+			payload["tool_choice"] = "none"
+		}
+		body, merr := json.Marshal(payload)
+		if merr != nil {
+			return nil, merr
+		}
+		var fallback bool
+		res, fallback, err = c.doStreamHTTP(ctx, chatCompletionsURL(req.BaseURL), req.APIKey, body, req.Reasoning, runID, false, suppressRunInfo, suppressMetrics, emit)
+		if fallback {
+			rbody, rerr := json.Marshal(respPayload)
+			if rerr != nil {
+				return nil, rerr
+			}
+			res, _, err = c.doStreamHTTP(ctx, llmwire.ResponsesURL(req.BaseURL), req.APIKey, rbody, req.Reasoning, runID, true, suppressRunInfo, suppressMetrics, emit)
+		}
+	}
+	if req.OnUsage != nil && !suppressMetrics {
+		var acc usageAccumulator
+		if res != nil && res.Metrics != nil {
+			acc.addMetricsMap(res.Metrics)
+		} else if err == nil || (res != nil && (res.Content != "" || res.Reasoning != "")) {
+			var outC, outR string
+			if res != nil {
+				outC, outR = res.Content, res.Reasoning
+			}
+			acc.addFallback(req.Messages, outC, outR, nil)
+		}
+		if u := acc.toUsage(); u.TotalTokens > 0 {
+			req.OnUsage(u)
+		}
 	}
 	return res, err
 }
 
-func (c *Client) doStreamHTTP(ctx context.Context, url, apiKey string, body []byte, reasoning bool, runID string, isResponses bool, emit func(StreamEvent) error) (*StreamResult, bool, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+func (c *Client) doStreamHTTP(ctx context.Context, targetURL, apiKey string, body []byte, reasoning bool, runID string, isResponses, suppressRunInfo, suppressMetrics bool, emit func(StreamEvent) error) (*StreamResult, bool, error) {
+	cb := c.circuitBreakerFor(targetURL)
+	if cb != nil && !cb.Allow() {
+		return nil, false, ErrCircuitOpen
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, false, err
 	}
@@ -253,31 +318,45 @@ func (c *Client) doStreamHTTP(ctx context.Context, url, apiKey string, body []by
 
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
+		if cb != nil && !errors.Is(err, context.Canceled) {
+			cb.RecordFailure()
+		}
 		return nil, false, err
 	}
 	defer resp.Body.Close()
+
+	if cb != nil {
+		if llmwire.IsCircuitFailureStatus(resp.StatusCode) {
+			cb.RecordFailure()
+		} else {
+			cb.RecordSuccess()
+		}
+	}
 
 	if resp.StatusCode == 429 {
 		return nil, false, fmt.Errorf("模型调用过于频繁，请稍后再试")
 	}
 	if GatewayFailoverCodes[resp.StatusCode] {
-		return nil, false, fmt.Errorf("网关错误 %d", resp.StatusCode)
+		return nil, false, &HTTPStatusError{StatusCode: resp.StatusCode, Body: fmt.Sprintf("网关错误 %d", resp.StatusCode)}
 	}
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
 		rawStr := string(raw)
+		safeBody := SanitizeUpstreamError(rawStr, upstreamErrMaxLen)
 		if !isResponses && llmwire.ShouldFallbackToResponses(resp.StatusCode, rawStr) {
-			return nil, true, fmt.Errorf("http %d: %s", resp.StatusCode, truncate(rawStr, 500))
+			return nil, true, &HTTPStatusError{StatusCode: resp.StatusCode, Body: safeBody}
 		}
-		return nil, false, fmt.Errorf("http %d: %s", resp.StatusCode, truncate(rawStr, 500))
+		return nil, false, &HTTPStatusError{StatusCode: resp.StatusCode, Body: safeBody}
 	}
 
-	if err := emit(StreamEvent{Type: "run_info", RunID: runID}); err != nil {
-		return nil, false, err
+	if !suppressRunInfo && emit != nil {
+		if err := emit(StreamEvent{Type: "run_info", RunID: runID}); err != nil {
+			return nil, false, err
+		}
 	}
 
 	result := &StreamResult{}
-	if !strings.Contains(resp.Header.Get("Content-Type"), "event-stream") {
+	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "event-stream") {
 		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxLLMResponseBytes))
 		if rerr != nil {
 			return result, false, rerr
@@ -288,97 +367,133 @@ func (c *Client) doStreamHTTP(ctx context.Context, url, apiKey string, body []by
 		}
 		if env.Reasoning != "" && reasoning {
 			result.Reasoning = env.Reasoning
-			if err := emit(StreamEvent{Type: "reasoning", Content: env.Reasoning}); err != nil {
-				return result, false, err
+			if emit != nil {
+				if err := emit(StreamEvent{Type: "reasoning", Content: env.Reasoning}); err != nil {
+					return result, false, err
+				}
 			}
 		}
 		if env.Content != "" {
 			result.Content = env.Content
-			if err := emit(StreamEvent{Type: "content", Content: env.Content}); err != nil {
-				return result, false, err
+			if emit != nil {
+				if err := emit(StreamEvent{Type: "content", Content: env.Content}); err != nil {
+					return result, false, err
+				}
 			}
 		}
 		if env.Usage != nil {
 			result.Metrics = usageMetrics(&usagePayload{PromptTokens: env.Usage.PromptTokens, CompletionTokens: env.Usage.CompletionTokens, TotalTokens: env.Usage.TotalTokens})
-			_ = emit(StreamEvent{Type: "metrics", Metrics: result.Metrics})
+			if !suppressMetrics && emit != nil {
+				_ = emit(StreamEvent{Type: "metrics", Metrics: result.Metrics})
+			}
+		}
+		if env.FinishReason == "length" {
+			return result, false, fmt.Errorf("模型输出被截断(finish_reason=length)")
 		}
 		return result, false, nil
 	}
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return result, false, ctx.Err()
-		default:
-		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") {
-			continue
-		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "[DONE]" {
-			break
-		}
-		if isResponses {
-			delta, ok := llmwire.ParseResponsesSSELine(data)
-			if !ok {
-				continue
-			}
-			if delta.Error != "" {
-				return result, false, fmt.Errorf("%s", delta.Error)
-			}
+
+	if isResponses {
+		env, sawDone, rerr := llmwire.ReadResponsesSSE(ctx, resp.Body, func(delta llmwire.SSEDelta) error {
 			if delta.Usage != nil {
-				result.Metrics = usageMetrics(&usagePayload{PromptTokens: delta.Usage.PromptTokens, CompletionTokens: delta.Usage.CompletionTokens, TotalTokens: delta.Usage.TotalTokens})
+				result.Metrics = usageMetrics(&usagePayload{
+					PromptTokens:     delta.Usage.PromptTokens,
+					CompletionTokens: delta.Usage.CompletionTokens,
+					TotalTokens:      delta.Usage.TotalTokens,
+				})
 			}
 			if delta.Reasoning != "" && reasoning {
 				result.Reasoning += delta.Reasoning
-				if err := emit(StreamEvent{Type: "reasoning", Content: delta.Reasoning}); err != nil {
-					return result, false, err
+				if emit != nil {
+					if err := emit(StreamEvent{Type: "reasoning", Content: delta.Reasoning}); err != nil {
+						return err
+					}
 				}
 			}
 			if delta.Content != "" {
 				result.Content += delta.Content
-				if err := emit(StreamEvent{Type: "content", Content: delta.Content}); err != nil {
-					return result, false, err
+				if emit != nil {
+					if err := emit(StreamEvent{Type: "content", Content: delta.Content}); err != nil {
+						return err
+					}
 				}
 			}
-			if delta.Done {
-				break
+			return nil
+		})
+		if env.Usage != nil && result.Metrics == nil {
+			result.Metrics = usageMetrics(&usagePayload{
+				PromptTokens:     env.Usage.PromptTokens,
+				CompletionTokens: env.Usage.CompletionTokens,
+				TotalTokens:      env.Usage.TotalTokens,
+			})
+		}
+		if rerr != nil {
+			switch {
+			case errors.Is(rerr, llmwire.ErrSSEIncomplete):
+				return result, false, fmt.Errorf("模型输出被截断(incomplete): %w", rerr)
+			case errors.Is(rerr, llmwire.ErrSSETruncated):
+				return result, false, fmt.Errorf("模型流式响应异常中断: %w", rerr)
+			default:
+				return result, false, rerr
 			}
-			continue
+		}
+		if !sawDone {
+			return result, false, fmt.Errorf("模型流式响应异常中断: %w", llmwire.ErrSSETruncated)
+		}
+		if !suppressMetrics && result.Metrics != nil && emit != nil {
+			_ = emit(StreamEvent{Type: "metrics", Metrics: result.Metrics})
+		}
+		return result, false, nil
+	}
+
+	sawDone, rerr := llmwire.ReadSSEFrames(ctx, resp.Body, func(frame llmwire.SSEFrame) error {
+		data := strings.TrimSpace(frame.Data)
+		if data == "" {
+			return nil
 		}
 		var chunk streamChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
+			return nil
 		}
 		if chunk.Usage != nil {
 			result.Metrics = usageMetrics(chunk.Usage)
 		}
 		if len(chunk.Choices) == 0 {
-			continue
+			return nil
 		}
 		delta := chunk.Choices[0].Delta
 		if delta.ReasoningContent != "" && reasoning {
 			result.Reasoning += delta.ReasoningContent
-			if err := emit(StreamEvent{Type: "reasoning", Content: delta.ReasoningContent}); err != nil {
-				return result, false, err
+			if emit != nil {
+				if err := emit(StreamEvent{Type: "reasoning", Content: delta.ReasoningContent}); err != nil {
+					return err
+				}
 			}
 		}
 		if delta.Content != "" {
 			result.Content += delta.Content
-			if err := emit(StreamEvent{Type: "content", Content: delta.Content}); err != nil {
-				return result, false, err
+			if emit != nil {
+				if err := emit(StreamEvent{Type: "content", Content: delta.Content}); err != nil {
+					return err
+				}
 			}
 		}
+		return nil
+	})
+	if rerr != nil {
+		switch {
+		case errors.Is(rerr, llmwire.ErrSSEIncomplete):
+			return result, false, fmt.Errorf("模型输出被截断(incomplete): %w", rerr)
+		case errors.Is(rerr, llmwire.ErrSSETruncated):
+			return result, false, fmt.Errorf("模型流式响应异常中断: %w", rerr)
+		default:
+			return result, false, rerr
+		}
 	}
-	if err := scanner.Err(); err != nil {
-		return result, false, err
+	if !sawDone {
+		return result, false, fmt.Errorf("模型流式响应异常中断: %w", llmwire.ErrSSETruncated)
 	}
-	if result.Metrics != nil {
+	if !suppressMetrics && result.Metrics != nil && emit != nil {
 		_ = emit(StreamEvent{Type: "metrics", Metrics: result.Metrics})
 	}
 	return result, false, nil
@@ -393,7 +508,7 @@ func (c *Client) CompleteChat(ctx context.Context, req StreamRequest) (string, e
 		return "", err
 	}
 	if status >= 400 {
-		return "", &HTTPStatusError{StatusCode: status, Body: truncate(string(rawBytes), 500)}
+		return "", &HTTPStatusError{StatusCode: status, Body: SanitizeUpstreamError(string(rawBytes), upstreamErrMaxLen)}
 	}
 	env, err := llmwire.DecodeNonStreamEnvelope(rawBytes)
 	if err != nil {
@@ -401,6 +516,21 @@ func (c *Client) CompleteChat(ctx context.Context, req StreamRequest) (string, e
 			return "", err
 		}
 		return "", fmt.Errorf("解析模型响应失败")
+	}
+	if req.OnUsage != nil {
+		var acc usageAccumulator
+		if env.Usage != nil {
+			acc.addUsage(&usagePayload{
+				PromptTokens:     env.Usage.PromptTokens,
+				CompletionTokens: env.Usage.CompletionTokens,
+				TotalTokens:      env.Usage.TotalTokens,
+			})
+		} else {
+			acc.addFallback(req.Messages, env.Content, env.Reasoning, nil)
+		}
+		if u := acc.toUsage(); u.TotalTokens > 0 {
+			req.OnUsage(u)
+		}
 	}
 	if env.FinishReason == "length" {
 		return "", fmt.Errorf("模型输出被截断(finish_reason=length)")
@@ -439,5 +569,8 @@ func NewStreamClient(timeout time.Duration) *Client {
 	if timeout <= 0 {
 		timeout = 300 * time.Second
 	}
-	return &Client{http: httpx.NewLLMHTTPClient(timeout)}
+	return &Client{
+		http:     httpx.NewLLMHTTPClient(timeout),
+		breakers: map[string]*llmwire.CircuitBreaker{},
+	}
 }

@@ -191,10 +191,24 @@ func (m *memRedisQueue) HGetAll(_ context.Context, key string) *redis.MapStringS
 	return redis.NewMapStringStringResult(cp, nil)
 }
 
+func (m *memRedisQueue) Get(_ context.Context, key string) *redis.StringCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.tickets[key]
+	if !ok {
+		return redis.NewStringResult("", redis.Nil)
+	}
+	return redis.NewStringResult(v, nil)
+}
+
 func (m *memRedisQueue) SetEx(_ context.Context, key string, value interface{}, _ time.Duration) *redis.StatusCmd {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.tickets[key] = fmt.Sprint(value)
+	if b, ok := value.([]byte); ok {
+		m.tickets[key] = string(b)
+	} else {
+		m.tickets[key] = fmt.Sprint(value)
+	}
 	return redis.NewStatusResult("OK", nil)
 }
 
@@ -299,4 +313,144 @@ func TestRunOneSkipsRetryAndDLQOnPermanentError(t *testing.T) {
 	if _, ok := rc.hashes[jobspec.ActiveIndexKey(jobspec.QueueQuant)]["q-perm"]; ok {
 		t.Fatal("expected active index entry cleared on permanent error")
 	}
+}
+
+func TestWriteTicketPreservesExistingUserIDAntiIDOR(t *testing.T) {
+	rc := newMemRedisQueue()
+	rc.tickets[ticketKey("job-idor")] = `{"accepted":true,"jobId":"job-idor","type":"factor_scan","queue":"quant","status":"queued","userId":42}`
+	c := newConsumerWithClient(rc, func(ctx context.Context, job Job) (interface{}, error) {
+		return map[string]any{"ok": true}, nil
+	}, 60*time.Second, 2, time.Millisecond, time.Second, slog.Default())
+
+	raw, _ := json.Marshal(Job{Type: "factor_scan", JobID: "job-idor", Queue: "quant", Payload: map[string]any{"profile": "balanced"}})
+	rc.lists[processingKey()] = []string{string(raw)}
+
+	c.runOne(context.Background(), string(raw))
+
+	gotRaw := rc.tickets[ticketKey("job-idor")]
+	if gotRaw == "" {
+		t.Fatal("expected ticket written")
+	}
+	var tk map[string]any
+	if err := json.Unmarshal([]byte(gotRaw), &tk); err != nil {
+		t.Fatal(err)
+	}
+	if tk["status"] != "done" {
+		t.Fatalf("expected status=done, got %+v", tk)
+	}
+	if jobspec.ExtractTicketUserID(gotRaw) != "42" {
+		t.Fatalf("expected existing userId=42 preserved in ticket, got %s", gotRaw)
+	}
+}
+
+func TestDecodeFailureAndPanicPushDLQAndFailTicket(t *testing.T) {
+	ctx := context.Background()
+
+	// 1) Decode failure (unknown job type / bad payload) -> DLQ + ticket failed (preserving userId)
+	rc := newMemRedisQueue()
+	badRaw := `{"jobId":"bad-job-1","type":"not_a_quant_job"}`
+	rc.lists[processingKey()] = []string{badRaw}
+	rc.hashes[ClaimsKey] = map[string]string{"bad-job-1": "1"}
+	rc.hashes[jobspec.ActiveIndexKey(jobspec.QueueQuant)] = map[string]string{"bad-job-1": "1"}
+	rc.tickets[ticketKey("bad-job-1")] = `{"accepted":true,"jobId":"bad-job-1","status":"queued","userId":7}`
+	c := newConsumerWithClient(rc, nil, 60*time.Second, 2, time.Millisecond, time.Second, slog.Default())
+
+	c.runOne(ctx, badRaw)
+	if len(rc.lists[deadKey()]) != 1 {
+		t.Fatalf("expected decode failure pushed to DLQ, dead=%v", rc.lists[deadKey()])
+	}
+	tkRaw := rc.tickets[ticketKey("bad-job-1")]
+	if jobspec.ExtractTicketUserID(tkRaw) != "7" || tkRaw == "" {
+		t.Fatalf("expected failed ticket preserving userId=7, got %s", tkRaw)
+	}
+	var tk map[string]any
+	_ = json.Unmarshal([]byte(tkRaw), &tk)
+	if tk["status"] != "failed" {
+		t.Fatalf("expected status=failed on decode failure, got %+v", tk)
+	}
+
+	// 2) Handler panic -> never retried, pushed to DLQ, ticket set to failed (preserving userId)
+	rc2 := newMemRedisQueue()
+	panicRaw, _ := json.Marshal(Job{Type: "factor_scan", JobID: "panic-job-1", Queue: "quant"})
+	rc2.lists[processingKey()] = []string{string(panicRaw)}
+	rc2.tickets[ticketKey("panic-job-1")] = `{"accepted":true,"jobId":"panic-job-1","status":"queued","userId":9}`
+	c2 := newConsumerWithClient(rc2, func(ctx context.Context, job Job) (interface{}, error) {
+		panic("unexpected nil deref")
+	}, 60*time.Second, 3, time.Millisecond, time.Second, slog.Default())
+
+	c2.runOne(ctx, string(panicRaw))
+	if len(rc2.lists[queueKey()]) != 0 {
+		t.Fatalf("panic must not requeue, queue=%v", rc2.lists[queueKey()])
+	}
+	if len(rc2.lists[deadKey()]) != 1 {
+		t.Fatalf("panic must be pushed to DLQ, dead=%v", rc2.lists[deadKey()])
+	}
+	tk2Raw := rc2.tickets[ticketKey("panic-job-1")]
+	var tk2 map[string]any
+	_ = json.Unmarshal([]byte(tk2Raw), &tk2)
+	if tk2["status"] != "failed" || jobspec.ExtractTicketUserID(tk2Raw) != "9" {
+		t.Fatalf("expected failed ticket with userId=9 on panic, got %s", tk2Raw)
+	}
+}
+
+func TestFastLaneNotBlockedBySlowLaneScan(t *testing.T) {
+	for _, jt := range []string{"position_monitor", "reconcile_unknown_orders", "auto_trade_scan"} {
+		if !IsFastLaneJob(jt) || IsSlowLaneJob(jt) {
+			t.Fatalf("%s must be classified as fast lane", jt)
+		}
+	}
+	for _, jt := range []string{"factor_scan", "factor_qc", "strategy_run"} {
+		if !IsSlowLaneJob(jt) || IsFastLaneJob(jt) {
+			t.Fatalf("%s must be classified as slow lane", jt)
+		}
+	}
+
+	rc := newMemRedisQueue()
+	slowRaw, _ := Encode("factor_scan", map[string]any{"profile": "balanced"})
+	fastMonRaw, _ := Encode("position_monitor", nil)
+	fastRecRaw, _ := Encode("reconcile_unknown_orders", nil)
+	// PopClaim pops from the right (FIFO with LPush): push slow first so slow is popped first!
+	rc.LPush(context.Background(), queueKey(), slowRaw, fastMonRaw, fastRecRaw)
+
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	fastDone := make(chan string, 2)
+
+	c := newConsumerWithClient(rc, func(ctx context.Context, job Job) (interface{}, error) {
+		if job.Type == "factor_scan" {
+			close(slowStarted)
+			<-releaseSlow
+			return "slow-ok", nil
+		}
+		fastDone <- job.Type
+		return "fast-ok", nil
+	}, 60*time.Second, 1, 5*time.Millisecond, time.Minute, slog.Default())
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- c.Run(runCtx) }()
+
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow lane job to start")
+	}
+
+	// Both fast-lane jobs MUST complete while factor_scan is still blocked in slow lane!
+	gotFast := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		select {
+		case jt := <-fastDone:
+			gotFast[jt] = true
+		case <-time.After(2 * time.Second):
+			t.Fatalf("fast lane starved while slow lane blocked; completed=%v", gotFast)
+		}
+	}
+	if !gotFast["position_monitor"] || !gotFast["reconcile_unknown_orders"] {
+		t.Fatalf("expected both fast-lane jobs executed, got %v", gotFast)
+	}
+
+	close(releaseSlow)
+	cancel()
+	<-errCh
 }

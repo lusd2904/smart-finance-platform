@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -12,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-sql-driver/mysql"
+	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/sf"
 )
 
 // 选股推荐后表现（只读）：推荐日收盘 → 最新收盘的涨跌，以及同期市场指数的超额。
@@ -26,35 +25,110 @@ type perfCacheEntry struct {
 	data json.RawMessage
 }
 
+const (
+	perfCacheTTL        = 60 * time.Second
+	perfCacheMax        = 2000
+	perfCacheEvictBatch = 400
+)
+
 var (
 	perfMu    sync.Mutex
 	perfCache = map[string]perfCacheEntry{}
+	perfSF    sf.Group[[]byte]
 )
 
-func cachePerfResult(key string, data map[string]interface{}) {
-	raw, err := json.Marshal(data)
-	if err != nil {
+func getCachedPerfBytes(key string) ([]byte, bool) {
+	now := time.Now()
+	perfMu.Lock()
+	defer perfMu.Unlock()
+	if e, ok := perfCache[key]; ok {
+		if now.Sub(e.at) < perfCacheTTL {
+			return e.data, true
+		}
+		delete(perfCache, key)
+	}
+	return nil, false
+}
+
+func evictPerfCacheLocked(now time.Time) {
+	for cachedKey, entry := range perfCache {
+		if now.Sub(entry.at) >= perfCacheTTL {
+			delete(perfCache, cachedKey)
+		}
+	}
+	if len(perfCache) < perfCacheMax {
+		return
+	}
+	type agedKey struct {
+		key string
+		at  time.Time
+	}
+	items := make([]agedKey, 0, len(perfCache))
+	for k, entry := range perfCache {
+		items = append(items, agedKey{key: k, at: entry.at})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].at.Before(items[j].at) })
+	toEvict := len(perfCache) - (perfCacheMax - perfCacheEvictBatch)
+	if toEvict < 1 {
+		toEvict = 1
+	}
+	if toEvict > len(items) {
+		toEvict = len(items)
+	}
+	for i := 0; i < toEvict; i++ {
+		delete(perfCache, items[i].key)
+	}
+}
+
+func cachePerfBytes(key string, raw []byte) {
+	if len(raw) == 0 {
 		return
 	}
 	now := time.Now()
 	perfMu.Lock()
 	defer perfMu.Unlock()
-	for cachedKey, entry := range perfCache {
-		if now.Sub(entry.at) >= 60*time.Second {
-			delete(perfCache, cachedKey)
-		}
-	}
-	if len(perfCache) >= 200 {
-		oldestKey := ""
-		var oldest time.Time
-		for cachedKey, entry := range perfCache {
-			if oldestKey == "" || entry.at.Before(oldest) {
-				oldestKey, oldest = cachedKey, entry.at
-			}
-		}
-		delete(perfCache, oldestKey)
-	}
+	evictPerfCacheLocked(now)
 	perfCache[key] = perfCacheEntry{at: now, data: raw}
+}
+
+func decodePerfBytes(raw []byte) (map[string]interface{}, error) {
+	var data map[string]interface{}
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func perfCachedOrCompute(ctx context.Context, key string, fn func(context.Context) (map[string]interface{}, error)) (map[string]interface{}, error) {
+	if raw, ok := getCachedPerfBytes(key); ok {
+		if data, err := decodePerfBytes(raw); err == nil {
+			return data, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	raw, err, _ := perfSF.Do(key, func() ([]byte, error) {
+		if raw, ok := getCachedPerfBytes(key); ok {
+			return raw, nil
+		}
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		data, ferr := fn(fetchCtx)
+		if ferr != nil {
+			return nil, ferr
+		}
+		encoded, merr := json.Marshal(data)
+		if merr != nil {
+			return nil, merr
+		}
+		cachePerfBytes(key, encoded)
+		return encoded, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return decodePerfBytes(raw)
 }
 
 type perfBar struct {
@@ -207,8 +281,7 @@ SELECT symbol, trade_date, total_adj_factor FROM (
  FROM market_adj_factor WHERE market=? AND symbol IN (`+ph+`) AND trade_date<?
 ) anchors WHERE rn=1`, args...)
 	if err != nil {
-		var mysqlErr *mysql.MySQLError
-		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1146 {
+		if IsMySQLMissingTable(err) {
 			return out, nil
 		}
 		return nil, err
@@ -333,97 +406,168 @@ func perfBSESymbol(symbol string) bool {
 	return strings.HasPrefix(symbol, "4") || strings.HasPrefix(symbol, "8") || strings.HasPrefix(symbol, "92")
 }
 
+func addPerfMarketHint(hints map[string][]string, symbol, market string) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	mkt := strings.ToUpper(strings.TrimSpace(market))
+	if sym == "" || mkt == "" {
+		return
+	}
+	for _, existing := range hints[sym] {
+		if existing == mkt {
+			return
+		}
+	}
+	hints[sym] = append(hints[sym], mkt)
+}
+
 func (d *DB) perfBars(ctx context.Context, symbols []string, from string, marketHints ...map[string][]string) (map[string][]perfBar, error) {
 	res := map[string][]perfBar{}
 	hints := map[string][]string{}
-	if len(marketHints) > 0 {
-		hints = marketHints[0]
+	if len(marketHints) > 0 && marketHints[0] != nil {
+		for sym, mkts := range marketHints[0] {
+			for _, m := range mkts {
+				addPerfMarketHint(hints, sym, m)
+			}
+		}
 	}
-	for i := 0; i < len(symbols); i += 100 {
-		j := i + 100
-		if j > len(symbols) {
-			j = len(symbols)
+
+	// Group symbols by market so each batch hits the (market, symbol, trade_date) index directly
+	// without generating giant OR chains. Unhinted symbols keep legacy IN-clause fallback.
+	byMarketSyms := map[string]map[string]struct{}{}
+	unhintedSet := map[string]struct{}{}
+	for _, rawSym := range symbols {
+		s := strings.TrimSpace(rawSym)
+		if s == "" {
+			continue
 		}
-		chunk := symbols[i:j]
-		ph := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
-		args := []interface{}{}
-		where := `symbol IN (` + ph + `)`
-		for _, s := range chunk {
-			args = append(args, s)
-		}
-		pairs := []string{}
-		for _, s := range chunk {
-			for _, m := range hints[strings.ToUpper(strings.TrimSpace(s))] {
-				pairs = append(pairs, `(symbol=? AND market=?)`)
-				args = append(args, s, strings.ToUpper(strings.TrimSpace(m)))
+		upperSym := strings.ToUpper(s)
+		if mkts := hints[upperSym]; len(mkts) > 0 {
+			for _, m := range mkts {
+				if byMarketSyms[m] == nil {
+					byMarketSyms[m] = map[string]struct{}{}
+				}
+				byMarketSyms[m][s] = struct{}{}
 			}
-		}
-		if len(pairs) > 0 {
-			where = `(` + strings.Join(pairs, ` OR `) + `)`
-			args = args[len(chunk):]
 		} else {
-			args = args[:len(chunk)]
+			unhintedSet[s] = struct{}{}
 		}
-		args = append(args, from)
-		query := `FROM market_price_history_daily WHERE ` + where + ` AND trade_date >= ? AND close_price > 0`
-		rows, err := d.sql.QueryContext(ctx, `SELECT symbol, market, trade_date, open_price, high_price, low_price, close_price, volume, IFNULL(source,'') `+query, args...)
-		useLegacy := err != nil
-		var records []perfBarRow
-		if err == nil {
-			var scanErr, iterErr error
-			records, scanErr, iterErr = scanPerfBarRows(rows, true)
-			rows.Close()
-			if iterErr != nil {
-				return nil, iterErr
+	}
+
+	type barBatch struct {
+		market  string
+		symbols []string
+	}
+	batches := make([]barBatch, 0, len(byMarketSyms)+1)
+	markets := make([]string, 0, len(byMarketSyms))
+	for m := range byMarketSyms {
+		markets = append(markets, m)
+	}
+	sort.Strings(markets)
+	for _, m := range markets {
+		syms := make([]string, 0, len(byMarketSyms[m]))
+		for s := range byMarketSyms[m] {
+			syms = append(syms, s)
+		}
+		sort.Strings(syms)
+		batches = append(batches, barBatch{market: m, symbols: syms})
+	}
+	if len(unhintedSet) > 0 {
+		syms := make([]string, 0, len(unhintedSet))
+		for s := range unhintedSet {
+			syms = append(syms, s)
+		}
+		sort.Strings(syms)
+		batches = append(batches, barBatch{market: "", symbols: syms})
+	}
+
+	for _, b := range batches {
+		for i := 0; i < len(b.symbols); i += 100 {
+			j := i + 100
+			if j > len(b.symbols) {
+				j = len(b.symbols)
 			}
-			useLegacy = scanErr != nil
-		}
-		if useLegacy {
-			rows, err = d.sql.QueryContext(ctx, `SELECT symbol, market, trade_date, close_price, IFNULL(source,'') `+query, args...)
+			chunk := b.symbols[i:j]
+			ph := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+			args := make([]interface{}, 0, len(chunk)+2)
+			var where string
+			if b.market != "" {
+				where = `market = ? AND symbol IN (` + ph + `)`
+				args = append(args, b.market)
+			} else {
+				where = `symbol IN (` + ph + `)`
+			}
+			for _, s := range chunk {
+				args = append(args, s)
+			}
+			args = append(args, from)
+			query := `FROM market_price_history_daily WHERE ` + where + ` AND trade_date >= ? AND close_price > 0`
+			rows, err := d.sql.QueryContext(ctx, `SELECT symbol, market, trade_date, open_price, high_price, low_price, close_price, volume, IFNULL(source,'') `+query, args...)
+			useLegacy := false
+			var records []perfBarRow
 			if err != nil {
-				return nil, err
+				if IsMySQLUnknownColumn(err) {
+					useLegacy = true
+				} else {
+					return nil, err
+				}
+			} else {
+				var scanErr, iterErr error
+				records, scanErr, iterErr = scanPerfBarRows(rows, true)
+				rows.Close()
+				if iterErr != nil {
+					return nil, iterErr
+				}
+				useLegacy = scanErr != nil
 			}
-			var scanErr, iterErr error
-			records, scanErr, iterErr = scanPerfBarRows(rows, false)
-			rows.Close()
-			if scanErr != nil {
-				return nil, scanErr
-			}
-			if iterErr != nil {
-				return nil, iterErr
-			}
-		}
-		byMarket := map[string]map[string]bool{}
-		for _, r := range records {
-			market, symbol, bar := strings.ToUpper(strings.TrimSpace(r.market)), r.symbol, r.bar
-			if market == "" {
-				if candidates := hints[strings.ToUpper(strings.TrimSpace(symbol))]; len(candidates) == 1 {
-					market = strings.ToUpper(strings.TrimSpace(candidates[0]))
+			if useLegacy {
+				rows, err = d.sql.QueryContext(ctx, `SELECT symbol, market, trade_date, close_price, IFNULL(source,'') `+query, args...)
+				if err != nil {
+					return nil, err
+				}
+				var scanErr, iterErr error
+				records, scanErr, iterErr = scanPerfBarRows(rows, false)
+				rows.Close()
+				if scanErr != nil {
+					return nil, scanErr
+				}
+				if iterErr != nil {
+					return nil, iterErr
 				}
 			}
-			res[perfMarketSymbolKey(market, symbol)] = append(res[perfMarketSymbolKey(market, symbol)], bar)
-			if !bar.adjusted && market != "" {
-				if byMarket[market] == nil {
-					byMarket[market] = map[string]bool{}
+			byMarket := map[string]map[string]bool{}
+			for _, r := range records {
+				market, symbol, bar := strings.ToUpper(strings.TrimSpace(r.market)), r.symbol, r.bar
+				if market == "" {
+					if b.market != "" {
+						market = b.market
+					} else if candidates := hints[strings.ToUpper(strings.TrimSpace(symbol))]; len(candidates) == 1 {
+						market = strings.ToUpper(strings.TrimSpace(candidates[0]))
+					}
 				}
-				byMarket[market][symbol] = true
+				res[perfMarketSymbolKey(market, symbol)] = append(res[perfMarketSymbolKey(market, symbol)], bar)
+				if !bar.adjusted && market != "" {
+					if byMarket[market] == nil {
+						byMarket[market] = map[string]bool{}
+					}
+					byMarket[market][symbol] = true
+				}
 			}
-		}
-		for market, syms := range byMarket {
-			batch := make([]string, 0, len(syms))
-			for symbol := range syms {
-				batch = append(batch, symbol)
-			}
-			sort.Strings(batch)
-			factors, err := d.perfFactors(ctx, market, batch, from)
-			if err != nil {
-				return nil, err
-			}
-			for _, symbol := range batch {
-				k := perfMarketSymbolKey(market, symbol)
-				bars := res[k]
-				sort.Slice(bars, func(i, j int) bool { return bars[i].d < bars[j].d })
-				res[k] = perfApplyFactors(bars, factors[symbol])
+			for market, syms := range byMarket {
+				batch := make([]string, 0, len(syms))
+				for symbol := range syms {
+					batch = append(batch, symbol)
+				}
+				sort.Strings(batch)
+				factors, err := d.perfFactors(ctx, market, batch, from)
+				if err != nil {
+					return nil, err
+				}
+				for _, symbol := range batch {
+					k := perfMarketSymbolKey(market, symbol)
+					bars := res[k]
+					sort.Slice(bars, func(i, j int) bool { return bars[i].d < bars[j].d })
+					res[k] = perfApplyFactors(bars, factors[symbol])
+				}
 			}
 		}
 	}
@@ -514,19 +658,6 @@ func (d *DB) StockPickPerformance(ctx context.Context, market, tradeDate string,
 	if historyN > 30 {
 		historyN = 30
 	}
-	key := fmt.Sprintf("%s|%s|%d|%d", market, td, pickID, historyN)
-	perfMu.Lock()
-	if e, ok := perfCache[key]; ok && time.Since(e.at) < 60*time.Second {
-		perfMu.Unlock()
-		var data map[string]interface{}
-		if json.Unmarshal(e.data, &data) == nil {
-			return data, nil
-		}
-	} else {
-		delete(perfCache, key)
-	}
-	perfMu.Unlock()
-
 	markets := pickMarkets
 	if market != "" {
 		if _, ok := pickBench[market]; !ok {
@@ -537,6 +668,13 @@ func (d *DB) StockPickPerformance(ctx context.Context, market, tradeDate string,
 	if pickID > 0 && market == "" {
 		pickID = 0
 	}
+	key := fmt.Sprintf("%s|%s|%d|%d", market, td, pickID, historyN)
+	return perfCachedOrCompute(ctx, key, func(ctx context.Context) (map[string]interface{}, error) {
+		return d.computeStockPickPerformance(ctx, market, markets, td, pickID, historyN)
+	})
+}
+
+func (d *DB) computeStockPickPerformance(ctx context.Context, market string, markets []string, td string, pickID int64, historyN int) (map[string]interface{}, error) {
 	// 当前所选：每个市场 1 版
 	cur, err := d.perfRuns(ctx, markets, td, pickID, 1)
 	if err != nil {
@@ -586,20 +724,11 @@ func (d *DB) StockPickPerformance(ctx context.Context, market, tradeDate string,
 	bars := map[string][]perfBar{}
 	if len(items) > 0 {
 		hints := map[string][]string{}
-		addHint := func(symbol, market string) {
-			symbol = strings.ToUpper(strings.TrimSpace(symbol))
-			for _, m := range hints[symbol] {
-				if m == market {
-					return
-				}
-			}
-			hints[symbol] = append(hints[symbol], market)
-		}
 		for _, m := range markets {
-			addHint(pickBench[m][0], m)
+			addPerfMarketHint(hints, pickBench[m][0], m)
 		}
 		for _, it := range items {
-			addHint(it.Symbol, it.Mkt)
+			addPerfMarketHint(hints, it.Symbol, it.Mkt)
 		}
 		if bars, err = d.perfBars(ctx, syms, from, hints); err != nil {
 			return nil, err
@@ -734,7 +863,6 @@ func (d *DB) StockPickPerformance(ctx context.Context, market, tradeDate string,
 		"runs": runsOut, "benchmarks": benchOut, "items": list, "summary": so, "history": hl,
 		"note": "收益=推荐日收盘→最新收盘；超额=同期减去该市场指数（美股标普500/港股恒指/A股上证）。全市场按有效因子动态前复权，已前复权行情不重复处理；缺少因子时使用原价，疑似除权的标的单独标注、不计入统计。",
 	}
-	cachePerfResult(key, data)
 	return data, nil
 }
 

@@ -5,9 +5,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/handlers"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/auth"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 )
 
 type apiEnvelope struct {
@@ -140,5 +142,39 @@ func TestRequireSubPerms_AllowedAndAdmin(t *testing.T) {
 	adminRec := httptest.NewRecorder()
 	if !requireSubPerms(adminRec, adminReq, "market:watchlist:remove") {
 		t.Fatal("expected admin wildcard permission to pass")
+	}
+}
+
+func TestMetricsHandlerRequiresAuthorizationAndShutdownTimeout(t *testing.T) {
+	if shutdownTimeout != 25*time.Second {
+		t.Fatalf("shutdownTimeout=%v, want 25s", shutdownTimeout)
+	}
+	t.Setenv("METRICS_TOKEN", "secret-prom-token")
+	reg := metrics.New("data-api")
+	h := metricsHandler(reg)
+
+	// Missing Authorization header -> 401
+	recUnauth := httptest.NewRecorder()
+	h(recUnauth, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", recUnauth.Code)
+	}
+
+	// Wrong token -> 401
+	reqBad := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	reqBad.Header.Set("Authorization", "Bearer wrong")
+	recBad := httptest.NewRecorder()
+	h(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong token, got %d", recBad.Code)
+	}
+
+	// Correct Bearer token -> 200
+	reqOK := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	reqOK.Header.Set("Authorization", "Bearer secret-prom-token")
+	recOK := httptest.NewRecorder()
+	h(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid token, got %d", recOK.Code)
 	}
 }

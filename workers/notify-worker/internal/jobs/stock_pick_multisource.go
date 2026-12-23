@@ -7,23 +7,25 @@ import (
 	"errors"
 
 	"fmt"
-	"github.com/go-sql-driver/mysql"
+	"log/slog"
 	"math"
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/symnorm"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
 
 type pickHighRiskEvent struct{ EventType, Summary string }
 
 func pickSymbolKey(mkt, symbol string) string {
-	s := strings.ToUpper(strings.TrimSpace(symbol))
-	if strings.EqualFold(mkt, "HK") {
-		s = strings.TrimLeft(strings.TrimSuffix(s, ".HK"), "0")
+	norm := symnorm.Normalize(symbol, mkt)
+	if norm != "" {
+		return norm
 	}
-	return s
+	return strings.ToUpper(strings.TrimSpace(symbol))
 }
 
 func isPickUnknownColumn(err error) bool {
@@ -108,22 +110,27 @@ func pickEventDecisionWindow(mkt, asOf string) (string, []any, error) {
 }
 
 func (s *Service) loadHighRiskEventBlocks(ctx context.Context, mkt string, symbols []string, asOf string) map[string]pickHighRiskEvent {
+	blocks, _ := s.loadHighRiskEventBlocksWithErr(ctx, mkt, symbols, asOf)
+	return blocks
+}
+
+func (s *Service) loadHighRiskEventBlocksWithErr(ctx context.Context, mkt string, symbols []string, asOf string) (map[string]pickHighRiskEvent, error) {
 	out := map[string]pickHighRiskEvent{}
 	if len(symbols) == 0 {
-		return out
+		return out, nil
 	}
-	unavailable := func() map[string]pickHighRiskEvent {
+	unavailable := func(cause error) (map[string]pickHighRiskEvent, error) {
 		for _, sym := range symbols {
 			out[pickSymbolKey(mkt, sym)] = pickHighRiskEvent{"risk_check_unavailable", "高危事件校验不可用，暂不入选"}
 		}
-		return out
+		return out, cause
 	}
 	if s == nil || s.db == nil {
-		return unavailable()
+		return unavailable(errors.New("high risk check db unavailable"))
 	}
 	window, args, err := pickEventDecisionWindow(mkt, asOf)
 	if err != nil {
-		return unavailable()
+		return unavailable(err)
 	}
 	base := "SELECT symbol, IFNULL(event_type,''), IFNULL(summary,'') FROM sentiment_entity_impact WHERE market = ? AND high_risk = 1 AND " + window
 	args = append([]any{mkt}, args...)
@@ -133,9 +140,10 @@ func (s *Service) loadHighRiskEventBlocks(ctx context.Context, mkt string, symbo
 	}
 	if err != nil {
 		if isMissingPickTableErr(err) {
-			return out
+			return out, fmt.Errorf("sentiment_entity_impact table missing: %w", err)
 		}
-		return unavailable()
+		slog.Error("stock pick high-risk event check failed", "market", mkt, "err", err)
+		return unavailable(err)
 	}
 	defer rows.Close()
 	keys := map[string]bool{}
@@ -145,8 +153,9 @@ func (s *Service) loadHighRiskEventBlocks(ctx context.Context, mkt string, symbo
 	for rows.Next() {
 		var sym string
 		var ev pickHighRiskEvent
-		if rows.Scan(&sym, &ev.EventType, &ev.Summary) != nil {
-			return unavailable()
+		if scanErr := rows.Scan(&sym, &ev.EventType, &ev.Summary); scanErr != nil {
+			slog.Error("stock pick high-risk event scan failed", "market", mkt, "err", scanErr)
+			return unavailable(scanErr)
 		}
 		key := pickSymbolKey(mkt, sym)
 		if keys[key] {
@@ -155,10 +164,11 @@ func (s *Service) loadHighRiskEventBlocks(ctx context.Context, mkt string, symbo
 			}
 		}
 	}
-	if rows.Err() != nil {
-		return unavailable()
+	if rerr := rows.Err(); rerr != nil {
+		slog.Error("stock pick high-risk event iterate failed", "market", mkt, "err", rerr)
+		return unavailable(rerr)
 	}
-	return out
+	return out, nil
 }
 
 func (s *Service) loadFundamentalRecallSymbols(ctx context.Context, mkt, tradeDate string, limit int) []market.Candidate {
@@ -506,7 +516,7 @@ func pickP5MacroDefense(ctx context.Context, db *sql.DB, mkt, tradeDate string) 
 	if _, err := time.Parse(pickAsOfLayout, tradeDate); err != nil {
 		return nil, 1
 	}
-	rows, err := db.QueryContext(ctx, "SELECT title FROM market_macro_event WHERE event_date>=DATE_SUB(CURDATE(),INTERVAL 1 DAY) AND event_date<=DATE_ADD(CURDATE(),INTERVAL 1 DAY) AND impact_level='high' AND (market=? OR market='ALL') ORDER BY event_date", mkt)
+	rows, err := db.QueryContext(ctx, "SELECT title FROM market_macro_event WHERE event_date>=DATE_SUB(?,INTERVAL 1 DAY) AND event_date<=DATE_ADD(?,INTERVAL 1 DAY) AND impact_level='high' AND (market=? OR market='ALL') ORDER BY event_date", tradeDate, tradeDate, mkt)
 	if err != nil {
 		return nil, 1
 	}
@@ -721,13 +731,18 @@ WHERE market = ? AND symbol IN (`+inPlaceholders(len(symbols))+`)`, args...)
 // （analyzed_at，UTC）的行，避免把事后改写的分数带入补跑/回测；实时运行不加日期条件，
 // 否则美股晚间重分析（UTC 已是 asOf+1）会被误排除。
 func (s *Service) loadPickResearchRatings(ctx context.Context, mkt string, symbols []string, asOf string) map[string]pickResearchRow {
+	out, _ := s.loadPickResearchRatingsWithErr(ctx, mkt, symbols, asOf)
+	return out
+}
+
+func (s *Service) loadPickResearchRatingsWithErr(ctx context.Context, mkt string, symbols []string, asOf string) (map[string]pickResearchRow, error) {
 	out := map[string]pickResearchRow{}
 	if s == nil || s.db == nil || len(symbols) == 0 {
-		return out
+		return out, nil
 	}
 	win, err := pickResearchWindow(asOf)
 	if err != nil {
-		return out
+		return out, err
 	}
 	if !isPickBackfill(asOf, pickMarketToday(mkt)) {
 		win = pickAsOfWindow{}
@@ -762,7 +777,11 @@ SELECT symbol, total_score, IFNULL(score_valuation,0), IFNULL(score_growth,0), I
 FROM (SELECT symbol,total_score,score_valuation,score_growth,score_financial,score_moat,target_upside,market_cap_b,ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY create_time DESC,id DESC) rn FROM research_company_rating WHERE `+fallbackWhere+`) t WHERE t.rn=1`, fallbackArgs...)
 	}
 	if err != nil {
-		return out
+		if isMissingPickTableErr(err) {
+			return out, nil
+		}
+		slog.Error("stock pick load research ratings failed", "market", mkt, "err", err)
+		return out, err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -793,7 +812,7 @@ FROM (SELECT symbol,total_score,score_valuation,score_growth,score_financial,sco
 		}
 		asOfDay, e := time.Parse("2006-01-02", asOfDate)
 		if e != nil {
-			return out
+			return out, nil
 		}
 		upper := asOfDay
 		if isPickBackfill(asOf, pickMarketToday(mkt)) {
@@ -842,20 +861,28 @@ FROM (SELECT symbol,total_score,score_valuation,score_growth,score_financial,sco
 				total = math.Max(0, math.Min(100, total))
 				out[pickSymbolKey(mkt, sym)] = pickResearchRow{TotalScore: total, Growth: math.Max(0, math.Min(100, growth)), Quality: quality}
 			}
+		} else if !isMissingPickTableErr(fe) {
+			slog.Error("stock pick load financials fallback failed", "market", mkt, "err", fe)
+			return out, fe
 		}
 	}
-	return out
+	return out, nil
 }
 
 // loadPickExtendedSentiment 每个 symbol 取窗口内最新一条扩展舆情；超出窗口按缺失处理。
 func (s *Service) loadPickExtendedSentiment(ctx context.Context, mkt string, symbols []string, asOf string) map[string]pickExtSentRow {
+	out, _ := s.loadPickExtendedSentimentWithErr(ctx, mkt, symbols, asOf)
+	return out
+}
+
+func (s *Service) loadPickExtendedSentimentWithErr(ctx context.Context, mkt string, symbols []string, asOf string) (map[string]pickExtSentRow, error) {
 	out := map[string]pickExtSentRow{}
 	if s == nil || s.db == nil || len(symbols) == 0 {
-		return out
+		return out, nil
 	}
 	win, err := pickExtSentimentWindow(mkt, asOf)
 	if err != nil {
-		return out
+		return out, err
 	}
 	args := pickMarketSymbolArgs(mkt, symbols)
 	clause, wargs := win.sqlClause("as_of")
@@ -888,7 +915,11 @@ WHERE t.rn = 1`
 		rows, err = s.db.QueryContext(ctx, query, args...)
 	}
 	if err != nil {
-		return out
+		if isMissingPickTableErr(err) {
+			return out, nil
+		}
+		slog.Error("stock pick load extended sentiment failed", "market", mkt, "err", err)
+		return out, err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -907,18 +938,23 @@ WHERE t.rn = 1`
 			}
 		}
 	}
-	return out
+	return out, rows.Err()
 }
 
 // loadPickHeatAnomalies 每个 symbol 取窗口内最新一条热度异动；超出窗口按缺失处理。
 func (s *Service) loadPickHeatAnomalies(ctx context.Context, mkt string, symbols []string, asOf string) map[string]pickHeatAnomRow {
+	out, _ := s.loadPickHeatAnomaliesWithErr(ctx, mkt, symbols, asOf)
+	return out
+}
+
+func (s *Service) loadPickHeatAnomaliesWithErr(ctx context.Context, mkt string, symbols []string, asOf string) (map[string]pickHeatAnomRow, error) {
 	out := map[string]pickHeatAnomRow{}
 	if s == nil || s.db == nil || len(symbols) == 0 {
-		return out
+		return out, nil
 	}
 	win, err := pickHeatAnomalyWindow(asOf)
 	if err != nil {
-		return out
+		return out, err
 	}
 	args := pickMarketSymbolArgs(mkt, symbols)
 	clause, wargs := win.sqlClause("trade_date")
@@ -933,7 +969,11 @@ FROM (
 ) t
 WHERE t.rn = 1`, args...)
 	if err != nil {
-		return out
+		if isMissingPickTableErr(err) {
+			return out, nil
+		}
+		slog.Error("stock pick load heat anomalies failed", "market", mkt, "err", err)
+		return out, err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -945,7 +985,7 @@ WHERE t.rn = 1`, args...)
 			}
 		}
 	}
-	return out
+	return out, rows.Err()
 }
 
 func computeSectorSnapAverages(snaps map[string]snapRow) (map[string]float64, map[string]float64) {

@@ -50,7 +50,7 @@ func runDailyListOpenWithStore(ctx context.Context, repo *Repo, broker tradeexec
 	if err != nil {
 		return nil, err
 	}
-	halt, haltErr := readHaltFailClosed(ctx, kv)
+	halt, haltErr := readHaltFailClosedWithRepo(ctx, kv, repo)
 	haltMsg := tradeexec.HaltBlockReason(halt)
 	if haltErr != nil && haltMsg == "" {
 		haltMsg = "停机状态校验异常(Fail-Closed)，已阻断每日清单开盘委托"
@@ -60,7 +60,7 @@ func runDailyListOpenWithStore(ctx context.Context, repo *Repo, broker tradeexec
 	userOrder := []int{}
 	byUser := map[int][]DailyItem{}
 	for _, it := range items {
-		if !tradeexec.IsMarketSessionOpen(it.Market, now) {
+		if !tradeexec.IsRegularMarketSessionOpen(it.Market, now) {
 			continue
 		}
 		if _, seen := byUser[it.UserID]; !seen {
@@ -82,23 +82,23 @@ func runDailyListOpenWithStore(ctx context.Context, repo *Repo, broker tradeexec
 		if err != nil || !creds.Configured() {
 			continue
 		}
-		// FIX 2026-11-22: 同用户维度加分布式交易锁（带续期与有界释放），防止与 auto_trade_scan / stop_loss 并发超买或超限。
-		acquired, releaseLock, lockErr := acquireUserTradeLock(ctx, kv, uid, fmt.Sprintf("dl_%d_%d", uid, now.UnixNano()))
+		// FIX 2026-11-22: 同用户维度加分布式交易锁（带续期与可取消 lockCtx），防止与 auto_trade_scan / stop_loss 并发超买或超限。
+		lockCtx, acquired, releaseLock, lockErr := acquireUserTradeLock(ctx, kv, uid, fmt.Sprintf("dl_%d_%d", uid, now.UnixNano()))
 		if lockErr != nil || !acquired {
 			skippedUsers = append(skippedUsers, uid)
 			continue
 		}
-		done = append(done, executeUserDailyListOpen(ctx, repo, broker, kv, creds, uid, userItems, haltMsg, now, releaseLock)...)
+		done = append(done, executeUserDailyListOpen(lockCtx, repo, broker, kv, creds, uid, userItems, haltMsg, now, releaseLock)...)
 	}
 	return map[string]interface{}{"count": len(done), "outcomes": done, "skippedUsers": skippedUsers}, nil
 }
 
 func executeUserDailyListOpen(ctx context.Context, repo *Repo, broker tradeexec.Broker, kv kvStore, creds tradeexec.Creds, uid int, userItems []DailyItem, haltMsg string, now time.Time, releaseLock func()) []map[string]interface{} {
 	defer releaseLock()
-	// 全局未停机时，检查该用户的用户级停机键（Fail-Closed）。
+	// 全局未停机时，检查该用户的用户级停机键（Redis + MySQL 真源 Fail-Closed）。
 	itemHalt := haltMsg
 	if itemHalt == "" {
-		st, uerr := readHaltFailClosed(ctx, kv, uid)
+		st, uerr := readHaltFailClosedWithRepo(ctx, kv, repo, uid)
 		itemHalt = tradeexec.HaltBlockReason(st)
 		if uerr != nil && itemHalt == "" {
 			itemHalt = "停机状态校验异常(Fail-Closed)，已阻断每日清单开盘委托"
@@ -112,6 +112,7 @@ func executeUserDailyListOpen(ctx context.Context, repo *Repo, broker tradeexec.
 		byMarket := map[string][]DailyItem{}
 		for _, it := range userItems {
 			if (it.Status != "queued" && it.Status != "listed") || !tradeexec.IsTradingDay(it.Market, now) ||
+				!tradeexec.IsRegularMarketSessionOpen(it.Market, now) ||
 				!tradeexec.IsAutoTradeMarket(it.Market, it.Symbol) {
 				continue
 			}
@@ -123,7 +124,7 @@ func executeUserDailyListOpen(ctx context.Context, repo *Repo, broker tradeexec.
 			if side != "" && side != "BUY" {
 				continue
 			}
-			if tradeexec.ShouldSkipDuplicateBuy(it.Symbol, state.todayBought) ||
+			if tradeexec.ShouldSkipDuplicateBuyMarket(it.Symbol, it.Market, state.todayBought) ||
 				tradeexec.ShouldSkipHeldBuy(tradeexec.MatchPosition(state.positions, it.Symbol, it.Market)) {
 				continue
 			}
@@ -182,6 +183,10 @@ func executeUserDailyListOpen(ctx context.Context, repo *Repo, broker tradeexec.
 	}
 	var outcomes []map[string]interface{}
 	for _, it := range userItems {
+		if ctx.Err() != nil {
+			outcomes = append(outcomes, map[string]interface{}{"itemId": it.ItemID, "ok": false, "message": "交易锁已失效或任务已取消(Fail-Closed)，终止每日清单下单"})
+			break
+		}
 		if reason, skip := portfolioSkips[it.ItemID]; skip {
 			claimed, claimErr := repo.ClaimDailyItem(ctx, it.ItemID)
 			if claimErr != nil || !claimed {
@@ -214,31 +219,34 @@ func loadUserDailyRiskState(ctx context.Context, repo *Repo, broker tradeexec.Br
 	}
 	acct, aerr := broker.AccountBalance(ctx, creds)
 	if aerr != nil {
-		st.loadErr = "查询账户资金失败: " + aerr.Error()
+		st.loadErr = "查询账户资金失败(Fail-Closed): " + aerr.Error()
 		return st
 	}
 	pos, perr := broker.Positions(ctx, creds)
 	if perr != nil {
-		st.loadErr = "查询账户持仓失败: " + perr.Error()
+		st.loadErr = "查询账户持仓失败(Fail-Closed): " + perr.Error()
 		return st
 	}
+	orders, oerr := broker.TodayOrders(ctx, creds)
+	if oerr != nil {
+		st.loadErr = "查询当日委托失败(Fail-Closed): " + oerr.Error()
+		return st
+	}
+	posPrices := fetchPositionLastPrices(ctx, broker, creds, pos)
 	st.account = acct
 	st.positions = pos
 	st.netAssets = tradeexec.PickNetAssets(acct, fx)
 	st.availableCash = tradeexec.PickAvailableCash(acct, fx)
-	st.totalMV = tradeexec.TotalPositionMarketValue(pos, &fx, nil)
-	// FIX 2026-11-22 (T4): 风控统计读取失败 Fail-Closed（state.loaded=false → 跳过下单）。
-	var serr, berr error
-	st.todayOrders, st.todayNotional, serr = repo.TodayStats(ctx, userID, fx)
-	if serr != nil {
-		st.loadErr = "日内风控统计读取失败(Fail-Closed): " + serr.Error()
+	st.totalMV = tradeexec.TotalPositionMarketValue(pos, &fx, posPrices)
+	// FIX 2026-11-22 (T4) + D1-05: 合并券商当日买单与库内记录，读取失败一律 Fail-Closed。
+	exp, eerr := loadMergedTodayExposure(ctx, repo, orders, userID, fx)
+	if eerr != nil {
+		st.loadErr = "日内风控统计读取失败(Fail-Closed): " + eerr.Error()
 		return st
 	}
-	st.todayBought, berr = repo.TodayBought(ctx, userID)
-	if berr != nil {
-		st.loadErr = "当日已买标的读取失败(Fail-Closed): " + berr.Error()
-		return st
-	}
+	st.todayOrders = exp.OrderCount
+	st.todayNotional = exp.BuyNotionalUSD
+	st.todayBought = exp.BoughtSymbols
 	if st.todayBought == nil {
 		st.todayBought = map[string]struct{}{}
 	}
@@ -272,6 +280,9 @@ func placeOrQueueWithPortfolioRisk(ctx context.Context, repo *Repo, broker trade
 		}
 		return map[string]interface{}{"itemId": row.ItemID, "ok": false, "idempotent": row.Status == "submitting", "message": msg}
 	}
+	if ctx.Err() != nil {
+		return map[string]interface{}{"itemId": row.ItemID, "ok": false, "message": "交易锁已失效或任务已取消(Fail-Closed)，跳过下单"}
+	}
 
 	claimed, claimErr := repo.ClaimDailyItem(ctx, row.ItemID)
 	if claimErr != nil {
@@ -284,18 +295,32 @@ func placeOrQueueWithPortfolioRisk(ctx context.Context, repo *Repo, broker trade
 	skipWith := func(msg string) map[string]interface{} {
 		row.Status = "skipped"
 		row.Error = truncate(msg, 500)
-		_ = repo.UpdateDailyItem(ctx, row)
+		sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		_ = repo.UpdateDailyItem(sCtx, row)
+		sCancel()
 		return map[string]interface{}{"itemId": row.ItemID, "ok": false, "message": row.Error}
 	}
 
+	if conflict := tradeexec.ValidateSymbolMarketConflict(row.Symbol, row.Market); conflict != "" {
+		return skipWith(conflict)
+	}
 	if !tradeexec.IsTradingDay(row.Market, now) {
 		return skipWith("非交易日禁止开仓")
 	}
-	if !forceSubmit && !tradeexec.IsMarketSessionOpen(row.Market, now) {
-		row.Status = "queued"
-		row.Error = ""
-		_ = repo.UpdateDailyItem(ctx, row)
-		return map[string]interface{}{"itemId": row.ItemID, "ok": true, "queued": true, "message": "已排队至下一交易日开盘"}
+	if !tradeexec.IsRegularMarketSessionOpen(row.Market, now) {
+		if !forceSubmit {
+			row.Status = "queued"
+			row.Error = ""
+			qCtx, qCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			_ = repo.UpdateDailyItem(qCtx, row)
+			qCancel()
+			return map[string]interface{}{"itemId": row.ItemID, "ok": true, "queued": true, "message": "已排队至下一常规交易时段开盘"}
+		}
+		reason := tradeexec.RegularSessionBlockReason(row.Market, now)
+		if reason == "" {
+			reason = "非市场常规交易时段，禁止日频开仓"
+		}
+		return skipWith(reason)
 	}
 	if haltMsg != "" {
 		return skipWith(haltMsg)
@@ -311,11 +336,11 @@ func placeOrQueueWithPortfolioRisk(ctx context.Context, repo *Repo, broker trade
 		return skipWith(state.loadErr)
 	}
 
-	maxDaily := tradeexec.DailyBuyCap(state.netAssets, state.settings.DailyBuyRatio)
+	maxDaily := tradeexec.DailyBuyCap(state.netAssets, tradeexec.ClampDailyBuyRatio(state.settings.DailyBuyRatio))
 	if reason := tradeexec.CheckDailyLimits(state.todayOrders, tradeexec.DefaultMaxDailyOrders, state.todayNotional, maxDaily); reason != "" { // T14
 		return skipWith(reason)
 	}
-	if tradeexec.ShouldSkipDuplicateBuy(row.Symbol, state.todayBought) {
+	if tradeexec.ShouldSkipDuplicateBuyMarket(row.Symbol, row.Market, state.todayBought) {
 		return skipWith("今日已买入该标的，跳过重复加仓")
 	}
 	pos := tradeexec.MatchPosition(state.positions, row.Symbol, row.Market)
@@ -339,8 +364,17 @@ func placeOrQueueWithPortfolioRisk(ctx context.Context, repo *Repo, broker trade
 	}
 	refPrice := quoteLast
 
+	// 先算限价保护价 limitPrice，再按 limitPrice 计算股数与名义金额并做 BuyBlockedReason 终检。
+	limitPrice := tradeexec.CollarLimitPrice(refPrice, "buy", row.Market, 0.015)
+	if limitPrice <= 0 {
+		limitPrice = tradeexec.RoundLimitPrice(refPrice, row.Market)
+	}
+	if limitPrice <= 0 {
+		return skipWith("限价委托价格无效，跳过下单")
+	}
+
 	lot := tradeexec.ResolveLotSize(ctx, broker, creds, row.Symbol, row.Market)
-	qty := tradeexec.SizeDailyListOrderWithLot(state.account, row.Market, row.Price, quoteLast, lot, state.fx)
+	qty := tradeexec.SizeDailyListOrderWithLot(state.account, row.Market, row.Price, limitPrice, lot, state.fx)
 	if qty <= 0 {
 		return skipWith("仓位不足或无法买入 1 手，跳过下单")
 	}
@@ -357,13 +391,13 @@ func placeOrQueueWithPortfolioRisk(ctx context.Context, repo *Repo, broker trade
 	if portfolioTargetUSD > 0 {
 		maxBudget = math.Min(maxBudget, portfolioTargetUSD)
 	}
-	notionalUSD := state.fx.OrderNotionalUSD(float64(qty), refPrice, row.Market)
+	notionalUSD := state.fx.OrderNotionalUSD(float64(qty), limitPrice, row.Market)
 	if notionalUSD > maxBudget {
-		qty = tradeexec.BuyQuantityWithLot(maxBudget, refPrice, row.Market, lot, state.fx)
+		qty = tradeexec.BuyQuantityWithLot(maxBudget, limitPrice, row.Market, lot, state.fx)
 		if qty <= 0 {
 			return skipWith(fmt.Sprintf("剩余风控额度不足 ($%.2f)，跳过下单", maxBudget))
 		}
-		notionalUSD = state.fx.OrderNotionalUSD(float64(qty), refPrice, row.Market)
+		notionalUSD = state.fx.OrderNotionalUSD(float64(qty), limitPrice, row.Market)
 	}
 	if reason := tradeexec.BuyBlockedReason(
 		notionalUSD, state.netAssets, state.availableCash, state.totalMV, existing,
@@ -372,11 +406,9 @@ func placeOrQueueWithPortfolioRisk(ctx context.Context, repo *Repo, broker trade
 		return skipWith(reason)
 	}
 
-	limitPrice := tradeexec.CollarLimitPrice(refPrice, "buy", row.Market, 0.015)
-	if limitPrice <= 0 {
-		return skipWith("限价委托价格无效，跳过下单")
+	if ctx.Err() != nil {
+		return skipWith("交易锁已失效或任务已取消(Fail-Closed)，跳过下单")
 	}
-
 	clientOrderID := fmt.Sprintf("dl_%d_%d_%d", row.ListID, row.ItemID, now.Unix())
 	row.Status = "submitting"
 	row.Error = "cid=" + clientOrderID
@@ -385,6 +417,9 @@ func placeOrQueueWithPortfolioRisk(ctx context.Context, repo *Repo, broker trade
 	preCancel()
 	if preErr != nil {
 		return skipWith("预写 clientOrderID 失败，跳过下单: " + preErr.Error())
+	}
+	if ctx.Err() != nil {
+		return skipWith("交易锁已失效或任务已取消(Fail-Closed)，未提交券商")
 	}
 	res := broker.SubmitOrder(tradeexec.WithHaltUserID(ctx, int64(row.UserID)), creds, tradeexec.SubmitReq{
 		Symbol:        row.Symbol,
@@ -412,8 +447,12 @@ func placeOrQueueWithPortfolioRisk(ctx context.Context, repo *Repo, broker trade
 		state.todayNotional += actualUSD
 		state.totalMV += actualUSD
 		state.availableCash -= actualUSD
-		code, _ := tradeexec.ParseSymbolMarket(row.Symbol, row.Market)
-		state.todayBought[code] = struct{}{}
+		if state.todayBought == nil {
+			state.todayBought = map[string]struct{}{}
+		}
+		if canonical := tradeexec.CanonicalMarketSymbol(row.Symbol, row.Market); canonical != "" {
+			state.todayBought[canonical] = struct{}{}
+		}
 	} else {
 		row.Status = "rejected"
 		row.Error = truncate(res.Message, 500)

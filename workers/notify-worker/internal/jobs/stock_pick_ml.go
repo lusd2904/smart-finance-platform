@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/symnorm"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
 
@@ -63,22 +64,66 @@ type aiABState struct {
 	Reason      string
 }
 
-func (s *Service) pickP4LoadMLPredictionsWithMeta(ctx context.Context, mkt, tradeDate string, symbols []string, meta pickMLEvalMeta) (map[string]pickMLPred, pickMLEvalMeta) {
+func expandPickSymbolAliases(mkt string, symbols []string) []string {
+	seen := make(map[string]struct{}, len(symbols)*4)
+	out := make([]string, 0, len(symbols)*4)
+	for _, sym := range symbols {
+		aliases := symnorm.Aliases(sym, mkt)
+		if len(aliases) == 0 {
+			raw := strings.ToUpper(strings.TrimSpace(sym))
+			if raw != "" {
+				aliases = []string{raw}
+			}
+		}
+		for _, a := range aliases {
+			if _, ok := seen[a]; ok {
+				continue
+			}
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func lookupPickMLPred(m map[string]pickMLPred, mkt, symbol string) (pickMLPred, bool) {
+	if len(m) == 0 {
+		return pickMLPred{}, false
+	}
+	if p, ok := m[pickSymbolKey(mkt, symbol)]; ok {
+		return p, true
+	}
+	if p, ok := m[symbol]; ok {
+		return p, true
+	}
+	for _, alias := range symnorm.Aliases(symbol, mkt) {
+		if p, ok := m[alias]; ok {
+			return p, true
+		}
+	}
+	return pickMLPred{}, false
+}
+
+func (s *Service) pickP4LoadMLPredictionsWithMetaErr(ctx context.Context, mkt, tradeDate string, symbols []string, meta pickMLEvalMeta) (map[string]pickMLPred, pickMLEvalMeta, error) {
 	out := map[string]pickMLPred{}
 	if s == nil || s.db == nil {
-		return out, meta
+		return out, meta, nil
 	}
 	if len(symbols) == 0 {
-		return out, meta
+		return out, meta, nil
 	}
-	args := make([]any, 0, len(symbols)+3)
+	querySyms := expandPickSymbolAliases(mkt, symbols)
+	if len(querySyms) == 0 {
+		return out, meta, nil
+	}
+	args := make([]any, 0, len(querySyms)+3)
 	args = append(args, mkt)
 	whereDate := ""
 	if tradeDate != "" {
 		whereDate = " AND trade_date <= ? AND trade_date >= ?"
 		args = append(args, tradeDate, shiftDate(tradeDate, -14))
 	}
-	for _, sym := range symbols {
+	for _, sym := range querySyms {
 		args = append(args, sym)
 	}
 	query := `
@@ -86,7 +131,7 @@ SELECT symbol, trade_date, IFNULL(model_version,''), ridge_score, lgbm_score, en
        pred_excess_pct, calibrated_prob, IFNULL(calibration_method,''), IFNULL(psi_status,'ok'),
        pred_uncertainty, pred_ci_low, pred_ci_high
 FROM algo_ml_prediction
-WHERE market = ? AND horizon = 5` + whereDate + ` AND symbol IN (` + inPlaceholders(len(symbols)) + `)
+WHERE market = ? AND horizon = 5` + whereDate + ` AND symbol IN (` + inPlaceholders(len(querySyms)) + `)
 ORDER BY trade_date DESC`
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	withIntervals := err == nil
@@ -102,7 +147,10 @@ ORDER BY trade_date DESC`
 		rows, err = s.db.QueryContext(ctx, legacyQuery, args...)
 	}
 	if err != nil {
-		return out, meta
+		if isMissingPickTableErr(err) {
+			return out, meta, nil
+		}
+		return out, meta, err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -118,10 +166,11 @@ ORDER BY trade_date DESC`
 		if scanErr != nil {
 			continue
 		}
-		if _, exists := out[sym]; exists {
+		key := pickSymbolKey(mkt, sym)
+		if _, exists := out[key]; exists {
 			continue
 		}
-		out[sym] = pickMLPred{
+		out[key] = pickMLPred{
 			TradeDate:         td,
 			ModelVersion:      ver,
 			RidgeScore:        ridge.Float64,
@@ -139,18 +188,21 @@ ORDER BY trade_date DESC`
 			PredCILow: ciLow.Float64, HasCILow: ciLow.Valid, PredCIHigh: ciHigh.Float64, HasCIHigh: ciHigh.Valid,
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return out, meta, err
+	}
 	// Load the latest 10-day ensemble prediction independently; missing/old schemas fail closed.
-	args10 := make([]any, 0, len(symbols)+3)
+	args10 := make([]any, 0, len(querySyms)+3)
 	args10 = append(args10, mkt)
 	where10 := ""
 	if tradeDate != "" {
 		where10 = " AND trade_date <= ? AND trade_date >= ?"
 		args10 = append(args10, tradeDate, shiftDate(tradeDate, -14))
 	}
-	for _, sym := range symbols {
+	for _, sym := range querySyms {
 		args10 = append(args10, sym)
 	}
-	rows10, err10 := s.db.QueryContext(ctx, `SELECT symbol, ensemble_score, pred_excess_pct FROM algo_ml_prediction WHERE market = ? AND horizon = 10`+where10+` AND symbol IN (`+inPlaceholders(len(symbols))+`) ORDER BY trade_date DESC`, args10...)
+	rows10, err10 := s.db.QueryContext(ctx, `SELECT symbol, ensemble_score, pred_excess_pct FROM algo_ml_prediction WHERE market = ? AND horizon = 10`+where10+` AND symbol IN (`+inPlaceholders(len(querySyms))+`) ORDER BY trade_date DESC`, args10...)
 	if err10 == nil {
 		defer rows10.Close()
 		for rows10.Next() {
@@ -158,18 +210,19 @@ ORDER BY trade_date DESC`
 			var score float64
 			var excess sql.NullFloat64
 			if rows10.Scan(&sym, &score, &excess) == nil {
-				if p, ok := out[sym]; ok && !p.Has10d {
+				key := pickSymbolKey(mkt, sym)
+				if p, ok := out[key]; ok && !p.Has10d {
 					p.EnsembleScore10d = score
 					p.Has10d = true
 					p.PredExcess10d = excess.Float64
 					p.HasPredExcess10d = excess.Valid
 					p.Resonance = (p.EnsembleScore >= 60 && score >= 60) || (p.HasPredExcess && excess.Valid && p.PredExcessPct > 0 && excess.Float64 > 0)
-					out[sym] = p
+					out[key] = p
 				}
 			}
 		}
 	}
-	return out, meta
+	return out, meta, nil
 }
 
 func (s *Service) loadPickMLEvalMeta(ctx context.Context, mkt, tradeDate string) pickMLEvalMeta {

@@ -16,13 +16,14 @@
 
 <script setup>
 import AppTabBar from './AppTabBar.vue'
-import Heat from '../views/Heat.vue'
-import Picks from '../views/Picks.vue'
-import Research from '../views/Research.vue'
-import Sentiment from '../views/Sentiment.vue'
-import Me from '../views/Me.vue'
 import '../styles/app.scss'
 import '@/app/styles/mobile.scss'
+
+const Heat = defineAsyncComponent(() => import('../views/Heat.vue'))
+const Picks = defineAsyncComponent(() => import('../views/Picks.vue'))
+const Research = defineAsyncComponent(() => import('../views/Research.vue'))
+const Sentiment = defineAsyncComponent(() => import('../views/Sentiment.vue'))
+const Me = defineAsyncComponent(() => import('../views/Me.vue'))
 
 const route = useRoute()
 const tab = computed(() => route.meta.tab || '')

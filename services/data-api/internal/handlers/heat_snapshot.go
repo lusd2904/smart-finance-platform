@@ -151,8 +151,8 @@ func (s *Server) HeatSnapshotList(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(q.Get("order"), "asc") || strings.EqualFold(q.Get("order"), "ascending") {
 		dir = "ASC"
 	}
-	query := `SELECT symbol, name, IFNULL(industry,''), last, prev_close, change_pct, turnover, volume, turnover_rate, volume_ratio, amplitude,
-market_cap, pe, pb, chg_5d, chg_20d, from_52w_high, up_days, heat_score, limit_flag, currency, DATE_FORMAT(snap_time,'%Y-%m-%d %H:%i:%s')
+	query := `SELECT symbol, IFNULL(name,''), IFNULL(industry,''), last, prev_close, change_pct, turnover, volume, turnover_rate, volume_ratio, amplitude,
+market_cap, pe, pb, chg_5d, chg_20d, from_52w_high, up_days, heat_score, limit_flag, IFNULL(currency,''), IFNULL(DATE_FORMAT(snap_time,'%Y-%m-%d %H:%i:%s'),'')
 FROM market_heat_snapshot WHERE ` + clause + ` ORDER BY ` + col + ` ` + dir + `, symbol LIMIT ? OFFSET ?`
 	args = append(args, pageSize, (pageNum-1)*pageSize)
 	rs, err := db.QueryContext(r.Context(), query, args...)
@@ -164,11 +164,13 @@ FROM market_heat_snapshot WHERE ` + clause + ` ORDER BY ` + col + ` ` + dir + `,
 	out := []map[string]interface{}{}
 	snap := ""
 	for rs.Next() {
-		var sym, name, ind, ccy, st string
+		var sym string
+		var name, ind, ccy, st sql.NullString
 		var last, prev, chg, to, vol, tr, vr, amp, cap, pe, pb, c5, c20, f52, heat sql.NullFloat64
-		var up, lim int
+		var up, lim sql.NullInt64
 		if err := rs.Scan(&sym, &name, &ind, &last, &prev, &chg, &to, &vol, &tr, &vr, &amp, &cap, &pe, &pb, &c5, &c20, &f52, &up, &heat, &lim, &ccy, &st); err != nil {
-			continue
+			response.Error(w, "解析热度快照失败")
+			return
 		}
 		nv := func(v sql.NullFloat64) interface{} {
 			if v.Valid {
@@ -176,12 +178,18 @@ FROM market_heat_snapshot WHERE ` + clause + ` ORDER BY ` + col + ` ` + dir + `,
 			}
 			return nil
 		}
-		snap = st
+		if st.Valid && st.String != "" {
+			snap = st.String
+		}
 		out = append(out, map[string]interface{}{
-			"symbol": sym, "name": name, "industry": ind, "last": nv(last), "prevClose": nv(prev), "changePct": nv(chg), "turnover": nv(to),
+			"symbol": sym, "name": name.String, "industry": ind.String, "last": nv(last), "prevClose": nv(prev), "changePct": nv(chg), "turnover": nv(to),
 			"volume": nv(vol), "turnoverRate": nv(tr), "volumeRatio": nv(vr), "amplitude": nv(amp), "marketCap": nv(cap), "pe": nv(pe), "pb": nv(pb),
-			"chg5d": nv(c5), "chg20d": nv(c20), "from52wHigh": nv(f52), "upDays": up, "heatScore": nv(heat), "limitFlag": lim, "currency": ccy, "market": market,
+			"chg5d": nv(c5), "chg20d": nv(c20), "from52wHigh": nv(f52), "upDays": int(up.Int64), "heatScore": nv(heat), "limitFlag": int(lim.Int64), "currency": ccy.String, "market": market,
 		})
+	}
+	if err := rs.Err(); err != nil {
+		response.Error(w, "读取热度快照失败")
+		return
 	}
 	page := store.Page{Rows: out, PageNum: pageNum, PageSize: pageSize, Total: total, HasNext: pageNum*pageSize < total}
 	SuccessPageExtra(w, page, map[string]interface{}{"tradeDate": date, "snapTime": snap, "market": market})

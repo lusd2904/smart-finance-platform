@@ -3,12 +3,12 @@ package handlers
 import (
 	"database/sql/driver"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 )
 
@@ -69,7 +69,7 @@ func TestAlgoEventClustersExtendedAndLegacy(t *testing.T) {
 	legacy := algoOptCall(t, func(query string, _ []driver.Value) algoStubResult {
 		legacyCalls++
 		if strings.Contains(query, "absa_attempts") || strings.Contains(query, "revoked") || strings.Contains(query, "analysis_version") {
-			return algoStubResult{err: errors.New("Error 1054: Unknown column 'revoked'")}
+			return algoStubResult{err: &mysql.MySQLError{Number: 1054, Message: "Unknown column 'revoked'"}}
 		}
 		if strings.Contains(query, "FROM sentiment_entity_impact") {
 			return algoStubResult{cols: []string{"clusterId", "symbol", "highRisk"}, rows: [][]driver.Value{{int64(7), "AAPL", int64(1)}}}
@@ -105,14 +105,14 @@ func TestAlgoMLExtensionsAndLegacyFallback(t *testing.T) {
 	legacyEval := algoOptCall(t, func(query string, _ []driver.Value) algoStubResult {
 		legacyEvalCalls++
 		if strings.Contains(query, "net_top5_excess") {
-			return algoStubResult{err: errors.New("Error 1054: Unknown column 'net_top5_excess'")}
+			return algoStubResult{err: &mysql.MySQLError{Number: 1054, Message: "Unknown column 'net_top5_excess'"}}
 		}
 		return algoStubResult{cols: []string{"gatePassed", "psiJson", "foldMetricsJson"}, rows: [][]driver.Value{{int64(0), `{}`, `[]`}}}
 	}, "/market/algo/ml-eval")
 	legacyPred := algoOptCall(t, func(query string, _ []driver.Value) algoStubResult {
 		legacyPredCalls++
 		if strings.Contains(query, "universe_version") {
-			return algoStubResult{err: errors.New("Error 1054: Unknown column 'universe_version'")}
+			return algoStubResult{err: &mysql.MySQLError{Number: 1054, Message: "Unknown column 'universe_version'"}}
 		}
 		return algoStubResult{cols: []string{"shapJson"}, rows: [][]driver.Value{{`{}`}}}
 	}, "/market/algo/ml-predictions")

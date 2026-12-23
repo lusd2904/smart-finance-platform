@@ -26,7 +26,7 @@
       <el-table-column prop="submittedAt" label="提交" min-width="150"/>
       <el-table-column label="操作" width="90">
         <template #default="{row}">
-          <el-button link type="danger" @click="cancel(row)" v-if="row.orderId && scope==='today'">撤单</el-button>
+          <el-button link type="danger" @click="cancel(row)" v-if="row.orderId && scope==='today' && orderLooksOpen(row)">撤单</el-button>
         </template>
       </el-table-column>
     </el-table>

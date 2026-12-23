@@ -144,13 +144,19 @@ export function param2Obj(url) {
 }
 
 /**
+ * 将 HTML 字符串安全提取为纯文本，使用 DOMParser 惰性文档避免触发 DOM XSS。
  * @param {string} val
  * @returns {string}
  */
 export function html2Text(val) {
-  const div = document.createElement('div')
-  div.innerHTML = val
-  return div.textContent || div.innerText
+  if (val == null || val === '') return ''
+  const str = String(val)
+  const Parser = typeof window !== 'undefined' ? window.DOMParser : undefined
+  if (typeof Parser === 'function') {
+    const doc = new Parser().parseFromString(str, 'text/html')
+    return doc.body?.textContent || ''
+  }
+  return str.replace(/<[^>]*>/g, '')
 }
 
 /**

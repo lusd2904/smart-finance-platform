@@ -181,3 +181,87 @@ func TestSizingAndMultiCurrencyGuards(t *testing.T) {
 		t.Fatalf("corrupt halt payload must fail-closed, got %+v", h)
 	}
 }
+
+func TestMergeTodayBuyExposureDedupAndConservativeMax(t *testing.T) {
+	fx := FxRates{USDHKD: 7.8, USDCNY: 7.2}
+	brokerOrders := []Order{
+		// 1. Filled AAPL buy matched by OrderID with local decision (local notional slightly higher -> take conservative max)
+		{OrderID: "LB-1", Remark: "cid-1", Symbol: "AAPL.US", Side: "Buy", Status: "FilledStatus", Quantity: 10, Price: 150, Currency: "USD"},
+		// 2. Open HK buy matched by ClientOrderID/Remark with local unknown intent (100 * 390 HKD / 7.8 = $5000 USD)
+		{OrderID: "LB-2", Remark: "cid-2", Symbol: "700.HK", Side: "Buy", Status: "SubmittedStatus", Quantity: 100, Price: 390, Currency: "HKD"},
+		// 3. Broker confirmed zero-fill cancellation -> must suppress stale local "submitted" record
+		{OrderID: "LB-3", Remark: "cid-3", Symbol: "TSLA.US", Side: "Buy", Status: "CanceledStatus", Quantity: 10, Price: 250, ExecutedQuantity: 0, Currency: "USD"},
+		// 4. Partially filled cancelled buy -> contributes executed notional only (5 * 100 = $500)
+		{OrderID: "LB-4", Remark: "cid-4", Symbol: "META.US", Side: "Buy", Status: "PartialWithdrawalStatus", Quantity: 10, Price: 100, ExecutedQuantity: 5, ExecutedPrice: 100, Currency: "USD"},
+		// 5. Broker SELL -> counts toward OrderCount but NOT BuyCount / BuyNotionalUSD / BoughtSymbols
+		{OrderID: "LB-5", Remark: "cid-sell", Symbol: "GOOG.US", Side: "Sell", Status: "FilledStatus", Quantity: 5, Price: 180, Currency: "USD"},
+	}
+	localRecords := []LocalBuyRecord{
+		// Duplicate of LB-1 by OrderID with higher estimated notional ($1550 vs $1500) -> deduped, takes $1550
+		{Source: "decision", OrderID: "LB-1", Symbol: "AAPL", Market: "US", Side: "BUY", Status: "submitted", Quantity: 10, Price: 155},
+		// Duplicate of LB-2 by ClientOrderID only (pre-ack unknown intent) -> deduped, no double count
+		{Source: "manual_intent", ClientOrderID: "cid-2", Symbol: "00700.HK", Market: "HK", Side: "buy", Status: "unknown", Quantity: 100, Price: 390},
+		// Stale DB row for broker-confirmed zero-fill cancelled LB-3 -> suppressed
+		{Source: "decision", OrderID: "LB-3", ClientOrderID: "cid-3", Symbol: "TSLA.US", Market: "US", Side: "BUY", Status: "submitted", Quantity: 10, Price: 250},
+		// Local-only pending daily-list buy not yet visible at broker -> MUST be counted ($1200)
+		{Source: "daily_list", ClientOrderID: "cid-pending-nvda", Symbol: "NVDA", Market: "US", Side: "", Status: "pending", Quantity: 10, Price: 120},
+		// Duplicate of the same pending order across manual_intent & decision bridged by OrderID+ClientOrderID -> 1 order
+		{Source: "manual_intent", OrderID: "LB-PENDING-6", ClientOrderID: "cid-pending-nvda", Symbol: "NVDA.US", Market: "US", Side: "buy", Status: "submitting", Quantity: 10, Price: 125},
+		// Inactive local rows (rejected / skipped / queued) -> ignored
+		{Source: "daily_list", ClientOrderID: "cid-skip", Symbol: "AMD.US", Market: "US", Side: "BUY", Status: "skipped", Quantity: 10, Price: 100},
+		{Source: "decision", ClientOrderID: "cid-rej", Symbol: "INTC.US", Market: "US", Side: "BUY", Status: "rejected", Quantity: 10, Price: 50},
+	}
+
+	exp := MergeTodayBuyExposure(brokerOrders, localRecords, fx)
+	// Active orders: LB-1 (buy $1550), LB-2 (buy $5000), LB-4 (buy $500), LB-5 (sell), pending NVDA (buy $1250) => 5 total, 4 buys, $8300 USD
+	if exp.OrderCount != 5 {
+		t.Fatalf("OrderCount=%d, want 5 (exp=%+v)", exp.OrderCount, exp)
+	}
+	if exp.BuyCount != 4 {
+		t.Fatalf("BuyCount=%d, want 4 (exp=%+v)", exp.BuyCount, exp)
+	}
+	if math.Abs(exp.BuyNotionalUSD-8300.0) > 0.05 {
+		t.Fatalf("BuyNotionalUSD=%v, want 8300.0", exp.BuyNotionalUSD)
+	}
+	for _, want := range []string{"AAPL.US", "700.HK", "META.US", "NVDA.US"} {
+		if _, ok := exp.BoughtSymbols[want]; !ok {
+			t.Fatalf("expected BoughtSymbols to contain %s, got %+v", want, exp.BoughtSymbols)
+		}
+	}
+	for _, unwanted := range []string{"TSLA.US", "GOOG.US", "AMD.US", "INTC.US"} {
+		if _, ok := exp.BoughtSymbols[unwanted]; ok {
+			t.Fatalf("did not expect BoughtSymbols to contain %s, got %+v", unwanted, exp.BoughtSymbols)
+		}
+	}
+
+	// Duplicate-buy check must respect market isolation and HK leading-zero normalization.
+	if !ShouldSkipDuplicateBuyMarket("00700", "HK", exp.BoughtSymbols) {
+		t.Fatal("00700/HK should match 700.HK in BoughtSymbols")
+	}
+	if !ShouldSkipDuplicateBuy("00700.HK", exp.BoughtSymbols) {
+		t.Fatal("ShouldSkipDuplicateBuy(00700.HK) should match 700.HK")
+	}
+	if ShouldSkipDuplicateBuyMarket("700", "US", exp.BoughtSymbols) {
+		t.Fatal("700/US must NOT collide with 700.HK in BoughtSymbols")
+	}
+	if !ShouldSkipDuplicateBuy("AAPL", exp.BoughtSymbols) {
+		t.Fatal("ShouldSkipDuplicateBuy(AAPL) should match AAPL.US")
+	}
+
+	// MergeExposureTotals takes max counts/notional and unions BoughtSymbols.
+	merged := MergeExposureTotals(exp, TodayBuyExposure{
+		OrderCount:     7,
+		BuyCount:       5,
+		BuyNotionalUSD: 9000.5,
+		BoughtSymbols:  map[string]struct{}{"MSFT.US": {}},
+	})
+	if merged.OrderCount != 7 || merged.BuyCount != 5 || merged.BuyNotionalUSD != 9000.5 {
+		t.Fatalf("unexpected MergeExposureTotals: %+v", merged)
+	}
+	if _, ok := merged.BoughtSymbols["MSFT.US"]; !ok {
+		t.Fatalf("expected unioned MSFT.US in %+v", merged.BoughtSymbols)
+	}
+	if _, ok := merged.BoughtSymbols["700.HK"]; !ok {
+		t.Fatalf("expected preserved 700.HK in %+v", merged.BoughtSymbols)
+	}
+}

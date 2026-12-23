@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -17,6 +20,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/jobspec"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/metrics"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
@@ -27,31 +31,45 @@ import (
 	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/store"
 )
 
-// newRedisHaltChecker 在 SDKBroker.SubmitOrder 内部做最后一道停机校验。
-// FIX 2026-11-22 (T1): 除全局键外，同时检查 ctx 中绑定用户（tradeexec.WithHaltUserID）的用户级停机键。
-func newRedisHaltChecker(rdb *redis.Client) func(ctx context.Context) (tradeexec.HaltState, error) {
+// newHaltChecker 在 SDKBroker.SubmitOrder 内部做最后一道停机校验。
+// ARCH-01: 接入 sfpshared/halt.ReadFailClosedWithDB，Redis 作为加速缓存，miss 时回查 MySQL trade_halt_state 真源。
+func newHaltChecker(rdb *redis.Client, db *sql.DB) func(ctx context.Context) (tradeexec.HaltState, error) {
+	dbRead := jobspkg.NewDBHaltReader(db)
 	return func(ctx context.Context) (tradeexec.HaltState, error) {
-		if rdb == nil {
-			return tradeexec.HaltState{Halted: true, Reason: "Redis停机检查客户端未初始化(Fail-Closed)"}, errors.New("redis client is nil")
+		var readFn sharedhalt.ReadFunc
+		if rdb != nil {
+			readFn = func(c context.Context, key string) (string, error) {
+				return rdb.Get(c, key).Result()
+			}
 		}
-		keys := []string{tradeexec.HaltRedisKey}
+		var ids []int64
 		if uid := tradeexec.HaltUserIDFromContext(ctx); uid > 0 {
-			keys = append(keys, tradeexec.UserHaltRedisKey(uid))
+			ids = []int64{uid}
 		}
-		for _, key := range keys {
-			raw, err := rdb.Get(ctx, key).Result()
-			if errors.Is(err, redis.Nil) {
-				continue
-			}
-			if err != nil {
-				return tradeexec.HaltState{Halted: true, Reason: "Redis停机检查异常(Fail-Closed)"}, err
-			}
-			if st := tradeexec.ParseHalt(raw); st.Halted {
-				return st, nil
-			}
-		}
-		return tradeexec.HaltState{}, nil
+		st, err := sharedhalt.ReadFailClosedWithDB(ctx, readFn, func(e error) bool {
+			return errors.Is(e, redis.Nil)
+		}, dbRead, ids...)
+		return tradeexec.HaltState{Halted: st.Halted, Reason: st.Reason, By: st.By, At: st.At}, err
 	}
+}
+
+// renderMetricsWithZeroUnknown 预初始化 sfp_orders_total{outcome="unknown"} 为 0（ARCH-03），
+// 避免首次 unknown 下单前 Prometheus 序列不存在导致 increase() 漏报首次告警。
+func renderMetricsWithZeroUnknown(reg *metrics.Registry, service string) string {
+	var buf bytes.Buffer
+	reg.WritePrometheus(&buf)
+	out := buf.String()
+	seriesPrefix := fmt.Sprintf(`sfp_orders_total{service=%q,outcome="unknown"}`, service)
+	if strings.Contains(out, seriesPrefix) {
+		return out
+	}
+	zeroLine := seriesPrefix + " 0\n"
+	typeHeader := "# TYPE sfp_orders_total counter\n"
+	if idx := strings.Index(out, typeHeader); idx >= 0 {
+		insertAt := idx + len(typeHeader)
+		return out[:insertAt] + zeroLine + out[insertAt:]
+	}
+	return out + typeHeader + zeroLine
 }
 
 func main() {
@@ -89,7 +107,7 @@ func main() {
 	}
 	syncCancel()
 
-	broker := tradeexec.NewSDKBrokerWithHalt(newRedisHaltChecker(rdb))
+	broker := tradeexec.NewSDKBrokerWithHalt(newHaltChecker(rdb, svc.DB()))
 	strategy := &jobspkg.LocalFactorStrategy{
 		DB:     svc.DB(),
 		Reader: svc.Reader(),
@@ -137,7 +155,8 @@ func main() {
 		reg.SetGauge("sfp_quant_queue_depth", float64(consumer.QueueDepth(qCtx)))
 		reg.SetGauge("sfp_job_dead_letters", float64(consumer.DeadLetterDepth(qCtx)))
 		qCancel()
-		reg.Handler()(w, r)
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_, _ = w.Write([]byte(renderMetricsWithZeroUnknown(reg, "quant-worker")))
 	})
 	mux.HandleFunc("/readyz", metrics.ReadyzHandler("quant-worker",
 		metrics.Check{Name: "mysql", Fn: svc.DB().PingContext},

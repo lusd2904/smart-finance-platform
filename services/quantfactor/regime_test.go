@@ -1,6 +1,7 @@
 package quantfactor
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -106,5 +107,46 @@ func TestDetectRegimeBreadthDivergence(t *testing.T) {
 	}
 	if st.FactorMultipliers["volatility"] <= 1.0 || st.FactorMultipliers["liquidity"] <= 1.0 {
 		t.Fatalf("expected defensive factor multipliers to rise, got %v", st.FactorMultipliers)
+	}
+	wantPct := fmt.Sprintf("%.0f%%", st.ExposureMultiplier*100)
+	if !strings.Contains(st.Reason, wantPct) {
+		t.Fatalf("reason %q must match final ExposureMultiplier %.2f (%s)", st.Reason, st.ExposureMultiplier, wantPct)
+	}
+}
+
+func TestDetectRegimeVolScaleDimensionAndReasonConsistency(t *testing.T) {
+	makeOscillatingUp := func(amp float64) []float64 {
+		closes := make([]float64, 90)
+		px := 100.0
+		for i := range closes {
+			step := 0.002 + amp
+			if i%2 == 0 {
+				step = 0.002 - amp
+			}
+			px *= 1 + step
+			closes[i] = px
+		}
+		return closes
+	}
+
+	// Compare realized annualized vol ~16% vs ~32% (linear volScale = 0.16 / max(vol20, 0.08)).
+	stBase := DetectRegime(RegimeInput{IndexCloses: makeOscillatingUp(0.010), BreadthRatio: 0.55, HasBreadth: true})
+	stDoubleVol := DetectRegime(RegimeInput{IndexCloses: makeOscillatingUp(0.020), BreadthRatio: 0.55, HasBreadth: true})
+	if stDoubleVol.Vol20 <= stBase.Vol20*1.7 {
+		t.Fatalf("expected ~2x volatility separation: base=%.4f high=%.4f", stBase.Vol20, stDoubleVol.Vol20)
+	}
+	if stBase.ExposureMultiplier-stDoubleVol.ExposureMultiplier < 0.20 {
+		t.Fatalf("linear volScale=0.16/vol20 should cut exposure materially at 2x vol: base=%.2f high=%.2f",
+			stBase.ExposureMultiplier, stDoubleVol.ExposureMultiplier)
+	}
+
+	for name, st := range map[string]RegimeState{
+		"base":      stBase,
+		"doubleVol": stDoubleVol,
+	} {
+		wantPct := fmt.Sprintf("%.0f%%", st.ExposureMultiplier*100)
+		if !strings.Contains(st.Reason, wantPct) {
+			t.Fatalf("%s reason %q inconsistent with ExposureMultiplier %.2f (want %s)", name, st.Reason, st.ExposureMultiplier, wantPct)
+		}
 	}
 }

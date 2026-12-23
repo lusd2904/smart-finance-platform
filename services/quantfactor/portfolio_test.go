@@ -290,3 +290,144 @@ func alternatingReturns(n int) []float64 {
 	}
 	return out
 }
+
+func TestLedoitWolfCovarianceAlignsCommonDates(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	aDated := make([]DatedReturn, 0, 45)
+	bDated := make([]DatedReturn, 0, 45)
+	// Add 5 extra leading days to B that do not exist in A.
+	for i := -5; i < 0; i++ {
+		d := base.AddDate(0, 0, i).Format("2006-01-02")
+		bDated = append(bDated, DatedReturn{Date: d, Ret: 0.05 * math.Cos(float64(i)*1.7)})
+	}
+	for i := 0; i < 45; i++ {
+		d := base.AddDate(0, 0, i).Format("2006-01-02")
+		r := 0.02 * math.Sin(float64(i)*0.6)
+		aDated = append(aDated, DatedReturn{Date: d, Ret: r})
+		// Simulate 6 suspended days in B; raw tail slicing would misalign indices completely.
+		if i >= 15 && i < 21 {
+			continue
+		}
+		bDated = append(bDated, DatedReturn{Date: d, Ret: r})
+	}
+	cov := ledoitWolfCovariance([]PortfolioCandidate{
+		{Symbol: "A", DatedReturns: aDated},
+		{Symbol: "B", DatedReturns: bDated},
+	})
+	if len(cov) != 2 {
+		t.Fatalf("expected 2x2 covariance, got %d", len(cov))
+	}
+	corr := cov[0][1] / math.Sqrt(cov[0][0]*cov[1][1])
+	if corr < 0.85 {
+		t.Fatalf("date-aligned Ledoit-Wolf covariance should recover high correlation, got %.4f", corr)
+	}
+}
+
+func TestConstructPortfolioNoDoubleVolPenaltyAndCorrPenalizedBudget(t *testing.T) {
+	// 1. Two uncorrelated, equal-score stocks with 1:2 volatility ratio -> ERC risk parity yields ~2:1 weight ratio
+	//    (double 1/sigma penalty would distort ratio to ~2.83:1).
+	n := 40
+	r1, r2 := make([]float64, n), make([]float64, n)
+	for i := 0; i < n; i++ {
+		angle := 2 * math.Pi * float64(i) / float64(n)
+		r1[i] = 0.01 * math.Cos(angle)
+		r2[i] = 0.02 * math.Sin(angle)
+	}
+	rpRes := ConstructPortfolio([]PortfolioCandidate{
+		{Symbol: "LOW", Industry: "Tech", Score: 70, Volatility: 0.20, Returns: r1},
+		{Symbol: "HIGH", Industry: "Finance", Score: 70, Volatility: 0.40, Returns: r2},
+	}, PortfolioOptions{
+		MaxPicks: 2, MinSingleWeight: 0, MaxSingleWeight: 1, MaxIndustryWeight: 1, GrossExposure: 1,
+	})
+	wLow := rpRes.BySymbol["LOW"].TargetWeight
+	wHigh := rpRes.BySymbol["HIGH"].TargetWeight
+	ratio := wLow / wHigh
+	if ratio < 1.75 || ratio > 2.25 {
+		t.Fatalf("expected ~2:1 risk-parity weight ratio without double 1/sigma penalty, got %.4f (low=%.4f high=%.4f)", ratio, wLow, wHigh)
+	}
+
+	// 2. CorrPenalized must materially reduce budget and final weight of the correlated clone.
+	base := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	dA := make([]DatedReturn, 30)
+	dC := make([]DatedReturn, 30)
+	for i := 0; i < 30; i++ {
+		d := base.AddDate(0, 0, i).Format("2006-01-02")
+		angle := 2 * math.Pi * float64(i) / 30.0
+		dA[i] = DatedReturn{Date: d, Ret: 0.015 * math.Cos(angle)}
+		dC[i] = DatedReturn{Date: d, Ret: 0.015 * math.Sin(angle)}
+	}
+	corrRes := ConstructPortfolio([]PortfolioCandidate{
+		{Symbol: "A", Industry: "Tech", Score: 80, Volatility: 0.25, DatedReturns: dA},
+		{Symbol: "A_DUP", Industry: "Finance", Score: 80, Volatility: 0.25, DatedReturns: append([]DatedReturn(nil), dA...)},
+		{Symbol: "C", Industry: "Energy", Score: 80, Volatility: 0.25, DatedReturns: dC},
+	}, PortfolioOptions{
+		MaxPicks: 3, CorrThreshold: 0.75, MinSingleWeight: 0, MaxSingleWeight: 1, MaxIndustryWeight: 1, GrossExposure: 1,
+	})
+	if !corrRes.BySymbol["A_DUP"].CorrPenalized || corrRes.CorrPenalizedCnt != 1 {
+		t.Fatalf("expected A_DUP marked CorrPenalized, got %+v", corrRes)
+	}
+	if corrRes.BySymbol["A_DUP"].TargetWeight >= corrRes.BySymbol["A"].TargetWeight*0.90 {
+		t.Fatalf("corrPenalized must reduce A_DUP target weight below A: A=%.4f A_DUP=%.4f C=%.4f",
+			corrRes.BySymbol["A"].TargetWeight, corrRes.BySymbol["A_DUP"].TargetWeight, corrRes.BySymbol["C"].TargetWeight)
+	}
+}
+
+func TestConstructPortfolioEmptyIndustryUnifiedConstraints(t *testing.T) {
+	cands := []PortfolioCandidate{
+		{Symbol: "S1", Industry: "", Score: 90},
+		{Symbol: "S2", Industry: "   ", Score: 88},
+		{Symbol: "S3", Industry: "unknown", Score: 86},
+		{Symbol: "S4", Industry: "--", Score: 84},
+		{Symbol: "S5", Industry: "", Score: 82},
+	}
+	res := ConstructPortfolio(cands, PortfolioOptions{
+		MaxPicks: 5, MaxIndustryCount: 3, MaxIndustryWeight: 0.35, MinSingleWeight: 0.05, MaxSingleWeight: 0.25, GrossExposure: 1.0,
+	})
+	if len(res.Allocations) != 3 {
+		t.Fatalf("empty/unknown industries must share MaxIndustryCount=3, got %d allocations", len(res.Allocations))
+	}
+	if res.GrossExposure > 0.3501 {
+		t.Fatalf("empty/unknown industries must share MaxIndustryWeight=0.35, got gross=%.4f", res.GrossExposure)
+	}
+	if math.Abs(res.MaxIndustryShare-res.GrossExposure) > 1e-3 {
+		t.Fatalf("MaxIndustryShare=%.4f should reflect __OTHER__ share %.4f", res.MaxIndustryShare, res.GrossExposure)
+	}
+}
+
+func TestConstructPortfolioRebalanceBufferCalibration(t *testing.T) {
+	// 1. Default 3.0-point buffer when PriorHoldings is supplied on 0-100 scores.
+	retained := ConstructPortfolio([]PortfolioCandidate{
+		{Symbol: "NEW", Industry: "Tech", Score: 82.5},
+		{Symbol: "OLD", Industry: "Tech", Score: 80.0},
+	}, PortfolioOptions{
+		MaxPicks: 1, GrossExposure: 1, MinSingleWeight: 0, MaxSingleWeight: 1, MaxIndustryWeight: 1,
+		PriorHoldings: map[string]float64{"OLD": 1},
+	})
+	if len(retained.Allocations) != 1 || retained.Allocations[0].Symbol != "OLD" || !retained.Allocations[0].Retained {
+		t.Fatalf("expected default 3.0-point RebalanceBuffer to retain OLD (80+3 > 82.5), got %+v", retained.Allocations)
+	}
+
+	replaced := ConstructPortfolio([]PortfolioCandidate{
+		{Symbol: "NEW", Industry: "Tech", Score: 84.0},
+		{Symbol: "OLD", Industry: "Tech", Score: 80.0},
+	}, PortfolioOptions{
+		MaxPicks: 1, GrossExposure: 1, MinSingleWeight: 0, MaxSingleWeight: 1, MaxIndustryWeight: 1,
+		PriorHoldings: map[string]float64{"OLD": 1},
+	})
+	if len(replaced.Allocations) != 1 || replaced.Allocations[0].Symbol != "NEW" {
+		t.Fatalf("expected +4.0 score lead to overcome default 3.0 buffer, got %+v", replaced.Allocations)
+	}
+
+	// 2. Legacy fractional buffer (0.02) auto-calibrates to 2.0 points on 0-100 scores.
+	calibrated := ConstructPortfolio([]PortfolioCandidate{
+		{Symbol: "NEW", Industry: "Tech", Score: 81.5},
+		{Symbol: "OLD", Industry: "Tech", Score: 80.0},
+	}, PortfolioOptions{
+		MaxPicks: 1, GrossExposure: 1, MinSingleWeight: 0, MaxSingleWeight: 1, MaxIndustryWeight: 1,
+		PriorHoldings:   map[string]float64{"OLD": 1},
+		RebalanceBuffer: 0.02,
+	})
+	if len(calibrated.Allocations) != 1 || calibrated.Allocations[0].Symbol != "OLD" {
+		t.Fatalf("expected fractional RebalanceBuffer=0.02 calibrated to 2.0 points to retain OLD, got %+v", calibrated.Allocations)
+	}
+}

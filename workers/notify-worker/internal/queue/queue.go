@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -89,12 +90,20 @@ return n
 `)
 )
 
-// slowJobTypes run in a separate in-process lane (one at a time) so a long
-// stock pick run (many LLM calls) never blocks sentiment_collect /
-// research_reanalyze / feishu_push on the shared llm queue.
-var slowJobTypes = map[string]bool{
-	"stock_pick_run": true,
-	"learner_run":    true,
+// slowJobTypes aliases jobspec.SlowLLMJobTypes as the single source of truth for
+// slow-lane promotion and extended timeouts on the llm queue.
+var slowJobTypes = jobspec.SlowLLMJobTypes
+
+type panicJobError struct {
+	err error
+}
+
+func (e *panicJobError) Error() string { return e.err.Error() }
+func (e *panicJobError) Unwrap() error { return e.err }
+
+func isPanicJobError(err error) bool {
+	var pe *panicJobError
+	return errors.As(err, &pe)
 }
 
 const slowLaneBuffer = 32
@@ -221,7 +230,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 				}
 				continue
 			}
-			if slowJobTypes[job.Type] && job.JobID != "" {
+			if jobspec.IsSlowLLMJob(job.Type) && job.JobID != "" {
 				c.inflight.Store(job.JobID, struct{}{})
 				_ = c.redis.HSet(ctx, ClaimsKey, job.JobID, time.Now().Unix()).Err()
 				select {
@@ -260,7 +269,7 @@ func (c *Consumer) promoteOnce(ctx context.Context) int {
 
 	tryPromoteRaw := func(raw string) bool {
 		job, derr := decode(raw)
-		if derr != nil || job == nil || !slowJobTypes[job.Type] || job.JobID == "" {
+		if derr != nil || job == nil || !jobspec.IsSlowLLMJob(job.Type) || job.JobID == "" {
 			return false
 		}
 		if job.NotBefore > nowMilli {
@@ -394,17 +403,31 @@ func extractRawJobID(raw string) string {
 	return strings.TrimSpace(partial.JobID)
 }
 
+func (c *Consumer) deadLetterMalformed(ctx context.Context, raw string, decErr error) {
+	badID := extractRawJobID(raw)
+	if badID != "" {
+		_ = c.redis.HDel(ctx, ClaimsKey, badID).Err()
+		_ = c.redis.HDel(ctx, jobspec.ActiveIndexKey(jobspec.QueueLLM), badID).Err()
+		_ = c.redis.HDel(ctx, jobspec.SlowIndexKey(jobspec.QueueLLM), badID).Err()
+		c.writeTicket(ctx, &Job{JobID: badID, Queue: group}, "failed", decErr.Error(), nil)
+	}
+	deadRaw, _ := json.Marshal(map[string]interface{}{
+		"jobId":    badID,
+		"raw":      truncateRunes(raw, 2000),
+		"reason":   "decode_failed",
+		"error":    truncateRunes(decErr.Error(), 500),
+		"failedAt": time.Now().Format("2006-01-02 15:04:05"),
+	})
+	c.pushDeadLetter(ctx, deadRaw)
+}
+
 func (c *Consumer) runOne(ctx context.Context, raw string) {
 	job, err := decode(raw)
 	if err != nil {
-		c.logger.Warn("dropping unparseable job", "error", err)
+		c.logger.Error("dead-lettering unparseable job", "error", err)
 		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		_ = c.redis.LRem(cleanCtx, processingKey(), 1, raw).Err()
-		if badID := extractRawJobID(raw); badID != "" {
-			_ = c.redis.HDel(cleanCtx, ClaimsKey, badID).Err()
-			_ = c.redis.HDel(cleanCtx, jobspec.ActiveIndexKey(jobspec.QueueLLM), badID).Err()
-			_ = c.redis.HDel(cleanCtx, jobspec.SlowIndexKey(jobspec.QueueLLM), badID).Err()
-		}
+		c.deadLetterMalformed(cleanCtx, raw, err)
 		cleanCancel()
 		return
 	}
@@ -416,7 +439,7 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 	c.writeTicket(ctx, job, "running", "", nil)
 	c.logger.Info("job started", "jobId", job.JobID, "type", job.Type)
 	jobTimeout := 20 * time.Minute
-	if slowJobTypes[job.Type] || jobspec.SlowLLMJobTypes[job.Type] {
+	if jobspec.IsSlowLLMJob(job.Type) {
 		jobTimeout = 60 * time.Minute
 	}
 	jobCtx, jobCancel := context.WithTimeout(ctx, jobTimeout)
@@ -428,12 +451,13 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 	defer cleanCancel()
 	ctx = cleanCtx
 
-	if runErr != nil && !jobspec.IsPermanent(runErr) && job.Retries < c.maxRetries {
+	panicked := isPanicJobError(runErr)
+	if runErr != nil && !panicked && !jobspec.IsPermanent(runErr) && job.Retries < c.maxRetries {
 		job.Retries++
 		job.NotBefore = time.Now().Add(c.retryBackoff(job.Retries)).UnixMilli()
 		retryRaw, _ := json.Marshal(job)
 		keys := []string{processingKey(), QueueKeyLLM, ClaimsKey}
-		if slowKey := jobspec.SlowIndexKey(jobspec.QueueLLM); slowKey != "" && jobspec.SlowLLMJobTypes[job.Type] {
+		if slowKey := jobspec.SlowIndexKey(jobspec.QueueLLM); slowKey != "" && jobspec.IsSlowLLMJob(job.Type) {
 			keys = append(keys, slowKey)
 		}
 		moved, rqErr := requeueProcessingScript.Run(ctx, c.redis, keys, raw, string(retryRaw), job.JobID).Int64()
@@ -471,7 +495,7 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 		c.logger.Warn("skipping dead-letter because job already removed from processing", "jobId", job.JobID, "type", job.Type)
 		return
 	}
-	if jobspec.IsPermanent(runErr) {
+	if jobspec.IsPermanent(runErr) && !panicked {
 		if job.JobID != "" {
 			_ = c.redis.HDel(ctx, jobspec.ActiveIndexKey(jobspec.QueueLLM), job.JobID).Err()
 			_ = c.redis.HDel(ctx, jobspec.SlowIndexKey(jobspec.QueueLLM), job.JobID).Err()
@@ -485,22 +509,26 @@ func (c *Consumer) runOne(ctx context.Context, raw string) {
 		_ = c.redis.HDel(ctx, jobspec.SlowIndexKey(jobspec.QueueLLM), job.JobID).Err()
 	}
 	c.writeTicket(ctx, job, "failed", runErr.Error(), nil)
-	deadRaw, _ := json.Marshal(map[string]interface{}{
+	deadPayload := map[string]interface{}{
 		"job":      job,
 		"error":    truncateRunes(runErr.Error(), 500),
 		"failedAt": time.Now().Format("2006-01-02 15:04:05"),
-	})
+	}
+	if panicked {
+		deadPayload["reason"] = "panic"
+	}
+	deadRaw, _ := json.Marshal(deadPayload)
 	c.pushDeadLetter(ctx, deadRaw)
-	c.logger.Error("job dead-lettered", "jobId", job.JobID, "type", job.Type, "error", runErr)
+	c.logger.Error("job dead-lettered", "jobId", job.JobID, "type", job.Type, "panic", panicked, "error", runErr)
 }
 
-// safeHandle 捕获任务 panic（R3），转为永久失败，避免整个 worker 进程退出或反复重试 panic 任务。
+// safeHandle 捕获任务 panic（R3），转为不可重试的 panicJobError 并进入 DLQ，避免进程退出或反复重试崩溃任务。
 func (c *Consumer) safeHandle(ctx context.Context, job Job) (result interface{}, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			c.logger.Error("job panicked", "jobId", job.JobID, "type", job.Type, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
 			result = nil
-			err = jobspec.Permanent(fmt.Errorf("job panic: %v", r))
+			err = &panicJobError{err: fmt.Errorf("job panic: %v", r)}
 		}
 	}()
 	return c.handler(ctx, job)
@@ -527,34 +555,41 @@ func (c *Consumer) pushDeadLetter(ctx context.Context, deadRaw []byte) {
 	_, _ = pipe.Exec(ctx)
 }
 
+func (j *Job) toJobspec() *jobspec.Job {
+	if j == nil {
+		return nil
+	}
+	q := strings.TrimSpace(j.Queue)
+	if q == "" {
+		q = group
+	}
+	return &jobspec.Job{
+		Type:       j.Type,
+		Payload:    j.Payload,
+		JobID:      j.JobID,
+		Queue:      q,
+		EnqueuedAt: j.EnqueuedAt,
+		Retries:    j.Retries,
+		NotBefore:  j.NotBefore,
+	}
+}
+
 func buildTicketPayload(job *Job, status, errText string, result interface{}) map[string]interface{} {
-	ticket := map[string]interface{}{
-		"accepted":   true,
-		"jobId":      job.JobID,
-		"type":       job.Type,
-		"queue":      group,
-		"status":     status,
-		"enqueuedAt": job.EnqueuedAt,
-		"retries":    job.Retries,
-	}
-	if job.NotBefore > 0 {
-		ticket["notBefore"] = job.NotBefore
-	}
-	if result != nil {
-		ticket["resultPreview"] = truncateRunes(fmt.Sprint(result), 240)
-	}
-	if errText != "" {
-		ticket["error"] = truncateRunes(errText, 500)
-	}
-	return ticket
+	return jobspec.BuildTicketPayload(job.toJobspec(), status, errText, result, "")
 }
 
 func (c *Consumer) writeTicket(ctx context.Context, job *Job, status, errText string, result interface{}) {
 	if job == nil || job.JobID == "" {
 		return
 	}
-	raw, _ := json.Marshal(buildTicketPayload(job, status, errText, result))
-	_ = c.redis.SetEx(ctx, fmt.Sprintf(TicketKeyFmt, job.JobID), raw, time.Duration(TicketTTLSeconds)*time.Second).Err()
+	key := fmt.Sprintf(TicketKeyFmt, job.JobID)
+	existingUserID := ""
+	if existingRaw, err := c.redis.Get(ctx, key).Result(); err == nil {
+		existingUserID = jobspec.ExtractTicketUserID(existingRaw)
+	}
+	payload := jobspec.BuildTicketPayload(job.toJobspec(), status, errText, result, existingUserID)
+	raw, _ := json.Marshal(payload)
+	_ = c.redis.SetEx(ctx, key, raw, time.Duration(TicketTTLSeconds)*time.Second).Err()
 }
 
 func (c *Consumer) claim(ctx context.Context, job *Job) {
@@ -585,11 +620,12 @@ func (c *Consumer) recoverStale(ctx context.Context) error {
 	for _, raw := range entries {
 		job, decErr := decode(raw)
 		if decErr != nil || job == nil {
-			_ = c.redis.LRem(ctx, processingKey(), 1, raw).Err()
-			if badID := extractRawJobID(raw); badID != "" {
-				_ = c.redis.HDel(ctx, ClaimsKey, badID).Err()
-				_ = c.redis.HDel(ctx, jobspec.ActiveIndexKey(jobspec.QueueLLM), badID).Err()
-				_ = c.redis.HDel(ctx, jobspec.SlowIndexKey(jobspec.QueueLLM), badID).Err()
+			removed, _ := c.redis.LRem(ctx, processingKey(), 1, raw).Result()
+			if removed > 0 {
+				if decErr == nil {
+					decErr = errors.New("decoded nil job")
+				}
+				c.deadLetterMalformed(ctx, raw, decErr)
 			}
 			continue
 		}

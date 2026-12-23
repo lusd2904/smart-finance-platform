@@ -273,6 +273,58 @@ func (db *DB) OperatorMenuIDs(ctx context.Context, operatorID int64) (map[int64]
 	return out, rows.Err()
 }
 
+// RoleMenuIDsByRoleIDs 返回目标角色集合关联的全部去重 menu_id（用于防越权授予角色）。
+func (db *DB) RoleMenuIDsByRoleIDs(ctx context.Context, roleIDs []int64) ([]int64, error) {
+	if len(roleIDs) == 0 {
+		return nil, nil
+	}
+	placeholders := strings.Repeat("?,", len(roleIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]interface{}, len(roleIDs))
+	for i, id := range roleIDs {
+		args[i] = id
+	}
+	rows, err := db.QueryContext(ctx, `
+		SELECT DISTINCT rm.menu_id
+		FROM sys_role_menu rm
+		WHERE rm.role_id IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var mid int64
+		if err := rows.Scan(&mid); err != nil {
+			return nil, err
+		}
+		ids = append(ids, mid)
+	}
+	return ids, rows.Err()
+}
+
+// OperatorDataScopes 返回操作者当前持有且启用的角色的数据权限范围列表（空值归一化为 "5"）。
+func (db *DB) OperatorDataScopes(ctx context.Context, operatorID int64) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT DISTINCT COALESCE(NULLIF(TRIM(r.data_scope), ''), '5')
+		FROM sys_user_role ur
+		JOIN sys_role r ON ur.role_id = r.role_id AND r.status='0' AND r.del_flag='0'
+		WHERE ur.user_id = ?`, operatorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var scopes []string
+	for rows.Next() {
+		var ds string
+		if err := rows.Scan(&ds); err != nil {
+			return nil, err
+		}
+		scopes = append(scopes, strings.TrimSpace(ds))
+	}
+	return scopes, rows.Err()
+}
+
 func (db *DB) GetRoleDeptIDs(ctx context.Context, roleID int64) ([]int64, error) {
 	rows, err := db.QueryContext(ctx, `SELECT dept_id FROM sys_role_dept WHERE role_id=?`, roleID)
 	if err != nil {

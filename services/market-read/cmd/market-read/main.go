@@ -70,7 +70,13 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", srv.Health)
-	mux.Handle("/metrics", reg.Handler())
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if !reg.Authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		reg.Handler().ServeHTTP(w, r)
+	})
 	mux.Handle("/readyz", metrics.ReadyzHandler(
 		"market-read",
 		metrics.Check{Name: "mysql", Fn: func(ctx context.Context) error { return heatStore.DB().PingContext(ctx) }},
@@ -120,7 +126,7 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 	shutdownCancel()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	_ = server.Shutdown(ctx)
 	influxClient.Close()

@@ -25,8 +25,8 @@ func (d *DB) contentFallback(ctx context.Context, symbol, market, contentType st
 		rows, err := d.sql.QueryContext(ctx, `
 SELECT fiscal_period, form, accession_no, filed_at, release_url, cik, eps_actual, eps_estimate, status
 FROM research_earnings_calendar
-WHERE symbol = ? AND market = ? AND (accession_no IS NOT NULL OR release_url IS NOT NULL)
-ORDER BY COALESCE(filed_at, expected_date) DESC LIMIT ?`, strings.ToUpper(symbol), market, limit)
+WHERE symbol = ? AND (accession_no IS NOT NULL OR release_url IS NOT NULL)
+ORDER BY COALESCE(filed_at, expected_date) DESC LIMIT ?`, strings.ToUpper(symbol), limit)
 		if err != nil {
 			return nil, ""
 		}

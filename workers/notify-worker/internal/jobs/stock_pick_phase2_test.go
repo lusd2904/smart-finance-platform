@@ -69,7 +69,7 @@ func TestLoadHighRiskEventBlocksFiltersRevokedAndNormalizesHK(t *testing.T) {
 			db := sql.OpenDB(c)
 			defer db.Close()
 			got := (&Service{db: db}).loadHighRiskEventBlocks(context.Background(), "HK", []string{"0700.HK"}, "2026-12-16")
-			if len(got) != 1 || got["700"].EventType != "earnings_warning" {
+			if len(got) != 1 || got[pickSymbolKey("HK", "0700.HK")].EventType != "earnings_warning" {
 				t.Fatalf("unexpected normalized block map: %#v", got)
 			}
 			if len(c.queries) != tc.wantQueries {
@@ -274,5 +274,84 @@ func TestReplaceStockPickItemsDebateSchemaFallback(t *testing.T) {
 				t.Fatalf("unexpected new schema retry: %v", c.queries)
 			}
 		})
+	}
+}
+
+func TestPickTieringNeverUpgradesAIRecommendationAndDegradedGuardBlocksBuy(t *testing.T) {
+	rows := []map[string]interface{}{
+		{"symbol": "AAPL", "pickScore": 92.0, "recommendation": "关注", "stance": "偏多", "source": "ai", "confidence": 85, "metrics": map[string]interface{}{}, "tags": []string{}},
+		{"symbol": "MSFT", "pickScore": 90.0, "recommendation": "观望", "stance": "中性", "source": "ai", "confidence": 70, "metrics": map[string]interface{}{}, "tags": []string{}},
+		{"symbol": "NVDA", "pickScore": 88.0, "recommendation": "买入", "stance": "偏多", "source": "ai", "confidence": 88, "metrics": map[string]interface{}{}, "tags": []string{}},
+		{"symbol": "AMZN", "pickScore": 84.0, "recommendation": "关注", "stance": "偏多", "source": "rule", "confidence": 82, "metrics": map[string]interface{}{}, "tags": []string{}},
+	}
+	applyPickTieringWithRegime(rows, 62.0, "bull")
+	if rows[0]["recommendation"] != "关注" {
+		t.Fatalf("AI 关注 must NEVER be upgraded to 买入 by tiering: %+v", rows[0])
+	}
+	if rows[1]["recommendation"] != "观望" {
+		t.Fatalf("AI 观望 must NEVER be upgraded by tiering: %+v", rows[1])
+	}
+	if rows[2]["recommendation"] != "买入" {
+		t.Fatalf("high-score AI 买入 should remain 买入 under bull regime: %+v", rows[2])
+	}
+	if rows[3]["recommendation"] != "买入" {
+		t.Fatalf("rule candidate >= buyTh should become 买入: %+v", rows[3])
+	}
+
+	// Degraded run guard must forbid issuing high-confidence 买入.
+	applyDegradedBuyGuard(rows, []string{"high_risk_events: connection refused"})
+	for _, r := range rows {
+		if r["recommendation"] == "买入" {
+			t.Fatalf("degraded run must not emit 买入: %+v", r)
+		}
+		if intFrom(r["confidence"]) > 65 {
+			t.Fatalf("degraded run must cap confidence <= 65: %+v", r)
+		}
+	}
+	if !strings.Contains(stringFrom(rows[2]["riskWarning"]), "数据降级风控") {
+		t.Fatalf("expected degraded risk warning on downgraded row: %+v", rows[2])
+	}
+	if m, _ := rows[2]["metrics"].(map[string]interface{}); m["runDegraded"] != true {
+		t.Fatalf("expected metrics.runDegraded=true: %+v", rows[2])
+	}
+}
+
+func TestPickP5MacroDefenseUsesTradeDateInsteadOfCurdate(t *testing.T) {
+	var seenQuery string
+	var seenArgs []driver.NamedValue
+	conn := &p12Connector{
+		query: func(q string, args []driver.NamedValue) (driver.Rows, error, bool) {
+			if strings.Contains(q, "market_macro_event") {
+				seenQuery = q
+				seenArgs = append([]driver.NamedValue(nil), args...)
+				return &symbolPhase3Rows{cols: []string{"title"}, data: [][]driver.Value{{"FOMC Rate Decision"}}}, nil, true
+			}
+			return nil, nil, false
+		},
+	}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+
+	events, scale := pickP5MacroDefense(context.Background(), db, "US", "2026-08-15")
+	if len(events) != 1 || events[0] != "FOMC Rate Decision" || scale >= 1 {
+		t.Fatalf("expected macro defense active when high-impact macro event exists: events=%v scale=%v", events, scale)
+	}
+	if strings.Contains(strings.ToUpper(seenQuery), "CURDATE()") {
+		t.Fatalf("pickP5MacroDefense must use explicit tradeDate parameter instead of CURDATE(): %s", seenQuery)
+	}
+	if len(seenArgs) < 3 || seenArgs[0].Value != "2026-08-15" || seenArgs[1].Value != "2026-08-15" || seenArgs[2].Value != "US" {
+		t.Fatalf("expected args [2026-08-15, 2026-08-15, US], got %+v", seenArgs)
+	}
+}
+
+func TestLookupPickMLPredAlignsHKSymbolAliases(t *testing.T) {
+	preds := map[string]pickMLPred{
+		pickSymbolKey("HK", "0700.HK"): {EnsembleScore: 81.5, CalibratedProb: 0.72},
+	}
+	for _, sym := range []string{"00700.HK", "0700.HK", "700.HK", "00700"} {
+		p, ok := lookupPickMLPred(preds, "HK", sym)
+		if !ok || p.EnsembleScore != 81.5 {
+			t.Fatalf("lookupPickMLPred(%q) failed: ok=%v pred=%+v", sym, ok, p)
+		}
 	}
 }

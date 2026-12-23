@@ -56,9 +56,9 @@ jobs:
           working-directory: ${{ matrix.module }}
           args: --config=${{ github.workspace }}/.golangci.yml --timeout=5m
       - name: govulncheck
-        # FIX 2026-11-23 (S12/E1a): runner 与容器均已升级 Go 1.26，13 模块全量阻断漏洞。
+        # FIX 2026-11-23 (S12/E1a) / 2026-12-23 (ARCH-10): runner 与容器均已升级 Go 1.26，固定 govulncheck 发布版本，13 模块全量阻断漏洞。
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           "$(go env GOPATH)/bin/govulncheck" ./...
 
   # 仓库治理静态门禁：校验架构不变量、jobspec/worker 对齐、SQL/Compose/Nginx 契约与文档健康。
@@ -74,6 +74,108 @@ jobs:
         run: |
           python3 -m unittest scripts/test_repo_guard.py -v
           python3 scripts/repo_guard.py
+
+  # FIX 2026-12-23 (ARCH-04/ARCH-10): 真实 MySQL 8.0 实库执行全量基线 + 增量 SQL 迁移与二次重跑幂等校验。
+  sql-migration-smoke:
+    name: SQL migration smoke (MySQL 8.0)
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci
+          MYSQL_DATABASE: sentiment-ai
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="sh -c 'MYSQL_PWD=ci mysqladmin ping -h 127.0.0.1 -uroot --silent'"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Install PyMySQL & cryptography
+        run: python3 -m pip install --no-cache-dir pymysql==1.1.1 "cryptography>=43,<47"
+      - name: Load baseline SQL and verify full migration + idempotency
+        env:
+          MYSQL_ROOT_PASSWORD: ci
+        run: |
+          python3 - <<'PY'
+          import sys
+          import time
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          import sql_migrate
+
+          backend = None
+          last_err = None
+          for _ in range(30):
+              try:
+                  backend = sql_migrate.PymysqlBackend("127.0.0.1", 3306, "root", "ci", "sentiment-ai")
+                  backend.query("SELECT 1")
+                  break
+              except Exception as exc:
+                  last_err = exc
+                  time.sleep(1)
+          if backend is None:
+              raise SystemExit(f"MySQL not ready: {last_err}")
+
+          backend.execute("ALTER DATABASE `sentiment-ai` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci")
+          for name in sql_migrate.BASELINE_FILES:
+              backend.run_script((Path("sql") / name).read_bytes())
+          print(f"ok: loaded {len(sql_migrate.BASELINE_FILES)} baseline SQL files")
+          PY
+          python3 scripts/sql_migrate.py apply --host 127.0.0.1 --port 3306 --user root --database sentiment-ai
+          python3 scripts/sql_migrate.py apply --strict-checksum --host 127.0.0.1 --port 3306 --user root --database sentiment-ai
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          import sql_migrate
+
+          backend = sql_migrate.PymysqlBackend("127.0.0.1", 3306, "root", "ci", "sentiment-ai")
+          for name in ("fix-20261223-critical-review-hardening.sql", "fix-20261224-bark-push.sql"):
+              path = Path("sql") / name
+              if path.exists():
+                  backend.run_script(path.read_bytes())
+                  print(f"ok: idempotent replay verified for {name}")
+          PY
+
+  # FIX 2026-12-23 (ARCH-10): 统一运行全部脚本 Python/Node 单测与 Shell 语法/ShellCheck 门禁。
+  scripts-and-shell-check:
+    name: Scripts unit tests & shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+      - name: Run all scripts Python unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Run all scripts Node (.mjs) unit tests
+        run: |
+          for f in scripts/test_*.mjs; do
+            echo "==> node $f"
+            node "$f"
+          done
+      - name: Syntax check & ShellCheck on shell scripts
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          shopt -s nullglob
+          SH_FILES=(scripts/*.sh deploy/prod/*.sh)
+          bash -n "${SH_FILES[@]}"
+          shellcheck -S error -s bash "${SH_FILES[@]}"
+          python3 -m py_compile deploy/prod/sfp-rotate/rotate.py
 
   # FIX 2026-11-22 (E1a): 密钥泄露扫描（配合仓库根目录 .gitleaksignore）。
   secret-scan:
@@ -166,7 +268,12 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dependencies
-        run: python3 -m pip install --no-cache-dir pymysql==1.1.1 numpy==2.1.3 scipy==1.14.1 scikit-learn==1.5.2 lightgbm==4.5.0
+        run: |
+          if [ -f algo/sfp-algo/requirements.txt ]; then
+            python3 -m pip install --no-cache-dir -r algo/sfp-algo/requirements.txt
+          else
+            python3 -m pip install --no-cache-dir pymysql==1.1.1 numpy==2.1.3 scipy==1.14.1 scikit-learn==1.5.2 lightgbm==4.5.0
+          fi
       - name: Run unit tests
         run: python3 -m unittest discover -s algo/sfp-algo -v
 
@@ -367,6 +474,9 @@ jobs:
   image-build:
     name: Docker image build & smoke
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Verify frontend lockfile is committed
@@ -609,3 +719,34 @@ jobs:
               sys.exit(1)
           print("ok: sfp-quant-worker does not wait on sentiment-influxdb")
           '
+      - name: Login to GitHub Container Registry (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push immutable <git-sha7> images to GHCR (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          OWNER_LC="${GITHUB_REPOSITORY_OWNER,,}"
+          SHA7="${GITHUB_SHA::7}"
+          declare -A IMAGE_MAP=(
+            ["sfp-market-worker:ci"]="sfp-market-worker"
+            ["sfp-quant-worker:ci"]="sfp-quant-worker"
+            ["sfp-scheduler:ci"]="sfp-scheduler"
+            ["sfp-backend:ci"]="sfp-backend"
+            ["sfp-intel:ci"]="sfp-intel"
+            ["sentiment-market-read:ci"]="sentiment-market-read"
+            ["sentiment-trade-api:ci"]="sentiment-trade-api"
+            ["sentiment-data-api:ci"]="sentiment-data-api"
+            ["sfp-notify-worker:ci"]="sfp-notify-worker"
+            ["sfp-algo:ci"]="sfp-algo"
+            ["smart-finance-frontend:ci"]="sentiment-frontend"
+          )
+          for src in "${!IMAGE_MAP[@]}"; do
+            dest="ghcr.io/${OWNER_LC}/${IMAGE_MAP[$src]}:${SHA7}"
+            echo "==> pushing ${dest}"
+            docker tag "$src" "$dest"
+            docker push "$dest"
+          done

@@ -257,14 +257,13 @@ func xbrlP4PeriodEnd(text, title, filed string) string {
 			}
 		}
 	}
-	year := 0
+	titleYear := 0
 	if idx := strings.Index(title, "年"); idx >= 4 {
-		year, _ = strconv.Atoi(title[idx-4 : idx])
+		titleYear, _ = strconv.Atoi(title[idx-4 : idx])
 	}
-	if len(filed) >= 4 {
-		if year == 0 {
-			year, _ = strconv.Atoi(filed[:4])
-		}
+	year := titleYear
+	if year == 0 && len(filed) >= 4 {
+		year, _ = strconv.Atoi(filed[:4])
 	}
 	if year == 0 {
 		return ""
@@ -286,9 +285,11 @@ func xbrlP4PeriodEnd(text, title, filed string) string {
 		return fmt.Sprintf("%04d-12-31", year)
 	}
 	if strings.Contains(all, "年度") || strings.Contains(strings.ToLower(all), "annual") {
-		if len(filed) >= 4 {
-			if filingYear, err := strconv.Atoi(filed[:4]); err == nil {
-				year = filingYear
+		// 严格保留标题中的报告年份（如 2026 年 3 月披露的《2025年年度报告》对应 2025-12-31）；
+		// 仅在标题无年份时按披露月份推断上一年年度报告。
+		if titleYear == 0 && len(filed) >= 7 {
+			if fm, ferr := strconv.Atoi(filed[5:7]); ferr == nil && fm <= 5 {
+				year--
 			}
 		}
 		return fmt.Sprintf("%04d-12-31", year)
@@ -367,6 +368,16 @@ func extractFinancialSnapshotFromText(sym, mkt, filedDate, form, filingURL, plai
 	return []XBRLFinancialPeriod{p}
 }
 
+const minHKCNFilingBodyRunes = 30
+
+func isSufficientFilingBody(body, title string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || strings.EqualFold(trimmed, strings.TrimSpace(title)) {
+		return false
+	}
+	return len([]rune(trimmed)) >= minHKCNFilingBodyRunes
+}
+
 // FetchHKEXLatestFiling queries HKEXnews disclosure feed for latest earnings announcements.
 func FetchHKEXLatestFiling(ctx context.Context, db *sql.DB, sym string, maxChars int) (*MarketResearchFiling, error) {
 	code := hkNumericCode(sym)
@@ -422,8 +433,9 @@ func FetchHKEXLatestFiling(ctx context.Context, db *sql.DB, sym string, maxChars
 				}
 			}
 		}
-		if strings.TrimSpace(docText) == "" {
-			docText = it.Title
+		if !isSufficientFilingBody(docText, it.Title) {
+			// Fail-closed: never fall back to using the announcement title as the full financial filing.
+			continue
 		}
 		docText = rrTrunc(docText, maxChars)
 		filedDate := time.Now().UTC().Format("2006-01-02")
@@ -505,8 +517,9 @@ func FetchCNINFOLatestFiling(ctx context.Context, db *sql.DB, sym string, maxCha
 				}
 			}
 		}
-		if strings.TrimSpace(docText) == "" {
-			docText = title
+		if !isSufficientFilingBody(docText, title) {
+			// Fail-closed: never substitute a short title when the filing body failed to parse.
+			continue
 		}
 		docText = rrTrunc(docText, maxChars)
 		filedDate := time.Now().UTC().Format("2006-01-02")

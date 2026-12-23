@@ -6,6 +6,10 @@ import (
 	"strings"
 )
 
+// DefaultRebalanceBuffer is the default 0-100 score buffer granted to prior holdings
+// when PriorHoldings is supplied without an explicit score-scale buffer.
+const DefaultRebalanceBuffer = 3.0
+
 // DatedReturn associates a daily return with its trading date.
 type DatedReturn struct {
 	Date string
@@ -261,9 +265,130 @@ func normalizedSymbol(symbol string) string {
 	return strings.ToUpper(strings.TrimSpace(symbol))
 }
 
+func normalizedIndustryKey(industry string) string {
+	if ind := normIndustry(industry); ind != "" {
+		return ind
+	}
+	return "__OTHER__"
+}
+
 // ledoitWolfCovariance builds a PSD covariance estimate shrunk toward a
-// constant-correlation target. Unequal histories are aligned on their tails.
-func ledoitWolfCovariance(series [][]float64) [][]float64 {
+// constant-correlation target. When candidates supply DatedReturns, return
+// series are strictly aligned on common trading dates via hash intersection
+// so suspensions or calendar gaps never misalign pairs.
+func ledoitWolfCovariance(cands []PortfolioCandidate) [][]float64 {
+	n := len(cands)
+	if n == 0 {
+		return nil
+	}
+	datedCount := 0
+	for _, c := range cands {
+		if len(c.DatedReturns) > 0 {
+			datedCount++
+		}
+	}
+	if datedCount > 0 {
+		if aligned, ok := alignCommonDatedReturns(cands); ok && len(aligned) == n && len(aligned[0]) >= 10 {
+			return ledoitWolfFromAligned(aligned)
+		}
+		return pairwiseDatedCovariance(cands)
+	}
+	series := make([][]float64, n)
+	for i, c := range cands {
+		series[i] = c.Returns
+	}
+	return ledoitWolfFromSeries(series)
+}
+
+func alignCommonDatedReturns(cands []PortfolioCandidate) ([][]float64, bool) {
+	n := len(cands)
+	if n == 0 {
+		return nil, false
+	}
+	maps := make([]map[string]float64, n)
+	for i, c := range cands {
+		if len(c.DatedReturns) == 0 {
+			return nil, false
+		}
+		m := make(map[string]float64, len(c.DatedReturns))
+		for _, r := range c.DatedReturns {
+			d := normBarDate(r.Date)
+			if d == "" || !isFinite(r.Ret) {
+				continue
+			}
+			if _, exists := m[d]; !exists {
+				m[d] = r.Ret
+			}
+		}
+		if len(m) < 2 {
+			return nil, false
+		}
+		maps[i] = m
+	}
+	common := make([]string, 0, len(maps[0]))
+	for d := range maps[0] {
+		inAll := true
+		for i := 1; i < n; i++ {
+			if _, ok := maps[i][d]; !ok {
+				inAll = false
+				break
+			}
+		}
+		if inAll {
+			common = append(common, d)
+		}
+	}
+	if len(common) < 2 {
+		return nil, false
+	}
+	sort.Strings(common)
+	aligned := make([][]float64, n)
+	for i := 0; i < n; i++ {
+		row := make([]float64, len(common))
+		for k, d := range common {
+			row[k] = maps[i][d]
+		}
+		aligned[i] = row
+	}
+	return aligned, true
+}
+
+func pairwiseDatedCovariance(cands []PortfolioCandidate) [][]float64 {
+	n := len(cands)
+	std := make([]float64, n)
+	for i, c := range cands {
+		rets := candidateReturnSlice(c)
+		if len(rets) >= 2 {
+			sd := sampleStd(rets)
+			if isFinitePositive(sd) {
+				std[i] = sd
+				continue
+			}
+		}
+		std[i] = resolveCandidateVol(c) / math.Sqrt(252.0)
+	}
+	// Pairwise date-aligned correlations shrunk toward identity (shrink=0.35) to keep PSD.
+	const diagShrink = 0.35
+	cov := make([][]float64, n)
+	for i := range cov {
+		cov[i] = make([]float64, n)
+		cov[i][i] = math.Max(std[i]*std[i], 1e-8)
+	}
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			rho := 0.0
+			if c, ok := candidateCorrelation(cands[i], cands[j]); ok {
+				rho = c
+			}
+			rho *= (1.0 - diagShrink)
+			cov[i][j] = rho * std[i] * std[j]
+			cov[j][i] = cov[i][j]
+		}
+	}
+	return cov
+}
+
+func ledoitWolfFromSeries(series [][]float64) [][]float64 {
 	n := len(series)
 	if n == 0 {
 		return nil
@@ -283,9 +408,28 @@ func ledoitWolfCovariance(series [][]float64) [][]float64 {
 		return cov
 	}
 	aligned := make([][]float64, n)
-	mu := make([]float64, n)
 	for i, s := range series {
 		aligned[i] = s[len(s)-obs:]
+	}
+	return ledoitWolfFromAligned(aligned)
+}
+
+func ledoitWolfFromAligned(aligned [][]float64) [][]float64 {
+	n := len(aligned)
+	if n == 0 {
+		return nil
+	}
+	obs := len(aligned[0])
+	if obs < 2 {
+		cov := make([][]float64, n)
+		for i := range cov {
+			cov[i] = make([]float64, n)
+			cov[i][i] = 0.06 * 0.06
+		}
+		return cov
+	}
+	mu := make([]float64, n)
+	for i := range aligned {
 		mu[i] = meanSlice(aligned[i])
 	}
 	cov := make([][]float64, n)
@@ -361,6 +505,36 @@ func ledoitWolfCovariance(series [][]float64) [][]float64 {
 	return cov
 }
 
+// scaleCovarianceToEffRisk preserves the PSD correlation structure of cov while
+// calibrating each diagonal variance to effRisks[i]^2 so explicit Volatility and
+// downside/tail risk metrics enter ERC once without double-penalizing budgets.
+func scaleCovarianceToEffRisk(cov [][]float64, effRisks []float64) [][]float64 {
+	n := len(effRisks)
+	out := make([][]float64, n)
+	for i := 0; i < n; i++ {
+		out[i] = make([]float64, n)
+		si := math.Max(effRisks[i], 0.06)
+		out[i][i] = si * si
+	}
+	if len(cov) != n {
+		return out
+	}
+	for i := 0; i < n; i++ {
+		si := math.Max(effRisks[i], 0.06)
+		for j := i + 1; j < n; j++ {
+			sj := math.Max(effRisks[j], 0.06)
+			den := math.Sqrt(math.Max(cov[i][i], 1e-12) * math.Max(cov[j][j], 1e-12))
+			rho := 0.0
+			if den > 0 {
+				rho = clamp(cov[i][j]/den, -0.99, 0.99)
+			}
+			out[i][j] = rho * si * sj
+			out[j][i] = out[i][j]
+		}
+	}
+	return out
+}
+
 func ercCoordinateDescent(cov [][]float64, budgets []float64, iterations int) []float64 {
 	n := len(cov)
 	if n == 0 {
@@ -423,8 +597,8 @@ func projectPortfolioWeights(preferred []float64, lower, target float64, upper [
 		out[i] = lower
 	}
 	group := func(i int) string {
-		if i < len(industries) && strings.TrimSpace(industries[i]) != "" {
-			return strings.TrimSpace(industries[i])
+		if i < len(industries) {
+			return normalizedIndustryKey(industries[i])
 		}
 		return "__OTHER__"
 	}
@@ -511,7 +685,36 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 		}
 	}
 	priorEnabled := len(prior) > 0
-	bufferEnabled := priorEnabled && (opts.RebalanceBuffer > 0 || opts.TurnoverPenalty > 0)
+	maxAbsScore := 0.0
+	for _, c := range cands {
+		if isFinite(c.Score) && math.Abs(c.Score) > maxAbsScore {
+			maxAbsScore = math.Abs(c.Score)
+		}
+	}
+	rebalanceBuffer := opts.RebalanceBuffer
+	turnoverPenalty := opts.TurnoverPenalty
+	if priorEnabled {
+		// Calibrate RebalanceBuffer / TurnoverPenalty to the 0..100 score scale:
+		// fractional inputs like 0.02 (from legacy ratio configs) scale to 2.0 points,
+		// and unspecified buffers on 0..100 score inputs default to DefaultRebalanceBuffer (3.0).
+		if maxAbsScore > 10 {
+			if rebalanceBuffer > 0 && rebalanceBuffer < 0.5 {
+				rebalanceBuffer *= 100.0
+			} else if rebalanceBuffer == 0 && turnoverPenalty == 0 {
+				rebalanceBuffer = DefaultRebalanceBuffer
+			}
+			if turnoverPenalty > 0 && turnoverPenalty < 0.5 {
+				turnoverPenalty *= 100.0
+			}
+		}
+		if rebalanceBuffer < 0 {
+			rebalanceBuffer = 0
+		}
+		if turnoverPenalty < 0 {
+			turnoverPenalty = 0
+		}
+	}
+	bufferEnabled := priorEnabled && (rebalanceBuffer > 0 || turnoverPenalty > 0)
 	priorWeightSum := 0.0
 	allUnitWeights := priorEnabled
 	for _, weight := range prior {
@@ -569,9 +772,9 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 				return score
 			}
 			if _, held := prior[normalizedSymbol(c.Symbol)]; held {
-				return score + opts.RebalanceBuffer
+				return score + rebalanceBuffer
 			}
-			return score - opts.TurnoverPenalty
+			return score - turnoverPenalty
 		}
 		ai, aj := adjustedScore(sorted[i]), adjustedScore(sorted[j])
 		if ai != aj {
@@ -610,11 +813,11 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 	}
 
 	for _, c := range sorted {
-		ind := strings.TrimSpace(c.Industry)
+		ind := normalizedIndustryKey(c.Industry)
 		vol, downsideVol, cvar95, effRisk := resolveCandidateRiskMetrics(c)
 		mc, cw := maxCorrWithSelected(c)
 		corrPen := mc > opts.CorrThreshold
-		indFull := ind != "" && indCnt[ind] >= opts.MaxIndustryCount
+		indFull := indCnt[ind] >= opts.MaxIndustryCount
 		if len(selected) >= opts.MaxPicks {
 			break
 		}
@@ -624,9 +827,7 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 			})
 			continue
 		}
-		if ind != "" {
-			indCnt[ind]++
-		}
+		indCnt[ind]++
 		selected = append(selected, selectedItem{
 			cand: c, vol: vol, downsideVol: downsideVol, cvar95: cvar95, effRisk: effRisk, maxCorr: mc, corrWith: cw, corrPenalized: false,
 		})
@@ -636,20 +837,16 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 		if len(selected) >= opts.MaxPicks {
 			break
 		}
-		if item.industryDeferred {
-			ind := strings.TrimSpace(item.cand.Industry)
-			if ind != "" && indCnt[ind] >= opts.MaxIndustryCount {
-				continue
-			}
+		ind := normalizedIndustryKey(item.cand.Industry)
+		if item.industryDeferred && indCnt[ind] >= opts.MaxIndustryCount {
+			continue
 		}
 		mc, cw := maxCorrWithSelected(item.cand)
 		item.maxCorr = mc
 		item.corrWith = cw
 		item.corrPenalized = mc > opts.CorrThreshold
 		selected = append(selected, item)
-		if ind := strings.TrimSpace(item.cand.Industry); ind != "" {
-			indCnt[ind]++
-		}
+		indCnt[ind]++
 	}
 
 	n := len(selected)
@@ -658,42 +855,25 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 		return res
 	}
 
-	// Risk Parity 初始权重（1 / effective tail risk），高相关补位标的额外 0.65x 惩罚
-	relW := make([]float64, n)
-	var sumW float64
-	for i := range selected {
-		w := 1.0 / math.Max(selected[i].effRisk, 0.06)
-		if selected[i].corrPenalized {
-			w *= 0.65
-			res.CorrPenalizedCnt++
-		}
-		relW[i] = w
-		sumW += w
-	}
-	if sumW > 0 {
-		for i := range relW {
-			relW[i] /= sumW
-		}
-	}
-	returns := make([][]float64, n)
+	// ERC 风险平价：风险预算 budgets 仅与信号强度及高相关惩罚挂钩（不再二次除以 effRisk），
+	// 协方差矩阵保留按公共日期交集对齐后的 Ledoit-Wolf 相关结构，并将对角风险校准为 effRisk^2。
+	selectedCands := make([]PortfolioCandidate, n)
+	effRisks := make([]float64, n)
 	budgets := make([]float64, n)
 	for i, it := range selected {
-		returns[i] = candidateReturnSlice(it.cand)
-		budgets[i] = math.Max(0.05, (1.0+0.01*clamp(it.cand.Score-50, -30, 30))/math.Max(it.effRisk, 0.06))
-	}
-	if cov := ledoitWolfCovariance(returns); len(cov) == n {
-		relW = ercCoordinateDescent(cov, budgets, 80)
-	}
-
-	// 检查各行业是否足以在 MaxIndustryWeight 内把全权重分散完毕，避免无可分散对象时死循环
-	distinctNonEmptyInd := map[string]bool{}
-	for _, it := range selected {
-		ind := strings.TrimSpace(it.cand.Industry)
-		if ind == "" {
-			ind = "__OTHER_" + it.cand.Symbol
+		selectedCands[i] = it.cand
+		effRisks[i] = it.effRisk
+		budget := math.Max(0.05, 1.0+0.01*clamp(it.cand.Score-50, -30, 30))
+		if it.corrPenalized {
+			budget *= 0.65
+			res.CorrPenalizedCnt++
 		}
-		distinctNonEmptyInd[ind] = true
+		budgets[i] = budget
 	}
+	rawCov := ledoitWolfCovariance(selectedCands)
+	effCov := scaleCovarianceToEffRisk(rawCov, effRisks)
+	relW := ercCoordinateDescent(effCov, budgets, 80)
+
 	canEnforceIndCap := opts.MaxIndustryWeight < 1
 
 	minBound := math.Min(opts.MinSingleWeight, 1.0/float64(n))
@@ -717,17 +897,14 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 	}
 	capacity := upperSum
 	if canEnforceIndCap {
-		industryCounts := make(map[string]int, len(distinctNonEmptyInd))
-		for _, it := range selected {
-			ind := strings.TrimSpace(it.cand.Industry)
-			if ind == "" {
-				ind = "__OTHER_" + it.cand.Symbol
-			}
-			industryCounts[ind]++
+		indUpperSums := make(map[string]float64, n)
+		for i, it := range selected {
+			ind := normalizedIndustryKey(it.cand.Industry)
+			indUpperSums[ind] += upperBounds[i]
 		}
 		indCap := 0.0
-		for _, count := range industryCounts {
-			indCap += math.Min(float64(count)*maxBound, opts.MaxIndustryWeight)
+		for _, indUpper := range indUpperSums {
+			indCap += math.Min(indUpper, opts.MaxIndustryWeight)
 		}
 		if indCap > 0 && indCap < capacity {
 			capacity = indCap
@@ -743,7 +920,7 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 	}
 	industries := make([]string, n)
 	for i, it := range selected {
-		industries[i] = it.cand.Industry
+		industries[i] = normalizedIndustryKey(it.cand.Industry)
 	}
 	targetGross := opts.GrossExposure * capacity
 	for i := range upperBounds {
@@ -753,11 +930,7 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 	industryCapAbsolute := industryCap * opts.GrossExposure
 	industryCount := map[string]int{}
 	for _, ind := range industries {
-		key := strings.TrimSpace(ind)
-		if key == "" {
-			key = "__OTHER__"
-		}
-		industryCount[key]++
+		industryCount[ind]++
 	}
 	for _, count := range industryCount {
 		minAbsolute = math.Min(minAbsolute, industryCapAbsolute/float64(count))
@@ -767,17 +940,15 @@ func ConstructPortfolio(cands []PortfolioCandidate, opts PortfolioOptions) Portf
 	}
 	targetWeights := projectPortfolioWeights(relW, minAbsolute, targetGross, upperBounds, industries, industryCapAbsolute)
 
-	// 计算最终组合目标权重与行业聚集度指标
+	// 计算最终组合目标权重与行业聚集度指标（空行业统一按 __OTHER__ 统计）
 	indFinal := map[string]float64{}
 	allocs := make([]PortfolioAllocation, n)
 	gross := 0.0
 	for i, it := range selected {
 		tw := targetWeights[i]
 		gross += tw
-		ind := strings.TrimSpace(it.cand.Industry)
-		if ind != "" {
-			indFinal[ind] += tw / math.Max(opts.GrossExposure, 1e-12)
-		}
+		ind := normalizedIndustryKey(it.cand.Industry)
+		indFinal[ind] += tw / math.Max(opts.GrossExposure, 1e-12)
 		alloc := PortfolioAllocation{
 			Symbol:        it.cand.Symbol,
 			Market:        it.cand.Market,

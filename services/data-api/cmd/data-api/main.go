@@ -66,7 +66,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", handlers.Health)
-	mux.Handle("/metrics", reg.Handler())
+	mux.HandleFunc("/metrics", metricsHandler(reg))
 	mux.Handle("/readyz", metrics.ReadyzHandler(
 		"data-api",
 		metrics.Check{Name: "mysql", Fn: func(ctx context.Context) error { return db.SQL().PingContext(ctx) }},
@@ -210,7 +210,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	_ = server.Shutdown(ctx)
 	tradeexec.CloseQuoteSessions()
@@ -218,6 +218,18 @@ func main() {
 	influxClient.Close()
 	_ = db.Close()
 	_ = cacheClient.Close()
+}
+
+const shutdownTimeout = 25 * time.Second
+
+func metricsHandler(reg *metrics.Registry) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !reg.Authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		reg.Handler()(w, r)
+	}
 }
 
 func routeWatchlistRoot(srv *handlers.Server) http.HandlerFunc {

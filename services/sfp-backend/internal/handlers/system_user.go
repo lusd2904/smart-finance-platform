@@ -61,7 +61,7 @@ func (s *Server) UserAdd(w http.ResponseWriter, r *http.Request) {
 	userName := strField(body, "userName")
 	roleIDs := intSliceFromJSON(body["roleIds"])
 	postIDs := intSliceFromJSON(body["postIds"])
-	if !s.guardRoleGrant(w, r, roleIDs) {
+	if !s.guardRoleGrant(w, r, nil, roleIDs) {
 		return
 	}
 	if !s.guardDeptScope(w, r, intField(body, "deptId")) {
@@ -105,7 +105,7 @@ func (s *Server) UserEdit(w http.ResponseWriter, r *http.Request) {
 	op := operatorName(r)
 	roleIDs := intSliceFromJSON(body["roleIds"])
 	postIDs := intSliceFromJSON(body["postIds"])
-	if !s.guardTargetUsers(w, r, []int64{userID}, roleIDs) {
+	if !s.guardTargetUsersForRoleChange(w, r, []int64{userID}, roleIDs) {
 		return
 	}
 	if opUser := auth.UserFrom(r.Context()); !operatorIsAdmin(opUser) {
@@ -237,7 +237,7 @@ func (s *Server) UserAuthRoleGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) UserAuthRolePut(w http.ResponseWriter, r *http.Request) {
 	userID := queryInt64(r, "userId")
 	roleIDs := parseIDList(r.URL.Query().Get("roleIds"))
-	if !s.guardTargetUsers(w, r, []int64{userID}, roleIDs) {
+	if !s.guardTargetUsersForRoleChange(w, r, []int64{userID}, roleIDs) {
 		return
 	}
 	if err := s.DB.UpdateUserRoles(r.Context(), userID, roleIDs); err != nil {

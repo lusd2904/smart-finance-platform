@@ -61,11 +61,21 @@ var (
 	citeTagRe            = regexp.MustCompile(`(?i)\[src(\d+)\]`)
 	claimNumRe           = regexp.MustCompile(`[+-]?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?:\s*%)?`)
 	srcRefStrip          = regexp.MustCompile(`(?i)\[src\d+\]`)
-	debateP4MetricNameRe = regexp.MustCompile(`(?i)(?:MA\s*20|MA\s*60|RSI\s*14|ATR\s*14|EMA\s*20|KDJ|52\s*周|10-K|Q\s*1)\b`)
+	debateP4MetricNameRe = regexp.MustCompile(`(?i)(?:MA\s*20|MA\s*60|RSI\s*14|ATR\s*14|EMA\s*20|KDJ|52\s*周|10-K|10-Q|20-F|6-K|Q\s*[1-4]|H\s*[12])\b`)
+	debateISODateRe      = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?\b`)
+	debateTickerCodeRe   = regexp.MustCompile(`(?i)\b\d{4,6}\.(?:HK|SH|SZ|BJ)\b`)
 )
 
+func stripDebateNonMetricTokens(s string) string {
+	blank := func(match string) string { return strings.Repeat(" ", len(match)) }
+	cleaned := debateISODateRe.ReplaceAllStringFunc(s, blank)
+	cleaned = debateTickerCodeRe.ReplaceAllStringFunc(cleaned, blank)
+	cleaned = debateP4MetricNameRe.ReplaceAllStringFunc(cleaned, blank)
+	return cleaned
+}
+
 func extractCorpusNumbers(s string) []float64 {
-	cleaned := debateP4MetricNameRe.ReplaceAllStringFunc(s, func(match string) string { return strings.Repeat(" ", len(match)) })
+	cleaned := stripDebateNonMetricTokens(s)
 	cleaned = srcRefStrip.ReplaceAllString(cleaned, " ")
 	matches := claimNumRe.FindAllString(cleaned, -1)
 	out := make([]float64, 0, len(matches))
@@ -119,9 +129,6 @@ func isTrivialNonMetricNum(raw string, val float64) bool {
 func numberMatchesCorpus(target float64, corpus []float64) bool {
 	for _, cv := range corpus {
 		if math.Abs(target-cv) <= 0.05 {
-			return true
-		}
-		if math.Abs(target-cv*100) <= 0.05 || math.Abs(target*100-cv) <= 0.05 {
 			return true
 		}
 		denom := math.Max(math.Abs(cv), math.Abs(target))
@@ -179,7 +186,7 @@ func ValidateDebateCitationsAndNumbers(evidences []EvidenceItem, text string, ci
 	numberOK := true
 	// Keep byte offsets aligned with the citation-bearing text so numeric claims
 	// can be checked against only the evidence cited in their sentence.
-	citationText := debateP4MetricNameRe.ReplaceAllStringFunc(text, func(match string) string { return strings.Repeat(" ", len(match)) })
+	citationText := stripDebateNonMetricTokens(text)
 	cleanedText := srcRefStrip.ReplaceAllStringFunc(citationText, func(match string) string { return strings.Repeat(" ", len(match)) })
 	for _, match := range claimNumRe.FindAllStringIndex(cleanedText, -1) {
 		raw := cleanedText[match[0]:match[1]]
@@ -224,18 +231,25 @@ func debateP4NumberMatches(value float64, percent bool, corpus []float64) bool {
 		if (value < 0) != (cv < 0) && value != 0 && cv != 0 {
 			continue
 		}
-		target := value
-		if percent {
-			target /= 100
-		}
-		if numberMatchesCorpus(target, []float64{cv}) {
+		if numberMatchesCorpus(value, []float64{cv}) {
 			return true
+		}
+		// 仅对带 % 后缀的百分比声明允许 *100 / /100 换算（如证据为 0.125 而声明为 12.5%，或反之）。
+		if percent {
+			if numberMatchesCorpus(value/100, []float64{cv}) || numberMatchesCorpus(value, []float64{cv * 100}) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 func formatEvidencePromptBlock(evidences []EvidenceItem) string {
+	wrapped, _ := formatEvidencePromptBlockWithGuard(evidences)
+	return wrapped
+}
+
+func formatEvidencePromptBlockWithGuard(evidences []EvidenceItem) (string, string) {
 	var sb strings.Builder
 	sb.WriteString("【可用只读事实证据池（必须使用 [srcN] 引用且严禁编造证据外的数字）】\n")
 	for i, ev := range evidences {
@@ -249,8 +263,7 @@ func formatEvidencePromptBlock(evidences []EvidenceItem) string {
 			llm.TruncateRunes(strings.TrimSpace(ev.Summary), 320),
 		))
 	}
-	wrapped, _ := wrapUntrustedSECFiling(sb.String())
-	return wrapped
+	return wrapUntrustedSECFiling(sb.String())
 }
 
 func parseRoleOutputJSON(raw, defaultRole, defaultStance string) DebateRoleOutput {
@@ -324,7 +337,7 @@ func runBullBearRiskDebateWithStatus(ctx context.Context, client *llm.Client, mo
 			evidences[i].ID = fmt.Sprintf("src%d", i+1)
 		}
 	}
-	evBlock := formatEvidencePromptBlock(evidences)
+	evBlock, evGuard := formatEvidencePromptBlockWithGuard(evidences)
 
 	// Offline/test deterministic fallback when LLM client or model is unavailable
 	if client == nil || strings.TrimSpace(model.BaseURL) == "" || strings.TrimSpace(model.ModelCode) == "" {
@@ -358,10 +371,13 @@ func runBullBearRiskDebateWithStatus(ctx context.Context, client *llm.Client, mo
 		temp = 0.25
 	}
 
+	const debateRoleTimeout = 18 * time.Second
 	askRole := func(roleName, rolePrompt, priorContext, defStance string) (DebateRoleOutput, bool) {
-		sys := "你是机构投研团队成员。严格基于给定 [srcN] 证据输出纯 JSON（不含 markdown 代码块）：{\"stance\":\"看多/谨慎/中性/回避\",\"thesis\":\"100字内核心论点(须包含[src1]等引用)\",\"keyPoints\":[\"要点1 [src1]\"],\"citedSources\":[\"src1\"],\"confidence\":70,\"falsificationTriggers\":[{\"metric\":\"price_vs_ma20\",\"op\":\"<=\",\"threshold\":0,\"horizon\":\"24h\"}]}。falsificationTriggers 为可选字段，元素必须包含 metric、op、threshold、horizon。禁止编造证据中不存在的数值！"
+		sys := "你是机构投研团队成员。严格基于给定 [srcN] 证据输出纯 JSON（不含 markdown 代码块）：{\"stance\":\"看多/谨慎/中性/回避\",\"thesis\":\"100字内核心论点(须包含[src1]等引用)\",\"keyPoints\":[\"要点1 [src1]\"],\"citedSources\":[\"src1\"],\"confidence\":70,\"falsificationTriggers\":[{\"metric\":\"price_vs_ma20\",\"op\":\"<=\",\"threshold\":0,\"horizon\":\"24h\"}]}。falsificationTriggers 为可选字段，元素必须包含 metric、op、threshold、horizon。禁止编造证据中不存在的数值！" + evGuard
 		user := fmt.Sprintf("标的：%s（%s）\n角色要求：%s\n\n%s\n%s", symbol, market, rolePrompt, evBlock, priorContext)
-		raw, err := client.ChatCompletion(ctx, model.BaseURL, model.APIKey, model.ModelCode, sys, nil, user, temp)
+		roleCtx, roleCancel := context.WithTimeout(ctx, debateRoleTimeout)
+		defer roleCancel()
+		raw, err := client.ChatCompletion(roleCtx, model.BaseURL, model.APIKey, model.ModelCode, sys, nil, user, temp)
 		if err != nil {
 			return DebateRoleOutput{Role: roleName, Stance: defStance, Thesis: llm.TruncateRunes(evidences[0].Summary, 120) + fmt.Sprintf(" [%s]", evidences[0].ID), CitedSources: []string{evidences[0].ID}, Confidence: 50}, false
 		}
@@ -516,7 +532,7 @@ func (s *Service) enrichTopPicksWithDebateAt(ctx context.Context, mkt, tradeDate
 				if ctx.Err() != nil {
 					break
 				}
-				debateCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+				debateCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 				attempt, ok := runBullBearRiskDebateWithStatus(debateCtx, s.llm, model, sym, mkt, evidences)
 				cancel()
 				result = attempt

@@ -179,3 +179,15 @@ export function saveFeishuConfig(data) {
 export function testFeishuPush(data) {
   return request({ url: '/trade/feishu/test', method: 'post', data: data || {} })
 }
+export function getBarkConfig() {
+  return request({ url: '/trade/bark/config', method: 'get' })
+}
+export function saveBarkConfig(data) {
+  return request({ url: '/trade/bark/config', method: 'put', data })
+}
+export function testBarkPush(data) {
+  return request({ url: '/trade/bark/test', method: 'post', data: data || {} })
+}
+export function getBarkLogs(params) {
+  return request({ url: '/trade/bark/logs', method: 'get', params })
+}

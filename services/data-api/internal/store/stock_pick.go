@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,16 +64,18 @@ var pickBJ = func() *time.Location {
 	return time.FixedZone("CST", 8*3600)
 }()
 
-// fmtBJ: 库里 DATETIME 存 UTC（DB/容器 TZ=UTC，驱动 loc=Local 解析出零偏移），统一转北京时间输出，前端不再换算。
+// dbTimeAsUTC 将库内按 UTC 墙钟存储的 DATETIME 显式按 UTC 构造，
+// 避免受驱动 DSN loc=Asia/Shanghai 或 loc=Local 影响，也不依赖 off == 0 猜测。
+func dbTimeAsUTC(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+}
+
+// fmtBJ: 库里 DATETIME 存 UTC，显式按 UTC 还原后再统一转北京时间输出，前端不再换算。
 func fmtBJ(t sql.NullTime) interface{} {
 	if !t.Valid {
 		return nil
 	}
-	tt := t.Time
-	if _, off := tt.Zone(); off == 0 {
-		tt = tt.In(pickBJ)
-	}
-	return tt.Format("2006-01-02 15:04:05")
+	return dbTimeAsUTC(t.Time).In(pickBJ).Format("2006-01-02 15:04:05")
 }
 
 func pickVersionLabel(r pickRun) string {
@@ -89,8 +92,8 @@ func pickVersionLabel(r pickRun) string {
 	lbl := "收盘"
 	if r.RunTime.Valid {
 		if loc, err := time.LoadLocation(pickTZ[r.Market]); err == nil {
-			// run_time 库里为 UTC，换算为市场当地时间
-			lbl += " " + r.RunTime.Time.In(loc).Format("15:04")
+			// run_time 库里为 UTC 墙钟，先按 UTC 还原再换算为市场当地时间
+			lbl += " " + dbTimeAsUTC(r.RunTime.Time).In(loc).Format("15:04")
 		}
 		if r.Market == "US" {
 			lbl += "（纽约）"
@@ -269,8 +272,11 @@ ORDER BY IFNULL(run_time, update_time) DESC`, m, r.TradeDate)
 		if !t.Valid {
 			t = r.UpdateTime
 		}
-		if t.Valid && t.Time.After(latestUpd) {
-			latestUpd = t.Time
+		if t.Valid {
+			utcT := dbTimeAsUTC(t.Time)
+			if utcT.After(latestUpd) {
+				latestUpd = utcT
+			}
 		}
 	}
 	droppedItems := []map[string]interface{}{}
@@ -465,7 +471,7 @@ FROM market_stock_pick_item WHERE pick_id = ? AND market = ? ORDER BY rank_no`
 	query := strings.Replace(baseQuery, "IFNULL(ai_degraded,0)", "IFNULL(ai_degraded,0), IFNULL(pre_debate_recommendation,''), IFNULL(debate_verdict,''), IFNULL(debate_downgraded,0)", 1)
 	rows, err := d.sql.QueryContext(ctx, query, pickID, market)
 	extended := true
-	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "unknown column") || strings.Contains(err.Error(), "1054")) {
+	if IsMySQLUnknownColumn(err) {
 		extended = false
 		rows, err = d.sql.QueryContext(ctx, baseQuery, pickID, market)
 	}
@@ -504,7 +510,7 @@ FROM market_stock_pick_item WHERE pick_id = ? AND market = ? ORDER BY rank_no`
 		}
 		var ps interface{}
 		if pickScore.Valid {
-			ps = float64(int(pickScore.Float64*10+0.5)) / 10
+			ps = math.Round(pickScore.Float64*10) / 10
 		}
 		item := map[string]interface{}{
 			"symbol": symbolVal, "market": marketVal, "name": nullStr(name), "rankNo": rankNo,

@@ -108,6 +108,8 @@ async function load(){
   } finally { loading.value=false }
 }
 onMounted(load)
+onActivated(syncQuoteSub)
+onDeactivated(dropQuoteSub)
 onBeforeUnmount(dropQuoteSub)
 </script>
 <style scoped>

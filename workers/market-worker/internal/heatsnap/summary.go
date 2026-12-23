@@ -426,8 +426,7 @@ func buildSummary(ctx context.Context, db *sql.DB, market string, mc marketConf,
 	comp["breadth"] = r2(b.AdvanceRatio)
 	act := 50.0
 	if tf.Avg5 != nil && *tf.Avg5 > 0 {
-		ratio := math.Max(0.01, total / *tf.Avg5)
-		act = 100 / (1 + math.Exp(-1.5*math.Log(ratio)))
+		act = activityScore(total, *tf.Avg5, progress, final)
 	}
 	comp["activity"] = r2(act)
 	mom := 50.0
@@ -460,16 +459,8 @@ func buildSummary(ctx context.Context, db *sql.DB, market string, mc marketConf,
 	score := calcHeatScore(comp, weights)
 	s.Heat = HeatFact{Score: r2(score), Components: comp, Weights: weights}
 	applyHeatHistory(ctx, db, market, tradeDate, s)
-	if len(s.Indices) > 0 && s.Indices[0].ChangePct != nil {
-		if *s.Indices[0].ChangePct > 0.8 && b.ProfitEffect < 40 && b.Decline > b.Advance {
-			s.Heat.Divergences = append(s.Heat.Divergences, "赚指数不赚钱顶背离")
-		}
-		if s.Indices[0].Chg20 != nil && *s.Indices[0].Chg20 > 0 && tf.RatioAvg5 != nil && *tf.RatioAvg5 < -10 {
-			s.Heat.Divergences = append(s.Heat.Divergences, "缩量新高")
-		}
-		if *s.Indices[0].ChangePct > 0 && b.Advance < b.Decline && b.BigDown > b.BigUp {
-			s.Heat.Divergences = append(s.Heat.Divergences, "恐慌衰竭底背离")
-		}
+	if len(s.Indices) > 0 {
+		s.Heat.Divergences = detectDivergences(s.Indices[0], b, tf, final)
 	}
 	if prev != nil {
 		ps := prev.Heat.Score
@@ -507,8 +498,50 @@ func barReturnStd(bars []bar) float64 {
 	return math.Sqrt(v / float64(len(returns)-1))
 }
 
+// activityScore maps turnover pace against 5-day average onto [0, 100].
+// During intraday sessions (!final), avg5 is scaled by intradayVolumeProgress(progress)
+// so early-session snapshots are evaluated on volume pace rather than raw cumulative share.
+func activityScore(total, avg5, progress float64, final bool) float64 {
+	if avg5 <= 0 {
+		return 50.0
+	}
+	denom := avg5
+	if !final {
+		denom *= intradayVolumeProgress(progress)
+	}
+	if denom <= 0 {
+		return 50.0
+	}
+	ratio := math.Max(0.01, total/denom)
+	return r2(100 / (1 + math.Exp(-1.5*math.Log(ratio))))
+}
+
+// detectDivergences identifies market-level breadth/volume divergences while
+// keeping top divergence (index up, breadth weak) and bottom divergence
+// (index down, breadth resilient) strictly mutually exclusive.
+func detectDivergences(idx IndexFact, b Breadth, tf TurnoverFact, final bool) []string {
+	if idx.ChangePct == nil {
+		return nil
+	}
+	var out []string
+	chg := *idx.ChangePct
+	if chg > 0.8 && b.ProfitEffect < 40 && b.Decline > b.Advance {
+		out = append(out, "赚指数不赚钱顶背离")
+	} else if chg < -0.8 && b.ProfitEffect > 55 && b.Advance > b.Decline && b.BigUp >= b.BigDown {
+		out = append(out, "恐慌衰竭底背离")
+	}
+	volDelta := tf.RatioAvg5
+	if !final && tf.Pace != nil {
+		volDelta = tf.Pace
+	}
+	if idx.Chg20 != nil && *idx.Chg20 > 0 && volDelta != nil && *volDelta < -10 {
+		out = append(out, "缩量新高")
+	}
+	return out
+}
+
 func applyHeatHistory(ctx context.Context, db *sql.DB, market, tradeDate string, s *Summary) {
-	rows, err := db.QueryContext(ctx, `SELECT heat_score FROM market_heat_snapshot_meta WHERE market=? AND trade_date<? AND is_final=1 ORDER BY trade_date DESC LIMIT 119`, market, tradeDate)
+	rows, err := db.QueryContext(ctx, `SELECT heat_score FROM market_heat_snapshot_meta WHERE market=? AND trade_date<? AND is_final=1 AND heat_score>0 AND total>0 ORDER BY trade_date DESC LIMIT 119`, market, tradeDate)
 	if err != nil {
 		return
 	}

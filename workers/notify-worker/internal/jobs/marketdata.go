@@ -451,11 +451,36 @@ func escapeLikePattern(s string) string {
 	return r.Replace(s)
 }
 
+func isShortASCIITicker(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > 3 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func stripSymbolMarketSuffix(symbol string) string {
+	bare := strings.TrimSpace(symbol)
+	upper := strings.ToUpper(bare)
+	for _, suf := range []string{".HK", ".SH", ".SZ", ".BJ", ".US"} {
+		if strings.HasSuffix(upper, suf) {
+			return bare[:len(bare)-len(suf)]
+		}
+	}
+	return bare
+}
+
 func cleanSymbolMatchTerms(symbol, name string) []string {
 	terms := []string{}
 	add := func(t string) {
 		t = strings.TrimSpace(t)
-		if len([]rune(t)) < 2 {
+		if len([]rune(t)) < 2 || isShortASCIITicker(t) {
 			return
 		}
 		for _, prev := range terms {
@@ -465,13 +490,12 @@ func cleanSymbolMatchTerms(symbol, name string) []string {
 		}
 		terms = append(terms, t)
 	}
-	add(symbol)
-	bare := symbol
-	for _, suf := range []string{".HK", ".SH", ".SZ", ".US"} {
-		if strings.HasSuffix(strings.ToUpper(bare), suf) {
-			bare = bare[:len(bare)-len(suf)]
-			break
-		}
+	symTrim := strings.TrimSpace(symbol)
+	bare := stripSymbolMarketSuffix(symTrim)
+	// Do not emit bare short ASCII tickers (e.g. "A", "AI", "JD", "AMD") or "<short>.US"
+	// into substring LIKE queries; rely on company name or explicit delimited ticker tokens.
+	if !(strings.HasSuffix(strings.ToUpper(symTrim), ".US") && isShortASCIITicker(bare)) {
+		add(symTrim)
 	}
 	add(bare)
 	cleanedName := strings.TrimSpace(name)
@@ -479,10 +503,38 @@ func cleanSymbolMatchTerms(symbol, name string) []string {
 		cleanedName = strings.TrimSuffix(cleanedName, suffix)
 	}
 	cleanedName = strings.TrimSpace(cleanedName)
-	if cleanedName != "" && !strings.EqualFold(cleanedName, symbol) {
+	if cleanedName != "" && !strings.EqualFold(cleanedName, symTrim) {
 		add(cleanedName)
 	}
 	return terms
+}
+
+func buildSymbolNewsMatchPatterns(symbol, resolvedName string) []string {
+	patterns := make([]string, 0, 6)
+	seen := map[string]bool{}
+	addPat := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		patterns = append(patterns, p)
+	}
+	for _, kw := range cleanSymbolMatchTerms(symbol, resolvedName) {
+		if isShortASCIITicker(kw) {
+			continue
+		}
+		addPat("%" + escapeLikePattern(kw) + "%")
+	}
+	// For 2-3 char ASCII tickers (e.g. AI, JD, AMD), only match explicit delimited forms
+	// such as "$AI ", "[$AI]", "[AI]", or "(AI)" — never bare substring LIKE '%AI%'.
+	bare := strings.ToUpper(stripSymbolMarketSuffix(symbol))
+	if isShortASCIITicker(bare) && len(bare) >= 2 {
+		esc := escapeLikePattern(bare)
+		addPat("%$" + esc + " %")
+		addPat("%[" + esc + "]%")
+		addPat("%(" + esc + ")%")
+	}
+	return patterns
 }
 
 // loadSymbolNewsBundle loads per-symbol 72h sentiment, surge events, and top-5 matching sentiment_news titles.
@@ -566,14 +618,13 @@ ORDER BY day DESC LIMIT 2`, append([]any{symbol, marketName}, winArgs...)...); e
 	}
 	out["events"] = events
 
-	terms := cleanSymbolMatchTerms(symbol, resolvedName)
+	patterns := buildSymbolNewsMatchPatterns(symbol, resolvedName)
 	news := []map[string]interface{}{}
-	if len(terms) > 0 {
-		likes := make([]string, 0, len(terms))
-		args := make([]interface{}, 0, len(terms)*2+len(newsArgs))
+	if len(patterns) > 0 {
+		likes := make([]string, 0, len(patterns))
+		args := make([]interface{}, 0, len(patterns)*2+len(newsArgs))
 		args = append(args, newsArgs...)
-		for _, kw := range terms {
-			pat := "%" + escapeLikePattern(kw) + "%"
+		for _, pat := range patterns {
 			likes = append(likes, "(title LIKE ? OR content LIKE ?)")
 			args = append(args, pat, pat)
 		}

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 )
 
@@ -104,7 +105,7 @@ func TestAlgoSymbolSentimentPhase3AndFallback(t *testing.T) {
 			if !strings.Contains(query, "absa_surprise") || !strings.Contains(query, "GROUP BY market") || len(args) != 3 || args[0] != "US" || args[1] != "US" || args[2] != int64(30) {
 				t.Fatalf("unexpected extended list query: %s %#v", query, args)
 			}
-			return algoStubResult{err: errors.New("Error 1054: Unknown column 'absa_surprise'")}
+			return algoStubResult{err: &mysql.MySQLError{Number: 1054, Message: "Unknown column 'absa_surprise'"}}
 		}
 		if strings.Contains(query, "absa_surprise") {
 			t.Fatalf("fallback retained extended columns: %s", query)
@@ -138,7 +139,7 @@ func TestAlgoEventClustersPhase3Filters(t *testing.T) {
 
 func TestAlgoPhase3MissingTablesAndReviewValidation(t *testing.T) {
 	db := openAlgoStubDB(t, func(string, []driver.Value) algoStubResult {
-		return algoStubResult{err: errors.New("Error 1146: Table doesn't exist")}
+		return algoStubResult{err: &mysql.MySQLError{Number: 1146, Message: "Table doesn't exist"}}
 	})
 	srv := &Server{DB: store.NewWithSQL(db)}
 	for _, fn := range []func(http.ResponseWriter, *http.Request){srv.AlgoDebateAB, srv.AlgoEventCalibration, srv.AlgoEntityGraph, srv.AlgoEntityGraphCandidates} {

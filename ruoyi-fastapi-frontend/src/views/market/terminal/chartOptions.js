@@ -1,8 +1,9 @@
 /**
  * 行情交易终端 ECharts 配置构建器（双套深浅主题自适应）。
- * 纯函数实现，便于单元测试与后续图表扩展。
+ * 复用全站纯函数 calcIndicators，真实支持 MA / EMA / BOLL 主图及 VOL / MACD / KDJ / RSI 副图。
  */
 import { axisDateLabel, liveIntradayFromBars, liveKlinesFromBars } from './quoteUtils.js'
+import { calcIndicators } from '../../../utils/techIndicators.js'
 
 export function getTerminalChartColors(isDark) {
   return {
@@ -14,6 +15,11 @@ export function getTerminalChartColors(isDark) {
     ma5: '#E5A00D',
     ma10: '#3E9BFF',
     ma20: '#A358DF',
+    ema12: '#f97316',
+    ema26: '#06b6d4',
+    bollUpper: '#f56c6c',
+    bollMid: '#909399',
+    bollLower: '#67c23a',
     vwap: '#F5A524',
     tipBg: isDark ? 'rgba(15, 23, 42, 0.92)' : 'rgba(255, 255, 255, 0.95)',
     tipBorder: isDark ? 'rgba(148, 163, 184, 0.25)' : '#e4e7ed',
@@ -74,8 +80,9 @@ export function buildIntradayOption({ rawData, prevClose, isDark = false, create
         if (!params || !params.length) return ''
         const p = params[0]
         const curP = prices[p.dataIndex]
-        const chg = curP - prevClose
-        const chgRate = (chg / prevClose) * 100
+        const base = Number(prevClose) > 0 ? Number(prevClose) : curP
+        const chg = curP - base
+        const chgRate = base > 0 ? (chg / base) * 100 : 0
         const avgP = avgPrices[p.dataIndex]
         const vol = volumes[p.dataIndex]
         return `
@@ -162,39 +169,212 @@ export function buildIntradayOption({ rawData, prevClose, isDark = false, create
   }
 }
 
-export function buildKlineOption({ klines, mainIndicators = [], isDark = false } = {}) {
+function buildSubIndicatorSeries(klines, ind, subIndicator, themeColors) {
+  const mode = ['VOL', 'MACD', 'KDJ', 'RSI'].includes(subIndicator) ? subIndicator : 'VOL'
+  if (mode === 'MACD') {
+    const macd = ind.macd || {}
+    return [
+      {
+        name: 'DIF',
+        type: 'line',
+        xAxisIndex: 1,
+        yAxisIndex: 1,
+        data: macd.macd || [],
+        showSymbol: false,
+        lineStyle: { width: 1.2, color: '#E5A00D' }
+      },
+      {
+        name: 'DEA',
+        type: 'line',
+        xAxisIndex: 1,
+        yAxisIndex: 1,
+        data: macd.signal || [],
+        showSymbol: false,
+        lineStyle: { width: 1.2, color: '#3E9BFF' }
+      },
+      {
+        name: 'MACD',
+        type: 'bar',
+        xAxisIndex: 1,
+        yAxisIndex: 1,
+        data: (macd.hist || []).map((v) => ({
+          value: v,
+          itemStyle: {
+            color: Number(v) >= 0 ? themeColors.upColor : themeColors.downColor,
+            opacity: 0.85
+          }
+        }))
+      }
+    ]
+  }
+  if (mode === 'KDJ') {
+    const kdj = ind.kdj || {}
+    return [
+      {
+        name: 'K',
+        type: 'line',
+        xAxisIndex: 1,
+        yAxisIndex: 1,
+        data: kdj.k || [],
+        showSymbol: false,
+        lineStyle: { width: 1.2, color: '#E5A00D' }
+      },
+      {
+        name: 'D',
+        type: 'line',
+        xAxisIndex: 1,
+        yAxisIndex: 1,
+        data: kdj.d || [],
+        showSymbol: false,
+        lineStyle: { width: 1.2, color: '#3E9BFF' }
+      },
+      {
+        name: 'J',
+        type: 'line',
+        xAxisIndex: 1,
+        yAxisIndex: 1,
+        data: kdj.j || [],
+        showSymbol: false,
+        lineStyle: { width: 1.2, color: '#A358DF' }
+      }
+    ]
+  }
+  if (mode === 'RSI') {
+    const rsi = ind.rsi || {}
+    return [
+      {
+        name: 'RSI6',
+        type: 'line',
+        xAxisIndex: 1,
+        yAxisIndex: 1,
+        data: rsi.rsi6 || [],
+        showSymbol: false,
+        lineStyle: { width: 1.2, color: '#E5A00D' }
+      },
+      {
+        name: 'RSI12',
+        type: 'line',
+        xAxisIndex: 1,
+        yAxisIndex: 1,
+        data: rsi.rsi12 || [],
+        showSymbol: false,
+        lineStyle: { width: 1.2, color: '#3E9BFF' }
+      },
+      {
+        name: 'RSI24',
+        type: 'line',
+        xAxisIndex: 1,
+        yAxisIndex: 1,
+        data: rsi.rsi24 || [],
+        showSymbol: false,
+        lineStyle: { width: 1.2, color: '#A358DF' }
+      }
+    ]
+  }
+  const volumes = klines.map((k) => k.volume)
+  return [
+    {
+      name: '成交量',
+      type: 'bar',
+      xAxisIndex: 1,
+      yAxisIndex: 1,
+      data: volumes.map((v, i) => ({
+        value: v,
+        itemStyle: {
+          color: klines[i].close >= klines[i].open ? themeColors.upColor : themeColors.downColor,
+          opacity: 0.85
+        }
+      }))
+    }
+  ]
+}
+
+export function buildKlineOption({ klines, mainIndicators = [], subIndicator = 'VOL', isDark = false } = {}) {
   const themeColors = getTerminalChartColors(isDark)
   const dates = klines.map((k) => axisDateLabel(k.date))
   const ohlc = klines.map((k) => [k.open, k.close, k.low, k.high])
-  const volumes = klines.map((k) => k.volume)
+  const ind = calcIndicators(klines)
 
-  const maSeries = []
+  const overlaySeries = []
   if (mainIndicators.includes('MA')) {
-    maSeries.push({
-      name: 'MA5',
-      type: 'line',
-      data: calcMA(klines, 5),
-      smooth: true,
-      showSymbol: false,
-      lineStyle: { width: 1.2, color: themeColors.ma5 }
-    })
-    maSeries.push({
-      name: 'MA10',
-      type: 'line',
-      data: calcMA(klines, 10),
-      smooth: true,
-      showSymbol: false,
-      lineStyle: { width: 1.2, color: themeColors.ma10 }
-    })
-    maSeries.push({
-      name: 'MA20',
-      type: 'line',
-      data: calcMA(klines, 20),
-      smooth: true,
-      showSymbol: false,
-      lineStyle: { width: 1.2, color: themeColors.ma20 }
-    })
+    overlaySeries.push(
+      {
+        name: 'MA5',
+        type: 'line',
+        data: calcMA(klines, 5),
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { width: 1.2, color: themeColors.ma5 }
+      },
+      {
+        name: 'MA10',
+        type: 'line',
+        data: calcMA(klines, 10),
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { width: 1.2, color: themeColors.ma10 }
+      },
+      {
+        name: 'MA20',
+        type: 'line',
+        data: calcMA(klines, 20),
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { width: 1.2, color: themeColors.ma20 }
+      }
+    )
   }
+  if (mainIndicators.includes('EMA')) {
+    overlaySeries.push(
+      {
+        name: 'EMA12',
+        type: 'line',
+        data: ind.ema.ema12,
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { width: 1.2, type: 'dashed', color: themeColors.ema12 }
+      },
+      {
+        name: 'EMA26',
+        type: 'line',
+        data: ind.ema.ema26,
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { width: 1.2, type: 'dashed', color: themeColors.ema26 }
+      }
+    )
+  }
+  if (mainIndicators.includes('BOLL')) {
+    overlaySeries.push(
+      {
+        name: 'BOLL上轨',
+        type: 'line',
+        data: ind.boll.upper,
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { width: 1.1, color: themeColors.bollUpper }
+      },
+      {
+        name: 'BOLL中轨',
+        type: 'line',
+        data: ind.boll.mid,
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { width: 1.1, color: themeColors.bollMid }
+      },
+      {
+        name: 'BOLL下轨',
+        type: 'line',
+        data: ind.boll.lower,
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { width: 1.1, color: themeColors.bollLower }
+      }
+    )
+  }
+
+  const subMode = ['VOL', 'MACD', 'KDJ', 'RSI'].includes(subIndicator) ? subIndicator : 'VOL'
+  const subSeries = buildSubIndicatorSeries(klines, ind, subMode, themeColors)
 
   return {
     backgroundColor: themeColors.bg,
@@ -208,13 +388,24 @@ export function buildKlineOption({ klines, mainIndicators = [], isDark = false }
       formatter: (params) => {
         if (!params || !params.length) return ''
         const p = params[0]
-        const d = klines[p.dataIndex]
+        const idx = p.dataIndex
+        const d = klines[idx]
+        if (!d) return ''
         const isUp = d.close >= d.open
+        const extras = []
+        if (subMode === 'MACD' && ind.macd.macd[idx] != null) {
+          extras.push(`<div>MACD: DIF <b>${ind.macd.macd[idx]}</b> · DEA <b>${ind.macd.signal[idx]}</b> · HIST <b>${ind.macd.hist[idx]}</b></div>`)
+        } else if (subMode === 'KDJ' && ind.kdj.k[idx] != null) {
+          extras.push(`<div>KDJ: K <b>${ind.kdj.k[idx]}</b> · D <b>${ind.kdj.d[idx]}</b> · J <b>${ind.kdj.j[idx]}</b></div>`)
+        } else if (subMode === 'RSI' && ind.rsi.rsi6[idx] != null) {
+          extras.push(`<div>RSI: 6=<b>${ind.rsi.rsi6[idx]}</b> · 12=<b>${ind.rsi.rsi12[idx] ?? '--'}</b> · 24=<b>${ind.rsi.rsi24[idx] ?? '--'}</b></div>`)
+        }
         return `
           <div style="font-weight:700;margin-bottom:4px">${axisDateLabel(d.date)}</div>
           <div>开: <b>${d.open}</b> 高: <b>${d.high}</b></div>
           <div>低: <b>${d.low}</b> 收: <b style="color:${isUp ? themeColors.upColor : themeColors.downColor}">${d.close}</b></div>
           <div>量: <b>${d.volume.toLocaleString()} 股</b></div>
+          ${extras.join('')}
         `
       }
     },
@@ -254,8 +445,9 @@ export function buildKlineOption({ klines, mainIndicators = [], isDark = false }
         type: 'value',
         gridIndex: 1,
         scale: true,
+        splitNumber: 2,
         axisLine: { show: false },
-        axisLabel: { show: false },
+        axisLabel: { show: subMode !== 'VOL', color: themeColors.text, fontSize: 10 },
         splitLine: { show: false }
       }
     ],
@@ -279,20 +471,8 @@ export function buildKlineOption({ klines, mainIndicators = [], isDark = false }
           borderColor0: themeColors.downColor
         }
       },
-      ...maSeries,
-      {
-        name: '成交量',
-        type: 'bar',
-        xAxisIndex: 1,
-        yAxisIndex: 1,
-        data: volumes.map((v, i) => ({
-          value: v,
-          itemStyle: {
-            color: klines[i].close >= klines[i].open ? themeColors.upColor : themeColors.downColor,
-            opacity: 0.85
-          }
-        }))
-      }
+      ...overlaySeries,
+      ...subSeries
     ]
   }
 }
@@ -300,7 +480,14 @@ export function buildKlineOption({ klines, mainIndicators = [], isDark = false }
 /**
  * 根据标的与周期生成 ECharts option；无有效真实 bar 时返回 null（由调用方 clear）。
  */
-export function buildTerminalChartOption({ stock, period, mainIndicators = [], isDark = false, createAreaGradient } = {}) {
+export function buildTerminalChartOption({
+  stock,
+  period,
+  mainIndicators = [],
+  subIndicator = 'VOL',
+  isDark = false,
+  createAreaGradient
+} = {}) {
   const liveIntra = period === 'intraday'
     ? liveIntradayFromBars(stock?.liveBars, stock?.liveBarsKind)
     : null
@@ -314,5 +501,5 @@ export function buildTerminalChartOption({ stock, period, mainIndicators = [], i
   }
   const liveK = liveKlinesFromBars(stock?.liveBars)
   if (!liveK || !liveK.length) return null
-  return buildKlineOption({ klines: liveK, mainIndicators, isDark })
+  return buildKlineOption({ klines: liveK, mainIndicators, subIndicator, isDark })
 }

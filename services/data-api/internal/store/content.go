@@ -14,15 +14,42 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/longbridge"
+	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/sf"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
-var contentHTTPClient = httpx.NewSafePublicHTTPClient(15 * time.Second)
+var (
+	contentHTTPClient      = httpx.NewSafePublicHTTPClient(15 * time.Second)
+	contentPageFetchBudget = 3 * time.Second
+	contentRefreshCooldown = 30 * time.Second
+
+	contentRefreshMu sync.Mutex
+	contentRefreshAt = map[string]time.Time{}
+	contentRefreshSF sf.Group[struct{}]
+)
+
+func allowContentRefresh(key string, now time.Time) bool {
+	contentRefreshMu.Lock()
+	defer contentRefreshMu.Unlock()
+	if len(contentRefreshAt) > 1000 {
+		for k, ts := range contentRefreshAt {
+			if now.Sub(ts) >= contentRefreshCooldown {
+				delete(contentRefreshAt, k)
+			}
+		}
+	}
+	if last, ok := contentRefreshAt[key]; ok && now.Sub(last) < contentRefreshCooldown {
+		return false
+	}
+	contentRefreshAt[key] = now
+	return true
+}
 
 var contentTTL = map[string]time.Duration{
 	"announcement": 240 * time.Minute,
@@ -51,12 +78,28 @@ func (d *DB) GetSymbolContent(ctx context.Context, symbol, market, contentType s
 	contentType = normalizeContentType(contentType)
 	limit = clamp(limit, 1, 50)
 	var refreshErr error
+	refreshKey := symbol + "|" + market + "|" + contentType
 	if refresh {
-		refreshErr = d.refreshSymbolContent(ctx, symbol, market, contentType)
+		if !allowContentRefresh(refreshKey, time.Now()) {
+			items, _ := d.listCachedContentAny(ctx, symbol, market, contentType, limit)
+			if items == nil {
+				items = []map[string]interface{}{}
+			}
+			return map[string]interface{}{
+				"symbol": symbol, "market": market, "contentType": contentType,
+				"items": items, "count": len(items), "source": "longbridge",
+				"rateLimited": true, "message": "资讯刷新过于频繁，已返回缓存数据",
+			}, nil
+		}
+		_, refreshErr, _ = contentRefreshSF.Do(refreshKey, func() (struct{}, error) {
+			return struct{}{}, d.refreshSymbolContent(ctx, symbol, market, contentType)
+		})
 	} else {
 		items, _ := d.listCachedContent(ctx, symbol, market, contentType, limit)
 		if len(items) == 0 {
-			refreshErr = d.refreshSymbolContent(ctx, symbol, market, contentType)
+			_, refreshErr, _ = contentRefreshSF.Do(refreshKey, func() (struct{}, error) {
+				return struct{}{}, d.refreshSymbolContent(ctx, symbol, market, contentType)
+			})
 		}
 	}
 	if refreshErr != nil {
@@ -176,11 +219,13 @@ func (d *DB) refreshSymbolContent(ctx context.Context, symbol, market, contentTy
 		return lastErr
 	}
 	now := time.Now()
+	fetchBudgetCtx, fetchBudgetCancel := context.WithTimeout(ctx, contentPageFetchBudget)
+	defer fetchBudgetCancel()
 	for _, item := range bundle[contentType] {
 		summary := stripHTML(item.Description)
 		link := strings.TrimSpace(item.URL)
-		if link != "" && len(summary) < 80 {
-			if fetched := fetchPageText(contentHTTPClient, link); len(fetched) > len(summary) {
+		if link != "" && len(summary) < 80 && fetchBudgetCtx.Err() == nil {
+			if fetched := fetchPageText(fetchBudgetCtx, contentHTTPClient, link); len(fetched) > len(summary) {
 				summary = fetched
 			}
 		}
@@ -323,11 +368,14 @@ func validatePublicURL(rawURL string) error {
 	return nil
 }
 
-func fetchPageText(client *http.Client, rawURL string) string {
+func fetchPageText(ctx context.Context, client *http.Client, rawURL string) string {
+	if ctx.Err() != nil {
+		return ""
+	}
 	if err := validatePublicURL(rawURL); err != nil {
 		return ""
 	}
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return ""
 	}

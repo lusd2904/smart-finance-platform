@@ -1,6 +1,8 @@
 package kline
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -38,7 +40,7 @@ func TestClientGetRetryOn429And503NoRetryOn404(t *testing.T) {
 		retryWait:  func(time.Duration) { waits++ },
 	}
 
-	body, err := client.get(srv.URL+"/flaky", nil)
+	body, err := client.get(context.Background(), srv.URL+"/flaky", nil)
 	if err != nil || string(body) != "ok-body" {
 		t.Fatalf("expected retry recovery to return ok-body, got body=%q err=%v", string(body), err)
 	}
@@ -48,10 +50,21 @@ func TestClientGetRetryOn429And503NoRetryOn404(t *testing.T) {
 
 	hits.Store(0)
 	waits = 0
-	if _, err := client.get(srv.URL+"/missing", nil); err == nil {
+	if _, err := client.get(context.Background(), srv.URL+"/missing", nil); err == nil {
 		t.Fatal("expected 404 to return error")
 	}
 	if hits.Load() != 1 || waits != 0 {
 		t.Fatalf("expected 404 not to retry, got hits=%d waits=%d", hits.Load(), waits)
+	}
+
+	// Canceled context must abort immediately without making HTTP requests.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	hits.Store(0)
+	if _, err := client.get(canceled, srv.URL+"/flaky", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("canceled ctx must not issue HTTP request, hits=%d", hits.Load())
 	}
 }

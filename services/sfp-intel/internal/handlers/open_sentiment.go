@@ -174,6 +174,9 @@ func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		sr := r.Clone(sfCtx)
 
+		if o.Store == nil {
+			return nil, errors.New("store unavailable")
+		}
 		var data interface{}
 		var qErr error
 		switch cleanPath {
@@ -186,19 +189,22 @@ func (o *OpenSentiment) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/open/sentiment/symbols":
 			data, qErr = o.symbols(sr)
 		case "/open/sentiment/clusters":
-			data = o.Store.ToolEventClusters(sr.Context(), sr.URL.Query().Get("market"), sr.URL.Query().Get("event_type"), sr.URL.Query().Get("high_risk_only") == "1" || strings.EqualFold(sr.URL.Query().Get("high_risk_only"), "true"), intParam(sr, "hours", 72, 1, 720), intParam(sr, "limit", 20, 1, 100))
+			data, qErr = o.Store.OpenEventClusters(sr.Context(), sr.URL.Query().Get("market"), sr.URL.Query().Get("event_type"), sr.URL.Query().Get("high_risk_only") == "1" || strings.EqualFold(sr.URL.Query().Get("high_risk_only"), "true"), intParam(sr, "hours", 72, 1, 720), intParam(sr, "limit", 20, 1, 100))
 		case "/open/sentiment/impacts":
-			data = o.Store.ToolRecentImpacts(sr.Context(), sr.URL.Query().Get("market"), intParam(sr, "hours", 72, 1, 720), intParam(sr, "limit", 50, 1, 200))
+			data, qErr = o.Store.OpenRecentImpacts(sr.Context(), sr.URL.Query().Get("market"), intParam(sr, "hours", 72, 1, 720), intParam(sr, "limit", 50, 1, 200))
 		}
 		if qErr != nil {
 			return nil, qErr
 		}
-		bBody, _ := json.Marshal(map[string]interface{}{
+		bBody, merr := json.Marshal(map[string]interface{}{
 			"code":        200,
 			"generatedAt": sfNow.In(openCST).Format("2006-01-02T15:04:05+08:00"),
 			"cacheTtlSec": int(openCacheTTL.Seconds()),
 			"data":        data,
 		})
+		if merr != nil {
+			return nil, merr
+		}
 		o.mu.Lock()
 		if len(o.cache) >= openCacheMaxItems {
 			o.evictCacheLocked(sfNow)

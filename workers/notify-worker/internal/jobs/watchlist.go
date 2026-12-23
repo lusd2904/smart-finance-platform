@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/symnorm"
 )
 
 const maxWatchlistBatch = 30
@@ -219,30 +220,61 @@ func (s *Service) analyzeWatchlistOne(ctx context.Context, symbol, marketName st
 	}, nil
 }
 
+type watchP4Item struct {
+	market  string
+	symbol  string // canonical symbol within market
+	display string // user-facing symbol label
+	key     string // market + ":" + symbol
+}
+
 func (s *Service) watchP4PortfolioRisk(ctx context.Context, targets []watchlistTarget) map[string]interface{} {
 	result := map[string]interface{}{"highCorrelationPairs": []map[string]interface{}{}, "industryHHI": 0.0, "earningsCluster7d": 0, "cvar95": 0.0, "warnings": []string{}}
 	if len(targets) == 0 {
 		return result
 	}
-	market := strings.ToUpper(targets[0].Market)
-	symbols := make([]string, 0, len(targets))
-	category := map[string]string{}
+
+	// Group targets by market (never assume all watchlist entries share targets[0].Market).
+	byMarket := map[string][]watchP4Item{}
+	allItems := make([]watchP4Item, 0, len(targets))
+	seen := map[string]bool{}
 	counts := map[string]int{}
 	for _, target := range targets {
-		sym := strings.ToUpper(target.Symbol)
-		symbols = append(symbols, sym)
+		mkt := strings.ToUpper(strings.TrimSpace(target.Market))
+		if mkt == "" {
+			mkt = "US"
+		}
+		rawSym := strings.ToUpper(strings.TrimSpace(target.Symbol))
+		if rawSym == "" {
+			continue
+		}
+		normSym := symnorm.Normalize(rawSym, mkt)
+		if normSym == "" {
+			normSym = rawSym
+		}
+		key := mkt + ":" + normSym
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		item := watchP4Item{market: mkt, symbol: normSym, display: rawSym, key: key}
+		allItems = append(allItems, item)
+		byMarket[mkt] = append(byMarket[mkt], item)
+
 		group := "unknown"
 		for _, inst := range factor.TargetUniverse {
-			if inst.Market == market && strings.EqualFold(inst.Symbol, sym) {
+			if strings.EqualFold(inst.Market, mkt) && symnorm.Normalize(inst.Symbol, mkt) == normSym {
 				group = inst.Category
 				break
 			}
 		}
-		category[sym] = group
 		counts[group]++
 	}
+	if len(allItems) == 0 {
+		return result
+	}
+
 	items, _ := result["warnings"].([]string)
-	total := float64(len(symbols))
+	total := float64(len(allItems))
 	hhi := 0.0
 	for _, n := range counts {
 		share := float64(n) / total
@@ -253,24 +285,75 @@ func (s *Service) watchP4PortfolioRisk(ctx context.Context, targets []watchlistT
 		items = append(items, fmt.Sprintf("行业集中度偏高（HHI %.2f）", hhi))
 	}
 
-	klines, _ := s.loadKlines(ctx, market, symbols)
-	returns := map[string][]float64{}
-	for sym, bars := range klines {
-		seq := []float64{}
-		for i := 1; i < len(bars); i++ {
-			if bars[i-1].Close > 0 && bars[i].Close > 0 {
-				seq = append(seq, bars[i].Close/bars[i-1].Close-1)
+	// Load K-lines per market and index daily returns by trade_date.
+	returnsByDate := map[string]map[string]float64{}
+	markets := make([]string, 0, len(byMarket))
+	for mkt := range byMarket {
+		markets = append(markets, mkt)
+	}
+	sort.Strings(markets)
+	for _, mkt := range markets {
+		groupItems := byMarket[mkt]
+		querySyms := make([]string, 0, len(groupItems)*2)
+		qSeen := map[string]bool{}
+		for _, it := range groupItems {
+			for _, candidate := range append([]string{it.display, it.symbol}, symnorm.Aliases(it.symbol, mkt)...) {
+				candidate = strings.ToUpper(strings.TrimSpace(candidate))
+				if candidate != "" && !qSeen[candidate] {
+					qSeen[candidate] = true
+					querySyms = append(querySyms, candidate)
+				}
 			}
 		}
-		returns[sym] = seq
+		klines, _ := s.loadKlines(ctx, mkt, querySyms)
+		normBars := make(map[string][]factor.Bar, len(klines))
+		for sym, bars := range klines {
+			k := symnorm.Normalize(sym, mkt)
+			if k == "" {
+				k = strings.ToUpper(strings.TrimSpace(sym))
+			}
+			if len(bars) > len(normBars[k]) {
+				normBars[k] = bars
+			}
+		}
+		for _, it := range groupItems {
+			bars := normBars[it.symbol]
+			if len(bars) < 2 {
+				continue
+			}
+			sorted := append([]factor.Bar(nil), bars...)
+			sort.Slice(sorted, func(i, j int) bool { return sorted[i].Date < sorted[j].Date })
+			byDate := make(map[string]float64, len(sorted)-1)
+			for i := 1; i < len(sorted); i++ {
+				dt := strings.TrimSpace(sorted[i].Date)
+				if dt == "" || dt == sorted[i-1].Date {
+					continue
+				}
+				if sorted[i-1].Close > 0 && sorted[i].Close > 0 {
+					byDate[dt] = sorted[i].Close/sorted[i-1].Close - 1
+				}
+			}
+			if len(byDate) > 0 {
+				returnsByDate[it.key] = byDate
+			}
+		}
 	}
+
+	// Pairwise correlations strictly aligned on common trade_date intersection.
 	pairs := []map[string]interface{}{}
-	for i := 0; i < len(symbols); i++ {
-		for j := i + 1; j < len(symbols); j++ {
-			a, b := returns[symbols[i]], returns[symbols[j]]
-			rho := watchP4Correlation(a, b)
-			if len(a) > 0 && rho > 0.70 {
-				pairs = append(pairs, map[string]interface{}{"symbolA": symbols[i], "symbolB": symbols[j], "correlation": rho})
+	for i := 0; i < len(allItems); i++ {
+		for j := i + 1; j < len(allItems); j++ {
+			a, b := returnsByDate[allItems[i].key], returnsByDate[allItems[j].key]
+			rho, overlap := watchP4CorrelationByDate(a, b)
+			if overlap >= 3 && rho > 0.70 {
+				pairs = append(pairs, map[string]interface{}{
+					"symbolA":     allItems[i].display,
+					"symbolB":     allItems[j].display,
+					"marketA":     allItems[i].market,
+					"marketB":     allItems[j].market,
+					"overlapDays": overlap,
+					"correlation": rho,
+				})
 			}
 		}
 	}
@@ -278,23 +361,9 @@ func (s *Service) watchP4PortfolioRisk(ctx context.Context, targets []watchlistT
 	if len(pairs) > 0 {
 		items = append(items, fmt.Sprintf("发现 %d 组高相关标的（ρ > 0.70）", len(pairs)))
 	}
-	portfolio := []float64{}
-	minLen := -1
-	for _, sym := range symbols {
-		if n := len(returns[sym]); n < minLen || minLen < 0 {
-			minLen = n
-		}
-	}
-	if minLen > 0 {
-		for i := 0; i < minLen; i++ {
-			sum := 0.0
-			for _, sym := range symbols {
-				series := returns[sym]
-				sum += series[len(series)-minLen+i]
-			}
-			portfolio = append(portfolio, sum/total)
-		}
-	}
+
+	// Portfolio return series & CVaR95 strictly aligned on the common trade_date intersection.
+	portfolio := watchP4AlignedPortfolioReturns(allItems, returnsByDate)
 	sort.Float64s(portfolio)
 	if len(portfolio) > 0 {
 		tail := max(1, int(math.Ceil(float64(len(portfolio))*0.05)))
@@ -306,22 +375,96 @@ func (s *Service) watchP4PortfolioRisk(ctx context.Context, targets []watchlistT
 		}
 		result["cvar95"] = loss / float64(tail)
 	}
-	if market == "US" && s != nil && s.db != nil {
+
+	// Earnings cluster query only for US market targets.
+	if usItems := byMarket["US"]; len(usItems) > 0 && s != nil && s.db != nil {
 		var n int
-		query := "SELECT COUNT(DISTINCT symbol) FROM research_earnings_calendar WHERE status='scheduled' AND expected_date>=CURDATE() AND expected_date<DATE_ADD(CURDATE(), INTERVAL 7 DAY) AND UPPER(symbol) IN (" + inPlaceholders(len(symbols)) + ")"
-		args := make([]interface{}, len(symbols))
-		for i, v := range symbols {
-			args[i] = v
+		args := make([]interface{}, len(usItems))
+		for i, v := range usItems {
+			args[i] = v.symbol
 		}
-		if len(symbols) > 0 && s.db.QueryRowContext(ctx, query, args...).Scan(&n) == nil {
+		query := "SELECT COUNT(DISTINCT symbol) FROM research_earnings_calendar WHERE status='scheduled' AND expected_date>=CURDATE() AND expected_date<DATE_ADD(CURDATE(), INTERVAL 7 DAY) AND UPPER(symbol) IN (" + inPlaceholders(len(usItems)) + ")"
+		if s.db.QueryRowContext(ctx, query, args...).Scan(&n) == nil {
 			result["earningsCluster7d"] = n
 			if n >= 3 {
-				items = append(items, fmt.Sprintf("未来7日有 %d 只持仓标的财报扎堆", n))
+				items = append(items, fmt.Sprintf("未来7日有 %d 只美股持仓标的财报扎堆", n))
 			}
 		}
 	}
 	result["warnings"] = items
 	return result
+}
+
+func watchP4AlignedPortfolioReturns(items []watchP4Item, returnsByDate map[string]map[string]float64) []float64 {
+	active := make([]map[string]float64, 0, len(items))
+	for _, it := range items {
+		if m := returnsByDate[it.key]; len(m) > 0 {
+			active = append(active, m)
+		}
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	// Start from the smallest date set to compute the exact trade_date intersection.
+	smallest := active[0]
+	for _, m := range active[1:] {
+		if len(m) < len(smallest) {
+			smallest = m
+		}
+	}
+	commonDates := make([]string, 0, len(smallest))
+	for dt := range smallest {
+		allHave := true
+		for _, m := range active {
+			if _, ok := m[dt]; !ok {
+				allHave = false
+				break
+			}
+		}
+		if allHave {
+			commonDates = append(commonDates, dt)
+		}
+	}
+	sort.Strings(commonDates)
+	if len(commonDates) == 0 {
+		return nil
+	}
+	denom := float64(len(active))
+	out := make([]float64, 0, len(commonDates))
+	for _, dt := range commonDates {
+		sum := 0.0
+		for _, m := range active {
+			sum += m[dt]
+		}
+		out = append(out, sum/denom)
+	}
+	return out
+}
+
+func watchP4CorrelationByDate(a, b map[string]float64) (float64, int) {
+	if len(a) < 3 || len(b) < 3 {
+		return 0, 0
+	}
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	dates := make([]string, 0, len(a))
+	for dt := range a {
+		if _, ok := b[dt]; ok {
+			dates = append(dates, dt)
+		}
+	}
+	if len(dates) < 3 {
+		return 0, len(dates)
+	}
+	sort.Strings(dates)
+	xa := make([]float64, len(dates))
+	xb := make([]float64, len(dates))
+	for i, dt := range dates {
+		xa[i] = a[dt]
+		xb[i] = b[dt]
+	}
+	return watchP4Correlation(xa, xb), len(dates)
 }
 
 func watchP4Correlation(a, b []float64) float64 {

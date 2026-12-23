@@ -72,6 +72,24 @@ func TestLiveQuotesEmpty(t *testing.T) {
 	}
 }
 
+func TestLiveQuotesSSECompositeDoesNotCollideWithPingAnBank(t *testing.T) {
+	svc := &Service{Fetcher: stubFetcher{
+		"sh000001": {Name: "上证指数", Last: f64(3300.5), PrevClose: f64(3280.0), ChangePct: f64(0.63)},
+		"sz000001": {Name: "平安银行", Last: f64(11.2), PrevClose: f64(11.1), ChangePct: f64(0.90)},
+	}}
+	out := svc.LiveQuotes(context.Background(), ParseSymbolsQuery("000001.SH,000001.SZ"))
+	items, _ := out["items"].([]map[string]interface{})
+	if len(items) != 2 {
+		t.Fatalf("expected 2 distinct CN quotes, got %#v", items)
+	}
+	if items[0]["symbol"] != "000001.SH" || items[0]["last"] != 3300.5 {
+		t.Fatalf("000001.SH must map to sh000001 SSE Composite, got %#v", items[0])
+	}
+	if items[1]["symbol"] != "000001.SZ" || items[1]["last"] != 11.2 {
+		t.Fatalf("000001.SZ must map to sz000001 Ping An Bank, got %#v", items[1])
+	}
+}
+
 type memJSONCache struct {
 	mu      sync.Mutex
 	entries map[string]struct {

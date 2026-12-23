@@ -1,15 +1,16 @@
 import request from '@/utils/request'
 
-function algoGet(path, params) {
-  return request({ url: `/market/algo/${path}`, method: 'get', params, timeout: 15000, silent: true })
+function algoGet(path, params, options = {}) {
+  return request({ url: `/market/algo/${path}`, method: 'get', params, timeout: 15000, ...options })
 }
 
-export const getSectorRotation = (params) => request({ url: '/market/heat/sector-rotation', method: 'get', params, timeout: 15000, silent: true })
-export const getAlgoEventImpactStats = (params) => algoGet('event-impact-stats', params)
-export const getAlgoEventClusters = (params) => algoGet('event-clusters', params)
-export const getAlgoEventCalibration = (params) => algoGet('event-calibration', params)
-export const getAlgoEntityGraph = (params) => algoGet('entity-graph', params)
-export const getAlgoMlEvalTrend = (params) => algoGet('ml-eval/trend', params)
-export const getAlgoGovernance = (params) => algoGet('governance', params)
-export const getFactorQcHistoryByKey = (params) => request({ url: '/quant/factor/qc/history', method: 'get', params, timeout: 15000, silent: true })
-
+export const getSectorRotation = (params, options = {}) =>
+  request({ url: '/market/heat/sector-rotation', method: 'get', params, timeout: 15000, ...options })
+export const getAlgoEventImpactStats = (params, options = {}) => algoGet('event-impact-stats', params, options)
+export const getAlgoEventClusters = (params, options = {}) => algoGet('event-clusters', params, options)
+export const getAlgoEventCalibration = (params, options = {}) => algoGet('event-calibration', params, options)
+export const getAlgoEntityGraph = (params, options = {}) => algoGet('entity-graph', params, options)
+export const getAlgoMlEvalTrend = (params, options = {}) => algoGet('ml-eval/trend', params, options)
+export const getAlgoGovernance = (params, options = {}) => algoGet('governance', params, options)
+export const getFactorQcHistoryByKey = (params, options = {}) =>
+  request({ url: '/quant/factor/qc/history', method: 'get', params, timeout: 15000, ...options })

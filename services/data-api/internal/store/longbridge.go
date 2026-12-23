@@ -3,10 +3,13 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
 	sharedcrypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
+	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/symnorm"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
@@ -341,4 +344,308 @@ func nullString(s string) interface{} {
 		return nil
 	}
 	return s
+}
+
+func haltDBKeys(redisKey string) (primary, alt string) {
+	k := strings.TrimSpace(redisKey)
+	if k == sharedhalt.GlobalKey {
+		return "global", sharedhalt.GlobalKey
+	}
+	if strings.HasPrefix(k, sharedhalt.GlobalKey+":") {
+		return strings.TrimPrefix(k, sharedhalt.GlobalKey+":"), k
+	}
+	return k, ""
+}
+
+// ReadHaltState reads durable global/per-user trading halt state from MySQL trade_halt_state.
+// Any DB error other than sql.ErrNoRows is returned so ReadFailClosedWithDB fails closed.
+func (d *DB) ReadHaltState(ctx context.Context, key string) (sharedhalt.State, bool, error) {
+	if d == nil || d.sql == nil {
+		return sharedhalt.State{}, false, errors.New("halt db is nil")
+	}
+	primary, alt := haltDBKeys(key)
+	var (
+		halted               int
+		reason, byUser, atTS sql.NullString
+		err                  error
+	)
+	if alt != "" && alt != primary {
+		err = d.sql.QueryRowContext(ctx, `
+SELECT halted, IFNULL(reason,''), IFNULL(by_user,''), IFNULL(DATE_FORMAT(updated_at,'%Y-%m-%d %H:%i:%s'),'')
+FROM trade_halt_state
+WHERE halt_key IN (?, ?)
+ORDER BY halted DESC, updated_at DESC
+LIMIT 1`, primary, alt).Scan(&halted, &reason, &byUser, &atTS)
+	} else {
+		err = d.sql.QueryRowContext(ctx, `
+SELECT halted, IFNULL(reason,''), IFNULL(by_user,''), IFNULL(DATE_FORMAT(updated_at,'%Y-%m-%d %H:%i:%s'),'')
+FROM trade_halt_state
+WHERE halt_key = ?
+LIMIT 1`, primary).Scan(&halted, &reason, &byUser, &atTS)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return sharedhalt.State{}, false, nil
+	}
+	if err != nil {
+		return sharedhalt.State{}, false, err
+	}
+	return sharedhalt.State{
+		Halted: halted != 0,
+		Reason: strings.TrimSpace(reason.String),
+		By:     strings.TrimSpace(byUser.String),
+		At:     strings.TrimSpace(atTS.String),
+	}, true, nil
+}
+
+func sentimentGuardAliases(symbol, market string) []string {
+	code, mkt := tradeexec.ParseSymbolMarket(symbol, market)
+	mkt = tradeexec.NormalizeMarket(mkt)
+	seen := map[string]struct{}{}
+	out := make([]string, 0, 8)
+	add := func(v string) {
+		v = strings.ToUpper(strings.TrimSpace(v))
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	for _, a := range symnorm.Aliases(symbol, mkt) {
+		add(a)
+	}
+	add(symbol)
+	add(code)
+	add(tradeexec.ToLongbridgeSymbol(code, mkt))
+	return out
+}
+
+// CheckSentimentGuard blocks BUY orders when an enabled sentiment_guard rule exists
+// and either a 24h high-risk entity impact event or a negative 72h sentiment score triggers.
+// Risk table/query errors fail closed (except exact MySQL 1146 missing optional tables).
+func (d *DB) CheckSentimentGuard(ctx context.Context, userID int64, symbol, market string) (bool, string) {
+	if d == nil || d.sql == nil || strings.TrimSpace(symbol) == "" {
+		return false, ""
+	}
+	_, parsedMkt := tradeexec.ParseSymbolMarket(symbol, market)
+	mkt := tradeexec.NormalizeMarket(parsedMkt)
+	cands := sentimentGuardAliases(symbol, mkt)
+	if len(cands) == 0 {
+		return false, ""
+	}
+	candSet := make(map[string]struct{}, len(cands))
+	for _, c := range cands {
+		candSet[c] = struct{}{}
+	}
+
+	rows, err := d.sql.QueryContext(ctx, `
+SELECT rule_name, IFNULL(symbol,''), threshold
+FROM plat_risk_rule
+WHERE LOWER(TRIM(rule_type)) IN ('sentiment', 'sentiment_guard', 'negative_sentiment')
+  AND enabled = '1' AND threshold > 0
+  AND (user_id = 0 OR user_id = ?)`, userID)
+	if err != nil {
+		if IsMySQLMissingTable(err) {
+			return false, ""
+		}
+		return true, "舆情风控规则校验异常(Fail-Closed)"
+	}
+	defer rows.Close()
+
+	minThr := 0.0
+	minName := ""
+	for rows.Next() {
+		var rName, rSym string
+		var thr float64
+		if scanErr := rows.Scan(&rName, &rSym, &thr); scanErr != nil {
+			return true, "舆情风控规则解析异常(Fail-Closed)"
+		}
+		if thr <= 0 {
+			continue
+		}
+		rSymU := strings.ToUpper(strings.TrimSpace(rSym))
+		if rSymU != "" {
+			if _, ok := candSet[rSymU]; !ok {
+				continue
+			}
+		}
+		if minThr == 0 || thr < minThr {
+			minThr = thr
+			minName = strings.TrimSpace(rName)
+			if minName == "" {
+				minName = "舆情熔断"
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return true, "舆情风控规则读取异常(Fail-Closed)"
+	}
+	_ = rows.Close()
+	if minThr <= 0 {
+		return false, ""
+	}
+
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(cands)), ",")
+	symArgs := make([]interface{}, 0, len(cands))
+	for _, c := range cands {
+		symArgs = append(symArgs, c)
+	}
+
+	// 1. 24h high-risk event fast circuit
+	var evType, evSummary string
+	var evSent, evSurp float64
+	highConds := []string{
+		"high_risk = 1",
+		"revoked = 0",
+		"event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)",
+		"symbol IN (" + ph + ")",
+	}
+	highArgs := append([]interface{}{}, symArgs...)
+	if mkt != "" {
+		highConds = append(highConds, "market IN ('', ?)")
+		highArgs = append(highArgs, mkt)
+	}
+	highQ := `SELECT IFNULL(event_type,''), IFNULL(summary,''), IFNULL(sentiment,0), IFNULL(surprise,0) FROM sentiment_entity_impact WHERE ` + strings.Join(highConds, " AND ") + ` ORDER BY event_time DESC, ABS(surprise) DESC LIMIT 1`
+	hErr := d.sql.QueryRowContext(ctx, highQ, highArgs...).Scan(&evType, &evSummary, &evSent, &evSurp)
+	if IsMySQLUnknownColumn(hErr) {
+		legacyHighQ := `SELECT IFNULL(event_type,''), IFNULL(summary,''), IFNULL(sentiment,0), IFNULL(surprise,0) FROM sentiment_entity_impact WHERE high_risk = 1 AND event_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR) AND symbol IN (` + ph + `) ORDER BY event_time DESC LIMIT 1`
+		hErr = d.sql.QueryRowContext(ctx, legacyHighQ, symArgs...).Scan(&evType, &evSummary, &evSent, &evSurp)
+	}
+	if hErr == nil {
+		sumRunes := []rune(strings.TrimSpace(evSummary))
+		if len(sumRunes) > 60 {
+			evSummary = string(sumRunes[:60]) + "…"
+		} else {
+			evSummary = string(sumRunes)
+		}
+		if evSummary == "" {
+			evSummary = "突发高危负面事件"
+		}
+		return true, fmt.Sprintf("[高危事件直通熔断(%s)] 近24h突发 %s（情感 %.2f / 预期差 %+.2f）：%s", minName, evType, evSent, evSurp, evSummary)
+	}
+	if !errors.Is(hErr, sql.ErrNoRows) && !IsMySQLMissingTable(hErr) {
+		return true, "高危舆情事件校验异常(Fail-Closed)"
+	}
+
+	// 2. 72h symbol sentiment score check
+	var score float64
+	var cnt int
+	var lastTitle string
+	sentConds := []string{
+		"as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)",
+		"symbol IN (" + ph + ")",
+	}
+	sentArgs := append([]interface{}{}, symArgs...)
+	if mkt != "" {
+		sentConds = append(sentConds, "market IN ('', ?)")
+		sentArgs = append(sentArgs, mkt)
+	}
+	sentQ := `SELECT score, IFNULL(news_count,0), IFNULL(last_title,'') FROM algo_symbol_sentiment WHERE ` + strings.Join(sentConds, " AND ") + ` ORDER BY as_of DESC LIMIT 1`
+	qerr := d.sql.QueryRowContext(ctx, sentQ, sentArgs...).Scan(&score, &cnt, &lastTitle)
+	if IsMySQLUnknownColumn(qerr) {
+		legacySentQ := `SELECT score, IFNULL(news_count,0), IFNULL(last_title,'') FROM algo_symbol_sentiment WHERE as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY) AND symbol IN (` + ph + `) ORDER BY as_of DESC LIMIT 1`
+		qerr = d.sql.QueryRowContext(ctx, legacySentQ, symArgs...).Scan(&score, &cnt, &lastTitle)
+	}
+	if qerr == nil {
+		if score <= -minThr {
+			titleRunes := []rune(strings.TrimSpace(lastTitle))
+			if len(titleRunes) > 60 {
+				lastTitle = string(titleRunes[:60]) + "…"
+			} else {
+				lastTitle = string(titleRunes)
+			}
+			return true, fmt.Sprintf("触发负面舆情熔断(%s)：近72h舆情分 %.1f <= -%.1f（%d条，最新：%s）", minName, score, minThr, cnt, lastTitle)
+		}
+		return false, ""
+	}
+	if !errors.Is(qerr, sql.ErrNoRows) && !IsMySQLMissingTable(qerr) {
+		return true, "负面舆情分校验异常(Fail-Closed)"
+	}
+	return false, ""
+}
+
+// LoadTodayLocalBuyRecords loads same-day local DB buy orders (daily list, manual intents,
+// and auto-trade decisions) so daily exposure checks merge broker + local channels consistently.
+func (d *DB) LoadTodayLocalBuyRecords(ctx context.Context, userID, excludeDailyListItemID int64) ([]tradeexec.LocalBuyRecord, error) {
+	if d == nil || d.sql == nil || userID <= 0 {
+		return nil, nil
+	}
+	minStart, _, _, _ := tradeexec.TodayDecisionWindowUTCArgs()
+	records := make([]tradeexec.LocalBuyRecord, 0)
+
+	// 1. quant_daily_list_item (excluding current item being submitted)
+	if rows, err := d.sql.QueryContext(ctx, `
+SELECT list_id, item_id, symbol, market, side, status, IFNULL(quantity,0), IFNULL(price,0), IFNULL(order_id,'')
+FROM quant_daily_list_item
+WHERE user_id = ? AND item_id <> ? AND update_time >= ? AND status IN ('submitting','submitted','filled','unknown')`,
+		userID, excludeDailyListItemID, minStart); err != nil {
+		if !IsMySQLMissingTable(err) {
+			return nil, err
+		}
+	} else {
+		for rows.Next() {
+			var listID, itemID int64
+			var sym, mkt, side, status, oid string
+			var qty, price float64
+			if scanErr := rows.Scan(&listID, &itemID, &sym, &mkt, &side, &status, &qty, &price, &oid); scanErr != nil {
+				rows.Close()
+				return nil, scanErr
+			}
+			records = append(records, tradeexec.LocalBuyRecord{
+				Source:        "daily_list",
+				OrderID:       oid,
+				ClientOrderID: fmt.Sprintf("dl_%d_%d", listID, itemID),
+				Symbol:        sym,
+				Market:        mkt,
+				Side:          side,
+				Status:        status,
+				Quantity:      qty,
+				Price:         price,
+			})
+		}
+		iterErr := rows.Err()
+		rows.Close()
+		if iterErr != nil {
+			return nil, iterErr
+		}
+	}
+
+	// 2. trade_order_intent (manual / reconciled intents)
+	if rows, err := d.sql.QueryContext(ctx, `
+SELECT client_order_id, IFNULL(broker_order_id,''), symbol, market, side, status, IFNULL(quantity,0), IFNULL(price,0)
+FROM trade_order_intent
+WHERE user_id = ? AND create_time >= ? AND status IN ('pending','submitting','submitted','confirmed','unknown')`,
+		userID, minStart); err != nil {
+		if !IsMySQLMissingTable(err) {
+			return nil, err
+		}
+	} else {
+		for rows.Next() {
+			var cid, oid, sym, mkt, side, status string
+			var qty, price float64
+			if scanErr := rows.Scan(&cid, &oid, &sym, &mkt, &side, &status, &qty, &price); scanErr != nil {
+				rows.Close()
+				return nil, scanErr
+			}
+			records = append(records, tradeexec.LocalBuyRecord{
+				Source:        "manual_intent",
+				OrderID:       oid,
+				ClientOrderID: cid,
+				Symbol:        sym,
+				Market:        mkt,
+				Side:          side,
+				Status:        status,
+				Quantity:      qty,
+				Price:         price,
+			})
+		}
+		iterErr := rows.Err()
+		rows.Close()
+		if iterErr != nil {
+			return nil, iterErr
+		}
+	}
+	return records, nil
 }

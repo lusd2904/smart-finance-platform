@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/platform"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
@@ -120,7 +121,7 @@ func (r *Repo) SaveAutoSettings(ctx context.Context, userID int, enabled bool, d
 	}
 	_, err := r.DB.ExecContext(ctx, `
 UPDATE quant_longbridge_config
-SET auto_trade_enabled = ?, daily_buy_ratio = ?, max_symbol_position_pct = ?
+SET auto_trade_enabled = ?, daily_buy_ratio = ?, max_symbol_position_pct = ?, update_time = UTC_TIMESTAMP()
 WHERE user_id = ?`, flag, tradeexec.ClampDailyBuyRatio(dailyBuyRatio), tradeexec.ClampMaxSymbolPositionPct(maxSymbolPct), userID)
 	return err
 }
@@ -149,8 +150,8 @@ func (r *Repo) CreatePendingOrderIntent(ctx context.Context, clientOrderID strin
 		return fmt.Errorf("client_order_id 长度不能超过 64")
 	}
 	_, err := r.DB.ExecContext(ctx, `
-INSERT INTO trade_order_intent (client_order_id, user_id, market, symbol, side, order_type, quantity, price, status, broker_order_id, message)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)`,
+INSERT INTO trade_order_intent (client_order_id, user_id, market, symbol, side, order_type, quantity, price, status, broker_order_id, message, create_time, update_time)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())`,
 		cid, userID, strings.ToUpper(market), strings.ToUpper(symbol), strings.ToUpper(side), strings.ToUpper(orderType),
 		qty, price, truncateRunes(message, 500))
 	return err
@@ -169,7 +170,8 @@ func (r *Repo) UpdateOrderIntent(ctx context.Context, clientOrderID string, user
 UPDATE trade_order_intent
 SET status = ?,
     broker_order_id = COALESCE(NULLIF(?, ''), broker_order_id),
-    message = ?
+    message = ?,
+    update_time = UTC_TIMESTAMP()
 WHERE client_order_id = ? AND user_id = ?`,
 		status, brokerOrderID, truncateRunes(message, 500), cid, userID)
 	return err
@@ -183,12 +185,13 @@ func (r *Repo) RecordOrderIntent(ctx context.Context, clientOrderID string, user
 	// ON DUPLICATE 时只允许同一用户更新自己的记录，防止跨用户覆盖；跨用户冲突返回错误。
 	message = truncateRunes(message, 500)
 	res, err := r.DB.ExecContext(ctx, `
-INSERT INTO trade_order_intent (client_order_id, user_id, market, symbol, side, order_type, quantity, price, status, broker_order_id, message)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO trade_order_intent (client_order_id, user_id, market, symbol, side, order_type, quantity, price, status, broker_order_id, message, create_time, update_time)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())
 ON DUPLICATE KEY UPDATE
   broker_order_id=IF(user_id=VALUES(user_id), COALESCE(NULLIF(VALUES(broker_order_id),''), broker_order_id), broker_order_id),
   message=IF(user_id=VALUES(user_id), VALUES(message), message),
-  status=IF(user_id=VALUES(user_id), VALUES(status), status)`,
+  status=IF(user_id=VALUES(user_id), VALUES(status), status),
+  update_time=IF(user_id=VALUES(user_id), UTC_TIMESTAMP(), update_time)`,
 		clientOrderID, userID, strings.ToUpper(market), strings.ToUpper(symbol), strings.ToUpper(side), strings.ToUpper(orderType),
 		qty, price, status, brokerOrderID, message)
 	if err != nil {
@@ -204,9 +207,30 @@ ON DUPLICATE KEY UPDATE
 	return nil
 }
 
+func (r *Repo) ReadHaltState(ctx context.Context, haltKey string) (sharedhalt.State, bool, error) {
+	if r == nil {
+		return sharedhalt.State{Halted: true, Reason: "停机状态仓储未初始化(Fail-Closed)"}, false, errors.New("halt repo is nil")
+	}
+	return platform.ReadHaltStateFromDB(ctx, r.DB, haltKey)
+}
+
+func (r *Repo) WriteHaltState(ctx context.Context, haltKey string, st sharedhalt.State) error {
+	if r == nil {
+		return errors.New("halt repo is nil")
+	}
+	return platform.WriteHaltStateToDB(ctx, r.DB, haltKey, st)
+}
+
+func (r *Repo) LoadTodayLocalBuyRecords(ctx context.Context, userID int) ([]tradeexec.LocalBuyRecord, error) {
+	if r == nil {
+		return nil, errors.New("exposure repo is nil")
+	}
+	return platform.LoadTodayLocalBuyRecordsWithDB(ctx, r.DB, userID)
+}
+
 func (r *Repo) CheckSentimentGuard(ctx context.Context, userID int, symbol, market string) (bool, string) {
 	if r == nil {
-		return false, ""
+		return true, "舆情熔断校验异常(仓储未初始化，Fail-Closed)，已阻断买入"
 	}
 	return platform.CheckSentimentGuardWithDB(ctx, r.DB, userID, symbol, market)
 }

@@ -83,12 +83,16 @@ func Truncate(s string, n int) string {
 	return string([]rune(s)[:n])
 }
 
+// ParseTime parses heterogeneous upstream timestamps into Shanghai time.
+// Missing, zero, non-positive, or unparseable timestamps return time.Time{} (zero)
+// so callers can quarantine the item instead of fabricating current time.
 func ParseTime(value any) time.Time {
-	now := timeutil.NowShanghai()
 	switch v := value.(type) {
+	case nil:
+		return time.Time{}
 	case time.Time:
 		if v.IsZero() {
-			return now
+			return time.Time{}
 		}
 		return v.In(timeutil.Shanghai)
 	case int:
@@ -110,7 +114,7 @@ func ParseTime(value any) time.Time {
 	default:
 		text := strings.TrimSpace(fmt.Sprint(value))
 		if text == "" || text == "<nil>" {
-			return now
+			return time.Time{}
 		}
 		if n, err := strconv.ParseInt(text, 10, 64); err == nil && n > 1e8 {
 			return unixToShanghai(n)
@@ -118,13 +122,13 @@ func ParseTime(value any) time.Time {
 		if t, ok := parseTimeString(text); ok {
 			return t
 		}
-		return now
+		return time.Time{}
 	}
 }
 
 func unixToShanghai(ts int64) time.Time {
 	if ts <= 0 {
-		return timeutil.NowShanghai()
+		return time.Time{}
 	}
 	if ts >= 1e12 {
 		ts = ts / 1000

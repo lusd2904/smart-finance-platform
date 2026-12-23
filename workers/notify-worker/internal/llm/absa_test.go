@@ -126,3 +126,14 @@ func TestABSAExplicitInvalidMarketRemainsVisibleForRejection(t *testing.T) {
 		t.Fatalf("invalid explicit market must reach catalog validation for rejection: %+v", out.EntityImpacts)
 	}
 }
+
+func TestBJCodeRegexRequiresExplicitBJSuffix(t *testing.T) {
+	bareNums := extractFallbackEntities("eastmoney", "合同金额 450000 万元，采购 830799 件设备，编号 920001", "")
+	if len(bareNums) != 0 {
+		t.Fatalf("bare 5-6 digit numbers without .BJ suffix must not match BJ codes: %+v", bareNums)
+	}
+	explicit := extractFallbackEntities("eastmoney", "北交所公司 830799.BJ 与 920001.BJ 发布业绩快报", "")
+	if len(explicit) != 2 || explicit[0].Symbol != "830799.BJ" || explicit[0].Market != "CN" || explicit[1].Symbol != "920001.BJ" || explicit[1].Market != "CN" {
+		t.Fatalf("explicit .BJ codes must match: %+v", explicit)
+	}
+}

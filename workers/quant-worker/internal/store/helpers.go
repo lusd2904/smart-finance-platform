@@ -24,7 +24,15 @@ const (
 func toFactorBars(bars []klineread.ValueBar) []quantfactor.Bar {
 	out := make([]quantfactor.Bar, len(bars))
 	for i, b := range bars {
-		out[i] = quantfactor.Bar{Date: b.Date, Open: b.Open, High: b.High, Low: b.Low, Close: b.Close, Volume: b.Volume}
+		out[i] = quantfactor.Bar{
+			Date:     b.Date,
+			Open:     b.Open,
+			High:     b.High,
+			Low:      b.Low,
+			Close:    b.Close,
+			Volume:   b.Volume,
+			Turnover: b.Turnover,
+		}
 	}
 	return out
 }

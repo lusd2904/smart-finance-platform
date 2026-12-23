@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 )
 
@@ -105,19 +106,33 @@ func TestPhase5SignalEndpointsReturnRowsAndDegradeOnMissingTables(t *testing.T) 
 }
 
 func TestPhase5OptionalFiltersReachSQL(t *testing.T) {
+	macroCalls := 0
 	db := openAlgoStubDB(t, func(query string, args []driver.Value) algoStubResult {
+		if strings.Contains(query, "SELECT *") || strings.Contains(query, "?=''") || strings.Contains(query, "UPPER(") || strings.Contains(query, "LOWER(") {
+			t.Fatalf("disallowed anti-pattern in SQL: %s", query)
+		}
 		if strings.Contains(query, "market_macro_event") {
-			if !strings.Contains(query, "LOWER(impact_level)='high'") || !strings.Contains(query, "LIMIT ?") || len(args) != 4 {
-				t.Fatalf("macro filters missing: %s %#v", query, args)
+			macroCalls++
+			if strings.Contains(query, "SELECT 1 AS hit") {
+				if !strings.Contains(query, "DATE_SUB(CURDATE(), INTERVAL 1 DAY)") || !strings.Contains(query, "impact_level = 'high'") {
+					t.Fatalf("macro defense query wrong: %s %#v", query, args)
+				}
+				return algoStubResult{cols: []string{"hit"}}
 			}
-		} else if !strings.Contains(query, "check_date >= DATE_SUB(CURDATE(), INTERVAL ? DAY)") || !strings.Contains(query, "triggered=1") || len(args) != 8 {
-			t.Fatalf("falsification filters missing: %s %#v", query, args)
+			if !strings.Contains(query, "CURDATE() AND DATE_ADD(CURDATE(), INTERVAL ? DAY)") || !strings.Contains(query, "impact_level = 'high'") || !strings.Contains(query, "LIMIT ?") || len(args) != 2 {
+				t.Fatalf("macro list filters wrong: %s %#v", query, args)
+			}
+		} else if !strings.Contains(query, "check_date >= DATE_SUB(CURDATE(), INTERVAL ? DAY)") || !strings.Contains(query, "triggered = 1") || len(args) != 2 {
+			t.Fatalf("falsification filters wrong: %s %#v", query, args)
 		}
 		return algoStubResult{cols: []string{"event_date"}}
 	})
 	srv := &Server{DB: store.NewWithSQL(db)}
 	srv.MarketMacroCalendar(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/?highImpactOnly=true&limit=7", nil))
 	srv.MarketPickFalsification(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/?days=10&onlyTriggered=true", nil))
+	if macroCalls != 2 {
+		t.Fatalf("expected separate list + defense macro queries, got %d", macroCalls)
+	}
 }
 
 func TestAlgoMLPredictionsIncludesPhase5FieldsAndFallsBack(t *testing.T) {
@@ -125,7 +140,7 @@ func TestAlgoMLPredictionsIncludesPhase5FieldsAndFallsBack(t *testing.T) {
 	db := openAlgoStubDB(t, func(query string, _ []driver.Value) algoStubResult {
 		queries++
 		if strings.Contains(query, "pred_uncertainty") {
-			return algoStubResult{err: contextErrUnknownColumn{}}
+			return algoStubResult{err: &mysql.MySQLError{Number: 1054, Message: "Unknown column pred_uncertainty"}}
 		}
 		return algoStubResult{cols: []string{"symbol", "predExcessPct"}, rows: [][]driver.Value{{"AAPL", 1.25}}}
 	})
@@ -164,6 +179,56 @@ func TestAlgoMLPredictionsExposesUncertaintyAndConfidenceBounds(t *testing.T) {
 	}
 }
 
-type contextErrUnknownColumn struct{}
+func TestMarketMacroCalendarSplitWindowAndFailClosed(t *testing.T) {
+	// 1. List window [CURDATE(), +days] (clamped to 365) separated from ±1d defense window.
+	//    Even when list returns 0 rows and highImpactOnly=false, ±1d high-impact event triggers defenseActive=true.
+	var listArgs []driver.Value
+	db := openAlgoStubDB(t, func(query string, args []driver.Value) algoStubResult {
+		if strings.Contains(query, "SELECT 1 AS hit") {
+			return algoStubResult{cols: []string{"hit"}, rows: [][]driver.Value{{int64(1)}}}
+		}
+		listArgs = args
+		return algoStubResult{cols: []string{"id", "event_date"}}
+	})
+	srv := &Server{DB: store.NewWithSQL(db)}
+	rec := httptest.NewRecorder()
+	srv.MarketMacroCalendar(rec, httptest.NewRequest(http.MethodGet, "/market/signals/macro-calendar?market=US&days=999&highImpactOnly=false", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(listArgs) < 1 || listArgs[0] != int64(365) {
+		t.Fatalf("expected days clamped to 365, got args=%v", listArgs)
+	}
+	if !strings.Contains(rec.Body.String(), `"defenseActive":true`) || !strings.Contains(rec.Body.String(), `"days":365`) {
+		t.Fatalf("expected independent defenseActive=true and days=365, body=%s", rec.Body.String())
+	}
 
-func (contextErrUnknownColumn) Error() string { return "Error 1054: Unknown column pred_uncertainty" }
+	// 2. Non-1146 DB error (e.g. 1054 or timeout) MUST fail closed (HTTP 500, never forge defenseActive=false).
+	for _, simErr := range []error{
+		&mysql.MySQLError{Number: 1054, Message: "Unknown column"},
+		contextErrTimeout{},
+	} {
+		errDB := openAlgoStubDB(t, func(string, []driver.Value) algoStubResult {
+			return algoStubResult{err: simErr}
+		})
+		errRec := httptest.NewRecorder()
+		(&Server{DB: store.NewWithSQL(errDB)}).MarketMacroCalendar(errRec, httptest.NewRequest(http.MethodGet, "/market/signals/macro-calendar?market=US", nil))
+		if errRec.Code != http.StatusInternalServerError || strings.Contains(errRec.Body.String(), `"defenseActive":false`) {
+			t.Fatalf("non-1146 err (%v) must fail closed without forging defenseActive=false: code=%d body=%s", simErr, errRec.Code, errRec.Body.String())
+		}
+	}
+
+	// 3. Exact MySQL 1146 degrades with degraded:true
+	missingDB := openAlgoStubDB(t, func(string, []driver.Value) algoStubResult {
+		return algoStubResult{err: &mysql.MySQLError{Number: 1146, Message: "Table doesn't exist"}}
+	})
+	mRec := httptest.NewRecorder()
+	(&Server{DB: store.NewWithSQL(missingDB)}).MarketMacroCalendar(mRec, httptest.NewRequest(http.MethodGet, "/market/signals/macro-calendar?market=US", nil))
+	if mRec.Code != http.StatusOK || !strings.Contains(mRec.Body.String(), `"degraded":true`) {
+		t.Fatalf("expected 200 degraded:true on 1146, got %d %s", mRec.Code, mRec.Body.String())
+	}
+}
+
+type contextErrTimeout struct{}
+
+func (contextErrTimeout) Error() string { return "context deadline exceeded" }

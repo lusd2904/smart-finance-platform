@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
@@ -284,6 +286,176 @@ WHERE user_id = ? AND create_time >= ?
 	return count, math.Round(notionalUSD*100) / 100, rows.Err()
 }
 
+type localBuyRecordsHook interface {
+	TodayLocalBuyRecords(ctx context.Context, userID int) ([]tradeexec.LocalBuyRecord, error)
+}
+
+type haltDBHook interface {
+	HaltDBReader() sharedhalt.DBReadFunc
+}
+
+func (r *Repo) localBuyHook() localBuyRecordsHook {
+	if r != nil && r.mock != nil {
+		if h, ok := r.mock.(localBuyRecordsHook); ok {
+			return h
+		}
+	}
+	return nil
+}
+
+func (r *Repo) hasLocalBuyRecordsSource() bool {
+	return r != nil && (r.DB != nil || r.localBuyHook() != nil)
+}
+
+func (r *Repo) haltDBReader() sharedhalt.DBReadFunc {
+	if r == nil {
+		return nil
+	}
+	if r.mock != nil {
+		if h, ok := r.mock.(haltDBHook); ok {
+			return h.HaltDBReader()
+		}
+		return nil
+	}
+	return NewDBHaltReader(r.DB)
+}
+
+// TodayLocalBuyRecords loads same-day active/executed BUY records across
+// plat_auto_trade_decision, quant_daily_list_item, and trade_order_intent
+// so MergeTodayBuyExposure can deduplicate against broker TodayOrders.
+func (r *Repo) TodayLocalBuyRecords(ctx context.Context, userID int) ([]tradeexec.LocalBuyRecord, error) {
+	if h := r.localBuyHook(); h != nil {
+		return h.TodayLocalBuyRecords(ctx, userID)
+	}
+	if r == nil || r.DB == nil {
+		return nil, nil
+	}
+	minStart, usStart, hkStart, cnStart := tradeexec.TodayDecisionWindowUTCArgs()
+	var out []tradeexec.LocalBuyRecord
+
+	// 1. Auto-trade & stop-loss decisions
+	decRows, err := r.DB.QueryContext(ctx, `
+SELECT IFNULL(order_id,''), IFNULL(error,''), IFNULL(symbol,''), IFNULL(market,'US'),
+       IFNULL(side,'BUY'), IFNULL(status,''), IFNULL(quantity,0), IFNULL(price,0)
+FROM plat_auto_trade_decision
+WHERE user_id = ? AND create_time >= ?
+  AND UPPER(side) = 'BUY' AND status IN ('submitted','filled','pending','unknown')
+  AND (
+    (UPPER(IFNULL(market,'US')) = 'US' AND create_time >= ?)
+    OR (UPPER(IFNULL(market,'')) = 'HK' AND create_time >= ?)
+    OR (UPPER(IFNULL(market,'')) NOT IN ('US','HK') AND create_time >= ?)
+  )`, userID, minStart, usStart, hkStart, cnStart)
+	if err != nil {
+		return nil, err
+	}
+	for decRows.Next() {
+		var oid, errText, sym, mkt, side, status string
+		var qty, price float64
+		if err := decRows.Scan(&oid, &errText, &sym, &mkt, &side, &status, &qty, &price); err != nil {
+			_ = decRows.Close()
+			return nil, err
+		}
+		out = append(out, tradeexec.LocalBuyRecord{
+			Source:        "decision",
+			OrderID:       strings.TrimSpace(oid),
+			ClientOrderID: extractCIDFromText(errText),
+			Symbol:        sym,
+			Market:        mkt,
+			Side:          side,
+			Status:        status,
+			Quantity:      qty,
+			Price:         price,
+		})
+	}
+	if err := decRows.Err(); err != nil {
+		_ = decRows.Close()
+		return nil, err
+	}
+	_ = decRows.Close()
+
+	// 2. Daily-list open orders
+	dlRows, err := r.DB.QueryContext(ctx, `
+SELECT IFNULL(order_id,''), IFNULL(error,''), IFNULL(symbol,''), IFNULL(market,'US'),
+       IFNULL(side,'BUY'), IFNULL(status,''), IFNULL(quantity,0), IFNULL(price,0)
+FROM quant_daily_list_item
+WHERE user_id = ? AND COALESCE(update_time, create_time) >= ?
+  AND UPPER(IFNULL(side,'BUY')) = 'BUY' AND status IN ('submitting','submitted','filled','unknown')
+  AND (
+    (UPPER(IFNULL(market,'US')) = 'US' AND COALESCE(update_time, create_time) >= ?)
+    OR (UPPER(IFNULL(market,'')) = 'HK' AND COALESCE(update_time, create_time) >= ?)
+    OR (UPPER(IFNULL(market,'')) NOT IN ('US','HK') AND COALESCE(update_time, create_time) >= ?)
+  )`, userID, minStart, usStart, hkStart, cnStart)
+	if err != nil {
+		return nil, err
+	}
+	for dlRows.Next() {
+		var oid, errText, sym, mkt, side, status string
+		var qty, price float64
+		if err := dlRows.Scan(&oid, &errText, &sym, &mkt, &side, &status, &qty, &price); err != nil {
+			_ = dlRows.Close()
+			return nil, err
+		}
+		out = append(out, tradeexec.LocalBuyRecord{
+			Source:        "daily_list",
+			OrderID:       strings.TrimSpace(oid),
+			ClientOrderID: extractCIDFromText(errText),
+			Symbol:        sym,
+			Market:        mkt,
+			Side:          side,
+			Status:        status,
+			Quantity:      qty,
+			Price:         price,
+		})
+	}
+	if err := dlRows.Err(); err != nil {
+		_ = dlRows.Close()
+		return nil, err
+	}
+	_ = dlRows.Close()
+
+	// 3. Manual trade order intents
+	intRows, err := r.DB.QueryContext(ctx, `
+SELECT IFNULL(broker_order_id,''), IFNULL(client_order_id,''), IFNULL(symbol,''), IFNULL(market,'US'),
+       IFNULL(side,'BUY'), IFNULL(status,''), IFNULL(quantity,0), IFNULL(price,0)
+FROM trade_order_intent
+WHERE user_id = ? AND create_time >= ?
+  AND UPPER(side) = 'BUY' AND status IN ('pending','submitted','confirmed','filled','unknown')
+  AND (
+    (UPPER(IFNULL(market,'US')) = 'US' AND create_time >= ?)
+    OR (UPPER(IFNULL(market,'')) = 'HK' AND create_time >= ?)
+    OR (UPPER(IFNULL(market,'')) NOT IN ('US','HK') AND create_time >= ?)
+  )`, userID, minStart, usStart, hkStart, cnStart)
+	if err != nil {
+		return nil, err
+	}
+	for intRows.Next() {
+		var oid, cid, sym, mkt, side, status string
+		var qty, price float64
+		if err := intRows.Scan(&oid, &cid, &sym, &mkt, &side, &status, &qty, &price); err != nil {
+			_ = intRows.Close()
+			return nil, err
+		}
+		out = append(out, tradeexec.LocalBuyRecord{
+			Source:        "manual_intent",
+			OrderID:       strings.TrimSpace(oid),
+			ClientOrderID: strings.TrimSpace(cid),
+			Symbol:        sym,
+			Market:        mkt,
+			Side:          side,
+			Status:        status,
+			Quantity:      qty,
+			Price:         price,
+		})
+	}
+	if err := intRows.Err(); err != nil {
+		_ = intRows.Close()
+		return nil, err
+	}
+	_ = intRows.Close()
+
+	return out, nil
+}
+
 func (r *Repo) TodayBought(ctx context.Context, userID int) (map[string]struct{}, error) {
 	if r != nil && r.mock != nil {
 		return r.mock.TodayBought(ctx, userID)
@@ -293,7 +465,7 @@ func (r *Repo) TodayBought(ctx context.Context, userID int) (map[string]struct{}
 	}
 	minStart, usStart, hkStart, cnStart := tradeexec.TodayDecisionWindowUTCArgs()
 	rows, err := r.DB.QueryContext(ctx, `
-SELECT symbol FROM plat_auto_trade_decision
+SELECT symbol, IFNULL(market,'US') FROM plat_auto_trade_decision
 WHERE user_id = ? AND create_time >= ?
   AND UPPER(side) = 'BUY' AND status IN ('submitted','filled','pending','unknown')
   AND (
@@ -307,13 +479,12 @@ WHERE user_id = ? AND create_time >= ?
 	defer rows.Close()
 	out := map[string]struct{}{}
 	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		var raw, mkt string
+		if err := rows.Scan(&raw, &mkt); err != nil {
 			return nil, err
 		}
-		code, _ := tradeexec.ParseSymbolMarket(raw, "US")
-		if code != "" {
-			out[code] = struct{}{}
+		if canonical := tradeexec.CanonicalMarketSymbol(raw, mkt); canonical != "" {
+			out[canonical] = struct{}{}
 		}
 	}
 	return out, rows.Err()
@@ -329,7 +500,7 @@ func (r *Repo) InsertDecision(ctx context.Context, d DecisionRow) error {
 	_, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_auto_trade_decision
 (cycle_id, user_id, symbol, market, side, quantity, price, confidence, status, reason, source, order_id, error, create_time)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())`,
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`,
 		d.CycleID, d.UserID, d.Symbol, d.Market, d.Side, d.Quantity, nullFloat(d.Price),
 		nullInt(d.Confidence), d.Status, nullStr(d.Reason), d.Source, nullStr(d.OrderID), nullStr(d.Error))
 	return err
@@ -353,7 +524,7 @@ func (r *Repo) InsertPendingDecision(ctx context.Context, d DecisionRow) (int64,
 	res, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_auto_trade_decision
 (cycle_id, user_id, symbol, market, side, quantity, price, confidence, status, reason, source, order_id, error, create_time)
-VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?,?,NOW())`,
+VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?,?,UTC_TIMESTAMP())`,
 		d.CycleID, d.UserID, d.Symbol, d.Market, d.Side, d.Quantity, nullFloat(d.Price),
 		nullInt(d.Confidence), nullStr(d.Reason), d.Source, nullStr(d.OrderID), nullStr(d.Error))
 	if err != nil {
@@ -388,7 +559,7 @@ func (r *Repo) InsertRiskEvent(ctx context.Context, userID int, level, title, co
 	_, err := r.DB.ExecContext(ctx, `
 INSERT INTO plat_risk_event
 (user_id, event_level, title, content, symbol, handled, review_status, create_time)
-VALUES (?,?,?,?,?,?,?,NOW())`, userID, level, title, content, symbol, handled, review)
+VALUES (?,?,?,?,?,?,?,UTC_TIMESTAMP())`, userID, level, title, content, symbol, handled, review)
 	return err
 }
 
@@ -430,10 +601,10 @@ INSERT INTO plat_ai_trade_run_log
 (cycle_id, user_id, source, strategy_profile, target_count, evaluated_count, opportunity_count,
  submitted_orders_count, status, guardrail_snapshot, candidates_snapshot, opportunities_snapshot,
  skipped_reasons, message, started_at, finished_at, create_time)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())`,
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`,
 		row.CycleID, row.UserID, row.Source, row.Profile, row.TargetCount, row.EvaluatedCount,
 		row.OpportunityCount, row.Submitted, row.Status, row.GuardrailJSON, row.CandidatesJSON,
-		row.OpportunitiesJSON, row.SkippedJSON, row.Message, row.Started, row.Finished)
+		row.OpportunitiesJSON, row.SkippedJSON, row.Message, row.Started.UTC(), row.Finished.UTC())
 	return err
 }
 
@@ -450,7 +621,7 @@ func (r *Repo) InsertReadmodel(ctx context.Context, kind string, payload interfa
 	}
 	_, err = r.DB.ExecContext(ctx, `
 INSERT INTO quant_readmodel_snapshot (snapshot_type, payload_json, create_time)
-VALUES (?, ?, NOW())`, kind, string(raw))
+VALUES (?, ?, UTC_TIMESTAMP())`, kind, string(raw))
 	return err
 }
 
@@ -496,7 +667,7 @@ func (r *Repo) ClaimDailyItem(ctx context.Context, itemID int64) (bool, error) {
 func claimDailyItemExec(ctx context.Context, exec sqlExecer, itemID int64) (bool, error) {
 	res, err := exec.ExecContext(ctx, `
 UPDATE quant_daily_list_item
-SET status='submitting', update_time=NOW()
+SET status='submitting', update_time=UTC_TIMESTAMP()
 WHERE item_id=? AND status IN ('listed','queued')`, itemID)
 	if err != nil {
 		return false, err
@@ -517,7 +688,7 @@ func (r *Repo) UpdateDailyItem(ctx context.Context, it DailyItem) error {
 	}
 	_, err := r.DB.ExecContext(ctx, `
 UPDATE quant_daily_list_item
-SET status=?, quantity=?, order_id=?, error=?, update_time=NOW()
+SET status=?, quantity=?, order_id=?, error=?, update_time=UTC_TIMESTAMP()
 WHERE item_id=?`, it.Status, it.Quantity, nullStr(it.OrderID), nullStr(it.Error), it.ItemID)
 	return err
 }
@@ -528,13 +699,13 @@ func (r *Repo) UpsertDailyList(ctx context.Context, userID int, scanDate, tradeD
 SELECT list_id FROM quant_daily_list WHERE user_id = ? AND trade_date = ?`, userID, tradeDate).Scan(&listID)
 	if listID.Valid {
 		_, err := r.DB.ExecContext(ctx, `
-UPDATE quant_daily_list SET scan_date=?, profile=?, status=?, item_count=?, message=?, update_time=NOW()
+UPDATE quant_daily_list SET scan_date=?, profile=?, status=?, item_count=?, message=?, update_time=UTC_TIMESTAMP()
 WHERE list_id=?`, scanDate, profile, status, itemCount, message, listID.Int64)
 		return listID.Int64, err
 	}
 	res, err := r.DB.ExecContext(ctx, `
 INSERT INTO quant_daily_list (user_id, scan_date, trade_date, profile, status, item_count, message, create_time, update_time)
-VALUES (?,?,?,?,?,?,?,NOW(),NOW())`, userID, scanDate, tradeDate, profile, status, itemCount, message)
+VALUES (?,?,?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())`, userID, scanDate, tradeDate, profile, status, itemCount, message)
 	if err != nil {
 		return 0, err
 	}
@@ -550,7 +721,7 @@ func (r *Repo) ReplaceDailyItems(ctx context.Context, listID int64, items []Dail
 INSERT INTO quant_daily_list_item
 (list_id, user_id, trade_date, symbol, market, name, signal, score, confidence, reason,
  selected, auto_trade, status, side, quantity, price, create_time, update_time)
-VALUES (?,?,?,?,?,?,?,?,?,?, '0','0',?,?,?,?,NOW(),NOW())`,
+VALUES (?,?,?,?,?,?,?,?,?,?, '0','0',?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())`,
 			listID, it.UserID, it.TradeDate, it.Symbol, it.Market, nullStr(it.Name), it.Signal,
 			it.Score, it.Confidence, truncate(it.Reason, 500), it.Status, it.Side, it.Quantity, it.Price); err != nil {
 			return err
@@ -766,7 +937,7 @@ WHERE LOWER(TRIM(rule_type)) IN ('sentiment', 'sentiment_guard', 'negative_senti
   AND enabled = '1' AND threshold > 0
   AND (user_id = 0 OR user_id = ?)`, userID)
 	if err != nil {
-		return false, ""
+		return true, "舆情风控规则查询异常(Fail-Closed)，已阻断买入"
 	}
 	minThr := 0.0
 	minName := ""
@@ -790,7 +961,10 @@ WHERE LOWER(TRIM(rule_type)) IN ('sentiment', 'sentiment_guard', 'negative_senti
 	}
 	rErr := rows.Err()
 	_ = rows.Close()
-	if rErr != nil || minThr <= 0 {
+	if rErr != nil {
+		return true, "舆情风控规则读取异常(Fail-Closed)，已阻断买入"
+	}
+	if minThr <= 0 {
 		return false, ""
 	}
 
@@ -837,6 +1011,9 @@ ORDER BY event_time DESC, ABS(surprise) DESC LIMIT 1`
 		}
 		return true, fmt.Sprintf("[高危事件直通熔断(%s)] 近24h突发 %s（情感 %.2f / 预期差 %+.2f）：%s", minName, evType, evSent, evSurp, evSummary)
 	}
+	if !errors.Is(hErr, sql.ErrNoRows) {
+		return true, "高危舆情事件查询异常(Fail-Closed)，已阻断买入"
+	}
 
 	var score float64
 	var cnt int
@@ -848,7 +1025,10 @@ ORDER BY event_time DESC, ABS(surprise) DESC LIMIT 1`
 		qerr = r.DB.QueryRowContext(ctx, q, args...).Scan(&score, &cnt, &lastTitle)
 	}
 	if qerr != nil {
-		return false, ""
+		if errors.Is(qerr, sql.ErrNoRows) {
+			return false, ""
+		}
+		return true, "个股舆情评分查询异常(Fail-Closed)，已阻断买入"
 	}
 	if score <= -minThr {
 		titleRunes := []rune(strings.TrimSpace(lastTitle))

@@ -38,3 +38,16 @@ func TestCleanLastTreatsZeroAsMissing(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+func TestPriceSymbolAliasesCNNoCrossExchangeCollision(t *testing.T) {
+	shAliases := priceSymbolAliases("000001.SH", "CN")
+	for _, a := range shAliases {
+		if a == "000001" || a == "000001.SZ" {
+			t.Fatalf("000001.SH must never alias to Ping An Bank (%q): %v", a, shAliases)
+		}
+	}
+	mapped := mapClosesByAlias([]string{"000001.SH"}, map[string]float64{"000001": 11.2, "000001.SZ": 11.2}, "CN")
+	if _, hit := mapped["000001.SH"]; hit {
+		t.Fatalf("000001.SH must not pick up 000001.SZ close: %v", mapped)
+	}
+}

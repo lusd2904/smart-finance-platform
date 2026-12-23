@@ -21,6 +21,20 @@ let downloadLoadingInstance;
 // 是否显示重新登录
 export let isRelogin = { show: false };
 
+function buildSafeRedirectTarget(path, home = '') {
+  const s = String(path || '')
+  if (!s.startsWith('/') || s.startsWith('//') || s.includes('\\')) {
+    return home
+  }
+  if (home && !s.startsWith(home)) {
+    return home
+  }
+  if (s === '/login' || s.startsWith('/login?')) {
+    return ''
+  }
+  return s
+}
+
 /**
  * 统一处理 401 未授权/会话失效跳转，避免 PC 端与移动端重复弹窗或跳转死循环。
  *
@@ -35,7 +49,7 @@ function handleUnauthorized() {
         const back = `${location.pathname}${location.search}${location.hash}`
         const loginPath = mobileLoginPath(location.pathname)
         const home = mobileHomePath(location.pathname)
-        const okBack = back.startsWith(home) ? back : home
+        const okBack = buildSafeRedirectTarget(back, home) || home
         location.href = `${loginPath}?redirect=${encodeURIComponent(okBack)}`
       })
     }
@@ -50,7 +64,9 @@ function handleUnauthorized() {
     }).then(() => {
       useUserStore().logOut().finally(() => {
         isRelogin.show = false
-        location.href = '/login'
+        const back = `${location.pathname}${location.search}${location.hash}`
+        const safeBack = buildSafeRedirectTarget(back)
+        location.href = safeBack ? `/login?redirect=${encodeURIComponent(safeBack)}` : '/login'
       })
     }).catch(() => {
       isRelogin.show = false
@@ -90,7 +106,7 @@ service.interceptors.request.use(async config => {
       config.headers['X-CSRF-Token'] = csrfToken
     }
   }
-  if (!isRepeatSubmit && (config.method === 'post' || config.method === 'put')) {
+  if (!isRepeatSubmit && (method === 'post' || method === 'put')) {
     const requestObj = {
       url: config.url,
       data: typeof config.data === 'object' ? JSON.stringify(config.data) : config.data,
@@ -122,7 +138,7 @@ service.interceptors.request.use(async config => {
   // 在参数拼接前完成传输层加密，避免明文查询串提前写入 URL。
   config = await encryptTransportRequest(config)
   // get请求映射params参数
-  if (config.method === 'get' && config.params) {
+  if (method === 'get' && config.params) {
     let url = config.url + '?' + tansParams(config.params);
     url = url.slice(0, -1);
     config.params = {};
@@ -199,6 +215,13 @@ service.interceptors.response.use(async res => {
     }
   },
   async error => {
+    if (axios.isCancel(error) || error?.code === 'ERR_CANCELED') {
+      if (error.config && error.config.__pageLoading) {
+        error.config.__pageLoading = false
+        modal.closeLoading()
+      }
+      return Promise.reject(error)
+    }
     // 错误响应也可能是加密信封，先尝试解密再进入统一错误提示流程。
     error = await decryptTransportErrorResponse(error)
     // 若后端提示密钥失效，则清空本地公钥缓存并基于原始请求重试一次。

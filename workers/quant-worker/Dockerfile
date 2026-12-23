@@ -9,7 +9,7 @@ COPY services/quantfactor /src/services/quantfactor
 COPY services/sfpshared /src/services/sfpshared
 RUN go mod download
 COPY workers/quant-worker .
-RUN CGO_ENABLED=0 go build -o /quant-worker ./cmd/quant-worker
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /quant-worker ./cmd/quant-worker
 
 FROM alpine:3.24
 RUN apk add --no-cache ca-certificates tzdata wget

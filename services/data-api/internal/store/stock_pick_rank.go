@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -16,18 +15,6 @@ func (d *DB) StockPickRanking(ctx context.Context, market string, days int, firs
 	if days < 0 || days > 3650 {
 		days = 0
 	}
-	key := fmt.Sprintf("rank|v2|%s|%d|%v", market, days, firstOnly)
-	perfMu.Lock()
-	if e, ok := perfCache[key]; ok && time.Since(e.at) < 60*time.Second {
-		var data map[string]interface{}
-		if json.Unmarshal(e.data, &data) == nil {
-			perfMu.Unlock()
-			return data, nil
-		}
-	} else {
-		delete(perfCache, key)
-	}
-	perfMu.Unlock()
 	markets := pickMarkets
 	if market != "" {
 		if _, ok := pickBench[market]; !ok {
@@ -35,6 +22,13 @@ func (d *DB) StockPickRanking(ctx context.Context, market string, days int, firs
 		}
 		markets = []string{market}
 	}
+	key := fmt.Sprintf("rank|v2|%s|%d|%v", market, days, firstOnly)
+	return perfCachedOrCompute(ctx, key, func(ctx context.Context) (map[string]interface{}, error) {
+		return d.computeStockPickRanking(ctx, market, markets, days, firstOnly)
+	})
+}
+
+func (d *DB) computeStockPickRanking(ctx context.Context, market string, markets []string, days int, firstOnly bool) (map[string]interface{}, error) {
 	runs, err := d.perfRuns(ctx, markets, "", 0, 200)
 	if err != nil {
 		return nil, err
@@ -77,11 +71,10 @@ func (d *DB) StockPickRanking(ctx context.Context, market string, days int, firs
 		}
 		hints := map[string][]string{}
 		for _, m := range markets {
-			hints[pickBench[m][0]] = append(hints[pickBench[m][0]], m)
+			addPerfMarketHint(hints, pickBench[m][0], m)
 		}
 		for _, it := range items {
-			symbol := strings.ToUpper(strings.TrimSpace(it.Symbol))
-			hints[symbol] = append(hints[symbol], it.Mkt)
+			addPerfMarketHint(hints, it.Symbol, it.Mkt)
 		}
 		if bars, err = d.perfBars(ctx, syms, from, hints); err != nil {
 			return nil, err
@@ -97,7 +90,6 @@ func (d *DB) StockPickRanking(ctx context.Context, market string, days int, firs
 		"items": list, "summary": so, "benchmarks": bench,
 		"note": "合并模式按区间内首次推荐日收盘→最新收盘计算收益，逐次模式按各次推荐日计算；超额=同期减同市场指数（标普500/恒指/上证）。全市场按有效因子动态前复权，已前复权行情不重复处理；缺少因子时使用原价，疑似除权或无行情的标的单独标注、不参与排名与统计。",
 	}
-	cachePerfResult(key, data)
 	return data, nil
 }
 

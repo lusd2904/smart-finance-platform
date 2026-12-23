@@ -11,10 +11,12 @@ import (
 )
 
 type falsificationTestState struct {
-	missingTable bool
-	alerted      bool
-	queries      []string
-	updates      int
+	missingTable      bool
+	alerted           bool
+	unsubscribedCount int
+	emptyWatchlist    bool
+	queries           []string
+	updates           int
 }
 
 type falsificationTestConnector falsificationTestConn
@@ -49,12 +51,20 @@ func (c falsificationTestConn) QueryContext(_ context.Context, query string, _ [
 	case strings.Contains(query, "FROM plat_feishu_subscription"):
 		return &falsificationTestRows{cols: []string{"sub_id", "user_id", "personal_enabled", "group_enabled", "personal_webhook", "group_webhook"}, rows: [][]driver.Value{{int64(1), int64(7), "1", "0", "https://open.feishu.cn/open-apis/bot/v2/hook/test", ""}}}, nil
 	case strings.Contains(query, "FROM market_watchlist"):
+		if c.state.emptyWatchlist {
+			return &falsificationTestRows{cols: []string{"market", "symbol"}}, nil
+		}
 		return &falsificationTestRows{cols: []string{"market", "symbol"}, rows: [][]driver.Value{{"US", "NVDA"}}}, nil
 	default:
 		return &falsificationTestRows{}, nil
 	}
 }
 func (c falsificationTestConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if strings.Contains(query, "UPDATE market_stock_pick_falsification SET alerted=2") {
+		c.state.unsubscribedCount++
+		c.state.alerted = true
+		return falsificationTestResult(1), nil
+	}
 	if strings.Contains(query, "UPDATE market_stock_pick_falsification SET alerted=1") {
 		c.state.updates++
 		if c.state.alerted {
@@ -135,5 +145,21 @@ func TestPushFalsificationAlertsMissingTableIsNoop(t *testing.T) {
 		return false, ""
 	}); got != 0 || err != nil {
 		t.Fatalf("missing table result = %d, %v", got, err)
+	}
+}
+
+func TestPushFalsificationAlertsMarksUnsubscribedAsAlerted2(t *testing.T) {
+	state := &falsificationTestState{emptyWatchlist: true}
+	db := openFalsificationTestDB(state)
+	defer db.Close()
+	sent, err := pushFalsificationAlertsWithSender(context.Background(), db, func(context.Context, string, map[string]interface{}) (bool, string) {
+		t.Fatal("sender must not be called when no subscriber watches symbol")
+		return false, ""
+	})
+	if err != nil || sent != 0 {
+		t.Fatalf("expected sent=0 err=nil, got sent=%d err=%v", sent, err)
+	}
+	if state.unsubscribedCount != 1 {
+		t.Fatalf("expected unsubscribed falsification row marked alerted=2 to prevent LIMIT 50 starvation, got count=%d", state.unsubscribedCount)
 	}
 }

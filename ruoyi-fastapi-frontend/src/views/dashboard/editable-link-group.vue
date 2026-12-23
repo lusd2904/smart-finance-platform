@@ -1,6 +1,12 @@
 <template>
   <div class="linkGroup">
-    <a v-for="(item, index) in links" :key="index" :href="item.href">
+    <a
+      v-for="(item, index) in links"
+      :key="index"
+      :href="sanitizeHttpUrl(item.href) || undefined"
+      :target="sanitizeHttpUrl(item.href) ? '_blank' : undefined"
+      :rel="sanitizeHttpUrl(item.href) ? 'noopener noreferrer' : undefined"
+    >
       {{ item.title }}
     </a>
     <el-button size="small" type="primary" plain>添加</el-button>
@@ -8,6 +14,8 @@
 </template>
 
 <script setup>
+import { sanitizeHttpUrl } from '@/utils/validate'
+
 const links = [
   { title: '操作一', href: '' },
   { title: '操作二', href: '' },

@@ -42,12 +42,14 @@
 <script setup name="MarketTradingView">
 import { listInstrument, getKline } from '@/api/market'
 import { getQuotesHub } from '@/composables/useMarketQuotesWs'
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
 import KlineProChart from '@/components/KlineProChart/index.vue'
 const route=useRoute()
 const { proxy } = getCurrentInstance()
 const instruments=ref([]); const symbol=ref(route.query.symbol||'AAPL'); const market=ref(route.query.market||'US')
 const range=ref('-1y'); const loading=ref(false); const fallbackNotice=ref('')
 const liveQuote=ref(null)
+const latestReq=useLatestRequest()
 const liveTone=computed(()=>{
   const n=Number(liveQuote.value&&liveQuote.value.changePct)
   if(!Number.isFinite(n)) return 'info'
@@ -103,25 +105,44 @@ async function fetchKlines(sym, mkt){
   return (res.data&&res.data.klines)||[]
 }
 async function load(){
+  const { isLatest } = latestReq.next()
   loading.value=true
   fallbackNotice.value=''
   liveQuote.value=null
   dropQuoteSub()
   try{
     await proxy.$modal.withLoading('加载中…', async () => {
-      let kl=await fetchKlines(symbol.value, market.value)
+      const kl=await fetchKlines(symbol.value, market.value)
+      if (!isLatest()) return
       lastKlines.value=Array.isArray(kl)?kl.map(k=>({...k})):[]
       if(!kl.length){
         fallbackNotice.value='当前标的暂无真实K线'
       }
     })
+  } catch (e) {
+    if (!isLatest() || isCanceledError(e)) return
+    fallbackNotice.value = (e && e.message) || 'K线加载失败，请重试'
   } finally {
-    loading.value=false
-    syncQuoteSub()
+    if (isLatest()) {
+      loading.value=false
+      syncQuoteSub()
+    }
   }
 }
+watch(() => [route.path, route.query.symbol, route.query.market], ([p, qSym, qMkt]) => {
+  if (p !== '/market/tradingview' || !qSym) return
+  const nextSym = String(qSym).trim()
+  const nextMkt = String(qMkt || 'US').trim().toUpperCase()
+  if (nextSym !== symbol.value || nextMkt !== market.value) {
+    symbol.value = nextSym
+    market.value = nextMkt
+    load()
+  }
+})
 onMounted(async()=>{ await loadInst(); await load() })
-onBeforeUnmount(()=>{ dropQuoteSub() })
+onActivated(()=>{ syncQuoteSub() })
+onDeactivated(()=>{ latestReq.cancel(); dropQuoteSub() })
+onBeforeUnmount(()=>{ latestReq.cancel(); dropQuoteSub() })
 </script>
 <style scoped>
 .page-hero{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}

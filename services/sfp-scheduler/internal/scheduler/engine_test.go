@@ -650,3 +650,25 @@ func TestRunOnceReturnsEnqueueError(t *testing.T) {
 		t.Fatalf("RunOnce error=%v want %v", err, wantErr)
 	}
 }
+
+func TestRunningMarkerTTLAlignsWithSlowMarketAndLLMJobs(t *testing.T) {
+	eng := &Engine{}
+	for jt := range jobspec.SlowMarketJobTypes {
+		ttl := eng.runningMarkerTTL(&scheduledJob{spec: jobs.Spec{JobType: jt}})
+		if ttl < 2*time.Hour {
+			t.Fatalf("slow market job %q marker TTL=%v must cover >= 2h worker budget", jt, ttl)
+		}
+	}
+	for jt := range jobspec.SlowLLMJobTypes {
+		ttl := eng.runningMarkerTTL(&scheduledJob{spec: jobs.Spec{JobType: jt}})
+		if ttl < 2*time.Hour {
+			t.Fatalf("slow LLM job %q marker TTL=%v must cover >= 2h budget", jt, ttl)
+		}
+	}
+	for _, fast := range []string{"market_heat_snapshot", "bark_push", "feishu_push", "factor_scan"} {
+		ttl := eng.runningMarkerTTL(&scheduledJob{spec: jobs.Spec{JobType: fast}})
+		if ttl != runningKeyTTL {
+			t.Fatalf("fast job %q marker TTL=%v want %v", fast, ttl, runningKeyTTL)
+		}
+	}
+}

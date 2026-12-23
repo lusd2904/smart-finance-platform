@@ -68,6 +68,7 @@ func TestFetchSymbolContentHTTP(t *testing.T) {
 	defer srv.Close()
 
 	cli := NewClient(Creds{AppKey: "k", AppSecret: "s", AccessToken: "tok", HTTPURL: srv.URL})
+	cli.HTTP = srv.Client()
 	cli.Now = func() time.Time { return time.UnixMilli(1770000000000) }
 	bundle, err := cli.FetchSymbolContent(context.Background(), "AAPL.US", []string{"announcement", "news", "topic"})
 	if err != nil {
@@ -104,6 +105,7 @@ func TestFetchSymbolContentAPIError(t *testing.T) {
 	}))
 	defer srv.Close()
 	cli := NewClient(Creds{AppKey: "k", AppSecret: "s", AccessToken: "tok", HTTPURL: srv.URL})
+	cli.HTTP = srv.Client()
 	_, err := cli.FetchSymbolContent(context.Background(), "AAPL.US", []string{"news"})
 	if err == nil || !strings.Contains(err.Error(), "401004") {
 		t.Fatalf("err=%v", err)

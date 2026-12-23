@@ -5,6 +5,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/cache"
 )
 
 type memBoardKlines struct {
@@ -151,5 +154,43 @@ func TestDailyWindowParsesRelativeDays(t *testing.T) {
 	}
 	if to < from {
 		t.Fatalf("window inverted from=%s to=%s", from, to)
+	}
+}
+
+func TestWriteBoardPayloadsWritesPerMarketShardsAndLegacyKey(t *testing.T) {
+	quotes := []map[string]interface{}{
+		{"symbol": "AAPL", "market": "US", "category": "tech", "price": 200.0},
+		{"symbol": "^GSPC", "market": "US", "category": "index", "price": 5000.0},
+		{"symbol": "0700.HK", "market": "HK", "category": "tech", "price": 400.0},
+		{"symbol": "600519.SH", "market": "CN", "category": "consumer", "price": 1500.0},
+	}
+	written := map[string]map[string]interface{}{}
+	err := writeBoardPayloads(context.Background(), quotes, "2026-12-23 16:00:00", func(_ context.Context, key string, val interface{}, ttl time.Duration) error {
+		if ttl != cache.BoardQuotesTTL {
+			t.Fatalf("key=%s ttl=%v want %v", key, ttl, cache.BoardQuotesTTL)
+		}
+		written[key] = val.(map[string]interface{})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wantKey := range []string{
+		"sfp:cache:board:quotes:US",
+		"sfp:cache:board:quotes:HK",
+		"sfp:cache:board:quotes:CN",
+		"sfp:cache:board:quotes",
+	} {
+		if _, ok := written[wantKey]; !ok {
+			t.Fatalf("missing board key %s in %v", wantKey, written)
+		}
+	}
+	if written["sfp:cache:board:quotes:US"]["count"] != 2 || written["sfp:cache:board:quotes:HK"]["count"] != 1 || written["sfp:cache:board:quotes:CN"]["count"] != 1 || written["sfp:cache:board:quotes"]["count"] != 4 {
+		t.Fatalf("unexpected shard counts: US=%v HK=%v CN=%v legacy=%v",
+			written["sfp:cache:board:quotes:US"]["count"],
+			written["sfp:cache:board:quotes:HK"]["count"],
+			written["sfp:cache:board:quotes:CN"]["count"],
+			written["sfp:cache:board:quotes"]["count"],
+		)
 	}
 }

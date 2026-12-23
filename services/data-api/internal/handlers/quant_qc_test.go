@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 )
 
@@ -106,11 +107,47 @@ func TestFactorQCHistoryGracefulFallbackOnMissingTable(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 fallback, got %d body=%s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), `"market":"HK"`) || !strings.Contains(rec.Body.String(), `"series":[]`) {
-		t.Fatalf("expected graceful empty history payload, got %s", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), `"market":"HK"`) || !strings.Contains(rec.Body.String(), `"series":[]`) || !strings.Contains(rec.Body.String(), `"degraded":true`) {
+		t.Fatalf("expected graceful degraded history payload, got %s", rec.Body.String())
+	}
+}
+
+func TestFactorQCHistoryRejectsNonSchemaError(t *testing.T) {
+	db := openAlgoStubDB(t, func(string, []driver.Value) algoStubResult {
+		return algoStubResult{err: contextErrTimeout{}}
+	})
+	srv := &Server{DB: store.NewWithSQL(db)}
+	rec := httptest.NewRecorder()
+	srv.FactorQCHistory(rec, httptest.NewRequest(http.MethodGet, "/quant/factor/qc/history?market=US", nil))
+	if !strings.Contains(rec.Body.String(), `"success":false`) {
+		t.Fatalf("expected error envelope on timeout, got %s", rec.Body.String())
+	}
+}
+
+func TestFactorSnapshotsExportCSVFormulaInjection(t *testing.T) {
+	now := time.Now().UTC()
+	db := openAlgoStubDB(t, func(query string, _ []driver.Value) algoStubResult {
+		return algoStubResult{
+			cols: []string{"symbol", "market", "as_of", "score_total", "risk_level", "trend_direction", "alpha101_count", "alpha158_count", "alpha_json", "create_time"},
+			rows: [][]driver.Value{
+				{"=CMD|' /C calc'!A0", "+US", "@2026-12-23", -12.5, "-high", "=bull", int64(1), int64(2), `{}`, now},
+			},
+		}
+	})
+	srv := &Server{DB: store.NewWithSQL(db)}
+	rec := httptest.NewRecorder()
+	srv.FactorSnapshotsExport(rec, httptest.NewRequest(http.MethodGet, "/quant/factor/snapshots/export", nil))
+	body := rec.Body.String()
+	for _, want := range []string{"'=CMD", "'+US", "'@2026-12-23", "'-12.5", "'-high", "'=bull"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("CSV missing sanitized cell %q in body:\n%s", want, body)
+		}
 	}
 }
 
 type contextErrMissingTable struct{}
 
 func (contextErrMissingTable) Error() string { return "Error 1146: Table doesn't exist" }
+func (contextErrMissingTable) Unwrap() error {
+	return &mysql.MySQLError{Number: 1146, Message: "Table doesn't exist"}
+}

@@ -17,6 +17,8 @@ func TestUpsertDailyBarsCNTurnoverMultiplies100(t *testing.T) {
 	db := newMemDailyDB()
 	rows := []kline.Row{
 		{Symbol: "600519", Market: "CN", TradeDate: "2026-12-04", Close: 1500, Volume: 1000, Turnover: 0},
+		{Symbol: "688981.SH", Market: "CN", TradeDate: "2026-12-04", Close: 90, Volume: 50000, Turnover: 0},
+		{Symbol: "689009", Market: "CN", TradeDate: "2026-12-04", Close: 45, Volume: 20000, Turnover: 0},
 		{Symbol: "AAPL", Market: "US", TradeDate: "2026-12-04", Close: 200, Volume: 1000, Turnover: 0},
 	}
 	if _, err := upsertDailyBars(context.Background(), db, rows); err != nil {
@@ -24,7 +26,15 @@ func TestUpsertDailyBarsCNTurnoverMultiplies100(t *testing.T) {
 	}
 	cn := db.rows[dailyKey("600519", "2026-12-04")]
 	if math.Abs(cn.Turnover-1500*1000*100) > 1e-6 {
-		t.Fatalf("CN fallback turnover=%v want %v", cn.Turnover, 1500*1000*100.0)
+		t.Fatalf("CN main-board fallback turnover=%v want %v", cn.Turnover, 1500*1000*100.0)
+	}
+	star688 := db.rows[dailyKey("688981.SH", "2026-12-04")]
+	if math.Abs(star688.Turnover-90*50000) > 1e-6 {
+		t.Fatalf("CN STAR 688 fallback turnover must not multiply by 100: got %v want %v", star688.Turnover, 90*50000.0)
+	}
+	star689 := db.rows[dailyKey("689009", "2026-12-04")]
+	if math.Abs(star689.Turnover-45*20000) > 1e-6 {
+		t.Fatalf("CN STAR 689 fallback turnover must not multiply by 100: got %v want %v", star689.Turnover, 45*20000.0)
 	}
 	us := db.rows[dailyKey("AAPL", "2026-12-04")]
 	if math.Abs(us.Turnover-200*1000) > 1e-6 {

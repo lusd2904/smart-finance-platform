@@ -143,8 +143,8 @@ def collect_report(conn: Any) -> dict[str, Any]:
                 else:
                     join = "FIND_IN_SET(CAST(n.news_id AS CHAR), REPLACE(a.news_ids, ' ', '')) > 0"
                     elapsed = "TIMESTAMPDIFF(MICROSECOND, n.create_time, a.create_time)/3600000000"
-                    time_limit = " AND n.create_time >= datetime('now','-14 days')" if isinstance(conn, sqlite3.Connection) else " AND n.create_time >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 14 DAY)"
-                    n["ingest_to_analysis"] = (_dict_rows(conn, f"SELECT AVG({elapsed}) AS avg_hours, MAX({elapsed}) AS max_hours FROM sentiment_news n JOIN sentiment_analysis a ON {join} WHERE n.create_time IS NOT NULL AND a.create_time IS NOT NULL{time_limit}") or [{}])[0]
+                time_limit = " AND n.create_time >= datetime('now','-14 days')" if isinstance(conn, sqlite3.Connection) else " AND n.create_time >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 14 DAY)"
+                n["ingest_to_analysis"] = (_dict_rows(conn, f"SELECT AVG({elapsed}) AS avg_hours, MAX({elapsed}) AS max_hours FROM sentiment_news n JOIN sentiment_analysis a ON {join} WHERE n.create_time IS NOT NULL AND a.create_time IS NOT NULL{time_limit}") or [{}])[0]
     report["sentiment"]["news"] = n
     cluster_cols = _columns(conn, "sentiment_event_cluster")
     if cluster_cols and "absa_status" in cluster_cols:

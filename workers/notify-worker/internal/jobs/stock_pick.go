@@ -664,7 +664,11 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 			snaps[sym] = row
 		}
 	}
-	highRiskBlocks := s.loadHighRiskEventBlocks(ctx, mkt, symbols, spec.TradeDate)
+	var degradedReasons []string
+	highRiskBlocks, hrErr := s.loadHighRiskEventBlocksWithErr(ctx, mkt, symbols, spec.TradeDate)
+	if hrErr != nil {
+		degradedReasons = append(degradedReasons, "high_risk_table_unavailable")
+	}
 	klineMap, err := s.loadKlines(ctx, mkt, symbols)
 	if err != nil {
 		return nil, err
@@ -725,9 +729,18 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 
 	indMap := s.loadPickIndustries(ctx, mkt, symbols)
 	p5Signals := s.pickP5LoadSignals(ctx, mkt, symbols, spec.TradeDate)
-	researchMap := s.loadPickResearchRatings(ctx, mkt, symbols, spec.TradeDate)
-	extSentMap := s.loadPickExtendedSentiment(ctx, mkt, symbols, spec.TradeDate)
-	heatAnomMap := s.loadPickHeatAnomalies(ctx, mkt, symbols, spec.TradeDate)
+	researchMap, rrErr := s.loadPickResearchRatingsWithErr(ctx, mkt, symbols, spec.TradeDate)
+	if rrErr != nil {
+		degradedReasons = append(degradedReasons, "research_ratings_load_error")
+	}
+	extSentMap, esErr := s.loadPickExtendedSentimentWithErr(ctx, mkt, symbols, spec.TradeDate)
+	if esErr != nil {
+		degradedReasons = append(degradedReasons, "extended_sentiment_load_error")
+	}
+	heatAnomMap, haErr := s.loadPickHeatAnomaliesWithErr(ctx, mkt, symbols, spec.TradeDate)
+	if haErr != nil {
+		degradedReasons = append(degradedReasons, "heat_anomaly_load_error")
+	}
 	secAvgChg, secAvgHeat := computeSectorSnapAverages(snaps)
 	sectorOverlays := s.loadPickSectorOverlay(ctx, mkt, spec.TradeDate, snaps, regime)
 	marketChange, up, total := 0.0, 0.0, 0.0
@@ -746,7 +759,14 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 			sectorOverlays[industry] = pickP4SectorOverlay(industry, change, marketChange, up/math.Max(1, total), secAvgHeat[industry]-50, regime)
 		}
 	}
-	mlPredMap, mlEvalMeta := s.pickP4LoadMLPredictionsWithMeta(ctx, mkt, spec.TradeDate, symbols, mlEvalMeta)
+	mlPredMap, mlEvalMeta, mlErr := s.pickP4LoadMLPredictionsWithMetaErr(ctx, mkt, spec.TradeDate, symbols, mlEvalMeta)
+	if mlErr != nil {
+		degradedReasons = append(degradedReasons, "ml_predictions_load_error")
+	}
+	extra["runDegraded"] = len(degradedReasons) > 0
+	if len(degradedReasons) > 0 {
+		extra["degradeReasons"] = degradedReasons
+	}
 	abState := s.loadPickAIABStateAsOf(ctx, mkt, spec.TradeDate)
 	if mlEvalMeta.ModelVersion == "" {
 		for _, pred := range mlPredMap {
@@ -925,14 +945,13 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		if scoringMode == factor.ModeLegacy {
 			pickScore = market.CombinePickScore(&factorTotal, &sent100, indexOpen)
 		}
+		// D3-05: 取消召回通道与 sectorOverlay 二次重复加分（多源截面评分已计入基本面/舆情/板块资金流），
+		// 仅保留 rrfMeta 与 sectorOverlay 在 metrics 中作为可解释观测指标。
 		recallMeta := rrfMeta[pickSymbolKey(mkt, cand.Symbol)]
-		if len(recallMeta.Channels) >= 3 {
-			pickScore += math.Min(3.0, 1.5+0.75*float64(len(recallMeta.Channels)-3))
-		}
 		sectorOverlay := sectorOverlays[prep.ind]
-		pickScore = math.Max(0, math.Min(100, pickScore+sectorOverlay))
+		pickScore = math.Max(0, math.Min(100, pickScore))
 		rulePickScore := pickScore
-		mlPred, hasML := mlPredMap[cand.Symbol]
+		mlPred, hasML := lookupPickMLPred(mlPredMap, mkt, cand.Symbol)
 		mlUsed := false
 		mlBlendWeight := 0.0
 		if hasML && scoringMode != factor.ModeLegacy && rollout.Mode == "active" {
@@ -948,7 +967,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		reco, stance := "", ""
 		if pm.ScoringRule == "legacy" && scoringMode == factor.ModeLegacy {
 			pickScore = market.CombinePickScoreLegacy(&factorTotal, sentRaw, heatScore, idxChg, indexOpen)
-			pickScore = math.Max(0, math.Min(100, pickScore+sectorOverlay))
+			pickScore = math.Max(0, math.Min(100, pickScore))
 			rulePickScore = pickScore
 			sent100 = mktSent100
 		}
@@ -1203,6 +1222,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		s.enrichTopPicksWithDebateAt(ctx, mkt, spec.TradeDate, picked)
 	}
 	applyPickTieringWithRegime(picked, effectiveBuyTh, tierRegime)
+	applyDegradedBuyGuard(picked, degradedReasons)
 	rescalePickWeights(picked, exposure)
 	portfolio := extra["portfolio"].(map[string]interface{})
 	portfolio["grossExposure"] = pickP4GrossExposure(picked)
@@ -1212,7 +1232,7 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 	}
 	status := "empty"
 	if len(picked) > 0 {
-		if spec.UseAI && aiCount < len(picked) {
+		if (spec.UseAI && aiCount < len(picked)) || len(degradedReasons) > 0 {
 			status = "partial"
 		} else {
 			status = "ok"

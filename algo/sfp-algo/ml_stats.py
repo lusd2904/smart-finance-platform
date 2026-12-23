@@ -40,11 +40,20 @@ def safe_float(val: Any, default: float = 0.0) -> float:
     return f if math.isfinite(f) else default
 
 
-def compute_fold_feature_gates(
-    X_train: Any, y_train: Any, date_groups: Optional[Sequence[Any]] = None, min_std: float = 1e-6
-) -> List[float]:
-    """训练折内按方差与 RankIC 稳定性计算逐特征门控系数。
+MIN_FEATURE_COVERAGE = 0.15
 
+
+def compute_fold_feature_gates(
+    X_train: Any,
+    y_train: Any,
+    date_groups: Optional[Sequence[Any]] = None,
+    min_std: float = 1e-6,
+    min_coverage: float = MIN_FEATURE_COVERAGE,
+    feature_coverage: Optional[Sequence[float]] = None,
+) -> List[float]:
+    """训练折内按覆盖率、方差与 RankIC 稳定性计算逐特征门控系数。
+
+    Q-18: 训练期有效覆盖率低于 min_coverage（默认 15%）的僵尸/低覆盖特征自动置零剔除，
     输入无效时尽量返回与可识别特征维数相同的全 1 门控，避免诊断逻辑中断训练。
     """
     try:
@@ -71,12 +80,24 @@ def compute_fold_feature_gates(
                 min_std = 1e-6
         except Exception:
             min_std = 1e-6
+        try:
+            min_cov = min(1.0, max(0.0, float(min_coverage)))
+            if not math.isfinite(min_cov):
+                min_cov = MIN_FEATURE_COVERAGE
+        except Exception:
+            min_cov = MIN_FEATURE_COVERAGE
 
         for j in range(n_features):
             col = x[:, j]
-            valid = np.isfinite(col) & np.isfinite(y)
-            vals = col[np.isfinite(col)]
-            if vals.size < 10:
+            finite_mask = np.isfinite(col)
+            valid = finite_mask & np.isfinite(y)
+            vals = col[finite_mask]
+            finite_ratio = float(vals.size) / float(n_rows)
+            if feature_coverage is not None and j < len(feature_coverage):
+                eff_cov = min(finite_ratio, max(0.0, safe_float(feature_coverage[j], 0.0)))
+            else:
+                eff_cov = finite_ratio
+            if eff_cov < min_cov or vals.size < 10:
                 gates[j] = 0.0
                 continue
             std = float(np.std(vals, ddof=1)) if vals.size > 1 else 0.0
@@ -318,12 +339,42 @@ def purged_embargoed_cv_splits(
     return splits
 
 
+def build_staggered_portfolio_returns(
+    cohort_daily_returns: Sequence[Dict[str, float]],
+    horizon: int,
+) -> List[Tuple[str, float]]:
+    """Q-04: 按真实 1/H 分批日度组合构造非重叠逐日净值收益率序列 [(trade_date, daily_ret), ...]。
+
+    每个信号日新开一个占总资金 1/H 的批次，在持有期内逐日贡献其当日盯市超额收益，
+    从而消除重叠持有期收益自相关，并可直接按年化 252 交易日计算 Sharpe / DSR 与净值回撤。
+    """
+    h = max(1, int(horizon))
+    daily_totals: Dict[str, float] = {}
+    for cohort in cohort_daily_returns:
+        if not cohort:
+            continue
+        for day, ret in cohort.items():
+            rf = safe_float(ret, math.nan)
+            if math.isfinite(rf):
+                day_s = str(day)
+                daily_totals[day_s] = daily_totals.get(day_s, 0.0) + rf / float(h)
+    return sorted(daily_totals.items(), key=lambda kv: kv[0])
+
+
 def deflated_sharpe_ratio(
     returns: Sequence[float],
     n_trials: int = 1,
     annualization: float = 252.0,
+    overlap_horizon: int = 1,
 ) -> Dict[str, float]:
     """计算 Deflated Sharpe Ratio (Bailey & López de Prado, 2014)。
+
+    Q-04 修复：
+    - 使用真实样本标准差（ddof=1）计算 SR = mu / sd，彻底消除旧实现中同时用 HAC 压低分子
+      并收缩有效样本量 t_eff 的双重惩罚，以及负自相关时虚假抬高 Sharpe 的缺陷。
+    - 推荐传入由 build_staggered_portfolio_returns 构造的真实 1/H 分批日度组合净值序列
+      （overlap_horizon=1, annualization=252.0）；若仅有 H 日重叠收益退路，则按
+      t_eff = max(2, T / overlap_horizon) 做单次有效样本数修正且保持年化尺度一致。
 
     返回:
     - sharpe: 年化 Sharpe 比率
@@ -337,31 +388,25 @@ def deflated_sharpe_ratio(
         return {"sharpe": 0.0, "sr0": 0.0, "dsr": 0.0}
 
     n_trials = max(1, int(n_trials))
+    h_overlap = max(1, int(overlap_horizon))
+    t_eff = max(2.0, float(t) / float(h_overlap))
     mu = sum(vals) / t
     centered = [v - mu for v in vals]
-    hac_lags = min(max(0, int(math.sqrt(t))), max(0, t - 1))
-    gamma0 = sum(v * v for v in centered) / t
-    var = gamma0
-    for lag in range(1, hac_lags + 1):
-        gamma = sum(centered[i] * centered[i-lag] for i in range(lag, t)) / t
-        var += 2.0 * (1.0 - lag / (hac_lags + 1.0)) * gamma
-    var = max(var, gamma0 / max(1.0, annualization))
-    t_eff = max(2.0, min(float(t), t * gamma0 / max(var, 1e-18)))
-    sd = math.sqrt(max(var, 0.0))
+    sample_var = sum(v * v for v in centered) / max(t - 1, 1)
+    sd = math.sqrt(max(sample_var, 0.0))
     ann_scale = math.sqrt(max(annualization, 1e-12))
 
     if sd <= 1e-12:
         if mu > 1e-12:
-            # 零方差严格正收益：按标准大信号处理，随 n_trials 保持单调不增
             sr_period = 10.0
-            se_sr = 1.0 / math.sqrt(max(t - 1, 1))
+            se_sr = 1.0 / math.sqrt(max(t_eff - 1.0, 1.0))
             euler = 0.5772156649015329
             if n_trials <= 1:
                 sr0_period = 0.0
             else:
                 z1 = normal_ppf(1.0 - 1.0 / n_trials)
                 z2 = normal_ppf(1.0 - 1.0 / (n_trials * math.e))
-                sr0_period = ((1.0 - euler) * z1 + euler * z2) / math.sqrt(max(t - 1, 1))
+                sr0_period = ((1.0 - euler) * z1 + euler * z2) / math.sqrt(max(t_eff - 1.0, 1.0))
             return {
                 "sharpe": round(sr_period * ann_scale, 4),
                 "sr0": round(sr0_period * ann_scale, 4),
@@ -370,14 +415,14 @@ def deflated_sharpe_ratio(
         return {"sharpe": 0.0, "sr0": 0.0, "dsr": 0.0}
 
     sr_period = mu / sd
-    z_vals = [(v - mu) / sd for v in vals]
+    z_vals = [c / sd for c in centered]
     gamma3 = sum(z ** 3 for z in z_vals) / t
     gamma4 = sum(z ** 4 for z in z_vals) / t
 
-    # 非正态样本 Sharpe 标准误：sqrt((1 - g3*SR + (g4-1)/4*SR^2) / (T - 1))
+    # Bailey & López de Prado (2014) Eq.(8): 非正态样本 Sharpe 标准误
     numer = 1.0 - gamma3 * sr_period + ((gamma4 - 1.0) / 4.0) * (sr_period ** 2)
     numer = max(numer, 0.05)
-    se_sr = math.sqrt(numer / max(t_eff - 1, 1))
+    se_sr = math.sqrt(numer / max(t_eff - 1.0, 1.0))
 
     if n_trials <= 1:
         sr0_period = 0.0
@@ -385,8 +430,8 @@ def deflated_sharpe_ratio(
         euler = 0.5772156649015329
         z1 = normal_ppf(1.0 - 1.0 / n_trials)
         z2 = normal_ppf(1.0 - 1.0 / (n_trials * math.e))
-        # 原假定 H0: SR=0 下独立试验 Sharpe 标准差为 1/sqrt(T-1)
-        sr0_period = ((1.0 - euler) * z1 + euler * z2) / math.sqrt(max(t_eff - 1, 1))
+        # 原假定 H0: SR=0 下独立试验 Sharpe 标准差为 1/sqrt(T_eff - 1)
+        sr0_period = ((1.0 - euler) * z1 + euler * z2) / math.sqrt(max(t_eff - 1.0, 1.0))
 
     z_stat = (sr_period - sr0_period) / max(se_sr, 1e-12)
     dsr = normal_cdf(z_stat)
@@ -767,16 +812,21 @@ def evaluate_calibration_oos(
     trade_dates: Optional[Sequence[Any]] = None,
     purge_days: int = 0,
 ) -> Dict[str, Any]:
-    """用前半拟合、后半验证的 OOS 方式（以及自适应降级）评估校准后 Brier Score。"""
-    clean = [
-        (safe_float(s, 0.0), 1 if int(y) > 0 else 0)
-        for s, y in zip(raw_scores, y_binary)
-        if math.isfinite(safe_float(s, math.nan))
-    ]
-    n = len(clean)
+    """用前半拟合、后半验证的 OOS 方式（按交易日切分并保留 purge_days 隔离）评估校准后 Brier Score。"""
+    has_dates = trade_dates is not None and len(trade_dates) == len(raw_scores)
+    full_clean: List[Tuple[float, int]] = []
+    full_dates: Optional[List[str]] = [] if has_dates else None
+    for idx, (s, y) in enumerate(zip(raw_scores, y_binary)):
+        sf = safe_float(s, math.nan)
+        if math.isfinite(sf):
+            full_clean.append((sf, 1 if int(y) > 0 else 0))
+            if full_dates is not None and trade_dates is not None:
+                full_dates.append(str(trade_dates[idx]))
+
+    n = len(full_clean)
     if n < 24:
-        raw_probs = _default_sigmoid_probs([x for x, _ in clean])
-        ys = [y for _, y in clean]
+        raw_probs = _default_sigmoid_probs([x for x, _ in full_clean])
+        ys = [y for _, y in full_clean]
         bs = brier_score(ys, raw_probs)
         return {
             "raw_brier": bs,
@@ -785,31 +835,43 @@ def evaluate_calibration_oos(
             "method": "none",
         }
 
-    # Keep whole trade dates together and leave a purge gap between calibration
-    # fit and validation whenever date labels are available.
-    split = max(12, int(n * 0.6))
-    if trade_dates is not None and len(trade_dates) == len(raw_scores):
-        clean_dates = [str(d) for s, y, d in zip(raw_scores, y_binary, trade_dates)
-                       if math.isfinite(safe_float(s, math.nan))]
-        unique = sorted(set(clean_dates))
-        boundary = max(1, int(len(unique) * 0.6))
+    # 按完整交易日切分并在训练/验证之间预留 purge_days 间隔，消除标签重叠泄漏
+    train_x: List[float]
+    train_y: List[int]
+    eval_x: List[float]
+    eval_y: List[int]
+    train_dates_for_fit: Optional[List[str]] = None
+    used_date_split = False
+
+    if full_dates is not None:
+        unique = sorted(set(full_dates))
         gap = max(0, int(purge_days))
-        train_dates = set(unique[:max(1, boundary-gap)])
-        eval_dates = set(unique[min(len(unique), boundary+gap):])
-        fit_indices = [i for i, d in enumerate(clean_dates) if d in train_dates]
-        eval_indices = [i for i, d in enumerate(clean_dates) if d in eval_dates]
-        if len(fit_indices) >= 12 and len(eval_indices) >= 6:
-            clean_train = [clean[i] for i in fit_indices]
-            clean_eval = [clean[i] for i in eval_indices]
-            split = len(clean_train)
-            clean = clean_train + clean_eval
-    split = min(split, n - 6)
-    if split >= n - 6:
-        split = n // 2
-    train_x = [x for x, _ in clean[:split]]
-    train_y = [y for _, y in clean[:split]]
-    eval_x = [x for x, _ in clean[split:]]
-    eval_y = [y for _, y in clean[split:]]
+        if len(unique) > gap + 2:
+            usable = len(unique) - gap
+            train_end = max(1, min(int(usable * 0.6), len(unique) - gap - 1))
+            eval_start = train_end + gap
+            train_date_set = set(unique[:train_end])
+            eval_date_set = set(unique[eval_start:])
+            fit_indices = [i for i, d in enumerate(full_dates) if d in train_date_set]
+            eval_indices = [i for i, d in enumerate(full_dates) if d in eval_date_set]
+            if len(fit_indices) >= 12 and len(eval_indices) >= 6:
+                train_x = [full_clean[i][0] for i in fit_indices]
+                train_y = [full_clean[i][1] for i in fit_indices]
+                eval_x = [full_clean[i][0] for i in eval_indices]
+                eval_y = [full_clean[i][1] for i in eval_indices]
+                train_dates_for_fit = [full_dates[i] for i in fit_indices]
+                used_date_split = True
+
+    if not used_date_split:
+        split = max(12, int(n * 0.6))
+        split = min(split, n - 6)
+        if split >= n - 6:
+            split = n // 2
+        train_x = [x for x, _ in full_clean[:split]]
+        train_y = [y for _, y in full_clean[:split]]
+        eval_x = [x for x, _ in full_clean[split:]]
+        eval_y = [y for _, y in full_clean[split:]]
+        train_dates_for_fit = full_dates[:split] if full_dates is not None else None
 
     # 基准未校准概率用训练集均值/方差做对称 sigmoid
     mu = sum(train_x) / len(train_x)
@@ -820,7 +882,6 @@ def evaluate_calibration_oos(
     best_cal: Optional[Dict[str, Any]] = None
     best_brier: Optional[float] = None
     for cand_method in ("isotonic", "platt"):
-        train_dates_for_fit = None
         cal = fit_calibrator(train_x, train_y, method=cand_method, trade_dates=train_dates_for_fit)
         if cal.get("method") == "none":
             continue
@@ -831,7 +892,12 @@ def evaluate_calibration_oos(
             best_cal = cal
 
     if best_cal is None:
-        best_cal = fit_calibrator([x for x, _ in clean], [y for _, y in clean], method="auto")
+        best_cal = fit_calibrator(
+            [x for x, _ in full_clean],
+            [y for _, y in full_clean],
+            method="auto",
+            trade_dates=full_dates,
+        )
         return {
             "raw_brier": raw_brier,
             "calibrated_brier": raw_brier,
@@ -840,8 +906,13 @@ def evaluate_calibration_oos(
         }
 
     chosen_method = str(best_cal.get("method") or "platt")
-    # 在全量 OOS 数据上重拟合获胜方法供线上推理使用
-    prod_cal = fit_calibrator([x for x, _ in clean], [y for _, y in clean], method=chosen_method)
+    # 在全量 OOS 数据上重拟合获胜方法供线上推理使用（保留 trade_dates 避免 Isotonic 降级）
+    prod_cal = fit_calibrator(
+        [x for x, _ in full_clean],
+        [y for _, y in full_clean],
+        method=chosen_method,
+        trade_dates=full_dates,
+    )
     return {
         "raw_brier": raw_brier,
         "calibrated_brier": best_brier if best_brier is not None else raw_brier,
@@ -867,44 +938,53 @@ def evaluate_quantile_monotonicity(predictions: Sequence[float], targets: Sequen
                                    groups: Optional[Sequence[Any]] = None,
                                    n_quantiles: Optional[int] = None,
                                    bootstrap_samples: int = 300, seed: int = 17) -> Dict[str, Any]:
-    """Quantile returns, top-bottom spread, HAC t-stat, Spearman rho and block bootstrap p."""
+    """Quantile returns, top-bottom spread, HAC t-stat, Spearman rho and H0-centered block bootstrap p."""
     pairs = [(safe_float(p, math.nan), safe_float(y, math.nan), str(groups[i]) if groups is not None and i < len(groups) else str(i))
              for i, (p, y) in enumerate(zip(predictions, targets))
              if math.isfinite(safe_float(p, math.nan)) and math.isfinite(safe_float(y, math.nan))]
     if len(pairs) < 5:
         return {"quantile_means": [], "top_bottom_spread": 0.0, "nw_t": 0.0, "spearman": None, "bootstrap_p": 1.0}
     q = int(n_quantiles or (10 if len(pairs) >= 30 else 5))
-    ordered = sorted(pairs, key=lambda row: row[0])
-    buckets = [[] for _ in range(q)]
-    for rank, item in enumerate(ordered):
-        buckets[min(q-1, rank*q//len(ordered))].append(item)
-    means = [sum(x[1] for x in b)/len(b) if b else 0.0 for b in buckets]
-    daily_spreads = []
-    by_group: Dict[str, List[List[Tuple[float,float,str]]]] = {}
+
+    def _bucket_means(rows: Sequence[Tuple[float, float, str]]) -> List[float]:
+        ordered_rows = sorted(rows, key=lambda row: row[0])
+        n_rows = len(ordered_rows)
+        buckets: List[List[float]] = [[] for _ in range(q)]
+        for rank, item in enumerate(ordered_rows):
+            buckets[min(q - 1, rank * q // n_rows)].append(item[1])
+        return [sum(b) / len(b) if b else 0.0 for b in buckets]
+
+    means = _bucket_means(pairs)
+    by_day: Dict[str, List[Tuple[float, float, str]]] = {}
     for item in pairs:
-        by_group.setdefault(item[2], [[] for _ in range(q)])
-    for day, day_buckets in by_group.items():
-        day_rows = [r for r in pairs if r[2] == day]
-        if len(day_rows) < q: continue
-        for rank, item in enumerate(sorted(day_rows, key=lambda row: row[0])):
-            day_buckets[min(q-1, rank*q//len(day_rows))].append(item)
-        if day_buckets[0] and day_buckets[-1]:
-            daily_spreads.append(sum(r[1] for r in day_buckets[-1])/len(day_buckets[-1]) - sum(r[1] for r in day_buckets[0])/len(day_buckets[0]))
+        by_day.setdefault(item[2], []).append(item)
+
+    daily_spreads: List[float] = []
+    for day in sorted(by_day):
+        day_rows = by_day[day]
+        if len(day_rows) < q:
+            continue
+        day_means = _bucket_means(day_rows)
+        daily_spreads.append(day_means[-1] - day_means[0])
+
     spread = means[-1] - means[0]
     t_stat, _ = paired_t_test(daily_spreads) if len(daily_spreads) >= 2 else (0.0, 1.0)
     rho = cross_sectional_rank_ic([r[0] for r in pairs], [r[1] for r in pairs])
-    # Resample whole date blocks, preserving within-date dependence.
+
+    # Q-13: 按日期块重抽样并在零假设 H0: spread=0 下中心化检验统计量（|bs - spread| >= |spread|），
+    # 修复未中心化导致 bootstrap_p 恒趋 ~0.50 的统计错误。
     import random
     rng = random.Random(seed)
-    blocks = list(by_group.values()) if groups is not None else [[r] for r in pairs]
+    blocks: List[List[Tuple[float, float, str]]] = list(by_day.values()) if groups is not None else [[r] for r in pairs]
+    n_boot = max(1, int(bootstrap_samples))
     exceed = 0
-    for _ in range(max(1, bootstrap_samples)):
+    for _ in range(n_boot):
         sampled = [rng.choice(blocks) for _ in blocks]
-        flat = [item for block in sampled for bucket in block for item in bucket]
-        if flat:
-            p_sorted = sorted(flat, key=lambda row: row[0])
-            k = max(1, len(p_sorted)//q)
-            bs = sum(r[1] for r in p_sorted[-k:])/k - sum(r[1] for r in p_sorted[:k])/k
-            exceed += int(abs(bs) >= abs(spread))
+        flat = [item for block in sampled for item in block]
+        if len(flat) >= 2:
+            b_means = _bucket_means(flat)
+            bs = b_means[-1] - b_means[0]
+            centered_bs = bs - spread
+            exceed += int(abs(centered_bs) >= abs(spread))
     return {"quantile_means": means, "top_bottom_spread": spread, "nw_t": t_stat or 0.0,
-            "spearman": rho, "bootstrap_p": (exceed+1)/(max(1, bootstrap_samples)+1)}
+            "spearman": rho, "bootstrap_p": (exceed + 1) / (n_boot + 1)}

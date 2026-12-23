@@ -1,6 +1,7 @@
 package heat
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,12 +23,15 @@ const (
 
 var httpClient = &http.Client{Timeout: 20 * time.Second}
 
-type textGetter func(rawURL string) (string, error)
+type textGetter func(ctx context.Context, rawURL string) (string, error)
 
 var getText textGetter = defaultGetText
 
-func defaultGetText(rawURL string) (string, error) {
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+func defaultGetText(ctx context.Context, rawURL string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err
 	}
@@ -53,28 +57,31 @@ func decodeBestEffort(raw []byte) string {
 	return string(raw)
 }
 
-func FetchPublicUniverse(market string) ([]Candidate, Extras) {
+func FetchPublicUniverse(ctx context.Context, market string) ([]Candidate, Extras) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	switch market {
 	case "CN":
-		return fetchCN()
+		return fetchCN(ctx)
 	case "HK":
-		return fetchHK()
+		return fetchHK(ctx)
 	default:
-		return fetchUS()
+		return fetchUS(ctx)
 	}
 }
 
-func fetchCN() ([]Candidate, Extras) {
+func fetchCN(ctx context.Context) ([]Candidate, Extras) {
 	var sources []string
 	tencent := safeQuote("tencent-index", func() (map[string]any, error) {
-		return fetchTencentQuote("https://qt.gtimg.cn/q=sh000001")
+		return fetchTencentQuote(ctx, "https://qt.gtimg.cn/q=sh000001")
 	}, &sources)
 	emIndex := safeQuote("eastmoney-index", func() (map[string]any, error) {
-		return FetchEastmoneyIndex("1.000001")
+		return FetchEastmoneyIndex(ctx, "1.000001")
 	}, &sources)
-	sinaRows := safeList("sina-rank", func() ([]Candidate, error) { return FetchSinaCNRank(3) }, &sources)
+	sinaRows := safeList("sina-rank", func() ([]Candidate, error) { return FetchSinaCNRank(ctx, 3) }, &sources)
 	emRows := safeList("eastmoney-rank", func() ([]Candidate, error) {
-		return FetchEastmoneyRank("m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23", 1, 80)
+		return FetchEastmoneyRank(ctx, "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23", 1, 80)
 	}, &sources)
 	extras := Extras{Source: sources}
 	extras.IndexChange = firstFloat(emIndex["change_pct"], tencent["change_pct"])
@@ -85,17 +92,17 @@ func fetchCN() ([]Candidate, Extras) {
 	return MergeCandidates(emRows, sinaRows), extras
 }
 
-func fetchHK() ([]Candidate, Extras) {
+func fetchHK(ctx context.Context) ([]Candidate, Extras) {
 	var sources []string
 	tencent := safeQuote("tencent-index", func() (map[string]any, error) {
-		return fetchTencentQuote("https://qt.gtimg.cn/q=r_hkHSI")
+		return fetchTencentQuote(ctx, "https://qt.gtimg.cn/q=r_hkHSI")
 	}, &sources)
 	emIndex := safeQuote("eastmoney-index", func() (map[string]any, error) {
-		return FetchEastmoneyIndex("116.HSI")
+		return FetchEastmoneyIndex(ctx, "116.HSI")
 	}, &sources)
-	sinaRows := safeList("sina-rank", func() ([]Candidate, error) { return FetchSinaHKRank(3) }, &sources)
+	sinaRows := safeList("sina-rank", func() ([]Candidate, error) { return FetchSinaHKRank(ctx, 3) }, &sources)
 	emRows := safeList("eastmoney-rank", func() ([]Candidate, error) {
-		return FetchEastmoneyRank("m:128+t:3,m:128+t:4,m:128+t:1,m:128+t:2", 1, 80)
+		return FetchEastmoneyRank(ctx, "m:128+t:3,m:128+t:4,m:128+t:1,m:128+t:2", 1, 80)
 	}, &sources)
 	extras := Extras{Source: sources}
 	extras.IndexChange = firstFloat(tencent["change_pct"], emIndex["change_pct"])
@@ -106,18 +113,18 @@ func fetchHK() ([]Candidate, Extras) {
 	return MergeCandidates(emRows, sinaRows), extras
 }
 
-func fetchUS() ([]Candidate, Extras) {
+func fetchUS(ctx context.Context) ([]Candidate, Extras) {
 	var sources []string
-	sinaVol := safeList("sina-us", func() ([]Candidate, error) { return FetchSinaUSRank(6, "volume") }, &sources)
-	sinaAmt := safeList("sina-us", func() ([]Candidate, error) { return FetchSinaUSRank(3, "amount") }, &sources)
+	sinaVol := safeList("sina-us", func() ([]Candidate, error) { return FetchSinaUSRank(ctx, 6, "volume") }, &sources)
+	sinaAmt := safeList("sina-us", func() ([]Candidate, error) { return FetchSinaUSRank(ctx, 3, "amount") }, &sources)
 	emRows := safeList("eastmoney-rank", func() ([]Candidate, error) {
-		return FetchEastmoneyRank("m:105,m:106,m:107", 1, 80)
+		return FetchEastmoneyRank(ctx, "m:105,m:106,m:107", 1, 80)
 	}, &sources)
 	tencent := safeQuote("tencent-index", func() (map[string]any, error) {
-		return fetchTencentQuote("https://qt.gtimg.cn/q=" + usHeatIndexTencent())
+		return fetchTencentQuote(ctx, "https://qt.gtimg.cn/q="+usHeatIndexTencent())
 	}, &sources)
 	emIndex := safeQuote("eastmoney-index", func() (map[string]any, error) {
-		return FetchEastmoneyIndex("100.SPX")
+		return FetchEastmoneyIndex(ctx, "100.SPX")
 	}, &sources)
 	extras := Extras{Source: sources}
 	extras.IndexChange = firstFloat(tencent["change_pct"], emIndex["change_pct"])
@@ -203,9 +210,9 @@ func ParseTencentQuote(text string) (map[string]any, error) {
 	return out, nil
 }
 
-func FetchEastmoneyIndex(secid string) (map[string]any, error) {
+func FetchEastmoneyIndex(ctx context.Context, secid string) (map[string]any, error) {
 	qs := url.Values{"fltt": {"2"}, "secids": {secid}, "fields": {"f3,f6,f14,f104,f105,f106"}}
-	payload, err := getJSON("https://push2.eastmoney.com/api/qt/ulist.np/get?" + qs.Encode())
+	payload, err := getJSON(ctx, "https://push2.eastmoney.com/api/qt/ulist.np/get?"+qs.Encode())
 	if err != nil {
 		return nil, err
 	}
@@ -224,15 +231,18 @@ func FetchEastmoneyIndex(secid string) (map[string]any, error) {
 	}, nil
 }
 
-func FetchEastmoneyRank(fs string, pages, pageSize int) ([]Candidate, error) {
+func FetchEastmoneyRank(ctx context.Context, fs string, pages, pageSize int) ([]Candidate, error) {
 	out := []Candidate{}
 	for page := 1; page <= pages; page++ {
+		if ctx != nil && ctx.Err() != nil {
+			return out, ctx.Err()
+		}
 		qs := url.Values{
 			"pn": {strconv.Itoa(page)}, "pz": {strconv.Itoa(pageSize)}, "po": {"1"}, "np": {"1"},
 			"fltt": {"2"}, "invt": {"2"}, "fs": {fs}, "fid": {"f6"},
 			"fields": {"f12,f14,f2,f3,f4,f6,f7,f8,f9,f10,f15,f16,f18,f20,f62"},
 		}
-		payload, err := getJSON("https://push2.eastmoney.com/api/qt/clist/get?" + qs.Encode())
+		payload, err := getJSON(ctx, "https://push2.eastmoney.com/api/qt/clist/get?"+qs.Encode())
 		if err != nil {
 			return out, err
 		}
@@ -247,11 +257,14 @@ func FetchEastmoneyRank(fs string, pages, pageSize int) ([]Candidate, error) {
 	return out, nil
 }
 
-func FetchSinaCNRank(pages int) ([]Candidate, error) {
+func FetchSinaCNRank(ctx context.Context, pages int) ([]Candidate, error) {
 	out := []Candidate{}
 	for page := 1; page <= pages; page++ {
+		if ctx != nil && ctx.Err() != nil {
+			return out, ctx.Err()
+		}
 		qs := url.Values{"page": {strconv.Itoa(page)}, "num": {"80"}, "sort": {"amount"}, "asc": {"0"}, "node": {"hs_a"}}
-		text, err := getText("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData?" + qs.Encode())
+		text, err := getText(ctx, "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData?"+qs.Encode())
 		if err != nil {
 			return out, err
 		}
@@ -286,11 +299,14 @@ func FetchSinaCNRank(pages int) ([]Candidate, error) {
 	return out, nil
 }
 
-func FetchSinaHKRank(pages int) ([]Candidate, error) {
+func FetchSinaHKRank(ctx context.Context, pages int) ([]Candidate, error) {
 	out := []Candidate{}
 	for page := 1; page <= pages; page++ {
+		if ctx != nil && ctx.Err() != nil {
+			return out, ctx.Err()
+		}
 		qs := url.Values{"page": {strconv.Itoa(page)}, "num": {"80"}, "sort": {"amount"}, "asc": {"0"}, "node": {"qbgg_hk"}}
-		text, err := getText("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHKStockData?" + qs.Encode())
+		text, err := getText(ctx, "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHKStockData?"+qs.Encode())
 		if err != nil {
 			return out, err
 		}
@@ -323,11 +339,14 @@ func FetchSinaHKRank(pages int) ([]Candidate, error) {
 	return out, nil
 }
 
-func FetchSinaUSRank(pages int, sortField string) ([]Candidate, error) {
+func FetchSinaUSRank(ctx context.Context, pages int, sortField string) ([]Candidate, error) {
 	out := []Candidate{}
 	for page := 1; page <= pages; page++ {
+		if ctx != nil && ctx.Err() != nil {
+			return out, ctx.Err()
+		}
 		qs := url.Values{"page": {strconv.Itoa(page)}, "num": {"80"}, "sort": {sortField}, "asc": {"0"}, "market": {""}, "id": {""}}
-		text, err := getText("https://stock.finance.sina.com.cn/usstock/api/jsonp.php/var%20xx=/US_CategoryService.getList?" + qs.Encode())
+		text, err := getText(ctx, "https://stock.finance.sina.com.cn/usstock/api/jsonp.php/var%20xx=/US_CategoryService.getList?"+qs.Encode())
 		if err != nil {
 			return out, err
 		}
@@ -442,8 +461,8 @@ func extractJSONP(raw string) ([]byte, error) {
 	return []byte(raw[start+1 : end]), nil
 }
 
-func getJSON(rawURL string) (map[string]any, error) {
-	text, err := getText(rawURL)
+func getJSON(ctx context.Context, rawURL string) (map[string]any, error) {
+	text, err := getText(ctx, rawURL)
 	if err != nil {
 		return nil, err
 	}
@@ -454,8 +473,8 @@ func getJSON(rawURL string) (map[string]any, error) {
 	return payload, nil
 }
 
-func fetchTencentQuote(rawURL string) (map[string]any, error) {
-	text, err := getText(rawURL)
+func fetchTencentQuote(ctx context.Context, rawURL string) (map[string]any, error) {
+	text, err := getText(ctx, rawURL)
 	if err != nil {
 		return nil, err
 	}

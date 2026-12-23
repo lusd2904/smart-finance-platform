@@ -58,6 +58,14 @@ func TestParseTimeNaiveAndUnix(t *testing.T) {
 	}
 }
 
+func TestParseTimeInvalidReturnsZero(t *testing.T) {
+	for _, raw := range []any{nil, "", "   ", "<nil>", "not-a-timestamp", 0, int64(0), int64(-100), float64(0), time.Time{}} {
+		if got := ParseTime(raw); !got.IsZero() {
+			t.Fatalf("ParseTime(%#v) = %v, want zero time for quarantine", raw, got)
+		}
+	}
+}
+
 func TestParseEastmoneyAndSina(t *testing.T) {
 	east := parseEastmoney([]byte(`{
 		"data":{"fastNewsList":[

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/klineread"
+	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/platform"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/redis/go-redis/v9"
@@ -22,10 +23,13 @@ import (
 // --- in-memory RESP2 Redis test server over net.Pipe (zero TCP sockets) ---
 
 type memRedis struct {
-	mu      sync.Mutex
-	kv      map[string]string
-	failGet bool
-	failSet bool
+	mu           sync.Mutex
+	kv           map[string]string
+	failGet      bool
+	failSet      bool
+	failRenew    bool
+	renewLost    bool
+	renewCalls   int
 }
 
 func newMemRedisClient(t *testing.T) (*redis.Client, *memRedis) {
@@ -111,8 +115,24 @@ func (m *memRedis) serveConn(conn net.Conn) {
 			m.mu.Unlock()
 			_, _ = fmt.Fprintf(conn, ":%d\r\n", deleted)
 		case "EVAL":
-			// Handles unlock script: args = [EVAL script numkeys key val]
+			// Handles unlock (DEL) and renew (PEXPIRE) scripts: args = [EVAL script numkeys key val ...]
 			m.mu.Lock()
+			isRenew := len(args) >= 2 && strings.Contains(args[1], "PEXPIRE")
+			if isRenew {
+				m.renewCalls++
+				if m.failRenew {
+					m.mu.Unlock()
+					_, _ = conn.Write([]byte("-ERR simulated renew failure\r\n"))
+					continue
+				}
+				res := 0
+				if !m.renewLost && len(args) >= 5 && m.kv[args[3]] == args[4] {
+					res = 1
+				}
+				m.mu.Unlock()
+				_, _ = fmt.Fprintf(conn, ":%d\r\n", res)
+				continue
+			}
 			deleted := 0
 			if len(args) >= 5 && m.kv[args[3]] == args[4] {
 				delete(m.kv, args[3])
@@ -174,6 +194,7 @@ func (f *fakeKlineSource) QueryDailyMany(ctx context.Context, market string, sym
 type fakeStore struct {
 	settings      tradeexec.UserSettings
 	creds         tradeexec.Creds
+	credsErr      error
 	targets       []platform.Target
 	todayOrders   int
 	todayBuyUSD   float64
@@ -181,6 +202,19 @@ type fakeStore struct {
 	decisions     []string
 	runLogs       int
 	sentGuardDeny map[string]string
+	haltRows      map[string]sharedhalt.State
+	haltReadErr   error
+}
+
+func (f *fakeStore) ReadHaltState(_ context.Context, haltKey string) (sharedhalt.State, bool, error) {
+	if f.haltReadErr != nil {
+		return sharedhalt.State{Halted: true, Reason: "db err"}, false, f.haltReadErr
+	}
+	if f.haltRows == nil {
+		return sharedhalt.State{}, false, nil
+	}
+	st, ok := f.haltRows[haltKey]
+	return st, ok, nil
 }
 
 func (f *fakeStore) CheckSentimentGuard(_ context.Context, _ int, symbol, _ string) (bool, string) {
@@ -200,7 +234,7 @@ func (f *fakeStore) LoadSettings(ctx context.Context, userID int) (tradeexec.Use
 	return f.settings, nil
 }
 func (f *fakeStore) LoadCreds(ctx context.Context, userID int, _, _, _ string) (tradeexec.Creds, error) {
-	return f.creds, nil
+	return f.creds, f.credsErr
 }
 func (f *fakeStore) HeatUniverse(ctx context.Context) ([]platform.Target, error) {
 	return f.targets, nil
@@ -580,5 +614,145 @@ func TestRunWatchlistCycleSentimentGuardBlocksBuyAllowsSell(t *testing.T) {
 	}
 	if len(broker.submitted) != 1 || broker.submitted[0].Symbol != "AAPL" || broker.submitted[0].Side != "SELL" {
 		t.Fatalf("expected BUY NVDA blocked and SELL AAPL allowed, got out=%+v submitted=%+v", out, broker.submitted)
+	}
+}
+
+func TestAcquireAutoscanUserLockRenewalCancelsOnLossOrConsecutiveErrors(t *testing.T) {
+	orig := autoscanLockRenewInterval
+	autoscanLockRenewInterval = 15 * time.Millisecond
+	t.Cleanup(func() { autoscanLockRenewInterval = orig })
+
+	// 1. Renew Lua returns 0 (lock lost) -> lockCtx cancelled immediately
+	rdb1, mem1 := newMemRedisClient(t)
+	mem1.renewLost = true
+	lockCtx1, locked1, rel1, err := acquireAutoscanUserLock(context.Background(), rdb1, 31, "tok-1")
+	if err != nil || !locked1 {
+		t.Fatalf("acquire lock1 failed: locked=%v err=%v", locked1, err)
+	}
+	defer rel1()
+	select {
+	case <-lockCtx1.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected lockCtx cancelled when renew Lua returns 0")
+	}
+
+	// 2. Renew Lua fails twice consecutively -> lockCtx cancelled
+	rdb2, mem2 := newMemRedisClient(t)
+	mem2.failRenew = true
+	lockCtx2, locked2, rel2, err := acquireAutoscanUserLock(context.Background(), rdb2, 32, "tok-2")
+	if err != nil || !locked2 {
+		t.Fatalf("acquire lock2 failed: locked=%v err=%v", locked2, err)
+	}
+	defer rel2()
+	select {
+	case <-lockCtx2.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected lockCtx cancelled after consecutive renew errors")
+	}
+	mem2.mu.Lock()
+	calls := mem2.renewCalls
+	mem2.mu.Unlock()
+	if calls < 2 {
+		t.Fatalf("expected at least 2 renew attempts before cancel, got %d", calls)
+	}
+}
+
+type slowQuoteBroker struct {
+	fakeBroker
+	onQuote func()
+}
+
+func (b *slowQuoteBroker) RealtimeQuotes(ctx context.Context, creds tradeexec.Creds, symbols []string, market string) ([]tradeexec.Quote, error) {
+	if b.onQuote != nil {
+		b.onQuote()
+	}
+	return b.fakeBroker.RealtimeQuotes(ctx, creds, symbols, market)
+}
+
+func TestRunWatchlistCycleLockLossBlocksSubmitOrder(t *testing.T) {
+	orig := autoscanLockRenewInterval
+	autoscanLockRenewInterval = 15 * time.Millisecond
+	t.Cleanup(func() { autoscanLockRenewInterval = orig })
+
+	rdb, mem := newMemRedisClient(t)
+	store := &fakeStore{
+		settings: tradeexec.UserSettings{UserID: 33, AutoTradeEnabled: true, DailyBuyRatio: 0.25, MaxSymbolPositionPct: 0.25},
+		creds:    tradeexec.Creds{UserID: 33, AppKey: "ak", AppSecret: "sk", AccessToken: "tok"},
+	}
+	broker := &slowQuoteBroker{
+		fakeBroker: fakeBroker{
+			account:     tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 50000, AvailableCash: 50000}}},
+			quotesByMkt: map[string][]tradeexec.Quote{"US": {{Symbol: "AAPL.US", LastDone: 100}}},
+		},
+		onQuote: func() {
+			// Simulate lock stolen before SubmitOrder runs, wait until renew tick detects loss.
+			mem.mu.Lock()
+			mem.kv["sfp:trade:lock:user:33"] = "other-owner"
+			mem.mu.Unlock()
+			time.Sleep(50 * time.Millisecond)
+		},
+	}
+	strat := &fakeStrategyRunner{
+		signals: []StrategySignal{{Symbol: "AAPL", Market: "US", Signal: "BUY", Score: 90, Confidence: 90, Price: 100}},
+	}
+	out, err := runWatchlistCycle(context.Background(), store, broker, strat, rdb, Keys{}, RunInput{
+		UserID: 33, CustomSymbols: []platform.Target{{Symbol: "AAPL", Market: "US"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(broker.submitted) != 0 || out["submittedOrdersCount"] != 0 {
+		t.Fatalf("SubmitOrder must not execute after lockCtx is cancelled, got out=%+v submitted=%+v", out, broker.submitted)
+	}
+}
+
+func TestRunWatchlistCycleLoadCredsErrorAndCustomSymbolsCapAndDBHaltFallback(t *testing.T) {
+	rdb, _ := newMemRedisClient(t)
+
+	// 1. LoadCreds error must propagate (not swallowed)
+	storeErr := &fakeStore{
+		settings: tradeexec.UserSettings{UserID: 40, AutoTradeEnabled: true, DailyBuyRatio: 0.20, MaxSymbolPositionPct: 0.10},
+		credsErr: errors.New("mysql creds query failed"),
+	}
+	if _, err := runWatchlistCycle(context.Background(), storeErr, &fakeBroker{}, &fakeStrategyRunner{}, rdb, Keys{}, RunInput{
+		UserID: 40, CustomSymbols: []platform.Target{{Symbol: "AAPL", Market: "US"}},
+	}); err == nil || !strings.Contains(err.Error(), "凭据") {
+		t.Fatalf("expected LoadCreds error to propagate, got %v", err)
+	}
+
+	// 2. >50 custom symbols rejected
+	tooMany := make([]platform.Target, 51)
+	for i := range tooMany {
+		tooMany[i] = platform.Target{Symbol: fmt.Sprintf("SYM%d", i), Market: "US"}
+	}
+	if _, err := runWatchlistCycle(context.Background(), &fakeStore{}, &fakeBroker{}, &fakeStrategyRunner{}, rdb, Keys{}, RunInput{
+		UserID: 40, CustomSymbols: tooMany,
+	}); err == nil {
+		t.Fatal("expected >50 custom symbols rejected")
+	}
+
+	// 3. Redis miss falls back to DB halt state (halted=true blocks submission)
+	storeHalt := &fakeStore{
+		settings: tradeexec.UserSettings{UserID: 41, AutoTradeEnabled: true, DailyBuyRatio: 0.20, MaxSymbolPositionPct: 0.10},
+		creds:    tradeexec.Creds{UserID: 41, AppKey: "ak", AppSecret: "sk", AccessToken: "tok"},
+		haltRows: map[string]sharedhalt.State{
+			sharedhalt.GlobalKey: {Halted: true, Reason: "MySQL停机真源生效", By: "1"},
+		},
+	}
+	broker := &fakeBroker{
+		account:     tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 50000, AvailableCash: 50000}}},
+		quotesByMkt: map[string][]tradeexec.Quote{"US": {{Symbol: "AAPL.US", LastDone: 100}}},
+	}
+	strat := &fakeStrategyRunner{
+		signals: []StrategySignal{{Symbol: "AAPL", Market: "US", Signal: "BUY", Score: 90, Confidence: 90, Price: 100}},
+	}
+	out, err := runWatchlistCycle(context.Background(), storeHalt, broker, strat, rdb, Keys{}, RunInput{
+		UserID: 41, CustomSymbols: []platform.Target{{Symbol: "AAPL", Market: "US"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["submitAllowed"] != false || len(broker.submitted) != 0 {
+		t.Fatalf("expected DB halt fallback on Redis miss to block orders, got out=%+v submitted=%+v", out, broker.submitted)
 	}
 }

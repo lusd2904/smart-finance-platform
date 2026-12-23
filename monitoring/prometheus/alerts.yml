@@ -102,8 +102,19 @@ groups:
           summary: "{{ $labels.service }} 存在死信任务"
           description: "{{ $labels.service }} 死信队列连续 5 分钟非空（当前 {{ $value }}），请排查失败任务。"
 
+      # FIX 2026-12-23 (ARCH-03): sfp_scheduler_misfire_total 按单调递增 counter 使用 increase() 评估，
+      # 并叠加新序列兜底，防止进程启动后首次增量在单样本窗口内被 increase() 漏报。
       - alert: SfpSchedulerMisfireSpike
-        expr: increase(sfp_scheduler_misfire_total[15m]) > 0
+        expr: |
+          (sum(increase(sfp_scheduler_misfire_total[15m])) > 0)
+          or
+          (
+            sum(
+              (sfp_scheduler_misfire_total > 0)
+              unless
+              (sfp_scheduler_misfire_total offset 15m)
+            ) > 0
+          )
         for: 1m
         labels:
           severity: warning
@@ -129,8 +140,20 @@ groups:
           summary: "全局自动/手动交易处于停机状态"
           description: "sfp:trade:halt 已激活，所有自动及手动委托提交均已被阻断。"
 
+      # FIX 2026-12-23 (ARCH-03): sfp_orders_total{outcome="unknown"} 延迟初始化，
+      # 首次出现第 1 笔 unknown 委托时 increase() 可能返回 0；通过逐序列 unless offset 10m 兜底消除漏报，
+      # 且超过 10m 无新增时自动恢复，避免告警常亮。
       - alert: SfpOrderUnknownSpike
-        expr: sum(increase(sfp_orders_total{outcome="unknown"}[10m])) > 0
+        expr: |
+          (sum(increase(sfp_orders_total{outcome="unknown"}[10m])) > 0)
+          or
+          (
+            sum(
+              (sfp_orders_total{outcome="unknown"} > 0)
+              unless
+              (sfp_orders_total{outcome="unknown"} offset 10m)
+            ) > 0
+          )
         for: 1m
         labels:
           severity: critical

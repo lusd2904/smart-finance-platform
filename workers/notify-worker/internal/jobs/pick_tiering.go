@@ -58,6 +58,53 @@ func applyPickTiering(picked []map[string]interface{}, buyTh float64) {
 	}
 }
 
+func pickRecoRank(reco string) int {
+	switch strings.TrimSpace(reco) {
+	case "回避":
+		return 0
+	case "观望":
+		return 1
+	case "关注":
+		return 2
+	case "买入":
+		return 3
+	default:
+		return -1
+	}
+}
+
+// applyDegradedBuyGuard prevents issuing high-confidence "买入" picks when
+// high-risk event checks or multi-source factor tables failed/degraded during the run.
+func applyDegradedBuyGuard(picked []map[string]interface{}, degradedReasons []string) {
+	if len(degradedReasons) == 0 || len(picked) == 0 {
+		return
+	}
+	note := "数据降级风控：部分高危/多源因子加载异常（" + strings.Join(degradedReasons, ",") + "），禁止签发高置信买入"
+	for _, row := range picked {
+		if strings.TrimSpace(stringFrom(row["recommendation"])) == "买入" {
+			row["recommendation"] = "关注"
+			if strings.EqualFold(strings.TrimSpace(stringFrom(row["signal"])), "BUY") {
+				row["signal"] = "WATCH"
+			}
+			if op := strings.TrimSpace(stringFrom(row["operationAdvice"])); op == "" || op == "买入" {
+				row["operationAdvice"] = "关注"
+			}
+		}
+		if conf := intFrom(row["confidence"]); conf > 65 {
+			row["confidence"] = 65
+		}
+		rw := strings.TrimSpace(stringFrom(row["riskWarning"]))
+		if rw == "" || rw == "无" {
+			row["riskWarning"] = note
+		} else if !strings.Contains(rw, "数据降级风控") {
+			row["riskWarning"] = rw + "；" + note
+		}
+		if m, ok := row["metrics"].(map[string]interface{}); ok && m != nil {
+			m["runDegraded"] = true
+		}
+	}
+}
+
 func applyPickTieringWithRegime(picked []map[string]interface{}, buyTh float64, regime string) {
 	if strings.TrimSpace(os.Getenv("SFP_PICK_TIERING")) == "0" || len(picked) == 0 {
 		return
@@ -103,12 +150,30 @@ func applyPickTieringWithRegime(picked []map[string]interface{}, buyTh float64, 
 	for rank, i := range idx {
 		row := picked[i]
 		score := floatFrom(row["pickScore"])
+		isAI := stringFrom(row["source"]) == "ai"
+		curReco := strings.TrimSpace(stringFrom(row["recommendation"]))
+		curRank := pickRecoRank(curReco)
+
 		reco, stance := "关注", "偏多"
 		if score < watchTh || (rank >= n-bottom && topScore-score >= 12 && score < buyTh) {
 			reco, stance = "观望", "中性"
 		} else if score >= buyTh && buys < limit {
-			reco, stance = "买入", "偏多"
-			buys++
+			// D3-05: 严禁将 AI 研判结果反向提级（例如 AI 判为"关注"/"观望"绝不得提级为"买入"），只可维持或降级。
+			if isAI && curRank >= 0 && curRank < pickRecoRank("买入") {
+				reco = curReco
+				if curStance := strings.TrimSpace(stringFrom(row["stance"])); curStance != "" {
+					stance = curStance
+				}
+			} else {
+				reco, stance = "买入", "偏多"
+				buys++
+			}
+		}
+		if isAI && curRank >= 0 && pickRecoRank(reco) > curRank {
+			reco = curReco
+			if curStance := strings.TrimSpace(stringFrom(row["stance"])); curStance != "" {
+				stance = curStance
+			}
 		}
 		row["recommendation"], row["stance"] = reco, stance
 		if op := stringFrom(row["operationAdvice"]); op == "" || op == "买入" || op == "关注" || op == "观望" {

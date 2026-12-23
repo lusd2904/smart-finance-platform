@@ -275,7 +275,6 @@
               <el-radio-button value="MACD">MACD</el-radio-button>
               <el-radio-button value="KDJ">KDJ</el-radio-button>
               <el-radio-button value="RSI">RSI</el-radio-button>
-              <el-radio-button value="FLOW">资金流向</el-radio-button>
             </el-radio-group>
           </div>
         </div>
@@ -376,8 +375,13 @@
                     <span class="name">{{ activeStock.name }}</span>
                   </div>
                   <div class="info-header-acts">
-                    <el-icon class="act-heart" :class="{ favorited: isFavorited }" @click="toggleFavorite"><StarFilled /></el-icon>
-                    <el-icon class="act-bell"><Bell /></el-icon>
+                    <el-tooltip :content="isFavorited ? '取消自选' : '加入自选'" placement="top">
+                      <el-icon
+                        class="act-heart"
+                        :class="{ favorited: isFavorited, disabled: favoriteLoading }"
+                        @click="toggleFavorite"
+                      ><StarFilled /></el-icon>
+                    </el-tooltip>
                   </div>
                 </div>
 
@@ -389,16 +393,13 @@
                   <span class="price-chg-pct">{{ fmtSigned(activeStock.changeRate) }}%</span>
                 </div>
 
-                <!-- 时段状态与特色业务胶囊 -->
+                <!-- 时段状态与市场标识 -->
                 <div class="info-status-badges-row">
                   <span class="quote-time-text">{{ toBeijingDisplay(activeStock.quoteTime) || activeSession.label }}</span>
                   <div class="biz-badges-group">
                     <span class="biz-badge flag">{{ activeStock.market === 'US' ? '🇺🇸' : activeStock.market === 'HK' ? '🇭🇰' : '🇨🇳' }}</span>
-                    <span class="biz-badge l2">⚡2</span>
-                    <span class="biz-badge all24">24</span>
-                    <span class="biz-badge margin">融</span>
-                    <span class="biz-badge opt">期</span>
-                    <span class="biz-badge short">沽</span>
+                    <span v-if="activeStock.bids?.length || activeStock.asks?.length" class="biz-badge l2">⚡L2</span>
+                    <span class="biz-badge">{{ activeCurrency }}</span>
                   </div>
                 </div>
 
@@ -499,7 +500,7 @@
                 <!-- 中间现价与价差条 -->
                 <div class="book-mid-divider">
                   <span class="mid-price-tag" :class="heroPriceClass">{{ fmtPx(activeStock.price, 3) }}</span>
-                  <span class="spread-hint">买卖价差 0.05</span>
+                  <span class="spread-hint">买卖价差 {{ orderbookSpreadText }}</span>
                 </div>
 
                 <!-- 买盘 (Bids 1 -> 10) -->
@@ -614,8 +615,8 @@
             <span class="f-lbl">数量</span>
             <el-input-number
               v-model="tradeForm.quantity"
-              :min="1"
-              :step="10"
+              :min="activeLotSize"
+              :step="activeLotSize"
               size="small"
               controls-position="right"
               style="width: 100%"
@@ -633,12 +634,15 @@
           <!-- 名义金额与预估信息 -->
           <div class="trade-cost-summary">
             <div class="cost-line">
-              <span>名义金额:</span>
-              <strong class="cost-val">\$ {{ calcNotional().toLocaleString('en-US', { minimumFractionDigits: 2 }) }}</strong>
+              <span>名义金额 ({{ activeCurrency }}):</span>
+              <strong class="cost-val">{{ activeCurrency }} {{ calcNotional().toLocaleString('en-US', { minimumFractionDigits: 2 }) }}</strong>
             </div>
             <div class="cost-sub-line">
-              <span>购买力: \$ {{ accountCash.toLocaleString('en-US', { minimumFractionDigits: 2 }) }}</span>
-              <span>预估费用: \$ 1.00</span>
+              <span>购买力({{ cashCurrency }}): {{ accountCash.toLocaleString('en-US', { minimumFractionDigits: 2 }) }}</span>
+              <span>每手 {{ activeLotSize }} 股</span>
+            </div>
+            <div v-if="isCrossCurrency" class="cross-currency-hint">
+              跨币种下单（账户 {{ cashCurrency }} / 标的 {{ activeCurrency }}），将由后端结合实时汇率校验购买力
             </div>
           </div>
 
@@ -710,7 +714,7 @@ import { useRoute } from 'vue-router'
 import { ElMessage, ElNotification, ElMessageBox } from 'element-plus'
 import {
   Search, Refresh, FullScreen, StarFilled, ArrowDown, ArrowUp,
-  MagicStick, Document, PieChart, Bell
+  MagicStick, Document, PieChart
 } from '@element-plus/icons-vue'
 import echarts from '@/utils/echarts'
 import { isDarkTheme } from '@/utils/echartsTheme'
@@ -723,8 +727,10 @@ import {
   applyQuoteMath,
   blankStock,
   calc52WeekPosition,
+  calcOrderbookSpread,
   collectWatchGroupNames,
   computeWatchStats,
+  currencyOf,
   dash,
   extractAccountBalance,
   fillIfEmpty,
@@ -745,6 +751,7 @@ import {
   mergeMarketIndices,
   normalizeBook,
   normalizeTrades,
+  parseLotSize,
   pickNum,
   quoteMatches,
   renderSparklinePath,
@@ -756,7 +763,7 @@ import {
 import { buildTerminalChartOption } from './chartOptions'
 import { bindMarketQuotesSocket, getQuotesHub } from '@/composables/useMarketQuotesWs'
 import { confirmOrders } from '@/utils/orderConfirm'
-import { getMarketIndexQuotes, getMarketWatchlistOverview, listMarketWatchlist, getKline, getSymbolOverview, getSymbolContent, listInstrumentUniverse } from '@/api/market'
+import { getMarketIndexQuotes, getMarketWatchlistOverview, listMarketWatchlist, addMarketWatchlist, delMarketWatchlist, getKline, getSymbolOverview, getSymbolContent, listInstrumentUniverse } from '@/api/market'
 import {
   getTradeAccount,
   getTradePositions,
@@ -776,7 +783,7 @@ const route = useRoute()
 
 // ====================== 状态定义 ======================
 const isFullscreen = ref(false)
-const isFavorited = ref(true)
+const favoriteLoading = ref(false)
 const isInfoExpanded = ref(false) // 默认精简3行指标，点击在右栏原位展开全部26项
 const searchKeyword = ref('')
 const currentGroup = ref('全部')
@@ -854,6 +861,27 @@ const activeStock = computed(() => {
   return stockUniverse.value.find(s => s.symbol === activeSymbol.value) || stockUniverse.value[0] || blankStock({})
 })
 
+const activeCurrency = computed(() => {
+  return String(activeStock.value?.currency || currencyOf(activeStock.value?.market)).toUpperCase()
+})
+
+const isCrossCurrency = computed(() => {
+  const acct = String(cashCurrency.value || '').toUpperCase()
+  return Boolean(acct) && acct !== activeCurrency.value
+})
+
+const activeLotSize = computed(() => {
+  const s = activeStock.value
+  return parseLotSize(s?.lotSizeRaw ?? s?.lotSize, s?.market)
+})
+
+const isFavorited = computed(() => Boolean(activeStock.value?.inWatchlist))
+
+const orderbookSpreadText = computed(() => {
+  const spread = calcOrderbookSpread(activeStock.value?.asks, activeStock.value?.bids)
+  return spread == null ? '--' : spread.toFixed(3)
+})
+
 const activeSession = computed(() => getMarketSessionStatus(activeStock.value?.market || 'US'))
 
 const watchGroupNames = computed(() => collectWatchGroupNames(stockUniverse.value))
@@ -893,9 +921,44 @@ function handleGroupChange(grp) {
   if (first) selectStock(first)
 }
 
-function toggleFavorite() {
-  isFavorited.value = !isFavorited.value
-  ElMessage.success(isFavorited.value ? '已添加到自选关注' : '已取消自选')
+async function toggleFavorite() {
+  const s = activeStock.value
+  if (!s?.symbol || favoriteLoading.value) return
+  const market = String(s.market || 'US').toUpperCase()
+  favoriteLoading.value = true
+  try {
+    if (s.inWatchlist) {
+      let id = s.watchId
+      if (!id) {
+        const res = await listMarketWatchlist({ pageNum: 1, pageSize: 200, symbol: s.symbol })
+        const rows = res.rows || res.data?.rows || []
+        const hit = rows.find(
+          (r) => String(r.symbol || '').toUpperCase() === String(s.symbol).toUpperCase()
+            && String(r.market || 'US').toUpperCase() === market
+        )
+        id = hit?.id
+      }
+      if (!id) {
+        ElMessage.warning('未找到自选记录 ID，无法取消自选')
+        return
+      }
+      await delMarketWatchlist(id)
+      s.inWatchlist = false
+      s.watchId = null
+      ElMessage.success(`已将 ${s.symbol} 移出自选`)
+      loadLiveWatchlist()
+    } else {
+      const res = await addMarketWatchlist({ symbol: s.symbol, market, note: '交易终端' })
+      s.inWatchlist = true
+      s.watchId = res?.data?.id ?? s.watchId ?? null
+      ElMessage.success(`已将 ${s.symbol} 添加到自选`)
+      loadLiveWatchlist()
+    }
+  } catch (e) {
+    ElMessage.error(e?.message || e?.msg || '自选操作失败')
+  } finally {
+    favoriteLoading.value = false
+  }
 }
 
 function toggleSort(field) {
@@ -1040,14 +1103,17 @@ function applyRatio(ratio) {
     ElMessage.warning('当前暂无有效价格，请先填写委托价')
     return
   }
-  const mkt = String(activeStock.value?.market || 'US').toUpperCase()
-  const lot = mkt === 'CN' ? 100 : 1
+  const lot = activeLotSize.value
   if (tradeForm.value.side === 'BUY') {
+    if (isCrossCurrency.value) {
+      ElMessage.warning(`账户资金币种(${cashCurrency.value})与标的币种(${activeCurrency.value})不一致，请手动输入委托股数（每手 ${lot} 股）`)
+      return
+    }
     const raw = Math.floor((Number(accountCash.value || 0) * ratio) / price)
     const qty = Math.floor(raw / lot) * lot
     tradeForm.value.quantity = qty
     if (qty <= 0) {
-      ElMessage.warning('可用资金不足以购入最小交易单位')
+      ElMessage.warning(`可用资金不足以购入最小交易单位（每手 ${lot} 股）`)
     }
   } else {
     const pos = mockPositions.value.find(p => splitBrokerSymbol(p.symbol).symbol === activeStock.value.symbol)
@@ -1078,7 +1144,10 @@ function getPriceFlashClass(sym) {
 
 function setPeriod(p) {
   currentPeriod.value = p
-  loadLiveKline().then(() => renderECharts())
+  const seq = ++selectSeq
+  loadLiveKline(seq).then(() => {
+    if (seq === selectSeq) renderECharts()
+  })
 }
 
 // ====================== 快捷交易操作 ======================
@@ -1098,11 +1167,14 @@ async function submitBrokerOrder() {
     return
   }
   const notional = calcNotional()
-  if (tradeForm.value.side === 'BUY' && accountCash.value > 0 && notional > accountCash.value) {
-    ElMessage.error('可用资金不足以支付当前委托名义金额！')
+  if (tradeForm.value.side === 'BUY' && !isCrossCurrency.value && accountCash.value > 0 && notional > accountCash.value) {
+    ElMessage.error(`可用资金(${cashCurrency.value})不足以支付当前委托名义金额(${activeCurrency.value})！`)
     return
   }
   const isLimit = tradeForm.value.type === 'LIMIT'
+  const crossNote = isCrossCurrency.value
+    ? `（跨币种委托：账户 ${cashCurrency.value} / 标的 ${activeCurrency.value}，将由后端结合汇率风控校验）`
+    : ''
   try {
     await confirmOrders({
       title: '确认' + (tradeForm.value.side === 'BUY' ? '买入' : '卖出'),
@@ -1112,10 +1184,10 @@ async function submitBrokerOrder() {
         market: activeStock.value.market || 'US',
         side: tradeForm.value.side,
         quantity: tradeForm.value.quantity + ' 股',
-        price: isLimit ? tradeForm.value.price : '市价',
+        price: isLimit ? `${tradeForm.value.price} ${activeCurrency.value}` : '市价',
         orderType: isLimit ? 'LO' : 'MO'
       }],
-      note: '名义金额约 $ ' + notional.toLocaleString('en-US', { minimumFractionDigits: 2 }),
+      note: `名义金额约 ${activeCurrency.value} ${notional.toLocaleString('en-US', { minimumFractionDigits: 2 })}${crossNote}`,
       confirmText: '确认下单'
     })
   } catch {
@@ -1186,7 +1258,7 @@ function applyWatchlistItems(items) {
     return
   }
   const prev = activeStock.value
-  stockUniverse.value = items.map(mapWatchRow)
+  stockUniverse.value = items.map((r) => mapWatchRow({ ...r, inWatchlist: true }))
   const routeSym = String(route.query.symbol || '').trim()
   if (routeSym && !selectStockBySymbol(routeSym, route.query.market)) {
     const parsed = splitBrokerSymbol(routeSym)
@@ -1584,6 +1656,7 @@ function renderECharts() {
     stock: activeStock.value,
     period: currentPeriod.value,
     mainIndicators: mainIndicators.value,
+    subIndicator: subIndicator.value,
     isDark: isDarkTheme(),
     createAreaGradient: (dark) => new echarts.graphic.LinearGradient(0, 0, 0, 1, [
       { offset: 0, color: dark ? 'rgba(64, 158, 255, 0.3)' : 'rgba(64, 158, 255, 0.18)' },
@@ -1747,6 +1820,7 @@ function handleTerminalVisibility() {
     startSessionTimer()
     indexSocket.start()
     startLiveTimers()
+    syncWatchQuotes()
     loadLiveWatchlist()
   } else {
     stopSessionTimer()
@@ -2859,6 +2933,15 @@ onBeforeUnmount(() => {
         font-size: 9.5px;
         color: var(--text-muted, #909399);
         margin-top: 1px;
+      }
+      .cross-currency-hint {
+        margin-top: 4px;
+        padding: 3px 5px;
+        border-radius: 3px;
+        background: rgba(245, 158, 11, 0.12);
+        color: #d97706;
+        font-size: 9.5px;
+        line-height: 1.35;
       }
     }
 

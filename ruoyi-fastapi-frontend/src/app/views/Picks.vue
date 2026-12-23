@@ -78,6 +78,8 @@ import { inferMarket } from '@/app/utils/ticketQty'
 import { sentimentDirection } from '@/app/utils/riskEvents'
 import { normalizePickInsight, normalizeRegimeRuns, normalizePickTracking, normalizeDroppedPicks, emptyPicksMarketState, picksErrorPlacement } from '@/app/utils/researchHelper'
 import { formatDebateGuardBadge, formatMlResonanceBadge } from '@/utils/pickStreakHelper'
+import { fmtRatioAsPct } from '@/utils/symbolKey'
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
 
 const markets = [
   { key: '', label: '全部' },
@@ -140,6 +142,10 @@ function recTone(rec) {
 }
 function marketName(value) { return ({ US: '美股', HK: '港股', CN: 'A股' })[value] || value || '全部' }
 
+const latestReq = useLatestRequest()
+const healthReq = useLatestRequest()
+const phase5Req = useLatestRequest()
+
 function switchMarket(next) {
   if (next === market.value) return
   market.value = next
@@ -147,10 +153,11 @@ function switchMarket(next) {
   for (const [key, value] of Object.entries(emptyPicksMarketState())) marketRefs[key].value = value
   load()
   loadHealth()
+  loadPhase5()
 }
-function fmtPctValue(value) { const n = num(value); return n == null ? '--' : (Math.abs(n) <= 1 ? (n * 100).toFixed(1) : n.toFixed(1)) + '%' }
+function fmtPctValue(value) { return fmtRatioAsPct(value, 1) }
 function fmtPctPoints(value) { const n = num(value); return n == null ? '--' : n.toFixed(1) + '%' }
-function pctValue(value) { return value == null ? '--' : fmtPctValue(value) }
+function pctValue(value) { return fmtRatioAsPct(value, 1) }
 function earningsRisk(row) { return row.upcomingEarningsDate || row.metrics?.upcomingEarningsDate || (row.tags || []).find((tag) => String(tag).includes('财报')) || '' }
 function toggleDetail(row) {
   const key = `${row.market}:${row.symbol}`
@@ -169,18 +176,17 @@ function openSymbol(row) {
 function formatScore(v) {
   const n = num(v)
   if (n == null) return ''
-  return n <= 1 ? String(Math.round(n * 100)) : n.toFixed(0)
+  return n.toFixed(0)
 }
 
-let loadSequence = 0
 async function load() {
-  const current = ++loadSequence
+  const { signal, isLatest } = latestReq.next()
   loading.value = true
   error.value = ''
   try {
-    const res = await getStockPickLatest({ market: market.value || undefined, tradeDate: selectedDate.value || undefined })
+    const res = await getStockPickLatest({ market: market.value || undefined, tradeDate: selectedDate.value || undefined }, { signal, silent: true })
     const data = unwrapData(res)
-    if (current !== loadSequence) return
+    if (!isLatest()) return
     tradeDate.value = str(data.tradeDate)
     const selectedRun = data.run || (Array.isArray(data.runs) ? data.runs.find((run) => !market.value || run.market === market.value) : null)
     health.value = selectedRun?.portfolio || data.health || data.portfolio || {}
@@ -225,10 +231,10 @@ async function load() {
       emptyMsg.value = str(data.message) || '暂无选股单'
     }
   } catch (e) {
-    if (current !== loadSequence) return
+    if (!isLatest() || isCanceledError(e)) return
     error.value = (e && e.message) || '加载失败，请重试'
   } finally {
-    if (current === loadSequence) {
+    if (isLatest()) {
       loading.value = false
       refreshing.value = false
     }
@@ -240,10 +246,25 @@ async function refresh() {
   await load()
 }
 
-async function loadDates() { try { const data = unwrapData(await getStockPickDates({ limit: 60 })); dates.value = data.dates || [] } catch { dates.value = [] } }
-async function loadHealth() { try { const data = unwrapList(await getAlgoDebateAb({ market: market.value || undefined, tradeDate: selectedDate.value || undefined }))[0] || {}; debateDelta.value = data.deltaAlpha ?? data.deltaAlphaPct ?? data.alphaDelta } catch { debateDelta.value = null } }
+async function loadDates() { try { const data = unwrapData(await getStockPickDates({ limit: 60 }, { silent: true })); dates.value = data.dates || [] } catch { dates.value = [] } }
+async function loadHealth() {
+  const { signal, isLatest } = healthReq.next()
+  try {
+    const data = unwrapList(await getAlgoDebateAb({ market: market.value || undefined, tradeDate: selectedDate.value || undefined }, { signal, silent: true }))[0] || {}
+    if (!isLatest()) return
+    debateDelta.value = data.deltaAlpha ?? data.deltaAlphaPct ?? data.alphaDelta
+  } catch (e) {
+    if (isLatest() && !isCanceledError(e)) debateDelta.value = null
+  }
+}
 async function loadPhase5() {
-  const [macro, falsification] = await Promise.allSettled([getMacroCalendar({ highImpactOnly: 1, limit: 10 }), getPickFalsification({ days: 5, market: market.value || undefined, onlyTriggered: 1 })])
+  const { signal, isLatest } = phase5Req.next()
+  const opts = { signal, silent: true }
+  const [macro, falsification] = await Promise.allSettled([
+    getMacroCalendar({ highImpactOnly: 1, limit: 10 }, opts),
+    getPickFalsification({ days: 5, market: market.value || undefined, onlyTriggered: 1 }, opts)
+  ])
+  if (!isLatest()) return
   const rows = (result) => { const data = result.status === 'fulfilled' ? (result.value?.data ?? result.value) : []; return Array.isArray(data) ? data : (data?.items || data?.rows || data?.events || []) }
   const macroData = macro.status === 'fulfilled' ? (macro.value?.data ?? macro.value) : {}
   const defenseActive = macroData.defenseActive ?? macroData.defense_active
@@ -252,6 +273,11 @@ async function loadPhase5() {
   triggeredFalsifications.value = rows(falsification).filter((item) => item.triggered === true || item.triggered === 1 || item.triggered === '1')
 }
 onMounted(() => { loadDates(); load(); loadBacktest(); loadHealth(); loadPhase5() })
+onBeforeUnmount(() => {
+  latestReq.cancel()
+  healthReq.cancel()
+  phase5Req.cancel()
+})
 watch(() => route.meta?.tab, (tab) => {
   if (tab === 'picks' && !items.value.length) load()
 })

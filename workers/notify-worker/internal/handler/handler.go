@@ -12,6 +12,7 @@ import (
 
 var nativeJobs = map[string]bool{
 	"feishu_push":       true,
+	"bark_push":         true,
 	"user_notice":       true,
 	"sentiment_collect": true, "sentiment_analyze": true, "daily_review": true,
 	"req_send": true, "req_summarize": true,

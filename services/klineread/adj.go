@@ -22,8 +22,9 @@ const (
 // ApplyAdjFactors multiplies OHLC by factor[date]/latestFactor (and divides
 // volume by split ratio when available) so historical bars are forward-adjusted
 // without mutating raw OHLCV storage.
-// FIX 2026-11-22 (Q2): 复权因子是分段常数，缺失日期按"最近一个更早日期的因子"前向填充
-// （稀疏存储时不再产生除权日前后的假跳空）；早于首个因子的日期保持不复权（ratio=1）。
+// 复权因子是分段常数：缺失日期按"最近一个更早日期的因子"前向填充；
+// 早于首个因子日期的历史行向后锚定到最早已知因子（firstFactor/latestFactor），
+// 严禁置 ratio=1.0 制造除权前假崩盘断层。
 func ApplyAdjFactors(bars []Bar, factors map[string]float64) []Bar {
 	return ApplyAdjFactorsWithSplits(bars, factors, factors, AdjQFQSplit)
 }
@@ -76,7 +77,9 @@ func applyAdjFactorsCore(bars []Bar, alreadyAdjusted []bool, priceFactors, split
 			if i := sort.SearchStrings(dates, date); i > 0 {
 				return m[dates[i-1]], true
 			}
-			return 0, false
+			// Anchor dates strictly earlier than the first known factor backward to
+			// dates[0] (firstFactor / latestFactor) instead of falling back to ratio=1.0.
+			return m[dates[0]], true
 		}
 	}
 	lookupPrice := buildLookup(priceFactors)
@@ -230,6 +233,8 @@ WHERE market=? AND symbol=? AND trade_date<? ORDER BY trade_date DESC LIMIT 1)`
 			d := coerceDate(raw)
 			if pVal.Valid && pVal.Float64 > 0 {
 				pf[d] = pVal.Float64
+			} else if sVal.Valid && sVal.Float64 > 0 {
+				pf[d] = sVal.Float64
 			}
 			if sVal.Valid && sVal.Float64 > 0 {
 				sf[d] = sVal.Float64
@@ -315,6 +320,13 @@ WHERE market=? AND symbol IN (%s) AND trade_date>=? AND trade_date<=?`, ph)
 					byCandPrice[sym] = m
 				}
 				m[d] = pVal.Float64
+			} else if sVal.Valid && sVal.Float64 > 0 {
+				m := byCandPrice[sym]
+				if m == nil {
+					m = map[string]float64{}
+					byCandPrice[sym] = m
+				}
+				m[d] = sVal.Float64
 			}
 			if sVal.Valid && sVal.Float64 > 0 {
 				m := byCandSplit[sym]

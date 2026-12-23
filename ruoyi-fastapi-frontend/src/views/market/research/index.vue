@@ -176,7 +176,31 @@
           </div>
           <el-alert v-if="!detail.company.hasKline" type="info" :closable="false" show-icon class="mb12"
                     title="该代码暂未接入行情库，K 线不可用" />
-          <el-card shadow="never" class="mb12"><template #header><div class="panel-header"><span>财报文本变化度（Lazy Prices）</span><el-button size="small" :loading="filingDiffLoading" @click="loadFilingDiff(detail.company)">加载 / 刷新</el-button></div></template><el-descriptions v-if="filingDiffBySymbol[detail.company.symbol]" :column="isPhone ? 1 : 3" size="small" border><el-descriptions-item label="Text Change Score">{{ filingDiffBySymbol[detail.company.symbol].textChangeScore ?? '--' }}</el-descriptions-item><el-descriptions-item label="Cosine Similarity">{{ filingDiffBySymbol[detail.company.symbol].cosineSimilarity ?? '--' }}</el-descriptions-item><el-descriptions-item label="Risk Tone Δ">{{ filingDiffBySymbol[detail.company.symbol].riskToneDelta ?? '--' }}</el-descriptions-item></el-descriptions><el-empty v-else-if="filingDiffLoaded" :image-size="42" description="暂无财报文本变化数据" /></el-card>
+          <el-card shadow="never" class="mb12">
+            <template #header>
+              <div class="panel-header">
+                <span>财报文本变化度（Lazy Prices）</span>
+                <el-button size="small" :loading="filingDiffLoading" @click="loadFilingDiff(detail.company)">加载 / 刷新</el-button>
+              </div>
+            </template>
+            <el-descriptions v-if="filingDiffBySymbol[detail.company.symbol]" :column="isPhone ? 1 : 3" size="small" border>
+              <el-descriptions-item label="Text Change Score">{{ filingDiffBySymbol[detail.company.symbol].textChangeScore ?? '--' }}</el-descriptions-item>
+              <el-descriptions-item label="Cosine Similarity">{{ filingDiffBySymbol[detail.company.symbol].cosineSimilarity ?? '--' }}</el-descriptions-item>
+              <el-descriptions-item label="Risk Tone Δ">{{ filingDiffBySymbol[detail.company.symbol].riskToneDelta ?? '--' }}</el-descriptions-item>
+            </el-descriptions>
+            <el-alert
+              v-else-if="filingDiffErrorMap[detail.company.symbol]"
+              type="warning"
+              show-icon
+              :closable="false"
+              :title="`财报文本变化度加载失败：${filingDiffErrorMap[detail.company.symbol]}`"
+            >
+              <template #default>
+                <el-button link type="primary" size="small" @click="loadFilingDiff(detail.company)">重试</el-button>
+              </template>
+            </el-alert>
+            <el-empty v-else-if="filingDiffLoadedMap[detail.company.symbol]" :image-size="42" description="暂无财报文本变化数据" />
+          </el-card>
           <el-row :gutter="16">
             <el-col :xs="24" :md="10"><div ref="radarRef" class="radar"></div></el-col>
             <el-col :xs="24" :md="14">
@@ -306,13 +330,15 @@ import echarts from '@/utils/echarts'
 import { useIsPhone } from '@/composables/useIsPhone'
 import { listResearch, listResearchBatches, getResearchSectors, getResearchDetail, getResearchEarningsCalendar, getResearchVersions } from '@/api/market/research'
 import { getFilingDiff, field } from '@/api/market/phase5Signals'
+import { RESEARCH_RATING_COLOR, getResearchRatingTagType } from '@/utils/symbolKey'
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
 
 const router = useRouter()
 const route = useRoute()
 const isDark = useDark()
 
 const RATING_ORDER = ['建议买入', '逢低关注', '持有观望', '不建议买入']
-const RATING_COLOR = { 建议买入: '#16a34a', 逢低关注: '#2563eb', 持有观望: '#d97706', 不建议买入: '#dc2626' }
+const RATING_COLOR = RESEARCH_RATING_COLOR
 const ratingOrder = RATING_ORDER
 
 const marketCode = computed(() => String(route.query.market || '').toUpperCase())
@@ -343,7 +369,10 @@ const earningsRows = ref([])
 const versionRows = ref([])
 const filingDiffBySymbol = ref({})
 const filingDiffLoading = ref(false)
-const filingDiffLoaded = ref(false)
+const filingDiffLoadedMap = ref({})
+const filingDiffErrorMap = ref({})
+const listReq = useLatestRequest()
+const sectorReq = useLatestRequest()
 
 const pieRef = ref(null)
 const barRef = ref(null)
@@ -366,7 +395,7 @@ function baseParams() {
   return batchId.value ? { batchId: batchId.value } : { indexCode: indexCode.value }
 }
 function ratingType(r) {
-  return { 建议买入: 'success', 逢低关注: 'primary', 持有观望: 'warning', 不建议买入: 'danger' }[r] || 'info'
+  return getResearchRatingTagType(r)
 }
 function reportLabel(t) {
   return { featured: '精选深度报告', sector: '行业报告', ndx: '纳指研究报告', full: 'V4 深度报告', earnings: '财报后更新' }[t] || t
@@ -403,32 +432,39 @@ async function loadBatches() {
   }
 }
 async function loadSectors() {
+  const { isLatest } = sectorReq.next()
   chartLoading.value = true
   try {
     const res = await getResearchSectors({ ...baseParams(), withOverview: 1 })
+    if (!isLatest()) return
     const d = res.data || {}
     sectorStat.value = { sectors: d.sectors || [], ratings: d.ratings || [], total: d.total || 0 }
     batch.value = d.batch || null
     overviewMd.value = (d.batch && d.batch.overviewMd) || ''
-  } catch {
+  } catch (err) {
+    if (!isLatest() || isCanceledError(err)) return
     /* 保留上次数据 */
   } finally {
-    chartLoading.value = false
+    if (isLatest()) chartLoading.value = false
   }
+  if (!isLatest()) return
   await nextTick()
   renderPie()
   renderBar()
 }
 async function loadList() {
+  const { isLatest } = listReq.next()
   loading.value = true
   try {
     const res = await listResearch({ ...baseParams(), ...query })
+    if (!isLatest()) return
     rows.value = res.rows || []
     total.value = res.total || 0
-  } catch {
+  } catch (err) {
+    if (!isLatest() || isCanceledError(err)) return
     /* 请求失败时保留旧数据，提示由 request.js 统一弹出 */
   } finally {
-    loading.value = false
+    if (isLatest()) loading.value = false
   }
 }
 async function reloadAll() {
@@ -457,17 +493,23 @@ async function loadVersions(symbol) {
   } catch { versionRows.value = [] }
 }
 async function loadFilingDiff(rowOrSymbol) {
-  const row = typeof rowOrSymbol === 'object' ? rowOrSymbol : { symbol: rowOrSymbol }
-  const symbol = row?.symbol
+  const targetRow = typeof rowOrSymbol === 'object' ? rowOrSymbol : { symbol: rowOrSymbol }
+  const symbol = targetRow?.symbol
   if (!symbol) return
   filingDiffLoading.value = true
+  filingDiffErrorMap.value = { ...filingDiffErrorMap.value, [symbol]: '' }
   try {
-    const res = await getFilingDiff({ symbol, market: rowMarket(row) || undefined })
+    const res = await getFilingDiff({ symbol, market: rowMarket(targetRow) || undefined }, { silent: true })
     const data = res?.data ?? res
     const list = Array.isArray(data) ? data : data?.items || data?.rows || (data && typeof data === 'object' ? [data] : [])
-    const row = list.find((item) => !item.symbol || String(item.symbol).toUpperCase() === String(symbol).toUpperCase())
-    if (row) filingDiffBySymbol.value = { ...filingDiffBySymbol.value, [symbol]: row }
-  } catch { /* optional signal: keep existing research data visible */ } finally { filingDiffLoaded.value = true; filingDiffLoading.value = false }
+    const hit = list.find((item) => !item.symbol || String(item.symbol).toUpperCase() === String(symbol).toUpperCase())
+    if (hit) filingDiffBySymbol.value = { ...filingDiffBySymbol.value, [symbol]: hit }
+    filingDiffLoadedMap.value = { ...filingDiffLoadedMap.value, [symbol]: true }
+  } catch (e) {
+    filingDiffErrorMap.value = { ...filingDiffErrorMap.value, [symbol]: e?.message || '接口请求失败' }
+  } finally {
+    filingDiffLoading.value = false
+  }
 }
 function search() {
   query.pageNum = 1
@@ -608,6 +650,8 @@ onMounted(async () => {
   if (route.query.symbol) openDetail({ symbol: String(route.query.symbol).toUpperCase(), batchId: batch.value && batch.value.batchId })
 })
 onBeforeUnmount(() => {
+  listReq.cancel()
+  sectorReq.cancel()
   window.removeEventListener('resize', onResize)
   ;[pieChart, barChart, radarChart].forEach(c => c && !c.isDisposed?.() && c.dispose())
   pieChart = null

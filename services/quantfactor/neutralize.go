@@ -461,6 +461,8 @@ func canonicalKeysSorted() []string {
 
 // ApplyQCDynamicWeights adjusts base weights using rolling factor QC statuses:
 // pruned -> weight 0; decayed -> multiplied by clamped [0.25, 0.85]; active -> clamped [1.0, 1.25].
+// It solves the bounded-simplex normalization so every retained weight is strictly non-negative,
+// respects reasonable per-factor bounds without single-factor concentration, and sums to 1.0.
 // If every factor would be zeroed out, it fail-safes back to baseWeights.
 func ApplyQCDynamicWeights(baseWeights map[string]float64, states []FactorQCState) (map[string]float64, []string) {
 	eff := NormalizeAllWeights(baseWeights)
@@ -469,55 +471,154 @@ func ApplyQCDynamicWeights(baseWeights map[string]float64, states []FactorQCStat
 	}
 	baseCopy := copyFloatMap(eff)
 	prunedSet := map[string]bool{}
+	multByKey := make(map[string]float64, len(baseCopy))
+	for k := range baseCopy {
+		multByKey[k] = 1.0
+	}
 	for _, st := range states {
 		canon, ok := CanonicalFactorKey(st.FactorKey)
 		if !ok {
 			continue
 		}
-		curW, exists := eff[canon]
-		if !exists || curW <= 0 {
+		baseW, exists := baseCopy[canon]
+		if !exists || baseW <= 0 {
 			continue
 		}
 		switch strings.ToLower(strings.TrimSpace(st.QCStatus)) {
 		case QCStatusPruned:
-			eff[canon] = 0
+			multByKey[canon] = 0
 			prunedSet[canon] = true
 		case QCStatusDecayed:
+			delete(prunedSet, canon)
 			m := st.WeightMult
-			if m <= 0 || math.IsNaN(m) {
+			if !isFinite(m) || m <= 0 {
 				m = 0.5
 			}
-			eff[canon] = curW * clamp(m, 0.25, 0.85)
+			multByKey[canon] = clamp(m, 0.25, 0.85)
 		case QCStatusActive:
+			delete(prunedSet, canon)
 			m := st.WeightMult
-			if m <= 0 || math.IsNaN(m) {
+			if !isFinite(m) || m <= 0 {
 				m = 1.0
 			}
-			eff[canon] = curW * clamp(m, 1.0, 1.25)
+			multByKey[canon] = clamp(m, 1.0, 1.25)
+		case QCStatusInsufficient:
+			delete(prunedSet, canon)
+			multByKey[canon] = 1.0
 		}
 	}
-	sum := 0.0
-	for _, v := range eff {
-		if v > 0 {
-			sum += v
+
+	activeKeys := make([]string, 0, len(baseCopy))
+	for k, baseW := range baseCopy {
+		if baseW > 0 && multByKey[k] > 0 {
+			activeKeys = append(activeKeys, k)
 		}
 	}
-	if sum <= 0 {
+	if len(activeKeys) == 0 {
 		return baseCopy, nil
 	}
-	for k, v := range eff {
-		if v <= 0 {
-			delete(eff, k)
-		} else {
-			eff[k] = v / sum
+	sort.Strings(activeKeys)
+
+	k := len(activeKeys)
+	u := make([]float64, k)
+	lo := make([]float64, k)
+	hi := make([]float64, k)
+	baseMax := 0.0
+	for i, key := range activeKeys {
+		bw := baseCopy[key]
+		u[i] = bw * multByKey[key]
+		if bw > baseMax {
+			baseMax = bw
 		}
 	}
+
+	maxW := 0.35
+	if baseMax > maxW {
+		maxW = math.Min(1.0, baseMax*1.25)
+	}
+	if k == 2 {
+		maxW = math.Max(maxW, 0.65)
+	} else if k == 1 {
+		maxW = 1.0
+	}
+	maxW = math.Max(maxW, 1.0/float64(k))
+
+	for i, key := range activeKeys {
+		if k == 1 {
+			lo[i] = 1.0
+			hi[i] = 1.0
+			continue
+		}
+		lo[i] = math.Min(0.01, math.Min(baseCopy[key]*0.25, 0.5/float64(k)))
+		hi[i] = maxW
+		if lo[i] > hi[i] {
+			lo[i] = hi[i]
+		}
+	}
+
+	projected := projectBoundedSimplex(u, lo, hi)
+	out := make(map[string]float64, k)
+	for i, key := range activeKeys {
+		out[key] = projected[i]
+	}
+
 	pruned := make([]string, 0, len(prunedSet))
-	for k := range prunedSet {
-		pruned = append(pruned, k)
+	for key := range prunedSet {
+		pruned = append(pruned, key)
 	}
 	sort.Strings(pruned)
-	return eff, pruned
+	return out, pruned
+}
+
+// projectBoundedSimplex finds lambda > 0 such that sum(clamp(lambda*u[i], lo[i], hi[i])) == 1.0.
+// Assumes u[i] > 0, 0 <= lo[i] <= hi[i], and sum(lo) <= 1.0 <= sum(hi).
+func projectBoundedSimplex(u, lo, hi []float64) []float64 {
+	n := len(u)
+	out := make([]float64, n)
+	if n == 0 {
+		return out
+	}
+	lamLo := math.Inf(1)
+	lamHi := 0.0
+	for i := 0; i < n; i++ {
+		ui := math.Max(u[i], 1e-12)
+		if r := lo[i] / ui; r < lamLo {
+			lamLo = r
+		}
+		if r := hi[i] / ui; r > lamHi {
+			lamHi = r
+		}
+	}
+	if math.IsInf(lamLo, 0) || lamLo < 0 {
+		lamLo = 0
+	}
+	if lamHi < lamLo {
+		lamHi = lamLo
+	}
+	for iter := 0; iter < 80; iter++ {
+		mid := 0.5 * (lamLo + lamHi)
+		sum := 0.0
+		for i := 0; i < n; i++ {
+			sum += clamp(mid*u[i], lo[i], hi[i])
+		}
+		if sum < 1.0 {
+			lamLo = mid
+		} else {
+			lamHi = mid
+		}
+	}
+	lam := 0.5 * (lamLo + lamHi)
+	sum := 0.0
+	for i := 0; i < n; i++ {
+		out[i] = clamp(lam*u[i], lo[i], hi[i])
+		sum += out[i]
+	}
+	if sum > 0 && math.Abs(sum-1.0) > 1e-12 {
+		for i := 0; i < n; i++ {
+			out[i] /= sum
+		}
+	}
+	return out
 }
 
 // WinsorizeMAD clips cross-sectional outliers outside med ± k * 1.4826 * MAD,
@@ -991,7 +1092,6 @@ func ScoreCrossSection(rows []CrossSectionInput, weights map[string]float64, opt
 				}
 			}
 		}
-		stdCols = lowdinFactorColumns(stdCols, AllFactorKeys, len(idxs))
 
 		totals := make([]float64, len(idxs))
 		for pos := range idxs {
@@ -1151,134 +1251,6 @@ func copyFloatMap(m map[string]float64) map[string]float64 {
 		out[k] = v
 	}
 	return out
-}
-
-// lowdinFactorColumns applies Z (Z'Z/N)^(-1/2) when a complete, well-conditioned
-// cross section is available. Missing multi-source channels remain NaN.
-func lowdinFactorColumns(cols map[string][]float64, keys []string, n int) map[string][]float64 {
-	if n < 20 || len(keys) == 0 {
-		return cols
-	}
-	complete := make([]int, 0, n)
-	for i := 0; i < n; i++ {
-		ok := true
-		for _, k := range keys {
-			if i >= len(cols[k]) || !isFinite(cols[k][i]) {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			complete = append(complete, i)
-		}
-	}
-	if len(complete) < 20 {
-		return cols
-	}
-	d := len(keys)
-	g := make([][]float64, d)
-	for i := range g {
-		g[i] = make([]float64, d)
-	}
-	for _, row := range complete {
-		for i := 0; i < d; i++ {
-			for j := 0; j < d; j++ {
-				g[i][j] += cols[keys[i]][row] * cols[keys[j]][row] / float64(len(complete))
-			}
-		}
-	}
-	evals, evecs, ok := jacobiSymmetric(g)
-	if !ok {
-		return cols
-	}
-	minEig, maxEig := math.Inf(1), 0.0
-	for _, v := range evals {
-		if v <= 1e-8 || math.IsNaN(v) || math.IsInf(v, 0) {
-			return cols
-		}
-		minEig = math.Min(minEig, v)
-		maxEig = math.Max(maxEig, v)
-	}
-	if maxEig/minEig > 1e6 {
-		return cols
-	}
-	inv := make([][]float64, d)
-	for i := range inv {
-		inv[i] = make([]float64, d)
-	}
-	for i := 0; i < d; i++ {
-		for j := 0; j < d; j++ {
-			for k := 0; k < d; k++ {
-				inv[i][j] += evecs[i][k] * (1 / math.Sqrt(evals[k])) * evecs[j][k]
-			}
-		}
-	}
-	out := make(map[string][]float64, len(cols))
-	for k, v := range cols {
-		out[k] = append([]float64(nil), v...)
-	}
-	for _, row := range complete {
-		for i, key := range keys {
-			v := 0.0
-			for j, key2 := range keys {
-				v += cols[key2][row] * inv[j][i]
-			}
-			out[key][row] = clamp(v, -50, 50)
-		}
-	}
-	return out
-}
-
-func jacobiSymmetric(a [][]float64) ([]float64, [][]float64, bool) {
-	n := len(a)
-	if n == 0 {
-		return nil, nil, false
-	}
-	v := make([][]float64, n)
-	for i := range v {
-		v[i] = make([]float64, n)
-		v[i][i] = 1
-	}
-	for iter := 0; iter < 100*n*n; iter++ {
-		p, q, max := 0, 1, 0.0
-		for i := 0; i < n; i++ {
-			for j := i + 1; j < n; j++ {
-				if math.Abs(a[i][j]) > max {
-					max = math.Abs(a[i][j])
-					p, q = i, j
-				}
-			}
-		}
-		if max < 1e-10 {
-			break
-		}
-		phi := 0.5 * math.Atan2(2*a[p][q], a[q][q]-a[p][p])
-		c, s := math.Cos(phi), math.Sin(phi)
-		app, aqq, apq := a[p][p], a[q][q], a[p][q]
-		a[p][p] = c*c*app - 2*s*c*apq + s*s*aqq
-		a[q][q] = s*s*app + 2*s*c*apq + c*c*aqq
-		a[p][q], a[q][p] = 0, 0
-		for k := 0; k < n; k++ {
-			if k != p && k != q {
-				akp, akq := a[k][p], a[k][q]
-				a[k][p] = c*akp - s*akq
-				a[p][k] = a[k][p]
-				a[k][q] = s*akp + c*akq
-				a[q][k] = a[k][q]
-			}
-			vkp, vkq := v[k][p], v[k][q]
-			v[k][p] = c*vkp - s*vkq
-			v[k][q] = s*vkp + c*vkq
-		}
-	}
-	e := make([]float64, n)
-	for i := range e {
-		e[i] = a[i][i]
-		if math.IsNaN(e[i]) || math.IsInf(e[i], 0) {
-			return nil, nil, false
-		}
-	}
-	return e, v, true
 }
 
 func normIndustry(s string) string {

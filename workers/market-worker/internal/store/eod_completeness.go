@@ -82,7 +82,17 @@ func isMarketHoliday(market string, day time.Time) bool {
 	}
 }
 
-var holidayCache sync.Map
+const holidayCacheTTL = 10 * time.Minute
+
+type holidayCacheEntry struct {
+	isHoliday bool
+	expiresAt time.Time
+}
+
+var (
+	holidayCache    sync.Map
+	holidayClockNow = time.Now
+)
 
 func (s *Service) isMarketHolidayDB(ctx context.Context, market string, day time.Time) bool {
 	market = strings.ToUpper(strings.TrimSpace(market))
@@ -91,18 +101,21 @@ func (s *Service) isMarketHolidayDB(ctx context.Context, market string, day time
 	if s == nil || s.db == nil {
 		return isMarketHoliday(market, day)
 	}
+	now := holidayClockNow()
 	if cached, ok := holidayCache.Load(key); ok {
-		return cached.(bool)
+		if entry, valid := cached.(holidayCacheEntry); valid && now.Before(entry.expiresAt) {
+			return entry.isHoliday
+		}
 	}
 	var found int
 	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM market_holiday WHERE market=? AND holiday_date=? LIMIT 1`, market, date).Scan(&found)
 	if err == nil {
-		holidayCache.Store(key, true)
+		holidayCache.Store(key, holidayCacheEntry{isHoliday: true, expiresAt: now.Add(holidayCacheTTL)})
 		return true
 	}
 	if err == sql.ErrNoRows {
 		fallback := isMarketHoliday(market, day)
-		holidayCache.Store(key, fallback)
+		holidayCache.Store(key, holidayCacheEntry{isHoliday: fallback, expiresAt: now.Add(holidayCacheTTL)})
 		return fallback
 	}
 	return isMarketHoliday(market, day)

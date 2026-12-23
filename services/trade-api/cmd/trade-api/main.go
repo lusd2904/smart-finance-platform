@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -29,6 +32,31 @@ import (
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/service"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
+
+const (
+	gracefulShutdownTimeout = 35 * time.Second
+	unknownOrderMetricKey   = `sfp_orders_total{service="trade-api",outcome="unknown"} `
+	unknownOrderMetricLine  = `sfp_orders_total{service="trade-api",outcome="unknown"} 0`
+	ordersMetricTypeHeader  = "# TYPE sfp_orders_total counter"
+)
+
+func writeMetrics(w io.Writer, reg *metrics.Registry) {
+	var buf bytes.Buffer
+	reg.WritePrometheus(&buf)
+	out := buf.String()
+	if !strings.Contains(out, unknownOrderMetricKey) {
+		if idx := strings.Index(out, ordersMetricTypeHeader+"\n"); idx >= 0 {
+			insertAt := idx + len(ordersMetricTypeHeader) + 1
+			out = out[:insertAt] + unknownOrderMetricLine + "\n" + out[insertAt:]
+		} else {
+			if len(out) > 0 && !strings.HasSuffix(out, "\n") {
+				out += "\n"
+			}
+			out += ordersMetricTypeHeader + "\n" + unknownOrderMetricLine + "\n"
+		}
+	}
+	_, _ = io.WriteString(w, out)
+}
 
 func main() {
 	logx.SetupDefault("trade-api")
@@ -69,15 +97,16 @@ func main() {
 		JWTSecret:     cfg.JWTSecret,
 		AppEnv:        cfg.AppEnv,
 	}
+	platformRepo := &platform.Repo{DB: db}
 	tradeSvc := &service.Trade{
-		Repo:  tradeRepo,
-		Redis: cacheClient.Client(),
+		Repo:   tradeRepo,
+		HaltDB: platformRepo,
+		Redis:  cacheClient.Client(),
 	}
 	broker := tradeexec.NewSDKBrokerWithHalt(tradeSvc.BrokerHaltCheck)
 	tradeSvc.Broker = broker
 	defer tradeexec.CloseQuoteSessions()
 	defer tradeexec.CloseTradeSessions()
-	platformRepo := &platform.Repo{DB: db}
 
 	srv := &handlers.Server{
 		Trade: tradeSvc,
@@ -160,6 +189,10 @@ func main() {
 			"GET /trade/feishu/config":            wrap([]string{"trade:feishu:query"}, srv.GetFeishuConfig),
 			"PUT /trade/feishu/config":            wrap([]string{"trade:feishu:edit"}, srv.PutFeishuConfig),
 			"POST /trade/feishu/test":             wrap([]string{"trade:feishu:test"}, srv.TestFeishu),
+			"GET /trade/bark/config":              wrap([]string{"trade:feishu:query"}, srv.GetBarkConfig),
+			"PUT /trade/bark/config":              wrap([]string{"trade:feishu:edit"}, srv.PutBarkConfig),
+			"POST /trade/bark/test":               wrap([]string{"trade:feishu:test"}, srv.TestBark),
+			"GET /trade/bark/logs":                wrap([]string{"trade:feishu:query"}, srv.GetBarkLogs),
 		},
 	}
 
@@ -182,7 +215,8 @@ func main() {
 		} else {
 			reg.SetGauge("sfp_trade_halt", 0)
 		}
-		reg.Handler()(w, r)
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		writeMetrics(w, reg)
 	})
 	mux.Handle("/readyz", metrics.ReadyzHandler(
 		"trade-api",
@@ -212,7 +246,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), gracefulShutdownTimeout)
 	defer cancel()
 	_ = server.Shutdown(ctx)
 	_ = cacheClient.Close()

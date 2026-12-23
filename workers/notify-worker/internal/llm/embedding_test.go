@@ -70,7 +70,7 @@ func TestEntityAnchorDirectoryNormalizesAndMatchesBilingualNames(t *testing.T) {
 func TestExtractEventTopicTagsAlignsEnglishAndChinese(t *testing.T) {
 	english := ExtractEventTopicTags("NVIDIA earnings beat; guidance raised")
 	chinese := ExtractEventTopicTags("英伟达 Q4 财报业绩超预期，上调指引")
-	for _, topic := range []string{"earnings_beat", "guidance"} {
+	for _, topic := range []string{"earnings_beat", "guidance_up"} {
 		if !hasString(english, topic) || !hasString(chinese, topic) {
 			t.Fatalf("topic %q not aligned: english=%v chinese=%v", topic, english, chinese)
 		}
@@ -79,8 +79,11 @@ func TestExtractEventTopicTagsAlignsEnglishAndChinese(t *testing.T) {
 
 func TestAdditionalEventTopicTagsAlignEnglishAndChinese(t *testing.T) {
 	for _, tc := range []struct{ tag, english, chinese string }{
-		{"insider_trade", "insider buying reported on Form 4", "高管增持"},
-		{"rating_change", "analyst upgrade and price target raised", "上调评级并上调目标价"},
+		{"insider_buy", "insider buying reported on Form 4", "高管增持"},
+		{"insider_sell", "insider selling reported on Form 4", "高管减持"},
+		{"rating_upgrade", "analyst upgrade and price target raised", "上调评级并上调目标价"},
+		{"rating_downgrade", "analyst downgrade and price target cut", "下调评级并下调目标价"},
+		{"guidance_down", "company cut guidance and lowered outlook", "公司下调指引并下调展望"},
 		{"capital_raise", "company launches a private placement", "公司定向增发"},
 		{"management_change", "CEO appointed after predecessor resigns", "新任董事长任命"},
 		{"clinical_approval", "FDA approval after phase 3 clinical trial", "新药临床试验获批"},
@@ -88,6 +91,27 @@ func TestAdditionalEventTopicTagsAlignEnglishAndChinese(t *testing.T) {
 	} {
 		if !hasString(ExtractEventTopicTags(tc.english), tc.tag) || !hasString(ExtractEventTopicTags(tc.chinese), tc.tag) {
 			t.Errorf("topic %s not aligned: EN=%v CN=%v", tc.tag, ExtractEventTopicTags(tc.english), ExtractEventTopicTags(tc.chinese))
+		}
+	}
+}
+
+func TestOpposingEventTopicTagsDoNotMerge(t *testing.T) {
+	anchors := ExtractEntityAnchors("NVIDIA $NVDA")
+	pairs := [][2]string{
+		{"NVIDIA raised guidance for Q4", "NVIDIA cut guidance for Q4"},
+		{"英伟达上调业绩指引", "英伟达下调业绩指引"},
+		{"Analyst upgrade on NVDA with price target raised", "Analyst downgrade on NVDA with price target cut"},
+		{"高管增持公司股份", "高管减持公司股份"},
+		{"NVIDIA earnings beat expectations", "NVIDIA earnings miss expectations"},
+	}
+	for _, p := range pairs {
+		ta := ExtractEventTopicTags(p[0])
+		tb := ExtractEventTopicTags(p[1])
+		if !HasOpposingTopicTags(ta, tb) {
+			t.Fatalf("expected opposing topics for %q (%v) vs %q (%v)", p[0], ta, p[1], tb)
+		}
+		if score := CrossLingualClusterScore(anchors, ta, anchors, tb, 1); score != 0 {
+			t.Fatalf("opposing topics must score 0, got %.2f for %v vs %v", score, ta, tb)
 		}
 	}
 }

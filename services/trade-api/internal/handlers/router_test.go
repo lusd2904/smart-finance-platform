@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/auth"
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/platform"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/service"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/redis/go-redis/v9"
@@ -142,5 +143,81 @@ func TestPutHaltPermissionSeparation(t *testing.T) {
 	mu.Unlock()
 	if !hasGlobal {
 		t.Fatalf("admin call must write global halt key")
+	}
+}
+
+func TestSubmitOrderHandlerRejectsSymbolMarketConflict(t *testing.T) {
+	srv := &Server{Trade: &service.Trade{}}
+	req := httptest.NewRequest(http.MethodPost, "/trade/order", strings.NewReader(`{"symbol":"00700.HK","market":"US","side":"BUY","quantity":100,"orderType":"LO","price":300}`))
+	req = req.WithContext(auth.WithUser(req.Context(), &auth.User{UserID: 12}))
+	rec := httptest.NewRecorder()
+	srv.SubmitOrder(rec, req)
+	var body map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if int(body["code"].(float64)) == 200 || !strings.Contains(fmt.Sprint(body["msg"]), "冲突") {
+		t.Fatalf("expected symbol/market conflict rejected by SubmitOrder handler, got %+v", body)
+	}
+
+	// Omitting market with suffixed symbol (00700.HK) must NOT falsely conflict with default US.
+	req2 := httptest.NewRequest(http.MethodPost, "/trade/order", strings.NewReader(`{"symbol":"00700.HK","side":"BUY","quantity":100,"orderType":"LO","price":300}`))
+	req2 = req2.WithContext(auth.WithUser(req2.Context(), &auth.User{UserID: 12}))
+	rec2 := httptest.NewRecorder()
+	srv.SubmitOrder(rec2, req2)
+	var body2 map[string]interface{}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &body2); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(fmt.Sprint(body2["msg"]), "冲突") {
+		t.Fatalf("suffixed symbol without explicit market must not be rejected as conflict: %+v", body2)
+	}
+}
+
+func TestAutoRunRejectsMoreThan50Symbols(t *testing.T) {
+	syms := make([]string, 51)
+	for i := range syms {
+		syms[i] = fmt.Sprintf(`"SYM%d"`, i)
+	}
+	payload := fmt.Sprintf(`{"symbols":[%s],"strategyProfile":"balanced"}`, strings.Join(syms, ","))
+	srv := &Server{
+		Platform: &platform.Service{Repo: &platform.Repo{}},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/trade/auto/run", strings.NewReader(payload))
+	req = req.WithContext(auth.WithUser(req.Context(), &auth.User{UserID: 12}))
+	rec := httptest.NewRecorder()
+	srv.AutoRun(rec, req)
+	var body map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if int(body["code"].(float64)) != 400 || !strings.Contains(fmt.Sprint(body["msg"]), "50") {
+		t.Fatalf("expected HTTP 400 rejection for >50 symbols, got %+v", body)
+	}
+}
+
+func TestBarkHandlersRequireAuthAndValidateInputs(t *testing.T) {
+	srv := &Server{
+		Platform: &platform.Service{Repo: &platform.Repo{}},
+	}
+	// Missing user fails closed on all 4 Bark endpoints
+	for _, tc := range []struct {
+		method string
+		path   string
+		fn     http.HandlerFunc
+	}{
+		{http.MethodGet, "/trade/bark/config", srv.GetBarkConfig},
+		{http.MethodPut, "/trade/bark/config", srv.PutBarkConfig},
+		{http.MethodPost, "/trade/bark/test", srv.TestBark},
+		{http.MethodGet, "/trade/bark/logs", srv.GetBarkLogs},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+		rec := httptest.NewRecorder()
+		tc.fn(rec, req)
+		var body map[string]interface{}
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		if int(body["code"].(float64)) == 200 {
+			t.Fatalf("%s %s must fail without authenticated user, got %+v", tc.method, tc.path, body)
+		}
 	}
 }

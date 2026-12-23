@@ -4,15 +4,19 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
 type Repo struct {
-	DB *sql.DB
+	DB                    *sql.DB
+	AllowMissingHaltTable bool
 }
 
 type Notification struct {
@@ -413,6 +417,265 @@ SELECT symbol FROM market_top50_snapshot WHERE market = ? AND trade_date = ? ORD
 		_ = rows.Close()
 	}
 	return out, nil
+}
+
+func isMySQLMissingTableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1146 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "error 1146") || strings.Contains(msg, "doesn't exist") || strings.Contains(msg, "no such table")
+}
+
+func truncateRunesPlatform(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if rs := []rune(s); len(rs) > max {
+		return string(rs[:max])
+	}
+	return s
+}
+
+// ReadHaltStateFromDB reads authoritative halt state from MySQL trade_halt_state.
+// In production mode (allowMissingTable=false), every DB error—including missing table
+// 1146—propagates so callers Fail-Closed with Halted=true. Only sql.ErrNoRows returns
+// found=false, err=nil.
+func ReadHaltStateFromDB(ctx context.Context, db *sql.DB, haltKey string) (sharedhalt.State, bool, error) {
+	return ReadHaltStateFromDBWithOptions(ctx, db, haltKey, false)
+}
+
+// ReadHaltStateFromDBWithOptions reads trade_halt_state with an explicit compatibility
+// toggle for legacy-schema tests (allowMissingTable). Production callers MUST pass false.
+func ReadHaltStateFromDBWithOptions(ctx context.Context, db *sql.DB, haltKey string, allowMissingTable bool) (sharedhalt.State, bool, error) {
+	if db == nil {
+		return sharedhalt.State{Halted: true, Reason: "停机状态数据库未初始化(Fail-Closed)"}, false, errors.New("halt db is nil")
+	}
+	haltKey = strings.TrimSpace(haltKey)
+	if haltKey == "" {
+		return sharedhalt.State{Halted: true, Reason: "停机键为空(Fail-Closed)"}, false, errors.New("empty halt_key")
+	}
+	var haltedInt int
+	var reason, byUser string
+	var updatedAt sql.NullTime
+	err := db.QueryRowContext(ctx, `
+SELECT halted, IFNULL(reason, ''), IFNULL(by_user, ''), updated_at
+FROM trade_halt_state
+WHERE halt_key = ?
+LIMIT 1`, haltKey).Scan(&haltedInt, &reason, &byUser, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sharedhalt.State{}, false, nil
+	}
+	if err != nil {
+		if allowMissingTable && isMySQLMissingTableErr(err) {
+			return sharedhalt.State{}, false, nil
+		}
+		return sharedhalt.State{Halted: true, Reason: "停机状态数据库校验异常(Fail-Closed): " + err.Error()}, false, err
+	}
+	at := ""
+	if updatedAt.Valid {
+		at = updatedAt.Time.UTC().Format(time.RFC3339)
+	}
+	return sharedhalt.State{
+		Halted: haltedInt != 0,
+		Reason: strings.TrimSpace(reason),
+		By:     strings.TrimSpace(byUser),
+		At:     at,
+	}, true, nil
+}
+
+// WriteHaltStateToDB durably upserts the authoritative halt state into trade_halt_state
+// using UTC_TIMESTAMP(). Any DB error is returned immediately (Fail-Closed).
+func WriteHaltStateToDB(ctx context.Context, db *sql.DB, haltKey string, st sharedhalt.State) error {
+	if db == nil {
+		return errors.New("halt db is nil")
+	}
+	haltKey = strings.TrimSpace(haltKey)
+	if haltKey == "" {
+		return errors.New("empty halt_key")
+	}
+	haltedInt := 0
+	if st.Halted {
+		haltedInt = 1
+	}
+	reason := truncateRunesPlatform(strings.TrimSpace(st.Reason), 255)
+	byUser := truncateRunesPlatform(strings.TrimSpace(st.By), 64)
+	_, err := db.ExecContext(ctx, `
+INSERT INTO trade_halt_state (halt_key, halted, reason, by_user, updated_at)
+VALUES (?, ?, ?, ?, UTC_TIMESTAMP())
+ON DUPLICATE KEY UPDATE
+  halted = VALUES(halted),
+  reason = VALUES(reason),
+  by_user = VALUES(by_user),
+  updated_at = UTC_TIMESTAMP()`,
+		haltKey, haltedInt, reason, byUser)
+	return err
+}
+
+func (r *Repo) ReadHaltState(ctx context.Context, haltKey string) (sharedhalt.State, bool, error) {
+	if r == nil {
+		return sharedhalt.State{Halted: true, Reason: "停机状态仓储未初始化(Fail-Closed)"}, false, errors.New("halt repo is nil")
+	}
+	return ReadHaltStateFromDBWithOptions(ctx, r.DB, haltKey, r.AllowMissingHaltTable)
+}
+
+func (r *Repo) WriteHaltState(ctx context.Context, haltKey string, st sharedhalt.State) error {
+	if r == nil {
+		return errors.New("halt repo is nil")
+	}
+	return WriteHaltStateToDB(ctx, r.DB, haltKey, st)
+}
+
+// LoadTodayLocalBuyRecordsWithDB loads same-day active/pending/unknown/submitted order
+// records from trade_order_intent, plat_auto_trade_decision, and quant_daily_list_item
+// for unified exposure merging via tradeexec.MergeTodayBuyExposure.
+func LoadTodayLocalBuyRecordsWithDB(ctx context.Context, db *sql.DB, userID int) ([]tradeexec.LocalBuyRecord, error) {
+	if db == nil {
+		return nil, errors.New("exposure db is nil")
+	}
+	if userID <= 0 {
+		return nil, errors.New("invalid user ID")
+	}
+	minStart, usStart, hkStart, cnStart := tradeexec.TodayDecisionWindowUTCArgs()
+	var out []tradeexec.LocalBuyRecord
+
+	// 1. Manual order intents (trade_order_intent)
+	iRows, err := db.QueryContext(ctx, `
+SELECT IFNULL(broker_order_id,''), IFNULL(client_order_id,''), symbol, IFNULL(market,'US'), side, status, IFNULL(quantity,0), IFNULL(price,0)
+FROM trade_order_intent
+WHERE user_id = ? AND create_time >= ?
+  AND status IN ('pending','submitting','submitted','filled','unknown','confirmed')
+  AND (
+    (UPPER(IFNULL(market,'US')) = 'US' AND create_time >= ?)
+    OR (UPPER(IFNULL(market,'')) = 'HK' AND create_time >= ?)
+    OR (UPPER(IFNULL(market,'')) NOT IN ('US','HK') AND create_time >= ?)
+  )`, userID, minStart, usStart, hkStart, cnStart)
+	if err != nil {
+		if !isMySQLMissingTableErr(err) {
+			return nil, err
+		}
+	} else {
+		for iRows.Next() {
+			var oid, cid, sym, mkt, side, status string
+			var qty, px float64
+			if scanErr := iRows.Scan(&oid, &cid, &sym, &mkt, &side, &status, &qty, &px); scanErr != nil {
+				_ = iRows.Close()
+				return nil, scanErr
+			}
+			out = append(out, tradeexec.LocalBuyRecord{
+				Source:        "manual_intent",
+				OrderID:       strings.TrimSpace(oid),
+				ClientOrderID: strings.TrimSpace(cid),
+				Symbol:        strings.TrimSpace(sym),
+				Market:        strings.ToUpper(strings.TrimSpace(mkt)),
+				Side:          strings.TrimSpace(side),
+				Status:        strings.TrimSpace(status),
+				Quantity:      qty,
+				Price:         px,
+			})
+		}
+		if rErr := iRows.Err(); rErr != nil {
+			_ = iRows.Close()
+			return nil, rErr
+		}
+		_ = iRows.Close()
+	}
+
+	// 2. Auto-trade decisions (plat_auto_trade_decision)
+	dRows, err := db.QueryContext(ctx, `
+SELECT IFNULL(order_id,''), IFNULL(error,''), symbol, IFNULL(market,'US'), side, status, IFNULL(quantity,0), COALESCE(price, 0)
+FROM plat_auto_trade_decision
+WHERE user_id = ? AND create_time >= ?
+  AND status IN ('pending','submitting','submitted','filled','unknown')
+  AND (
+    (UPPER(IFNULL(market,'US')) = 'US' AND create_time >= ?)
+    OR (UPPER(IFNULL(market,'')) = 'HK' AND create_time >= ?)
+    OR (UPPER(IFNULL(market,'')) NOT IN ('US','HK') AND create_time >= ?)
+  )`, userID, minStart, usStart, hkStart, cnStart)
+	if err != nil {
+		if !isMySQLMissingTableErr(err) {
+			return nil, err
+		}
+	} else {
+		for dRows.Next() {
+			var oid, errTxt, sym, mkt, side, status string
+			var qty, px float64
+			if scanErr := dRows.Scan(&oid, &errTxt, &sym, &mkt, &side, &status, &qty, &px); scanErr != nil {
+				_ = dRows.Close()
+				return nil, scanErr
+			}
+			out = append(out, tradeexec.LocalBuyRecord{
+				Source:        "decision",
+				OrderID:       strings.TrimSpace(oid),
+				ClientOrderID: extractCIDFromError(errTxt),
+				Symbol:        strings.TrimSpace(sym),
+				Market:        strings.ToUpper(strings.TrimSpace(mkt)),
+				Side:          strings.TrimSpace(side),
+				Status:        strings.TrimSpace(status),
+				Quantity:      qty,
+				Price:         px,
+			})
+		}
+		if rErr := dRows.Err(); rErr != nil {
+			_ = dRows.Close()
+			return nil, rErr
+		}
+		_ = dRows.Close()
+	}
+
+	// 3. Daily list items (quant_daily_list_item)
+	lRows, err := db.QueryContext(ctx, `
+SELECT IFNULL(order_id,''), symbol, IFNULL(market,'US'), IFNULL(side,'BUY'), status, IFNULL(quantity,0), COALESCE(price, 0)
+FROM quant_daily_list_item
+WHERE user_id = ? AND COALESCE(update_time, create_time) >= ?
+  AND status IN ('pending','submitting','submitted','filled','unknown')
+  AND (
+    (UPPER(IFNULL(market,'US')) = 'US' AND COALESCE(update_time, create_time) >= ?)
+    OR (UPPER(IFNULL(market,'')) = 'HK' AND COALESCE(update_time, create_time) >= ?)
+    OR (UPPER(IFNULL(market,'')) NOT IN ('US','HK') AND COALESCE(update_time, create_time) >= ?)
+  )`, userID, minStart, usStart, hkStart, cnStart)
+	if err != nil {
+		if !isMySQLMissingTableErr(err) {
+			return nil, err
+		}
+	} else {
+		for lRows.Next() {
+			var oid, sym, mkt, side, status string
+			var qty, px float64
+			if scanErr := lRows.Scan(&oid, &sym, &mkt, &side, &status, &qty, &px); scanErr != nil {
+				_ = lRows.Close()
+				return nil, scanErr
+			}
+			out = append(out, tradeexec.LocalBuyRecord{
+				Source:   "daily_list",
+				OrderID:  strings.TrimSpace(oid),
+				Symbol:   strings.TrimSpace(sym),
+				Market:   strings.ToUpper(strings.TrimSpace(mkt)),
+				Side:     strings.TrimSpace(side),
+				Status:   strings.TrimSpace(status),
+				Quantity: qty,
+				Price:    px,
+			})
+		}
+		if rErr := lRows.Err(); rErr != nil {
+			_ = lRows.Close()
+			return nil, rErr
+		}
+		_ = lRows.Close()
+	}
+
+	return out, nil
+}
+
+func (r *Repo) LoadTodayLocalBuyRecords(ctx context.Context, userID int) ([]tradeexec.LocalBuyRecord, error) {
+	if r == nil {
+		return nil, errors.New("exposure repo is nil")
+	}
+	return LoadTodayLocalBuyRecordsWithDB(ctx, r.DB, userID)
 }
 
 func (r *Repo) TodayStats(ctx context.Context, userID int) (int, float64, error) {
@@ -852,7 +1115,7 @@ func (r *Repo) LoadSymbolSentimentSignalsWithErr(ctx context.Context, targets []
 	rows, err := r.DB.QueryContext(ctx, `
 SELECT UPPER(symbol), UPPER(IFNULL(market,'')), score, IFNULL(news_count,0), IFNULL(last_title,'')
 FROM algo_symbol_sentiment
-WHERE as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY)
+WHERE as_of >= DATE_SUB(DATE(UTC_TIMESTAMP()), INTERVAL 3 DAY)
   AND (UPPER(symbol) IN (`+ph+`) OR UPPER(SUBSTRING_INDEX(symbol,'.',1)) IN (`+ph+`))
 ORDER BY as_of DESC`, args...)
 	if err != nil && !isMissingOptionalSentimentTable(err) {
@@ -888,7 +1151,7 @@ ORDER BY as_of DESC`, args...)
 	rows, err = r.DB.QueryContext(ctx, `
 SELECT UPPER(symbol), UPPER(IFNULL(market,'')), ratio, IFNULL(news_count,0), IFNULL(sample_title,'')
 FROM algo_news_event
-WHERE day >= DATE_SUB(CURDATE(), INTERVAL 2 DAY)
+WHERE day >= DATE_SUB(DATE(UTC_TIMESTAMP()), INTERVAL 2 DAY)
   AND (UPPER(symbol) IN (`+ph+`) OR UPPER(SUBSTRING_INDEX(symbol,'.',1)) IN (`+ph+`))
 ORDER BY day DESC, ratio DESC`, args...)
 	if err != nil && !isMissingOptionalSentimentTable(err) {
@@ -930,17 +1193,21 @@ func isMissingOptionalSentimentTable(err error) bool {
 
 func (r *Repo) CheckSentimentGuard(ctx context.Context, userID int, symbol, market string) (bool, string) {
 	if r == nil {
-		return false, ""
+		return true, "舆情熔断校验异常(仓储未初始化，Fail-Closed)，已阻断买入"
 	}
 	return CheckSentimentGuardWithDB(ctx, r.DB, userID, symbol, market)
 }
 
-// CheckSentimentGuardWithDB blocks BUY orders only when an enabled sentiment_guard rule exists
-// and the symbol has a negative 72h algo_symbol_sentiment score <= -threshold.
-// Missing sentiment rows never block cold/unmentioned symbols.
+// CheckSentimentGuardWithDB blocks BUY orders when an enabled sentiment_guard rule exists
+// and either a 24h high-risk event or negative 72h algo_symbol_sentiment score <= -threshold
+// is found. Only sql.ErrNoRows (missing sentiment rows for cold/unmentioned symbols) allows
+// trading; any non-ErrNoRows DB failure fails closed and blocks BUY orders (D1-09).
 func CheckSentimentGuardWithDB(ctx context.Context, db *sql.DB, userID int, symbol, market string) (bool, string) {
-	if db == nil || strings.TrimSpace(symbol) == "" {
+	if strings.TrimSpace(symbol) == "" {
 		return false, ""
+	}
+	if db == nil {
+		return true, "舆情熔断校验异常(数据库未初始化，Fail-Closed)，已阻断买入"
 	}
 	code, mkt := tradeexec.ParseSymbolMarket(symbol, market)
 	symU := strings.ToUpper(strings.TrimSpace(symbol))
@@ -960,7 +1227,7 @@ WHERE LOWER(TRIM(rule_type)) IN ('sentiment', 'sentiment_guard', 'negative_senti
   AND enabled = '1' AND threshold > 0
   AND (user_id = 0 OR user_id = ?)`, userID)
 	if err != nil {
-		return false, ""
+		return true, "舆情熔断规则查询异常(Fail-Closed)，已阻断买入"
 	}
 	defer rows.Close()
 
@@ -969,7 +1236,10 @@ WHERE LOWER(TRIM(rule_type)) IN ('sentiment', 'sentiment_guard', 'negative_senti
 	for rows.Next() {
 		var rName, rSym string
 		var thr float64
-		if rows.Scan(&rName, &rSym, &thr) != nil || thr <= 0 {
+		if scanErr := rows.Scan(&rName, &rSym, &thr); scanErr != nil {
+			return true, "舆情熔断规则读取异常(Fail-Closed)，已阻断买入"
+		}
+		if thr <= 0 {
 			continue
 		}
 		rSymU := strings.ToUpper(strings.TrimSpace(rSym))
@@ -983,6 +1253,9 @@ WHERE LOWER(TRIM(rule_type)) IN ('sentiment', 'sentiment_guard', 'negative_senti
 				minName = "舆情熔断"
 			}
 		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return true, "舆情熔断规则遍历异常(Fail-Closed)，已阻断买入"
 	}
 	_ = rows.Close()
 	if minThr <= 0 {
@@ -1028,19 +1301,25 @@ WHERE LOWER(TRIM(rule_type)) IN ('sentiment', 'sentiment_guard', 'negative_senti
 		}
 		return true, fmt.Sprintf("[高危事件直通熔断(%s)] 近24h突发 %s（情感 %.2f / 预期差 %+.2f）：%s", minName, evType, evSent, evSurp, evSummary)
 	}
+	if !errors.Is(hErr, sql.ErrNoRows) {
+		return true, fmt.Sprintf("舆情熔断高危事件校验异常(%s，Fail-Closed)，已阻断买入", minName)
+	}
 
 	var score float64
 	var cnt int
 	var lastTitle string
 	marketArgs := []interface{}{mkt, mkt, symU, codeU, lbU}
-	q := `SELECT score, IFNULL(news_count,0), IFNULL(last_title,'') FROM algo_symbol_sentiment WHERE as_of >= DATE_SUB(CURDATE(), INTERVAL 3 DAY) AND (? = '' OR UPPER(IFNULL(market,'')) IN ('', ?)) AND (UPPER(symbol) = ? OR UPPER(symbol) = ? OR UPPER(symbol) = ?) ORDER BY as_of DESC LIMIT 1`
+	q := `SELECT score, IFNULL(news_count,0), IFNULL(last_title,'') FROM algo_symbol_sentiment WHERE as_of >= DATE_SUB(DATE(UTC_TIMESTAMP()), INTERVAL 3 DAY) AND (? = '' OR UPPER(IFNULL(market,'')) IN ('', ?)) AND (UPPER(symbol) = ? OR UPPER(symbol) = ? OR UPPER(symbol) = ?) ORDER BY as_of DESC LIMIT 1`
 	qerr := db.QueryRowContext(ctx, q, marketArgs...).Scan(&score, &cnt, &lastTitle)
 	if isUnknownSentimentColumn(qerr) {
 		q = strings.Replace(q, "AND (? = '' OR UPPER(IFNULL(market,'')) IN ('', ?)) ", "", 1)
 		qerr = db.QueryRowContext(ctx, q, symU, codeU, lbU).Scan(&score, &cnt, &lastTitle)
 	}
 	if qerr != nil {
-		return false, ""
+		if errors.Is(qerr, sql.ErrNoRows) {
+			return false, ""
+		}
+		return true, fmt.Sprintf("舆情熔断情绪分校验异常(%s，Fail-Closed)，已阻断买入", minName)
 	}
 	if score <= -minThr {
 		titleRunes := []rune(strings.TrimSpace(lastTitle))

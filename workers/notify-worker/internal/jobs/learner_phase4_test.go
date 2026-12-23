@@ -179,3 +179,25 @@ func TestLrnP4EWMAAndThompsonExplorationAreStable(t *testing.T) {
 		}
 	}
 }
+
+func TestLrnPromoteNeverDowngradesToLegacyAndSeedNotFixed(t *testing.T) {
+	techOnly := map[string]float64{"trend": 0.3, "momentum": 0.7}
+	multi := factor.DefaultMultiSourceWeights("US")
+	for _, mode := range []string{factor.ModeCSNeutralV1, factor.ModeLegacy, ""} {
+		if got := lrnResolvePromotedScoringMode(mode, techOnly); got == factor.ModeLegacy {
+			t.Fatalf("lrnResolvePromotedScoringMode(%q, techOnly) = %q, must never downgrade to ModeLegacy", mode, got)
+		}
+		if got := lrnResolvePromotedScoringMode(mode, multi); got != factor.ModeCSNeutralV1 {
+			t.Fatalf("lrnResolvePromotedScoringMode(%q, multi) = %q, want %q", mode, got, factor.ModeCSNeutralV1)
+		}
+	}
+	s1, s2 := lrnCryptoSeed(), lrnCryptoSeed()
+	if s1 == 0 || s2 == 0 || s1 == 0x4c524e5034 || s2 == 0x4c524e5034 {
+		t.Fatalf("invalid crypto Thompson seeds: %d %d", s1, s2)
+	}
+	if s1 == s2 {
+		if s3 := lrnCryptoSeed(); s3 == s1 {
+			t.Fatalf("Thompson seed appears constant: %d", s1)
+		}
+	}
+}

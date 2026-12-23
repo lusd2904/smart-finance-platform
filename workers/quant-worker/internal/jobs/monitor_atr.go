@@ -283,14 +283,14 @@ func (r *Repo) UpsertPositionExitState(ctx context.Context, st PositionExitState
 	_, err := r.DB.ExecContext(ctx, `
 INSERT INTO quant_position_exit_state
 (user_id, market, symbol, entry_date, entry_price, high_water_mark, tp_stage, last_atr, trailing_stop_price, update_time)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP())
 ON DUPLICATE KEY UPDATE
   entry_price = IF(VALUES(entry_price) > 0, VALUES(entry_price), entry_price),
   high_water_mark = GREATEST(high_water_mark, VALUES(high_water_mark)),
   tp_stage = VALUES(tp_stage),
   last_atr = VALUES(last_atr),
   trailing_stop_price = VALUES(trailing_stop_price),
-  update_time = NOW()`,
+  update_time = UTC_TIMESTAMP()`,
 		st.UserID, strings.ToUpper(strings.TrimSpace(st.Market)), strings.TrimSpace(st.Symbol),
 		st.EntryDate, st.EntryPrice, st.HighWaterMark, st.TPStage, st.LastATR, st.TrailingStopPrice,
 	)
@@ -335,12 +335,13 @@ func (r *Repo) LoadDailyBars(ctx context.Context, market, symbol string, limit i
 			continue
 		}
 		out = append(out, factor.Bar{
-			Date:   b.Date,
-			Open:   b.Open,
-			High:   b.High,
-			Low:    b.Low,
-			Close:  b.Close,
-			Volume: b.Volume,
+			Date:     b.Date,
+			Open:     b.Open,
+			High:     b.High,
+			Low:      b.Low,
+			Close:    b.Close,
+			Volume:   b.Volume,
+			Turnover: b.Turnover,
 		})
 	}
 	return out, nil
@@ -361,12 +362,12 @@ func processPositionDynamicExit(
 	now time.Time,
 	autoSellAllowed bool,
 	sellable int,
-) (submitted bool, riskStopped bool, alert map[string]interface{}) {
+) (submitted bool, unknown bool, riskStopped bool, alert map[string]interface{}) {
 	if repo == nil || (repo.DB == nil && repo.dynamicHook() == nil) {
-		return false, false, nil
+		return false, false, false, nil
 	}
 	if cost <= 0 || last <= 0 {
-		return false, false, nil
+		return false, false, false, nil
 	}
 	st, err := repo.LoadPositionExitState(ctx, uid, symbol, market)
 	if err != nil {
@@ -416,19 +417,31 @@ func processPositionDynamicExit(
 		TrailingStopPrice: dec.TrailingStop,
 	})
 
-	if !dec.ShouldExit || !autoSellAllowed || sellable <= 0 {
-		return false, false, nil
+	if !dec.ShouldExit || !autoSellAllowed || sellable <= 0 || ctx.Err() != nil {
+		return false, false, false, nil
 	}
 
 	lot := tradeexec.ResolveLotSize(ctx, broker, creds, symbol, market)
 	qty := sellQuantityForRatio(sellable, lot, dec.SellRatio)
 	if qty <= 0 {
-		return false, false, nil
+		return false, false, false, nil
 	}
-	if dec.IsRiskStop && kv != nil {
-		coolKey := stopLossCooldownKey(uid, symbol, market)
-		if acquired, kerr := kv.SetNX(ctx, coolKey, "1", stopLossCooldownTTL).Result(); kerr == nil && !acquired {
-			return false, false, nil
+	coolKey := ""
+	if dec.IsRiskStop {
+		if kv == nil {
+			return false, false, false, nil
+		}
+		coolKey = stopLossCooldownKey(uid, symbol, market)
+		acquired, kerr := kv.SetNX(ctx, coolKey, "1", stopLossCooldownTTL).Result()
+		if kerr != nil || !acquired {
+			return false, false, false, nil
+		}
+	}
+	shortenCooldown := func(reason string) {
+		if coolKey != "" && kv != nil {
+			relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			_ = kv.Set(relCtx, coolKey, reason, time.Minute).Err()
+			relCancel()
 		}
 	}
 	limitPrice := tradeexec.CollarLimitPrice(last, "SELL", market, 0.015)
@@ -436,7 +449,12 @@ func processPositionDynamicExit(
 		limitPrice = tradeexec.RoundLimitPrice(last, market)
 	}
 	if limitPrice <= 0 {
-		return false, false, nil
+		shortenCooldown("invalid_price")
+		return false, false, false, nil
+	}
+	if ctx.Err() != nil {
+		shortenCooldown("lock_lost")
+		return false, false, false, nil
 	}
 	cid := fmt.Sprintf("dx_%d_%s", uid, uuid.NewString()[:8])
 	cycleID := fmt.Sprintf("monitor_%s_%s", dec.Action, now.UTC().Format("20060102_150405"))
@@ -447,7 +465,17 @@ func processPositionDynamicExit(
 	}
 	decisionID, derr := repo.InsertPendingDecision(ctx, dRow)
 	if derr != nil {
-		return false, false, nil
+		shortenCooldown("db_error")
+		return false, false, false, nil
+	}
+	if ctx.Err() != nil {
+		dRow.Status = "rejected"
+		dRow.Error = "交易锁已失效或任务已取消(Fail-Closed)，未提交券商"
+		finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		_ = repo.FinalizeDecision(finCtx, decisionID, dRow)
+		finCancel()
+		shortenCooldown("lock_lost")
+		return false, false, false, nil
 	}
 	res := broker.SubmitOrder(tradeexec.WithHaltUserID(ctx, int64(uid)), creds, tradeexec.SubmitReq{
 		Symbol: symbol, Side: "SELL", Quantity: float64(qty),
@@ -481,6 +509,7 @@ func processPositionDynamicExit(
 		dRow.Status = "unknown"
 		dRow.Error = "动态出场结果未知(cid=" + cid + "): " + res.Message
 	} else {
+		shortenCooldown("rejected")
 		dRow.Status = "rejected"
 		dRow.Error = res.Message
 	}
@@ -505,5 +534,5 @@ func processPositionDynamicExit(
 		"title":     fmt.Sprintf("动态出场 (%s) · %s", dec.Action, symbol),
 		"content":   fmt.Sprintf("%s；委托卖出 %d 股 @ %v (status=%s)", dec.Reason, qty, limitPrice, dRow.Status),
 	}
-	return res.OK, res.OK && dec.IsRiskStop, alert
+	return res.OK, res.Unknown, res.OK && dec.IsRiskStop, alert
 }

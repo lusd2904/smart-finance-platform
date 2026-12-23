@@ -128,16 +128,34 @@ export function escapeHtml(value) {
 }
 
 /**
- * 校验外部 HTTP(S) URL，拦截 javascript:/data:/vbscript: 等危险协议。
+ * 校验外部 HTTP(S) URL，拦截 javascript:/data:/vbscript: 等危险协议与控制字符。
  * @param {*} raw
  * @returns {string} 校验通过返回去除首尾空白的 URL，否则返回空串
  */
 export function sanitizeHttpUrl(raw) {
   const s = String(raw ?? '').trim()
-  if (/^https?:\/\//i.test(s)) {
-    return s
+  if (!s || /[\r\n\t]/.test(s)) return ''
+  try {
+    const parsed = new URL(s)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href
+    }
+  } catch {
+    return ''
   }
   return ''
+}
+
+/**
+ * 校验文件下载/外链 URL：允许 http(s):// 或同源单斜杠相对路径，拦截 //、\\ 与脚本伪协议。
+ * @param {*} raw
+ * @returns {string} 校验通过返回安全 URL，否则返回空串
+ */
+export function sanitizeSafeLinkUrl(raw) {
+  const s = String(raw ?? '').trim()
+  if (!s || /[\r\n\t]/.test(s)) return ''
+  if (s.startsWith('/') && !s.startsWith('//') && !s.includes('\\')) return s
+  return sanitizeHttpUrl(s)
 }
 
 /**
@@ -146,8 +164,6 @@ export function sanitizeHttpUrl(raw) {
  * @returns {string}
  */
 export function sanitizeFrameUrl(raw) {
-  const s = String(raw ?? '').trim()
-  if (/^https?:\/\//i.test(s)) return s
-  if (s.startsWith('/') && !s.startsWith('//') && !s.includes('\\')) return s
-  return 'about:blank'
+  const safe = sanitizeSafeLinkUrl(raw)
+  return safe || 'about:blank'
 }

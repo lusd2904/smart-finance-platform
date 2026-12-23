@@ -188,3 +188,64 @@ func TestLoginCookieModeGetInfoAndLogoutCSRF(t *testing.T) {
 		t.Fatalf("expected both cookies cleared on logout, session=%v csrf=%v", clearedSession, clearedCSRF)
 	}
 }
+
+func TestLoginHandlerPerAccountGlobalLockoutAcrossRotatingIPs(t *testing.T) {
+	hashBytes, err := bcrypt.GenerateFromPassword([]byte("StrongPass#123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	mr.Set("sys_config:sys.account.captchaEnabled", "false")
+
+	db := sql.OpenDB(cookieLoginConnector{hash: string(hashBytes)})
+	t.Cleanup(func() { _ = db.Close() })
+	cfg := &config.Config{
+		JWTSecret:        "cookie-login-test-secret-0123456789abcdef",
+		JWTAlgorithm:     "HS256",
+		JWTExpire:        8 * time.Hour,
+		JWTRedisExpire:   8 * time.Hour,
+		AppSameTimeLogin: true,
+	}
+	srv := &Server{
+		Auth:   auth.New(cfg, rdb, &store.DB{DB: db}),
+		Config: cfg,
+		Redis:  rdb,
+	}
+
+	sendLogin := func(username, password, ip string) map[string]any {
+		form := url.Values{"username": {username}, "password": {password}}
+		req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Real-IP", ip)
+		rec := httptest.NewRecorder()
+		srv.Login(rec, req)
+		var out map[string]any
+		if uerr := json.Unmarshal(rec.Body.Bytes(), &out); uerr != nil {
+			t.Fatalf("invalid login json: %v body=%s", uerr, rec.Body.String())
+		}
+		return out
+	}
+
+	// 15 failed logins across 15 distinct IPs lock alice globally (including case/whitespace variations).
+	for i := 1; i <= 15; i++ {
+		ip := "198.51.100." + string(rune('0'+i/10)) + string(rune('0'+i%10))
+		if i < 10 {
+			ip = "198.51.100." + string(rune('0'+i))
+		}
+		name := "Alice"
+		if i%2 == 0 {
+			name = " alice "
+		}
+		sendLogin(name, "WrongPass#1", ip)
+	}
+	body := sendLogin("alice", "StrongPass#123", "203.0.113.55")
+	if int(body["code"].(float64)) == 200 {
+		t.Fatalf("expected global account lockout on /login from new IP, got %+v", body)
+	}
+	if msg, _ := body["msg"].(string); !strings.Contains(msg, "锁定") {
+		t.Fatalf("expected lockout message, got %+v", body)
+	}
+}

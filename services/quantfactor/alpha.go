@@ -8,6 +8,19 @@ import (
 
 const alphaRankWindow = 60 // fixed window decouples factor output from upstream kline fetch length
 
+func barVWAP(b Bar) float64 {
+	typical := (b.High + b.Low + b.Close) / 3
+	if isFinitePositive(b.Turnover) && isFinitePositive(b.Volume) {
+		vw := b.Turnover / b.Volume
+		lo := math.Min(b.Low, math.Min(b.Open, b.Close))
+		hi := math.Max(b.High, math.Max(b.Open, b.Close))
+		if isFinitePositive(vw) && lo > 0 && hi >= lo && vw >= lo*0.99 && vw <= hi*1.01 {
+			return vw
+		}
+	}
+	return typical
+}
+
 func computeAlphas(bars []Bar) (map[string]float64, map[string]float64) {
 	n := len(bars)
 	if n < 20 {
@@ -28,11 +41,7 @@ func computeAlphas(bars []Bar) (map[string]float64, map[string]float64) {
 		if b.Volume > 0 {
 			v[i] = b.Volume
 		}
-		if b.Turnover > 0 && b.Volume > 0 {
-			vw[i] = b.Turnover / b.Volume
-		} else {
-			vw[i] = (b.High + b.Low + b.Close) / 3
-		}
+		vw[i] = barVWAP(b)
 		if i > 0 && c[i-1] != 0 {
 			r[i] = (c[i] - c[i-1]) / c[i-1]
 		}

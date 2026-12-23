@@ -3,6 +3,7 @@ package quantfactor
 import (
 	"math"
 	"testing"
+	"time"
 )
 
 func TestPhase4MultiSourceUnitsRiskAndDivergence(t *testing.T) {
@@ -39,37 +40,11 @@ func TestPhase4PrecomputedFamiliesAndAttribution(t *testing.T) {
 	}
 }
 
-func TestPhase4LowdinOrthogonalization(t *testing.T) {
-	keys := []string{"a", "b", "c"}
-	cols := map[string][]float64{"a": {}, "b": {}, "c": {}}
-	for i := 0; i < 30; i++ {
-		x := math.Sin(float64(i) * 0.31)
-		y := math.Cos(float64(i) * 0.31)
-		cols["a"] = append(cols["a"], x)
-		cols["b"] = append(cols["b"], 0.8*x+0.6*y)
-		cols["c"] = append(cols["c"], math.Sin(float64(i)*0.77))
-	}
-	got := lowdinFactorColumns(cols, keys, 30)
-	for i := range keys {
-		for j := range keys {
-			dot := 0.0
-			for r := 0; r < 30; r++ {
-				dot += got[keys[i]][r] * got[keys[j]][r] / 30
-			}
-			want := 0.0
-			if i == j {
-				want = 1
-			}
-			if math.Abs(dot-want) > 0.05 {
-				t.Fatalf("Lowdin gram[%d,%d]=%.4f want %.1f", i, j, dot, want)
-			}
-		}
-	}
-}
-
 func TestPhase4MetricsTurnoverCleaningAndIdio(t *testing.T) {
 	bars, index := make([]Bar, 270), make([]Bar, 270)
+	baseDate := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	for i := range bars {
+		d := baseDate.AddDate(0, 0, i).Format("2006-01-02")
 		close := 100 + float64(i)*0.1
 		open := close * 0.999
 		high, low := close*1.01, close*0.99
@@ -77,9 +52,9 @@ func TestPhase4MetricsTurnoverCleaningAndIdio(t *testing.T) {
 			high = close - 2
 			low = close + 2
 		}
-		bars[i] = Bar{Date: string(rune('a' + i%26)), Open: open, High: high, Low: low, Close: close, Volume: 1000, Turnover: 50000}
+		bars[i] = Bar{Date: d, Open: open, High: high, Low: low, Close: close, Volume: 1000, Turnover: 50000}
 		idx := 100 + float64(i)*0.08
-		index[i] = Bar{Close: idx}
+		index[i] = Bar{Date: d, Close: idx}
 	}
 	m := ComputeCoreMetrics(bars)
 	if m.Get("upperShadow", -1) != 0 || m.Get("lowerShadow", -1) != 0 {

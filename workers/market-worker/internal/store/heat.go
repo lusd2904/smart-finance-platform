@@ -25,7 +25,7 @@ func (s *Service) CollectMarketHeat(ctx context.Context, market, tradeDate strin
 		return map[string]interface{}{"skipped": true, "market": mkt, "tradeDate": session, "reason": "market_holiday"}, nil
 	}
 	weights := s.heatWeights(ctx)
-	candidates, extras := heat.FetchPublicUniverse(mkt)
+	candidates, extras := heat.FetchPublicUniverse(ctx, mkt)
 	s.fillIndexChangeFromDaily(ctx, mkt, session, &extras)
 	if len(candidates) == 0 {
 		existing, _ := s.countTop50(ctx, mkt, session)

@@ -3,6 +3,8 @@ package quantfactor
 import (
 	"fmt"
 	"math"
+	"sort"
+	"strings"
 )
 
 // Bar is one daily OHLCV row (time ascending).
@@ -183,21 +185,78 @@ func momentumExcludingRecent(close []float64, lookback, skip int) float64 {
 	return (to/from - 1) * 100
 }
 
+func normBarDate(raw string) string {
+	d := strings.TrimSpace(raw)
+	if len(d) >= 10 {
+		d = d[:10]
+	}
+	return d
+}
+
 // ComputeIdioMetrics estimates idiosyncratic volatility and residual momentum against an index.
+// Stock and index bars are strictly aligned on common trading dates via hash intersection
+// (never by raw slice index) so suspensions or mismatched history lengths cannot corrupt beta.
 func ComputeIdioMetrics(stockBars, indexBars []Bar) map[string]float64 {
 	out := map[string]float64{"ivol60": 0, "resMom60": 0}
-	n := len(stockBars)
-	if len(indexBars) < n {
-		n = len(indexBars)
-	}
-	if n < 20 {
+	if len(stockBars) < 21 || len(indexBars) < 21 {
 		return out
 	}
-	sr, ir := make([]float64, 0, n-1), make([]float64, 0, n-1)
-	for i := 1; i < n; i++ {
-		if stockBars[i-1].Close > 0 && indexBars[i-1].Close > 0 {
-			sr = append(sr, stockBars[i].Close/stockBars[i-1].Close-1)
-			ir = append(ir, indexBars[i].Close/indexBars[i-1].Close-1)
+
+	idxCloseByDate := make(map[string]float64, len(indexBars))
+	for _, b := range indexBars {
+		d := normBarDate(b.Date)
+		if d == "" || !isFinitePositive(b.Close) {
+			continue
+		}
+		idxCloseByDate[d] = b.Close
+	}
+	if len(idxCloseByDate) < 21 {
+		return out
+	}
+
+	type alignedClose struct {
+		date   string
+		sClose float64
+		iClose float64
+	}
+	seenStock := make(map[string]int, len(stockBars))
+	common := make([]alignedClose, 0, minInt(len(stockBars), len(idxCloseByDate)))
+	inOrder := true
+	prevDate := ""
+	for _, b := range stockBars {
+		d := normBarDate(b.Date)
+		if d == "" || !isFinitePositive(b.Close) {
+			continue
+		}
+		iClose, ok := idxCloseByDate[d]
+		if !ok {
+			continue
+		}
+		if pos, exists := seenStock[d]; exists {
+			common[pos].sClose = b.Close
+			common[pos].iClose = iClose
+			continue
+		}
+		seenStock[d] = len(common)
+		if prevDate != "" && d < prevDate {
+			inOrder = false
+		}
+		prevDate = d
+		common = append(common, alignedClose{date: d, sClose: b.Close, iClose: iClose})
+	}
+	if len(common) < 21 {
+		return out
+	}
+	if !inOrder {
+		sort.Slice(common, func(i, j int) bool { return common[i].date < common[j].date })
+	}
+
+	sr := make([]float64, 0, len(common)-1)
+	ir := make([]float64, 0, len(common)-1)
+	for i := 1; i < len(common); i++ {
+		if common[i-1].sClose > 0 && common[i-1].iClose > 0 {
+			sr = append(sr, common[i].sClose/common[i-1].sClose-1)
+			ir = append(ir, common[i].iClose/common[i-1].iClose-1)
 		}
 	}
 	if len(sr) < 20 {
@@ -266,9 +325,9 @@ func computeMetrics(bars []Bar, includeAlphas bool) Metrics {
 		if isFinitePositive(b.Volume) {
 			vol = b.Volume
 		}
-		to := b.Close * vol
+		rawTurnover := 0.0
 		if isFinitePositive(b.Turnover) {
-			to = b.Turnover
+			rawTurnover = b.Turnover
 		}
 		cleanBars = append(cleanBars, Bar{
 			Date:     b.Date,
@@ -277,7 +336,7 @@ func computeMetrics(bars []Bar, includeAlphas bool) Metrics {
 			Low:      l,
 			Close:    b.Close,
 			Volume:   vol,
-			Turnover: to,
+			Turnover: rawTurnover,
 		})
 	}
 	n := len(cleanBars)
@@ -298,7 +357,11 @@ func computeMetrics(bars []Bar, includeAlphas bool) Metrics {
 		open[i] = b.Open
 		volume[i] = b.Volume
 		typical[i] = (b.High + b.Low + b.Close) / 3
-		dollar[i] = b.Turnover
+		if isFinitePositive(b.Turnover) {
+			dollar[i] = b.Turnover
+		} else {
+			dollar[i] = b.Close * b.Volume
+		}
 	}
 
 	latestClose := finite(close[n-1], 0)
@@ -377,7 +440,7 @@ func computeMetrics(bars []Bar, includeAlphas bool) Metrics {
 	tvSum20 := 0.0
 	for i := n - 20; i < n; i++ {
 		volSum20 += volume[i]
-		tvSum20 += typical[i] * volume[i]
+		tvSum20 += barVWAP(cleanBars[i]) * volume[i]
 	}
 	vwap20 := latestClose
 	if volSum20 > 0 {
@@ -461,7 +524,7 @@ func computeMetrics(bars []Bar, includeAlphas bool) Metrics {
 		"avgDollarVolume20":       roundN(avgDollar20, 2),
 		"amihudIlliq20":           roundN(amihudIlliquidity(close, dollar, 20), 8),
 		"obvSlope20":              roundN(obvSlopeNormalized(close, volume, 20), 2),
-		"mfi14":                   roundN(mfi(high, low, close, volume, 14), 2),
+		"mfi14":                   roundN(mfi(cleanBars, 14), 2),
 		"cmf20":                   roundN(cmf(high, low, close, volume, 20), 4),
 		"closeVolumeCorr20":       roundN(cvCorr, 4),
 		"volatility5":             roundN(volatility(close, 5), 2),
@@ -674,16 +737,26 @@ func obvSlopeNormalized(close, volume []float64, length int) float64 {
 	return ratio(netVol, totVol) * 100
 }
 
-func mfi(high, low, close, volume []float64, length int) float64 {
-	n := len(close)
+func mfi(bars []Bar, length int) float64 {
+	n := len(bars)
 	if n < length+1 {
 		return 50
 	}
+	useTurnover := true
+	for i := n - length; i < n; i++ {
+		if !isFinitePositive(bars[i].Turnover) {
+			useTurnover = false
+			break
+		}
+	}
 	var pos, neg float64
 	for i := n - length; i < n; i++ {
-		tp := (high[i] + low[i] + close[i]) / 3
-		prev := (high[i-1] + low[i-1] + close[i-1]) / 3
-		mf := tp * volume[i]
+		tp := (bars[i].High + bars[i].Low + bars[i].Close) / 3
+		prev := (bars[i-1].High + bars[i-1].Low + bars[i-1].Close) / 3
+		mf := tp * bars[i].Volume
+		if useTurnover {
+			mf = bars[i].Turnover
+		}
 		if tp > prev {
 			pos += mf
 		} else if tp < prev {

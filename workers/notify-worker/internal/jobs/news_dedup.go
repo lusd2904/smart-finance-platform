@@ -250,9 +250,14 @@ func sentP4GramContainment(a, b map[string]struct{}) float64 {
 	return float64(n) / float64(len(a))
 }
 func sentP4TitleDirectionNumberSignature(text string) string {
+	lower := strings.ToLower(text)
 	parts := []string{}
-	for _, term := range []string{"涨", "跌", "增", "减", "盈", "亏", "超预期", "低于预期"} {
-		if strings.Contains(text, term) {
+	for _, term := range []string{
+		"涨", "跌", "增", "减", "盈", "亏", "超预期", "低于预期",
+		"上调", "下调", "买入", "卖出", "增持", "减持", "利好", "利空",
+		"beat", "miss", "upgrade", "downgrade", "raise", "cut", "lowered",
+	} {
+		if strings.Contains(lower, term) {
 			parts = append(parts, term)
 		}
 	}
@@ -280,7 +285,11 @@ func sentP4SignaturesConflict(a, b string) bool {
 	}
 	aw, an := split(a)
 	bw, bn := split(b)
-	for _, p := range [][2]string{{"涨", "跌"}, {"增", "减"}, {"盈", "亏"}, {"超预期", "低于预期"}} {
+	for _, p := range [][2]string{
+		{"涨", "跌"}, {"增", "减"}, {"盈", "亏"}, {"超预期", "低于预期"},
+		{"上调", "下调"}, {"买入", "卖出"}, {"增持", "减持"}, {"利好", "利空"},
+		{"beat", "miss"}, {"upgrade", "downgrade"}, {"raise", "cut"}, {"raise", "lowered"},
+	} {
 		if aw[p[0]] && bw[p[1]] || aw[p[1]] && bw[p[0]] {
 			return true
 		}

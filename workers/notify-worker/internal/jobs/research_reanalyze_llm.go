@@ -3,10 +3,10 @@ package jobs
 // research_reanalyze LLM conversation, streaming, and JSON validation helpers.
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -39,7 +39,10 @@ func rrChat(ctx context.Context, baseURL, apiKey, model string, messages []map[s
 	chatURL := llmwire.ChatCompletionsURL(baseURL)
 	respURL := llmwire.ResponsesURL(baseURL)
 	// 流式调用：sub2api 在 Cloudflare 后面，非流式长输出会 524 超时
-	req := map[string]interface{}{"model": model, "messages": messages, "temperature": temp, "max_tokens": maxTokens}
+	req := map[string]interface{}{"model": model, "messages": messages, "max_tokens": maxTokens}
+	if !llmwire.IsReasoningModel(model) {
+		req["temperature"] = temp
+	}
 	if stream {
 		req["stream"] = true
 		req["stream_options"] = map[string]interface{}{"include_usage": true}
@@ -49,7 +52,7 @@ func rrChat(ctx context.Context, baseURL, apiKey, model string, messages []map[s
 	}
 	chatBody, _ := json.Marshal(req)
 	tVal := temp
-	respReq := llmwire.BuildResponsesPayload(model, llmwire.StringMessagesToAny(messages), &tVal, maxTokens, stream, nil, nil)
+	respReq := llmwire.BuildResponsesPayload(model, llmwire.StringMessagesToAny(messages), &tVal, maxTokens, stream, nil, nil, extra)
 	respBody, _ := json.Marshal(respReq)
 
 	var lastErr error
@@ -135,30 +138,12 @@ func rrChatStream(ctx context.Context, url, apiKey string, body []byte, isRespon
 	}
 	var sb strings.Builder
 	var u rrUsage
-	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	finish := ""
 	sawDone := false
 	reasoning := 0
 	started := time.Now()
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		d := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if d == "[DONE]" {
-			sawDone = true
-			break
-		}
-		if isResponses {
-			delta, ok := llmwire.ParseResponsesSSELine(d)
-			if !ok {
-				continue
-			}
-			if delta.Error != "" {
-				return sb.String(), u, false, 0, fmt.Errorf("%s", delta.Error)
-			}
+	if isResponses {
+		env, done, rerr := llmwire.ReadResponsesSSE(cctx, resp.Body, func(delta llmwire.SSEDelta) error {
 			sb.WriteString(delta.Content)
 			reasoning += len([]rune(delta.Reasoning))
 			if delta.FinishReason != "" {
@@ -167,41 +152,73 @@ func rrChatStream(ctx context.Context, url, apiKey string, body []byte, isRespon
 			if delta.Usage != nil {
 				u.Prompt, u.Completion = delta.Usage.PromptTokens, delta.Usage.CompletionTokens
 			}
-			if delta.Done {
-				sawDone = true
-				break
+			return nil
+		})
+		sawDone = done
+		if env.Usage != nil && u.Prompt == 0 && u.Completion == 0 {
+			u.Prompt, u.Completion = env.Usage.PromptTokens, env.Usage.CompletionTokens
+		}
+		if rerr != nil {
+			if errors.Is(rerr, llmwire.ErrSSEIncomplete) {
+				diag := fmt.Sprintf("elapsed=%ds content=%d reasoning=%d finish=%q done=%v", int(time.Since(started).Seconds()), len([]rune(sb.String())), reasoning, finish, sawDone)
+				return sb.String(), u, false, 0, fmt.Errorf("输出被截断(%s)", diag)
 			}
-			continue
+			if errors.Is(rerr, llmwire.ErrSSETruncated) {
+				diag := fmt.Sprintf("elapsed=%ds content=%d reasoning=%d finish=%q done=%v", int(time.Since(started).Seconds()), len([]rune(sb.String())), reasoning, finish, sawDone)
+				return sb.String(), u, true, 0, fmt.Errorf("流中断(%s)", diag)
+			}
+			return sb.String(), u, false, 0, rerr
 		}
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content   string `json:"content"`
-					Reasoning string `json:"reasoning_content"`
-				} `json:"delta"`
-				FinishReason *string `json:"finish_reason"`
-			} `json:"choices"`
-			Usage *struct {
-				Prompt     int `json:"prompt_tokens"`
-				Completion int `json:"completion_tokens"`
-			} `json:"usage"`
-		}
-		if json.Unmarshal([]byte(d), &chunk) != nil {
-			continue
-		}
-		for _, c := range chunk.Choices {
-			sb.WriteString(c.Delta.Content)
-			reasoning += len([]rune(c.Delta.Reasoning))
-			if c.FinishReason != nil && *c.FinishReason != "" {
-				finish = *c.FinishReason
+	} else {
+		var rerr error
+		sawDone, rerr = llmwire.ReadSSEFrames(cctx, resp.Body, func(frame llmwire.SSEFrame) error {
+			d := strings.TrimSpace(frame.Data)
+			if d == "" {
+				return nil
+			}
+			var chunk struct {
+				Choices []struct {
+					Delta struct {
+						Content   string `json:"content"`
+						Reasoning string `json:"reasoning_content"`
+					} `json:"delta"`
+					FinishReason *string `json:"finish_reason"`
+				} `json:"choices"`
+				Usage *struct {
+					Prompt     int `json:"prompt_tokens"`
+					Completion int `json:"completion_tokens"`
+				} `json:"usage"`
+			}
+			if json.Unmarshal([]byte(d), &chunk) != nil {
+				return nil
+			}
+			for _, c := range chunk.Choices {
+				sb.WriteString(c.Delta.Content)
+				reasoning += len([]rune(c.Delta.Reasoning))
+				if c.FinishReason != nil && *c.FinishReason != "" {
+					finish = *c.FinishReason
+				}
+			}
+			if chunk.Usage != nil {
+				u.Prompt, u.Completion = chunk.Usage.Prompt, chunk.Usage.Completion
+			}
+			return nil
+		})
+		if rerr != nil {
+			diag := fmt.Sprintf("elapsed=%ds content=%d reasoning=%d finish=%q done=%v", int(time.Since(started).Seconds()), len([]rune(sb.String())), reasoning, finish, sawDone)
+			if errors.Is(rerr, llmwire.ErrSSEIncomplete) {
+				return sb.String(), u, false, 0, fmt.Errorf("输出被截断(%s)", diag)
+			}
+			if errors.Is(rerr, llmwire.ErrSSETruncated) {
+				if finish != "" && finish != "length" && strings.TrimSpace(sb.String()) != "" {
+					sawDone = true
+				} else {
+					return sb.String(), u, true, 0, fmt.Errorf("流中断(%s)", diag)
+				}
+			} else {
+				return sb.String(), u, true, 0, fmt.Errorf("stream read: %w", rerr)
 			}
 		}
-		if chunk.Usage != nil {
-			u.Prompt, u.Completion = chunk.Usage.Prompt, chunk.Usage.Completion
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return sb.String(), u, true, 0, fmt.Errorf("stream read: %w", err)
 	}
 	diag := fmt.Sprintf("elapsed=%ds content=%d reasoning=%d finish=%q done=%v", int(time.Since(started).Seconds()), len([]rune(sb.String())), reasoning, finish, sawDone)
 	if !sawDone && finish == "" {

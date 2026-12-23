@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"testing"
+	"time"
 )
 
 func TestSerializeTop50IncludesExtras(t *testing.T) {
@@ -41,5 +42,32 @@ func TestSerializeTop50IncludesExtras(t *testing.T) {
 	second := out[1]
 	if second["changeAmount"] != nil || second["mainNetInflow"] != nil || second["pe"] != nil {
 		t.Fatalf("null extras should stay nil: %v", second)
+	}
+}
+
+func TestSerializeHeatConvertsUTCToBeijingOnce(t *testing.T) {
+	nowUTC := time.Now().UTC().Truncate(time.Second)
+	row := &HeatRow{
+		Market:    "CN",
+		TradeDate: "2026-12-23",
+		AsOfTime:  sql.NullTime{Time: nowUTC, Valid: true},
+		Status:    sql.NullString{String: "ok", Valid: true},
+	}
+	got := SerializeHeat(row)
+	want := nowUTC.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05")
+	if got["asOfTime"] != want {
+		t.Fatalf("asOfTime=%v want %q", got["asOfTime"], want)
+	}
+	if got["status"] != "ok" {
+		t.Fatalf("fresh UTC timestamp must stay status=ok, got %v", got["status"])
+	}
+	staleRow := &HeatRow{
+		Market:    "CN",
+		TradeDate: "2026-12-20",
+		AsOfTime:  sql.NullTime{Time: nowUTC.Add(-48 * time.Hour), Valid: true},
+		Status:    sql.NullString{String: "ok", Valid: true},
+	}
+	if gotStale := SerializeHeat(staleRow); gotStale["status"] != "stale" {
+		t.Fatalf("old UTC timestamp must be marked stale, got %v", gotStale["status"])
 	}
 }

@@ -6,11 +6,23 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/llmwire"
 )
+
+func allowTestServer(t *testing.T, srv *httptest.Server) {
+	t.Helper()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse test server url: %v", err)
+	}
+	t.Setenv("LLM_ALLOWED_PRIVATE_HOSTS", u.Host)
+}
 
 func TestCompleteChatWithToolsMultiRoundAndFallback(t *testing.T) {
 	var callNum int32
@@ -54,6 +66,7 @@ func TestCompleteChatWithToolsMultiRoundAndFallback(t *testing.T) {
 		})
 	}))
 	defer srv.Close()
+	allowTestServer(t, srv)
 
 	client := NewStreamClient(5 * time.Second)
 	var toolCalled bool
@@ -98,6 +111,7 @@ func TestToolsUnsupportedAutoFallback(t *testing.T) {
 		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"回退纯文本结果"}}]}`))
 	}))
 	defer srv.Close()
+	allowTestServer(t, srv)
 
 	client := NewStreamClient(5 * time.Second)
 	req := StreamRequest{
@@ -203,20 +217,193 @@ func TestCompleteChatWithToolsReturnsErrorOnCanceledContext(t *testing.T) {
 		})
 	}))
 	defer srv.Close()
+	allowTestServer(t, srv)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	client := NewStreamClient(5 * time.Second)
+	var reported llmwire.Usage
 	_, err := client.CompleteChatWithTools(ctx, StreamRequest{
 		BaseURL:  srv.URL,
 		APIKey:   "test-key",
 		Model:    "mock-model",
 		Messages: []ChatMessage{{Role: "user", Content: "test"}},
 		Tools:    []ToolDef{{Type: "function", Function: ToolFunctionDef{Name: "t1"}}},
+		OnUsage: func(u llmwire.Usage) {
+			reported = u
+		},
 	}, func(_ context.Context, _ string, _ string) (string, error) {
 		cancel()
 		return "", context.Canceled
 	}, 3)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if reported.TotalTokens <= 0 {
+		t.Fatalf("expected defer OnUsage accounting even after cancel, got %+v", reported)
+	}
+}
+
+func TestFinalSynthesisKeepsToolsWithNoneAndAccumulatesAllRoundUsage(t *testing.T) {
+	var round int32
+	var finalSawTools bool
+	var finalToolChoice interface{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&round, 1)
+		var body map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if n <= 2 {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"choices": []map[string]interface{}{{
+					"finish_reason": "tool_calls",
+					"message": map[string]interface{}{
+						"role":    "assistant",
+						"content": "",
+						"tool_calls": []map[string]interface{}{{
+							"id":   "call_" + string(rune('0'+n)),
+							"type": "function",
+							"function": map[string]string{
+								"name":      "get_kline_indicators",
+								"arguments": `{"symbol":"AAPL"}`,
+							},
+						}},
+					},
+				}},
+				"usage": map[string]int{"prompt_tokens": 100 * int(n), "completion_tokens": 20 * int(n), "total_tokens": 120 * int(n)},
+			})
+			return
+		}
+		_, finalSawTools = body["tools"]
+		finalToolChoice = body["tool_choice"]
+		if stream, _ := body["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"最终流式结论\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":50,\"total_tokens\":350}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"choices": []map[string]interface{}{{
+				"finish_reason": "stop",
+				"message":       map[string]interface{}{"role": "assistant", "content": "最终非流式结论"},
+			}},
+			"usage": map[string]int{"prompt_tokens": 300, "completion_tokens": 50, "total_tokens": 350},
+		})
+	}))
+	defer srv.Close()
+	allowTestServer(t, srv)
+
+	client := NewStreamClient(5 * time.Second)
+	var completeUsage llmwire.Usage
+	reply, err := client.CompleteChatWithTools(context.Background(), StreamRequest{
+		BaseURL:  srv.URL,
+		APIKey:   "k",
+		Model:    "mock-model",
+		Messages: []ChatMessage{{Role: "user", Content: "分析AAPL"}},
+		Tools:    []ToolDef{{Type: "function", Function: ToolFunctionDef{Name: "get_kline_indicators"}}},
+		OnUsage:  func(u llmwire.Usage) { completeUsage = u },
+	}, func(context.Context, string, string) (string, error) {
+		return `{"close":190.5}`, nil
+	}, 2)
+	if err != nil {
+		t.Fatalf("CompleteChatWithTools failed: %v", err)
+	}
+	if reply != "最终非流式结论" || !finalSawTools || finalToolChoice != "none" {
+		t.Fatalf("unexpected complete final synthesis: reply=%q sawTools=%v toolChoice=%v", reply, finalSawTools, finalToolChoice)
+	}
+	// Round 1 (100+20=120) + Round 2 (200+40=240) + Final (300+50=350) = 710
+	if completeUsage.PromptTokens != 600 || completeUsage.CompletionTokens != 110 || completeUsage.TotalTokens != 710 {
+		t.Fatalf("expected cumulative usage 600/110/710, got %+v", completeUsage)
+	}
+
+	// Verify StreamChatWithTools as well
+	atomic.StoreInt32(&round, 0)
+	finalSawTools = false
+	finalToolChoice = nil
+	var streamUsage llmwire.Usage
+	res, serr := client.StreamChatWithTools(context.Background(), StreamRequest{
+		BaseURL:  srv.URL,
+		APIKey:   "k",
+		Model:    "mock-model",
+		Messages: []ChatMessage{{Role: "user", Content: "分析AAPL"}},
+		Tools:    []ToolDef{{Type: "function", Function: ToolFunctionDef{Name: "get_kline_indicators"}}},
+		OnUsage:  func(u llmwire.Usage) { streamUsage = u },
+	}, "run-synth", func(context.Context, string, string) (string, error) {
+		return `{"close":190.5}`, nil
+	}, 2, func(StreamEvent) error { return nil })
+	if serr != nil {
+		t.Fatalf("StreamChatWithTools failed: %v", serr)
+	}
+	if res.Content != "最终流式结论" || !finalSawTools || finalToolChoice != "none" {
+		t.Fatalf("unexpected stream final synthesis: res=%+v sawTools=%v toolChoice=%v", res, finalSawTools, finalToolChoice)
+	}
+	if streamUsage.TotalTokens != 710 || res.Metrics["totalTokens"] != 710 {
+		t.Fatalf("expected cumulative stream usage 710, got usage=%+v metrics=%+v", streamUsage, res.Metrics)
+	}
+}
+
+func TestFinalSynthesisFlattensWhenToolChoiceNoneUnsupported(t *testing.T) {
+	var callNum int32
+	var sawFlattened bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&callNum, 1)
+		var body map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if n == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"choices": []map[string]interface{}{{
+					"finish_reason": "tool_calls",
+					"message": map[string]interface{}{
+						"role": "assistant",
+						"tool_calls": []map[string]interface{}{{
+							"id":       "call_1",
+							"type":     "function",
+							"function": map[string]string{"name": "get_financials", "arguments": `{}`},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		if body["tool_choice"] == "none" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"tool_choice none is not supported"}}`))
+			return
+		}
+		if _, hasTools := body["tools"]; !hasTools {
+			rawMsgs, _ := json.Marshal(body["messages"])
+			if strings.Contains(string(rawMsgs), "REV_100B") && !strings.Contains(string(rawMsgs), `"role":"tool"`) {
+				sawFlattened = true
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"choices": []map[string]interface{}{{
+				"finish_reason": "stop",
+				"message":       map[string]interface{}{"role": "assistant", "content": "扁平化回退成功"},
+			}},
+		})
+	}))
+	defer srv.Close()
+	allowTestServer(t, srv)
+
+	client := NewStreamClient(5 * time.Second)
+	reply, err := client.CompleteChatWithTools(context.Background(), StreamRequest{
+		BaseURL:  srv.URL,
+		APIKey:   "k",
+		Model:    "quirky-model",
+		Messages: []ChatMessage{{Role: "user", Content: "查财报"}},
+		Tools:    []ToolDef{{Type: "function", Function: ToolFunctionDef{Name: "get_financials"}}},
+	}, func(context.Context, string, string) (string, error) {
+		return `{"rev":"REV_100B"}`, nil
+	}, 1)
+	if err != nil {
+		t.Fatalf("expected flattened fallback success, got err=%v", err)
+	}
+	if !sawFlattened || reply != "扁平化回退成功" {
+		t.Fatalf("expected flattened synthesis, sawFlattened=%v reply=%q", sawFlattened, reply)
 	}
 }

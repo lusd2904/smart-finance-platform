@@ -310,8 +310,9 @@ class TestMarketPanelAdjustments(unittest.TestCase):
     def test_ratio_lookup_conservative_fallback_and_qfq(self):
         series = [("2026-01-01", 2.0), ("2026-02-01", 4.0)]
         dates = ["2025-12-31", "2026-01-01", "2026-01-31", "2026-02-01"]
-        self.assertEqual(ml_ranker._adj_ratios_to_latest(series, dates), [1.0, 0.5, 0.5, 1.0])
-        self.assertEqual(ml_ranker._adj_ratios_to_latest(series, dates, [None, "yahoo|qfq", "stooq|QFQ", "yahoo"]), [1.0, 1.0, 1.0, 1.0])
+        # Q-05: 早于首个因子日向后锚定到 firstFactor/latestFactor = 2.0/4.0 = 0.5（严禁置 1.0）
+        self.assertEqual(ml_ranker._adj_ratios_to_latest(series, dates), [0.5, 0.5, 0.5, 1.0])
+        self.assertEqual(ml_ranker._adj_ratios_to_latest(series, dates, [None, "yahoo|qfq", "stooq|QFQ", "yahoo"]), [0.5, 1.0, 1.0, 1.0])
         self.assertEqual(ml_ranker._adj_ratios_to_latest([], dates), [1.0] * 4)
         self.assertEqual(ml_ranker._adj_ratios_to_latest([("2026-01-01", 0.0), ("2026-02-01", 4.0)], ["2026-01-05", "2026-02-01"]), [1.0, 1.0])
 
@@ -396,7 +397,8 @@ class TestPointInTimeMarketPool(unittest.TestCase):
                     ("AAA", day(21), 60.0, 1.5), ("AAA", day(23), 80.0, 2.5),
                 ], market=market)
                 for idx in range(20, 40):
-                    known = [j for j in (21, 23) if j <= idx and (market == "US" or j < idx)]
+                    # Q-07: US/HK/CN 全部执行严格点时截断 as_of < td
+                    known = [j for j in (21, 23) if j < idx]
                     last = known[-1] if known else None
                     expected = ((60.0, 1.5) if last == 21 else (80.0, 2.5)) if last is not None and idx - last <= 5 else (None, None)
                     raw = panels[day(idx)][0]["raw_features"]

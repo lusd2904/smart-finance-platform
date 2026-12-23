@@ -13,7 +13,7 @@
       <h1>{{ row.title }}</h1>
       <p v-for="(p, i) in paragraphs" :key="i">{{ p }}</p>
       <div v-if="!paragraphs.length" class="dp__state">暂无正文</div>
-      <a v-if="row.url || row.link" class="dp__src" :href="row.url || row.link" target="_blank" rel="noopener">原文</a>
+      <a v-if="safeSourceUrl" class="dp__src" :href="safeSourceUrl" target="_blank" rel="noopener noreferrer">原文</a>
     </article>
   </div>
 </template>
@@ -23,9 +23,11 @@ import { getDetail } from '../utils/detailCache'
 import { listNews } from '@/api/sentiment'
 import { unwrapRows } from '@/app/utils/payload'
 import { formatBeijingTime } from '@/utils/beijingTime'
+import { sanitizeHttpUrl } from '@/utils/validate'
 import { sourceLabel } from '../components/sentiment/direction'
 const route = useRoute()
 const row = ref(getDetail('news', route.params.id) || null)
+const safeSourceUrl = computed(() => sanitizeHttpUrl(row.value?.url || row.value?.link))
 const paragraphs = computed(() => {
   const r = row.value || {}
   const text = String(r.content || '').trim()

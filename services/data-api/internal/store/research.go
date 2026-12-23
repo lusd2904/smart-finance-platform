@@ -173,8 +173,8 @@ type ResearchQuery struct {
 }
 
 func (d *DB) ResearchList(ctx context.Context, q ResearchQuery) (Page, error) {
-	if q.PageSize > 1000 {
-		q.PageSize = 1000
+	if q.PageSize > maxPageSize {
+		q.PageSize = maxPageSize
 	}
 	if q.PageSize < 1 {
 		q.PageSize = 20

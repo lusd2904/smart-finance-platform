@@ -28,6 +28,40 @@ func isAdminUser(u *auth.User) bool {
 	return false
 }
 
+// sensitiveJobTypes lists user-scoped or trading-sensitive job types that MUST
+// fail closed for non-admin callers whenever ticket ownership (userId) is missing.
+var sensitiveJobTypes = map[string]bool{
+	"watchlist_analyze":        true,
+	"strategy_run":             true,
+	"daily_list_scan":          true,
+	"daily_list_open":          true,
+	"auto_trade_scan":          true,
+	"position_monitor":         true,
+	"reconcile_unknown_orders": true,
+	"user_notice":              true,
+	"feishu_push":              true,
+	"bark_push":                true,
+	"req_send":                 true,
+	"req_summarize":            true,
+}
+
+func ticketOwnerID(v interface{}) (int64, bool) {
+	if f, ok := toFloat64(v); ok && f > 0 && f == float64(int64(f)) {
+		return int64(f), true
+	}
+	switch x := v.(type) {
+	case json.Number:
+		if n, err := x.Int64(); err == nil && n > 0 {
+			return n, true
+		}
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil && n > 0 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
 func (s *Server) GetJobTicket(w http.ResponseWriter, r *http.Request) {
 	jobID := strings.TrimPrefix(r.URL.Path, "/market/jobs/")
 	jobID = strings.Trim(jobID, "/")
@@ -40,11 +74,20 @@ func (s *Server) GetJobTicket(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "任务不存在或已过期")
 		return
 	}
-	if ownerF, ok := toFloat64(ticket["userId"]); ok && int64(ownerF) > 0 {
-		u := auth.UserFrom(r.Context())
-		if !isAdminUser(u) && (u == nil || u.UserID != int64(ownerF)) {
+	u := auth.UserFrom(r.Context())
+	if ownerID, hasOwner := ticketOwnerID(ticket["userId"]); hasOwner {
+		if !isAdminUser(u) && (u == nil || u.UserID != ownerID) {
 			response.Error(w, "无权访问该任务")
 			return
+		}
+	} else {
+		jobType := strings.ToLower(strings.TrimSpace(jsonString(ticket["type"])))
+		rawOwner := jsonString(ticket["userId"])
+		if rawOwner != "" || jobType == "" || sensitiveJobTypes[jobType] {
+			if !isAdminUser(u) {
+				response.Error(w, "无权访问该任务")
+				return
+			}
 		}
 	}
 	Success(w, ticket)

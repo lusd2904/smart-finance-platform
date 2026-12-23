@@ -30,48 +30,14 @@ class Phase5Tests(unittest.TestCase):
         self.assertGreater(algo.micro_features(bars)["realized_jump_vol"], 0)
         self.assertEqual(algo.micro_features([])["micro_score"], 0)
 
-    def test_micro_skips_when_either_table_is_missing(self):
-        with mock.patch.object(algo, "table_columns", return_value=set()):
-            self.assertIn("schema unavailable", algo.micro(object()))
-
-    def test_micro_persists_bar_count_and_refreshes_only_with_more_bars(self):
-        daily_cols = {"market", "symbol", "trade_date", "bar_count", "open30_ret", "close30_ret",
-                      "open_close_div", "vwap_dev_pct", "vwap_support_ratio", "realized_jump_vol",
-                      "vol_concentration_hhi", "micro_score"}
-        minute_cols = {"market", "symbol", "trade_date", "bar_time", "open_price", "high_price",
-                       "low_price", "close_price", "volume"}
-        bars = [(i, 100, 101, 99, 100 + i / 10, 10) for i in range(4)]
-        statements, writes = [], []
-
-        def query(_conn, sql, args=None):
-            statements.append(sql)
-            if sql.startswith("SELECT DISTINCT trade_date"):
-                return [("2026-12-22",)]
-            if sql.startswith("SELECT m.symbol,COUNT(*)"):
-                return [("AAA", 4)]
-            if sql.startswith("SELECT bar_time"):
-                return bars
-            return []
-
-        def execute(_conn, sql, rows):
-            writes.extend(rows)
-            statements.append(sql)
-
-        def columns(_conn, table):
-            return daily_cols if table == "market_microstructure_daily" else minute_cols
-
-        with mock.patch.object(algo, "table_columns", side_effect=columns), \
-             mock.patch.object(algo, "q", side_effect=query), \
-             mock.patch.object(algo, "ex", side_effect=execute):
+    def test_micro_task_disabled_as_safe_skipped_alias(self):
+        # Q-07: 以 market-worker 为 market_microstructure_daily 唯一真源；保留 CLI 别名安全返回 skipped 且零写库
+        self.assertIn("micro", algo.TASKS)
+        with mock.patch.object(algo, "q", side_effect=AssertionError("micro must not query DB")), \
+             mock.patch.object(algo, "ex", side_effect=AssertionError("micro must not write DB")):
             result = algo.micro(object())
-
-        self.assertEqual(result, "micro rows=3")
-        self.assertEqual(len(writes[0]), 12)
-        self.assertEqual(writes[0][3], 4)
-        insert_sql = next(sql for sql in statements if sql.startswith("INSERT INTO market_microstructure_daily"))
-        self.assertIn("bar_count", insert_sql)
-        self.assertIn("VALUES(bar_count)>bar_count", insert_sql)
-        self.assertIn("COUNT(*)>=4", next(sql for sql in statements if sql.startswith("SELECT m.symbol")))
+        self.assertIn("skipped", result)
+        self.assertIn("market-worker", result)
 
     def test_news_debate_converges_sentiment_and_increases_disagreement(self):
         # Verify the signal policy directly while keeping DB-backed sentiment inputs out of this test.

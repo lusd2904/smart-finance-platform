@@ -7,9 +7,11 @@
         <el-card shadow="never" class="broker-card">
           <div class="name">Longbridge 长桥</div>
           <div class="desc">行情 · 持仓 · 下单 · 订单</div>
-          <el-tag :type="configured?'success':'info'">{{ configured?'已配置':'未配置' }}</el-tag>
+          <el-tag :type="connected === true ? 'success' : connected === false ? 'danger' : configured ? 'warning' : 'info'">
+            {{ connected === true ? '已连通' : connected === false ? '连通失败' : configured ? '已配置' : '未配置' }}
+          </el-tag>
           <div class="acts">
-            <el-button size="small" @click="test">连通测试</el-button>
+            <el-button size="small" :loading="testing" @click="test">连通测试</el-button>
             <el-button size="small" type="primary" @click="$router.push('/trade/terminal')">进入交易台</el-button>
           </div>
         </el-card>
@@ -33,13 +35,21 @@
 </template>
 <script setup name="TradeBroker">
 import { getLongbridgeConfig, testLongbridge } from '@/api/quant'
-const {proxy}=getCurrentInstance(); const configured=ref(false)
-async function load(){ try{ const res=await getLongbridgeConfig(); const d=res.data||{}; configured.value=!!(d.appKey||d.configured) } catch { /* 配置缺失时保持默认未配置状态 */ } }
+const {proxy}=getCurrentInstance(); const configured=ref(false); const connected=ref(null); const testing=ref(false)
+async function load(){ try{ const res=await getLongbridgeConfig(); const d=res.data||{}; configured.value=!!(d.appKey||d.configured); if(typeof d.connected==='boolean') connected.value=d.connected } catch { /* 配置缺失时保持默认未配置状态 */ } }
 async function test(){
+  testing.value=true
   try{
     const res=await testLongbridge(); const d=res.data||{}
-    if(d.ok||d.success) proxy.$modal.msgSuccess(d.message||'连接正常'); else proxy.$modal.msgError(d.message||'连接失败')
-  }catch{ /* 错误提示已由请求拦截器弹出 */ }
+    const ok=Boolean(d.connected)
+    connected.value=ok
+    if(d.configured!=null) configured.value=Boolean(d.configured)
+    if(ok) proxy.$modal.msgSuccess(d.message||'连接正常'); else proxy.$modal.msgError(d.message||'连接失败')
+  }catch{
+    connected.value=false
+  } finally {
+    testing.value=false
+  }
 }
 onMounted(load)
 </script>

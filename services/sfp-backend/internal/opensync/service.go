@@ -3,9 +3,11 @@ package opensync
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/lusd2904/smart-finance-platform/services/klineread"
+	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/auth"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/config"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/store"
 )
@@ -28,13 +31,16 @@ const (
 	syncRedisKeyPrefix = "sync_token"
 	influxDataset      = "influx.daily"
 
-	syncIPFailKey   = "sync_ip_fail"
-	syncUserFailKey = "sync_user_fail"
-	syncUserLockKey = "sync_user_lock"
-	syncMaxFail     = 10
-	syncLockTTL     = 15 * time.Minute
-	syncLoginFail   = "用户名或密码错误"
-	syncLockedMsg   = "登录失败次数过多，请15分钟后再试"
+	syncIPFailKey      = "sync_ip_fail"
+	syncUserFailKey    = "sync_user_fail"
+	syncUserLockKey    = "sync_user_lock"
+	syncAccountFailKey = "sync_account_fail"
+	syncAccountLockKey = "sync_account_lock"
+	syncMaxFail        = 10
+	syncAccountMaxFail = 20
+	syncLockTTL        = 15 * time.Minute
+	syncLoginFail      = "用户名或密码错误"
+	syncLockedMsg      = "登录失败次数过多，请15分钟后再试"
 
 	// Dummy bcrypt hash used to equalize response time when the user does not exist.
 	dummyBcryptHash = "$2a$10$yhGaybKdlHbRgxVjm/1mBuERdVHFDs8HSaBdLpkFnVDne1QF8rTBa"
@@ -50,13 +56,13 @@ var sensitiveColumns = map[string]bool{
 	"password": true, "api_key": true, "apikey": true, "app_secret": true,
 	"appsecret": true, "access_token": true, "accesstoken": true, "refresh_token": true,
 	"private_key": true, "secret": true, "jwt": true, "feishu_token": true,
-	"webhook": true, "webhook_url": true,
+	"webhook": true, "webhook_url": true, "device_key": true, "bark_key": true,
 }
 
 var forbiddenTables = map[string]bool{
 	"quant_longbridge_config": true, "sys_user": true, "sys_user_role": true,
 	"sys_logininfor": true, "ai_models": true, "plat_feishu_subscription": true,
-	"plat_feishu_push": true,
+	"plat_feishu_push": true, "plat_bark_subscription": true, "plat_bark_push_log": true,
 }
 
 type TableSpec struct {
@@ -126,6 +132,7 @@ type kvStore interface {
 	IncrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error)
 	Set(ctx context.Context, key, val string, ttl time.Duration) error
 	Del(ctx context.Context, keys ...string) error
+	TrackUserSession(ctx context.Context, userID int64, tokenKey string, ttl time.Duration) error
 }
 
 type redisKV struct{ rdb *redis.Client }
@@ -153,6 +160,23 @@ func (r redisKV) Set(ctx context.Context, key, val string, ttl time.Duration) er
 
 func (r redisKV) Del(ctx context.Context, keys ...string) error {
 	return r.rdb.Del(ctx, keys...).Err()
+}
+
+func (r redisKV) TrackUserSession(ctx context.Context, userID int64, tokenKey string, ttl time.Duration) error {
+	if userID <= 0 || strings.TrimSpace(tokenKey) == "" {
+		return nil
+	}
+	setKey := auth.UserSessionsKey(userID)
+	if err := r.rdb.SAdd(ctx, setKey, tokenKey).Err(); err != nil {
+		return err
+	}
+	if ttl > 0 {
+		curTTL, err := r.rdb.TTL(ctx, setKey).Result()
+		if err != nil || curTTL < ttl {
+			_ = r.rdb.Expire(ctx, setKey, ttl).Err()
+		}
+	}
+	return nil
 }
 
 type Service struct {
@@ -214,7 +238,11 @@ func (s *Service) IssueTokenFromIP(ctx context.Context, username, password, clie
 		return nil, s.recordAuthFailure(ctx, userName, clientIP)
 	}
 	if s.kv != nil {
-		_ = s.kv.Del(ctx, fmt.Sprintf("%s:%s", syncUserFailKey, syncLockSubject(userName, clientIP)))
+		normUser := strings.ToLower(userName)
+		_ = s.kv.Del(ctx,
+			fmt.Sprintf("%s:%s", syncUserFailKey, syncLockSubject(normUser, clientIP)),
+			fmt.Sprintf("%s:%s", syncAccountFailKey, normUser),
+		)
 	}
 
 	bundle, err := s.users.GetUserBundle(ctx, user.UserID)
@@ -224,6 +252,9 @@ func (s *Service) IssueTokenFromIP(ctx context.Context, username, password, clie
 	if !isSyncAdmin(user.UserID, bundle) {
 		return nil, errForbidden("仅管理员可同步数据")
 	}
+	if s.kv == nil {
+		return nil, errService("同步令牌存储服务未就绪")
+	}
 	sessionID, err := generateSessionID()
 	if err != nil {
 		return nil, err
@@ -232,9 +263,11 @@ func (s *Service) IssueTokenFromIP(ctx context.Context, username, password, clie
 	if err != nil {
 		return nil, err
 	}
-	if s.kv != nil {
-		_ = s.kv.Set(ctx, fmt.Sprintf("%s:%s", syncRedisKeyPrefix, sessionID), token, syncTokenTTL)
+	tokenKey := fmt.Sprintf("%s:%s", syncRedisKeyPrefix, sessionID)
+	if err := s.kv.Set(ctx, tokenKey, token, syncTokenTTL); err != nil {
+		return nil, errService("同步令牌签发失败")
 	}
+	_ = s.kv.TrackUserSession(ctx, user.UserID, tokenKey, syncTokenTTL)
 	return map[string]interface{}{
 		"token":     token,
 		"expiresIn": int(syncTokenTTL.Seconds()),
@@ -243,22 +276,33 @@ func (s *Service) IssueTokenFromIP(ctx context.Context, username, password, clie
 }
 
 func syncLockSubject(userName, clientIP string) string {
+	norm := strings.ToLower(strings.TrimSpace(userName))
 	if strings.TrimSpace(clientIP) == "" {
-		return userName
+		return norm
 	}
-	return userName + "@" + strings.TrimSpace(clientIP)
+	return norm + "@" + strings.TrimSpace(clientIP)
 }
 
 func (s *Service) checkRateLimit(ctx context.Context, userName, clientIP string) error {
 	if s.kv == nil {
 		return nil
 	}
+	clientIP = strings.TrimSpace(clientIP)
+	normUser := strings.ToLower(strings.TrimSpace(userName))
 	if clientIP != "" {
 		if n, err := s.kv.GetInt64(ctx, fmt.Sprintf("%s:%s", syncIPFailKey, clientIP)); err == nil && n >= syncMaxFail {
 			return errService(syncLockedMsg)
 		}
 	}
-	subj := syncLockSubject(userName, clientIP)
+	if normUser != "" {
+		if lock, err := s.kv.Get(ctx, fmt.Sprintf("%s:%s", syncAccountLockKey, normUser)); err == nil && lock != "" {
+			return errService(syncLockedMsg)
+		}
+		if n, err := s.kv.GetInt64(ctx, fmt.Sprintf("%s:%s", syncAccountFailKey, normUser)); err == nil && n >= syncAccountMaxFail {
+			return errService(syncLockedMsg)
+		}
+	}
+	subj := syncLockSubject(normUser, clientIP)
 	if lock, err := s.kv.Get(ctx, fmt.Sprintf("%s:%s", syncUserLockKey, subj)); err == nil && lock != "" {
 		return errService(syncLockedMsg)
 	}
@@ -270,14 +314,28 @@ func (s *Service) checkRateLimit(ctx context.Context, userName, clientIP string)
 
 func (s *Service) recordAuthFailure(ctx context.Context, userName, clientIP string) error {
 	if s.kv != nil {
+		clientIP = strings.TrimSpace(clientIP)
+		normUser := strings.ToLower(strings.TrimSpace(userName))
 		if clientIP != "" {
 			_, _ = s.kv.IncrWithTTL(ctx, fmt.Sprintf("%s:%s", syncIPFailKey, clientIP), syncLockTTL)
 		}
-		subj := syncLockSubject(userName, clientIP)
+		accountLocked := false
+		if normUser != "" {
+			acctFailKey := fmt.Sprintf("%s:%s", syncAccountFailKey, normUser)
+			if n, err := s.kv.IncrWithTTL(ctx, acctFailKey, syncLockTTL); err == nil && n >= syncAccountMaxFail {
+				accountLocked = true
+				_ = s.kv.Set(ctx, fmt.Sprintf("%s:%s", syncAccountLockKey, normUser), normUser, syncLockTTL)
+				_ = s.kv.Del(ctx, acctFailKey)
+			}
+		}
+		subj := syncLockSubject(normUser, clientIP)
 		failKey := fmt.Sprintf("%s:%s", syncUserFailKey, subj)
 		if n, err := s.kv.IncrWithTTL(ctx, failKey, syncLockTTL); err == nil && n >= syncMaxFail {
-			_ = s.kv.Set(ctx, fmt.Sprintf("%s:%s", syncUserLockKey, subj), userName, syncLockTTL)
+			_ = s.kv.Set(ctx, fmt.Sprintf("%s:%s", syncUserLockKey, subj), normUser, syncLockTTL)
 			_ = s.kv.Del(ctx, failKey)
+			return errService(syncLockedMsg)
+		}
+		if accountLocked {
 			return errService(syncLockedMsg)
 		}
 	}
@@ -322,7 +380,27 @@ func (s *Service) createSyncToken(user *store.SysUser, sessionID string) (string
 	return jwt.NewWithClaims(jwt.GetSigningMethod(alg), claims).SignedString([]byte(s.cfg.JWTSecret))
 }
 
+func parseClaimUserID(raw interface{}) (int64, error) {
+	switch v := raw.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return 0, fmt.Errorf("empty user_id")
+		}
+		return strconv.ParseInt(s, 10, 64)
+	case float64:
+		return int64(v), nil
+	case int64:
+		return v, nil
+	default:
+		return 0, fmt.Errorf("invalid user_id")
+	}
+}
+
 func (s *Service) VerifyPullToken(ctx context.Context, authorization string) (map[string]interface{}, error) {
+	if s == nil || s.cfg == nil || s.kv == nil || s.users == nil {
+		return nil, errAuth("同步令牌校验服务未就绪")
+	}
 	token, err := extractBearer(authorization)
 	if err != nil {
 		return nil, err
@@ -344,18 +422,34 @@ func (s *Service) VerifyPullToken(ctx context.Context, authorization string) (ma
 	if claims["scope"] != syncTokenScope {
 		return nil, errAuth("同步令牌范围无效")
 	}
-	if claims["user_id"] == nil || fmt.Sprint(claims["user_id"]) == "" {
+	userID, err := parseClaimUserID(claims["user_id"])
+	if err != nil || userID <= 0 {
 		return nil, errAuth("同步令牌不合法")
 	}
 	sessionID, _ := claims["session_id"].(string)
-	if strings.TrimSpace(sessionID) == "" {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
 		return nil, errAuth("同步令牌不合法")
 	}
-	if s.kv != nil {
-		stored, err := s.kv.Get(ctx, fmt.Sprintf("%s:%s", syncRedisKeyPrefix, sessionID))
-		if err != nil || stored != token {
-			return nil, errAuth("同步令牌已失效，请重新登录")
-		}
+	stored, err := s.kv.Get(ctx, fmt.Sprintf("%s:%s", syncRedisKeyPrefix, sessionID))
+	if err != nil || stored == "" || subtle.ConstantTimeCompare([]byte(stored), []byte(token)) != 1 {
+		return nil, errAuth("同步令牌已失效，请重新登录")
+	}
+	bundle, err := s.users.GetUserBundle(ctx, userID)
+	if err != nil {
+		return nil, errService("同步用户状态校验失败")
+	}
+	if bundle == nil {
+		return nil, errAuth("用户已停用或不存在，同步令牌已失效")
+	}
+	if bundle.User.Status != "" && bundle.User.Status != "0" {
+		return nil, errAuth("用户已停用，同步令牌已失效")
+	}
+	if bundle.User.DelFlag != "" && bundle.User.DelFlag != "0" {
+		return nil, errAuth("用户已删除，同步令牌已失效")
+	}
+	if !isSyncAdmin(userID, bundle) {
+		return nil, errForbidden("仅管理员可同步数据")
 	}
 	out := map[string]interface{}{}
 	for k, v := range claims {

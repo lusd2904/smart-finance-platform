@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,15 +22,26 @@ const (
 
 // SQLStore reads daily/minute bars from MySQL. Empty results are not an error.
 type SQLStore struct {
-	DB      *sql.DB
-	AdjMode AdjMode
+	DB                    *sql.DB
+	AdjMode               AdjMode
+	minuteTurnoverMissing atomic.Bool
 }
 
 func (s *SQLStore) effectiveAdjMode() AdjMode {
 	if s == nil || s.AdjMode == "" {
-		return AdjQFQSplit
+		return AdjQFQTotal
 	}
 	return s.AdjMode
+}
+
+// isMySQLUnknownColumnErr reports whether err is MySQL Error 1054 (Unknown column).
+func isMySQLUnknownColumnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Error 1054") ||
+		(strings.Contains(msg, "1054") && strings.Contains(strings.ToLower(msg), "unknown column"))
 }
 
 func hasUnadjustedRows(alreadyAdjusted []bool) bool {
@@ -139,38 +151,49 @@ func (s *SQLStore) QueryMinute(ctx context.Context, market, symbol, start, stop 
 	return []Bar{}, nil
 }
 
-func (s *SQLStore) queryMinuteExact(ctx context.Context, market, symbol, startAt, stopAt string, limit int) ([]Bar, error) {
-	query := fmt.Sprintf(`SELECT %s FROM market_price_history_minute
+func minuteExactSQL(limit int, legacy bool) string {
+	fmtCols := minuteSelectFormatted
+	rawCols := minuteSelectCols
+	if legacy {
+		fmtCols = minuteSelectFormattedLegacy
+		rawCols = minuteSelectColsLegacy
+	}
+	if limit > 0 {
+		return fmt.Sprintf(`SELECT %s FROM (
+SELECT %s FROM market_price_history_minute
 WHERE symbol=? AND market=? AND bar_time>=? AND bar_time<=?
-ORDER BY bar_time`, minuteSelectFormatted)
+ORDER BY bar_time DESC
+LIMIT ?
+) t ORDER BY bar_time`, fmtCols, rawCols)
+	}
+	return fmt.Sprintf(`SELECT %s FROM market_price_history_minute
+WHERE symbol=? AND market=? AND bar_time>=? AND bar_time<=?
+ORDER BY bar_time`, fmtCols)
+}
+
+func (s *SQLStore) queryMinuteExact(ctx context.Context, market, symbol, startAt, stopAt string, limit int) ([]Bar, error) {
 	args := []interface{}{symbol, market, startAt, stopAt}
 	if limit > 0 {
-		query = fmt.Sprintf(`SELECT %s FROM (
-SELECT %s FROM market_price_history_minute
-WHERE symbol=? AND market=? AND bar_time>=? AND bar_time<=?
-ORDER BY bar_time DESC
-LIMIT ?
-) t ORDER BY bar_time`, minuteSelectFormatted, minuteSelectCols)
 		args = append(args, limit)
 	}
-	rows, err := s.DB.QueryContext(ctx, query, args...)
-	if err != nil {
-		if limit > 0 {
-			query = fmt.Sprintf(`SELECT %s FROM (
-SELECT %s FROM market_price_history_minute
-WHERE symbol=? AND market=? AND bar_time>=? AND bar_time<=?
-ORDER BY bar_time DESC
-LIMIT ?
-) t ORDER BY bar_time`, minuteSelectFormattedLegacy, minuteSelectColsLegacy)
-		} else {
-			query = fmt.Sprintf(`SELECT %s FROM market_price_history_minute
-WHERE symbol=? AND market=? AND bar_time>=? AND bar_time<=?
-ORDER BY bar_time`, minuteSelectFormattedLegacy)
+	if s.minuteTurnoverMissing.Load() {
+		rows, err := s.DB.QueryContext(ctx, minuteExactSQL(limit, true), args...)
+		if err != nil {
+			return nil, err
 		}
-		rows, err = s.DB.QueryContext(ctx, query, args...)
+		defer rows.Close()
+		return scanMinuteRows(rows)
 	}
+	rows, err := s.DB.QueryContext(ctx, minuteExactSQL(limit, false), args...)
 	if err != nil {
-		return nil, err
+		if !isMySQLUnknownColumnErr(err) {
+			return nil, err
+		}
+		rows, err = s.DB.QueryContext(ctx, minuteExactSQL(limit, true), args...)
+		if err != nil {
+			return nil, err
+		}
+		s.minuteTurnoverMissing.Store(true)
 	}
 	defer rows.Close()
 	return scanMinuteRows(rows)

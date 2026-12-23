@@ -56,11 +56,13 @@ func (g *boardGroup) do(key string, fn func() map[string]interface{}) map[string
 	call := &boardCall{done: make(chan struct{})}
 	g.calls[key] = call
 	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		delete(g.calls, key)
+		close(call.done)
+		g.mu.Unlock()
+	}()
 	call.value = fn()
-	g.mu.Lock()
-	delete(g.calls, key)
-	close(call.done)
-	g.mu.Unlock()
 	return call.value
 }
 
@@ -96,15 +98,18 @@ func (s *Service) GetBoard(ctx context.Context, sectorKind string, limit int) ma
 		}
 	}
 	return s.group.do(cacheKey, func() map[string]interface{} {
+		// Isolate shared singleflight work from caller cancellation to prevent cancel contagion.
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+		defer cancel()
 		if s.Cache != nil {
-			if cached, err := s.Cache.GetJSON(ctx, cacheKey); err == nil && cached != nil && cached["sectors"] != nil {
+			if cached, err := s.Cache.GetJSON(fetchCtx, cacheKey); err == nil && cached != nil && cached["sectors"] != nil {
 				return cached
 			}
 		}
-		sectors := s.fetchSectors(ctx, kind, limit)
+		sectors := s.fetchSectors(fetchCtx, kind, limit)
 		staleFallback := len(sectors) == 0
 		if staleFallback && s.Cache != nil {
-			if stale, err := s.Cache.GetJSON(ctx, staleKey); err == nil && stale != nil && stale["sectors"] != nil {
+			if stale, err := s.Cache.GetJSON(fetchCtx, staleKey); err == nil && stale != nil && stale["sectors"] != nil {
 				stale["stale"] = true
 				return stale
 			}
@@ -123,9 +128,13 @@ func (s *Service) GetBoard(ctx context.Context, sectorKind string, limit int) ma
 			"sources": map[string]string{"sectors": "eastmoney"}, "stale": staleFallback,
 		}
 		if s.Cache != nil {
-			_ = s.Cache.SetJSON(ctx, cacheKey, payload, 90)
+			ttl := 90
+			if len(sectors) == 0 {
+				ttl = 5
+			}
+			_ = s.Cache.SetJSON(fetchCtx, cacheKey, payload, ttl)
 			if len(sectors) > 0 {
-				_ = s.Cache.SetJSON(ctx, staleKey, payload, 3600)
+				_ = s.Cache.SetJSON(fetchCtx, staleKey, payload, 3600)
 			}
 		}
 		return payload

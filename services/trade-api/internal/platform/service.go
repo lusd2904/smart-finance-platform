@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
 	"strings"
 
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/influx"
@@ -24,14 +25,15 @@ const (
 )
 
 type Service struct {
-	Repo          *Repo
-	Influx        *influx.Client
-	Queue         *queue.Enqueuer
-	Broker        tradeexec.Broker
-	Redis         *redis.Client
-	CredentialKey string
-	JWTSecret     string
-	AppEnv        string
+	Repo           *Repo
+	Influx         *influx.Client
+	Queue          *queue.Enqueuer
+	Broker         tradeexec.Broker
+	Redis          *redis.Client
+	BarkHTTPClient *http.Client
+	CredentialKey  string
+	JWTSecret      string
+	AppEnv         string
 }
 
 func (s *Service) ListNotifications(ctx context.Context, userID, limit int) ([]map[string]interface{}, error) {

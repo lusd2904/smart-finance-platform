@@ -8,6 +8,7 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 	"github.com/redis/go-redis/v9"
 	"log/slog"
 
@@ -70,8 +71,8 @@ func (s *Service) DB() *sql.DB {
 // best-effort so eod_kline_sync / market_sync can fill ^GSPC and featured
 // dailies when sentiment-influxdb is down.
 func (s *Service) SyncSymbol(ctx context.Context, symbol, market string, years int) (int, error) {
-	rows, _ := s.kline.FetchReal(symbol, market, years)
-	rows = kline.CapRows(rows, eodSessionDate(market).Format("2006-01-02"))
+	rows, _ := s.kline.FetchReal(ctx, symbol, market, years)
+	rows = kline.CapRows(rows, s.eodSessionDate(ctx, market).Format("2006-01-02"))
 	if len(rows) == 0 {
 		return 0, nil
 	}
@@ -118,7 +119,7 @@ type EODOptions struct {
 
 func (s *Service) SyncEODMarket(ctx context.Context, market string, opt EODOptions) (map[string]interface{}, error) {
 	mkt := strings.ToUpper(market)
-	session := eodSessionDate(mkt)
+	session := s.eodSessionDate(ctx, mkt)
 	sessionStr := session.Format("2006-01-02")
 	if opt.Days <= 0 {
 		opt.Days = 10
@@ -151,14 +152,14 @@ func (s *Service) SyncEODMarket(ctx context.Context, market string, opt EODOptio
 	syncOne := func(t Instrument) (int, bool, error) {
 		var rows []kline.Row
 		if opt.Full {
-			rows, _ = s.kline.FetchReal(t.Symbol, t.Market, opt.Years)
+			rows, _ = s.kline.FetchReal(ctx, t.Symbol, t.Market, opt.Years)
 			rows = kline.CapRows(rows, sessionStr)
 		} else {
 			// akfix 2026-10-29: if the symbol's last stored bar is older than the
 			// window, widen the window back to that bar (max 1 year, the vendors'
 			// recent depth) so missed days self-heal instead of leaving a gap.
 			from := gapAwareFrom(fromStr, t, session)
-			rows, _ = s.kline.FetchRecent(t.Symbol, t.Market, from, sessionStr)
+			rows, _ = s.kline.FetchRecent(ctx, t.Symbol, t.Market, from, sessionStr)
 		}
 		has := false
 		for _, r := range rows {
@@ -190,7 +191,9 @@ func (s *Service) SyncEODMarket(ctx context.Context, market string, opt EODOptio
 				missing = append(missing, t)
 			}
 			if interval > 0 && i < len(list)-1 {
-				time.Sleep(time.Duration(interval * float64(time.Second)))
+				if err := ctxutil.Sleep(ctx, time.Duration(interval*float64(time.Second))); err != nil {
+					break
+				}
 			}
 		}
 		return missing
@@ -269,7 +272,10 @@ func (s *Service) SyncMinutes(ctx context.Context, market string, interval float
 	failed := []string{}
 	total := 0
 	for i, sym := range targets {
-		rows, err := s.kline.FetchMinute(sym, market)
+		if ctx.Err() != nil {
+			break
+		}
+		rows, err := s.kline.FetchMinute(ctx, sym, market)
 		if err != nil || len(rows) == 0 {
 			failed = append(failed, sym)
 			continue
@@ -287,7 +293,9 @@ func (s *Service) SyncMinutes(ctx context.Context, market string, interval float
 		synced = append(synced, sym)
 		total += n
 		if interval > 0 && i < len(targets)-1 {
-			time.Sleep(time.Duration(interval * float64(time.Second)))
+			if err := ctxutil.Sleep(ctx, time.Duration(interval*float64(time.Second))); err != nil {
+				break
+			}
 		}
 	}
 	return map[string]interface{}{
@@ -302,6 +310,9 @@ func (s *Service) syncTargets(ctx context.Context, targets []Instrument, years i
 	failed := []string{}
 	total := 0
 	for i, t := range targets {
+		if ctx.Err() != nil {
+			break
+		}
 		last := ""
 		if t.LastDate.Valid {
 			last = t.LastDate.String
@@ -317,7 +328,9 @@ func (s *Service) syncTargets(ctx context.Context, targets []Instrument, years i
 		if pts <= 0 || err != nil {
 			failed = append(failed, t.Symbol)
 		} else if interval > 0 && i < len(targets)-1 {
-			time.Sleep(time.Duration(interval * float64(time.Second)))
+			if err := ctxutil.Sleep(ctx, time.Duration(interval*float64(time.Second))); err != nil {
+				break
+			}
 		}
 	}
 	synced := []string{}
@@ -454,7 +467,13 @@ func shouldSkipEOD(lastDate string, session time.Time) bool {
 	return !last.Before(session)
 }
 
-func eodSessionDate(market string) time.Time {
+func (s *Service) eodSessionDate(ctx context.Context, market string) time.Time {
+	return eodSessionDateWith(market, time.Now(), func(m string, d time.Time) bool {
+		return s.isMarketHolidayDB(ctx, m, d)
+	})
+}
+
+func eodSessionDateWith(market string, nowInstant time.Time, holidayFn func(string, time.Time) bool) time.Time {
 	locName := map[string]string{"CN": "Asia/Shanghai", "HK": "Asia/Hong_Kong", "US": "America/New_York"}[strings.ToUpper(market)]
 	if locName == "" {
 		locName = "America/New_York"
@@ -467,12 +486,12 @@ func eodSessionDate(market string) time.Time {
 	if closeHour == 0 {
 		closeHour = 16
 	}
-	now := time.Now().In(loc)
+	now := nowInstant.In(loc)
 	day := now
 	if now.Hour() < closeHour || (now.Hour() == closeHour && now.Minute() < 5) {
 		day = now.AddDate(0, 0, -1)
 	}
-	for day.Weekday() == time.Saturday || day.Weekday() == time.Sunday || isMarketHoliday(market, day) {
+	for day.Weekday() == time.Saturday || day.Weekday() == time.Sunday || holidayFn(market, day) {
 		day = day.AddDate(0, 0, -1)
 	}
 	y, m, d := day.Date()

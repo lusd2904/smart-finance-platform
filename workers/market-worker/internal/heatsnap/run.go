@@ -9,11 +9,20 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata"
+)
+
+const (
+	// D4-15: 终版快照要求至少覆盖 85% 活跃股票池，不足时不置 is_final=1。
+	finalMinCoverageRatio = 0.85
+	pruneHeatBatchSize    = 5000
+	pruneHeatMaxBatches   = 20
 )
 
 var bjLoc = mustLoc("Asia/Shanghai")
@@ -104,17 +113,22 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
 	var got sql.NullInt64
 	_ = conn.QueryRowContext(ctx, `SELECT GET_LOCK(?, 0)`, "heatsnap_"+market).Scan(&got)
 	if !got.Valid || got.Int64 != 1 {
+		_ = conn.Close()
 		return map[string]any{"market": market, "skipped": "locked"}, nil
 	}
-	defer func() {
-		relCtx, relCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, _ = conn.ExecContext(relCtx, `SELECT RELEASE_LOCK(?)`, "heatsnap_"+market)
-		relCancel()
-	}()
+	var releaseOnce sync.Once
+	releaseLock := func() {
+		releaseOnce.Do(func() {
+			relCtx, relCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _ = conn.ExecContext(relCtx, `SELECT RELEASE_LOCK(?)`, "heatsnap_"+market)
+			relCancel()
+			_ = conn.Close()
+		})
+	}
+	defer releaseLock()
 
 	started := time.Now()
 
@@ -234,6 +248,17 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 		// never mark a still-running session final (holiday/DST/cron drift)
 		opt.Final = false
 	}
+	validOnDate := 0
+	for _, c := range codes {
+		if q, ok := quotes[c]; ok && q.Last > 0 && q.TradeDate == tradeDate {
+			validOnDate++
+		}
+	}
+	if opt.Final && !hasFinalCoverage(validOnDate, len(codes)) {
+		log.Printf("heatsnap %s: coverage %d/%d (%.1f%%) below %.0f%% final threshold; demoting is_final=0",
+			market, validOnDate, len(codes), coveragePct(validOnDate, len(codes)), finalMinCoverageRatio*100)
+		opt.Final = false
+	}
 	if opt.Final {
 		progress = 1
 	}
@@ -299,20 +324,17 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 	if err := saveMeta(ctx, db, market, tradeDate, snapTime, opt.Final, summary, "", "", false); err != nil {
 		return nil, err
 	}
-	persistSectorDailies(ctx, db, market, tradeDate, sectorDailies, opt.Final)
+	if err := persistSectorDailies(ctx, db, market, tradeDate, sectorDailies, opt.Final); err != nil {
+		if missingTable(err) {
+			log.Printf("heatsnap %s: market_sector_daily table missing, skipping sector persist: %v", market, err)
+		} else {
+			return nil, fmt.Errorf("persist sector dailies: %w", err)
+		}
+	}
 	tmSectors := 0
 	if tm := buildTreemap(market, mc.Currency, tradeDate, snapTime, rows, inds); len(tm.Sectors) > 0 {
 		if err := saveTreemap(ctx, db, tm); err == nil {
 			tmSectors = len(tm.Sectors)
-		}
-	}
-	source := ""
-	prevAnalysisAt := previousAnalysisTime(ctx, db, market, tradeDate)
-	if !opt.SkipAnalysis && (opt.Final || prevAnalysisAt.IsZero() || time.Since(prevAnalysisAt) >= 25*time.Minute) {
-		var analysis string
-		analysis, source = generateAnalysis(ctx, db, summary)
-		if err := saveMeta(ctx, db, market, tradeDate, snapTime, opt.Final, summary, analysis, source, true); err != nil {
-			return nil, err
 		}
 	}
 	rolled := 0
@@ -326,7 +348,22 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 		}
 	}
 	if opt.Final {
-		_, _ = db.ExecContext(ctx, `DELETE FROM market_heat_snapshot WHERE market=? AND trade_date<? LIMIT 50000`, market, now.AddDate(0, 0, -45).Format("2006-01-02"))
+		if _, perr := pruneOldHeatSnapshots(ctx, db, market, now.AddDate(0, 0, -45).Format("2006-01-02"), pruneHeatBatchSize, pruneHeatMaxBatches); perr != nil {
+			log.Printf("heatsnap %s: prune old snapshots warning: %v", market, perr)
+		}
+	}
+
+	// D4-15: 释放 MySQL GET_LOCK 与独占连接后再执行可能耗时数分钟的 LLM 复盘生成。
+	prevAnalysisAt := previousAnalysisTime(ctx, db, market, tradeDate)
+	releaseLock()
+
+	source := ""
+	if !opt.SkipAnalysis && (opt.Final || prevAnalysisAt.IsZero() || time.Since(prevAnalysisAt) >= 25*time.Minute) {
+		var analysis string
+		analysis, source = generateAnalysis(ctx, db, summary)
+		if err := saveAnalysisOnly(ctx, db, market, tradeDate, snapTime, analysis, source); err != nil {
+			return nil, err
+		}
 	}
 	res := map[string]any{
 		"market": market, "tradeDate": tradeDate, "rows": len(rows), "universe": len(codes), "quotes": len(quotes),
@@ -337,6 +374,50 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 		res["statsError"] = statsErr.Error()
 	}
 	return res, nil
+}
+
+func hasFinalCoverage(validRows, universe int) bool {
+	if universe <= 0 {
+		return false
+	}
+	return float64(validRows)/float64(universe) >= finalMinCoverageRatio
+}
+
+func coveragePct(validRows, universe int) float64 {
+	if universe <= 0 {
+		return 0
+	}
+	return float64(validRows) / float64(universe) * 100
+}
+
+func pruneOldHeatSnapshots(ctx context.Context, db *sql.DB, market, cutoffDate string, batchSize, maxBatches int) (int64, error) {
+	if db == nil || batchSize <= 0 || maxBatches <= 0 {
+		return 0, nil
+	}
+	var totalDeleted int64
+	for i := 0; i < maxBatches; i++ {
+		if ctx.Err() != nil {
+			return totalDeleted, ctx.Err()
+		}
+		res, err := db.ExecContext(ctx, `DELETE FROM market_heat_snapshot WHERE market=? AND trade_date<? LIMIT ?`, market, cutoffDate, batchSize)
+		if err != nil {
+			return totalDeleted, err
+		}
+		affected, _ := res.RowsAffected()
+		totalDeleted += affected
+		if affected < int64(batchSize) {
+			break
+		}
+	}
+	return totalDeleted, nil
+}
+
+func saveAnalysisOnly(ctx context.Context, db *sql.DB, market, tradeDate string, snap time.Time, analysis, source string) error {
+	st := snap.Format("2006-01-02 15:04:05")
+	_, err := db.ExecContext(ctx, `UPDATE market_heat_snapshot_meta
+SET analysis_text=?, analysis_source=?, analysis_time=?, update_time=NOW()
+WHERE market=? AND trade_date=?`, analysis, source, st, market, tradeDate)
+	return err
 }
 
 func hasHan(s string) bool {

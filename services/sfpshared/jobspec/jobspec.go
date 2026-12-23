@@ -3,9 +3,26 @@
 package jobspec
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 )
+
+// Job represents the canonical Redis job envelope shared across API gateways,
+// scheduler, and workers.
+type Job struct {
+	Type       string         `json:"type"`
+	Payload    map[string]any `json:"payload"`
+	JobID      string         `json:"jobId"`
+	Queue      string         `json:"queue"`
+	EnqueuedAt string         `json:"enqueuedAt"`
+	Retries    int            `json:"retries,omitempty"`
+	NotBefore  int64          `json:"notBefore,omitempty"`
+}
 
 type permanentError struct {
 	err error
@@ -89,6 +106,7 @@ var JobGroups = map[string]QueueName{
 	"req_send":            QueueLLM,
 	"req_summarize":       QueueLLM,
 	"feishu_push":         QueueLLM,
+	"bark_push":           QueueLLM,
 	"stock_pick_run":      QueueLLM,
 	"market_review":       QueueLLM,
 	"ai_analyze":          QueueLLM,
@@ -120,12 +138,206 @@ func SlowIndexKey(q QueueName) string {
 	return "sfp:job:slow_idx:" + string(q)
 }
 
-// SlowLLMJobTypes identifies slow jobs eligible for fast-lane bypass promotion.
+// SlowMarketJobTypes is the single source of truth for long-running market-queue
+// jobs that run in the slow lane / extended timeout so backfills and heavy computes
+// cannot starve short market jobs (such as 5-minute heat snapshots).
+var SlowMarketJobTypes = map[string]bool{
+	"market_sync":            true,
+	"eod_kline_sync":         true,
+	"klines_slow":            true,
+	"listings_sync":          true,
+	"symbol_detail_snapshot": true,
+	"split_adjust":           true,
+	"sector_backfill":        true,
+	"microstructure_compute": true,
+	"earnings_calendar_sync": true,
+}
+
+// SlowLLMJobTypes identifies slow LLM jobs eligible for fast-lane bypass promotion
+// and slow-lane execution.
 var SlowLLMJobTypes = map[string]bool{
 	"stock_pick_run":     true,
 	"learner_run":        true,
 	"research_reanalyze": true,
 	"ai_batch":           true,
+}
+
+// IsSlowMarketJob reports whether jobType belongs to the market slow lane.
+func IsSlowMarketJob(jobType string) bool {
+	return SlowMarketJobTypes[jobType]
+}
+
+// IsSlowLLMJob reports whether jobType belongs to the LLM slow lane.
+func IsSlowLLMJob(jobType string) bool {
+	return SlowLLMJobTypes[jobType]
+}
+
+// IsSlowJob reports whether jobType is classified as a slow job on any queue.
+func IsSlowJob(jobType string) bool {
+	return SlowMarketJobTypes[jobType] || SlowLLMJobTypes[jobType]
+}
+
+// BuildTicketPayload builds a Redis job ticket map while preserving non-empty
+// task ownership ("userId") from existingUserID, job.Payload["userId"], or
+// job.Payload["ownerUserId"] so worker status updates never erase ownership
+// and introduce IDOR exposure (D4-03).
+//
+// Positive integer user IDs are emitted as int64 (matching numeric JSON owner
+// checks in API gateways); non-numeric non-empty identifiers are preserved as string.
+func BuildTicketPayload(job *Job, status, errText string, result any, existingUserID string) map[string]any {
+	if job == nil {
+		return nil
+	}
+	queueName := strings.TrimSpace(job.Queue)
+	if queueName == "" && job.Type != "" {
+		queueName = string(GroupFor(job.Type))
+	}
+	ticket := map[string]any{
+		"accepted": true,
+		"jobId":    job.JobID,
+		"type":     job.Type,
+		"queue":    queueName,
+		"status":   status,
+		"retries":  job.Retries,
+	}
+	if job.EnqueuedAt != "" {
+		ticket["enqueuedAt"] = job.EnqueuedAt
+	}
+	if job.NotBefore > 0 {
+		ticket["notBefore"] = job.NotBefore
+	}
+	if result != nil {
+		ticket["resultPreview"] = truncateTicketRunes(fmt.Sprint(result), 240)
+	}
+	if errText != "" {
+		ticket["error"] = truncateTicketRunes(errText, 500)
+	}
+	if uid, ok := resolveTicketUserID(existingUserID, job.Payload); ok {
+		ticket["userId"] = uid
+	}
+	return ticket
+}
+
+// ExtractTicketUserID extracts a non-empty userId (numeric or string) from a raw
+// JSON ticket payload previously stored in Redis, returning "" when absent or invalid.
+func ExtractTicketUserID(rawTicketJSON string) string {
+	trimmed := strings.TrimSpace(rawTicketJSON)
+	if trimmed == "" {
+		return ""
+	}
+	var m map[string]any
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&m); err != nil {
+		return ""
+	}
+	if v, ok := normalizeOwnerValue(m["userId"]); ok {
+		return fmt.Sprint(v)
+	}
+	return ""
+}
+
+func resolveTicketUserID(existingUserID string, payload map[string]any) (any, bool) {
+	if v, ok := normalizeOwnerValue(existingUserID); ok {
+		return v, true
+	}
+	if payload != nil {
+		for _, key := range []string{"userId", "ownerUserId"} {
+			if v, ok := normalizeOwnerValue(payload[key]); ok {
+				return v, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func normalizeOwnerValue(v any) (any, bool) {
+	switch x := v.(type) {
+	case nil:
+		return nil, false
+	case int:
+		if x > 0 {
+			return int64(x), true
+		}
+		return nil, false
+	case int32:
+		if x > 0 {
+			return int64(x), true
+		}
+		return nil, false
+	case int64:
+		if x > 0 {
+			return x, true
+		}
+		return nil, false
+	case uint:
+		if x > 0 {
+			return int64(x), true
+		}
+		return nil, false
+	case uint32:
+		if x > 0 {
+			return int64(x), true
+		}
+		return nil, false
+	case uint64:
+		if x > 0 && x <= 1<<63-1 {
+			return int64(x), true
+		}
+		return nil, false
+	case float64:
+		if x > 0 && x == float64(int64(x)) {
+			return int64(x), true
+		}
+		return nil, false
+	case float32:
+		if x > 0 && x == float32(int64(x)) {
+			return int64(x), true
+		}
+		return nil, false
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			if n > 0 {
+				return n, true
+			}
+			return nil, false
+		}
+		if f, err := x.Float64(); err == nil && f > 0 && f == float64(int64(f)) {
+			return int64(f), true
+		}
+		return nil, false
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return nil, false
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			if n > 0 {
+				return n, true
+			}
+			return nil, false
+		}
+		return s, true
+	default:
+		return nil, false
+	}
+}
+
+func truncateTicketRunes(s string, max int) string {
+	if max <= 0 || s == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == max {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }
 
 func GroupFor(jobType string) QueueName {

@@ -16,6 +16,8 @@ import (
 
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/transform"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/symnorm"
 )
 
 // gtimgDefaultClient 是未注入 Client 时使用的带总超时客户端（R5c）。
@@ -79,24 +81,48 @@ func toFloat(value string) *float64 {
 	return &n
 }
 
-// Symbol maps (symbol, market) to a gtimg code. Mirrors kline_sources.tencent_symbol.
+var pinnedIndexCodes = map[string]string{
+	"^GSPC|US":     "usINX",
+	"^DJI|US":      "usDJI",
+	"^IXIC|US":     "usIXIC",
+	"HSI|HK":       "hkHSI",
+	"HSI.HK|HK":    "hkHSI",
+	"HSTECH|HK":    "hkHSTECH",
+	"HSTECH.HK|HK": "hkHSTECH",
+	"HSCEI|HK":     "hkHSCEI",
+	"HSCEI.HK|HK":  "hkHSCEI",
+	"000001.SH|CN": "sh000001",
+	"000300.SH|CN": "sh000300",
+	"000688.SH|CN": "sh000688",
+	"399001.SZ|CN": "sz399001",
+	"399006.SZ|CN": "sz399006",
+}
+
+// Symbol maps (symbol, market) to a gtimg code. Reuses symnorm so CN exchange
+// suffixes (.SH/.SZ/.BJ) are never lost (e.g. 000001.SH -> sh000001, 000001.SZ -> sz000001).
 func Symbol(symbol, market string) string {
-	sym := strings.TrimSpace(symbol)
-	mkt := strings.ToUpper(strings.TrimSpace(market))
-	if mkt == "" {
-		mkt = "US"
+	raw := strings.TrimSpace(symbol)
+	if raw == "" {
+		return ""
 	}
-	switch mkt {
+	normSym, normMkt := symnorm.NormalizeWithMarket(raw, market)
+	if normSym == "" {
+		return ""
+	}
+	if code, ok := pinnedIndexCodes[normSym+"|"+normMkt]; ok {
+		return code
+	}
+	switch normMkt {
 	case "HK":
-		code := strings.ToUpper(strings.ReplaceAll(sym, ".HK", ""))
+		code := strings.ToUpper(strings.TrimSuffix(normSym, ".HK"))
 		if isDigits(code) {
 			return "hk" + padLeft(code, 5, '0')
 		}
 		return "hk" + code
 	case "CN":
-		return cnSymbol(sym)
+		return cnSymbol(normSym)
 	default:
-		return "us" + strings.ReplaceAll(sym, "^", "")
+		return "us" + strings.ReplaceAll(normSym, "^", "")
 	}
 }
 

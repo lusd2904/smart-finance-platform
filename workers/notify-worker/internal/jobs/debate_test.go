@@ -414,3 +414,46 @@ func TestApplyDebateRecommendationDowngradesAndAnnotates(t *testing.T) {
 		})
 	}
 }
+
+func TestDebateNumberCheckStripsISODatesAndOnlyScalesPercentAndInjectsSystemGuard(t *testing.T) {
+	evs := []EvidenceItem{
+		{ID: "src1", Source: "XBRL 2026-09-30", Summary: "0700.HK 营业利润率 0.25，ROE 15.0"},
+	}
+	// ISO date & HK ticker must not trigger false positives; 25% matches 0.25 because it has %
+	citOK, numOK, warns := ValidateDebateCitationsAndNumbers(evs, "截至 2026-09-30，0700.HK 营业利润率达 25% [src1]。", []string{"src1"})
+	if !citOK || !numOK || len(warns) != 0 {
+		t.Fatalf("expected ISO date/ticker ignored and 25%% matched to 0.25, got cit=%v num=%v warns=%v", citOK, numOK, warns)
+	}
+	// Non-percent 25 must NOT falsely match 0.25 via *100 scaling!
+	_, numOK2, _ := ValidateDebateCitationsAndNumbers(evs, "目标价 25 美元 [src1]。", []string{"src1"})
+	if numOK2 {
+		t.Fatal("non-percent 25 must not match 0.25 via *100 scaling")
+	}
+
+	// Verify systemGuard is injected into askRole system prompt
+	var sawGuard atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for _, m := range body.Messages {
+			if m.Role == "system" && strings.Contains(m.Content, "<<<UNTRUSTED_SEC_FILING_") {
+				sawGuard.Store(true)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"choices": []map[string]interface{}{{"message": map[string]string{"content": `{"stance":"中性","thesis":"保持观察 [src1]","citedSources":["src1"],"confidence":65}`}}},
+		})
+	}))
+	defer srv.Close()
+	_, ok := runBullBearRiskDebateWithStatus(context.Background(), llm.NewClientWithHTTP(srv.Client()), aiModelRow{
+		BaseURL: srv.URL, APIKey: "k", ModelCode: "m",
+	}, "0700.HK", "HK", evs)
+	if !ok || !sawGuard.Load() {
+		t.Fatalf("expected debate askRole to inject systemGuard, ok=%v sawGuard=%v", ok, sawGuard.Load())
+	}
+}

@@ -35,21 +35,36 @@ func pctChange(panel [][]float64, period int) [][]float64 {
 	return out
 }
 
-func shiftNeg(panel [][]float64, period int) [][]float64 {
-	out := make([][]float64, len(panel))
-	for i := range panel {
-		out[i] = nans(len(panel[i]))
-		src := i + period
-		if src >= len(panel) {
+// ForwardReturns computes tradable forward returns from next-day open Open[t+1]
+// to Close[t+period] so daily post-close factors never assume same-bar Close[t] fills.
+func ForwardReturns(open, close [][]float64, period int) [][]float64 {
+	rows := len(close)
+	out := make([][]float64, rows)
+	for t := 0; t < rows; t++ {
+		cols := len(close[t])
+		out[t] = nans(cols)
+		if period <= 0 || t+1 >= rows || t+period >= rows {
 			continue
 		}
-		copy(out[i], panel[src])
+		entryIdx := t + 1
+		exitIdx := t + period
+		if entryIdx >= len(open) {
+			continue
+		}
+		for j := 0; j < cols; j++ {
+			if j >= len(open[entryIdx]) || j >= len(close[exitIdx]) {
+				continue
+			}
+			entry := open[entryIdx][j]
+			exit := close[exitIdx][j]
+			if math.IsNaN(entry) || math.IsInf(entry, 0) || entry <= 0 ||
+				math.IsNaN(exit) || math.IsInf(exit, 0) || exit <= 0 {
+				continue
+			}
+			out[t][j] = (exit - entry) / entry
+		}
 	}
 	return out
-}
-
-func ForwardReturns(close [][]float64, period int) [][]float64 {
-	return shiftNeg(pctChange(close, period), period)
 }
 
 func spearman(left, right []float64) *float64 {
@@ -239,35 +254,45 @@ func QuantileMeans(factor, fwd [][]float64, q int) map[string]float64 {
 }
 
 // neweyWestTStat computes the Newey-West / HAC-adjusted t-statistic and two-sided
-// normal p-value approximation for an overlapping-horizon IC series.
+// Student-t p-value for an overlapping-horizon IC series.
+// Variance (gamma0), lag autocovariance (paired non-NaN samples only), standard error,
+// and degrees of freedom all strictly use the valid finite sample count nValid.
 func neweyWestTStat(ics []float64, lag int) (tStat, pVal *float64) {
 	n := len(ics)
 	if n < 3 {
 		return nil, nil
 	}
+	valid := make([]float64, 0, n)
+	isValid := make([]bool, n)
+	for i, v := range ics {
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			valid = append(valid, v)
+			isValid[i] = true
+		}
+	}
+	nValid := len(valid)
+	if nValid < 3 {
+		return nil, nil
+	}
 	if lag < 0 {
 		lag = 0
 	}
-	if lag >= n-1 {
-		lag = n - 2
-	}
-	valid := finiteValues(ics)
-	if len(valid) < 3 {
-		return nil, nil
+	if lag >= nValid-1 {
+		lag = nValid - 2
 	}
 	m := mean(valid)
 	res := make([]float64, n)
 	for i, v := range ics {
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			res[i] = 0
-		} else {
+		if isValid[i] {
 			res[i] = v - m
 		}
 	}
-	nf := float64(n)
+	nf := float64(nValid)
 	gamma0 := 0.0
-	for _, e := range res {
-		gamma0 += e * e
+	for i, ok := range isValid {
+		if ok {
+			gamma0 += res[i] * res[i]
+		}
 	}
 	gamma0 /= nf
 	lrv := gamma0
@@ -275,7 +300,9 @@ func neweyWestTStat(ics []float64, lag int) (tStat, pVal *float64) {
 		w := 1.0 - float64(l)/float64(lag+1)
 		g := 0.0
 		for t := l; t < n; t++ {
-			g += res[t] * res[t-l]
+			if isValid[t] && isValid[t-l] {
+				g += res[t] * res[t-l]
+			}
 		}
 		g /= nf
 		lrv += 2.0 * w * g
@@ -291,7 +318,7 @@ func neweyWestTStat(ics []float64, lag int) (tStat, pVal *float64) {
 		return nil, nil
 	}
 	t := m / se
-	p := studentTwoSidedP(math.Abs(t), n-1)
+	p := studentTwoSidedP(math.Abs(t), nValid-1)
 	return finitePtr(round4(t)), finitePtr(round4(p))
 }
 
@@ -366,7 +393,7 @@ func itoa(n int) string {
 	return s
 }
 
-func EvaluateFactor(factor, close [][]float64, periods []int) []HorizonRow {
+func EvaluateFactor(factor, open, close [][]float64, periods []int) []HorizonRow {
 	if periods == nil {
 		periods = Periods
 	}
@@ -376,7 +403,7 @@ func EvaluateFactor(factor, close [][]float64, periods []int) []HorizonRow {
 	}
 	rows := make([]HorizonRow, 0, len(periods))
 	for _, p := range periods {
-		fwd := ForwardReturns(close, p)
+		fwd := ForwardReturns(open, close, p)
 		ics := DailyIC(factor, fwd)
 		validICs := finiteValues(ics)
 		qstats := QuantileMeans(factor, fwd, Quantiles)

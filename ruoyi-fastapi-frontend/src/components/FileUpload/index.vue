@@ -30,9 +30,16 @@
     <!-- 文件列表 -->
     <transition-group ref="uploadFileList" class="upload-file-list el-upload-list el-upload-list--text" name="el-fade-in-linear" tag="ul">
       <li :key="file.uid" class="el-upload-list__item ele-upload-list__item-content" v-for="(file, index) in fileList">
-        <el-link :href="`${baseUrl}${file.url}`" :underline="false" target="_blank">
+        <el-link
+          v-if="safeFileHref(file.url)"
+          :href="safeFileHref(file.url)"
+          :underline="false"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
           <span class="el-icon-document"> {{ getFileName(file.name) }} </span>
         </el-link>
+        <span v-else class="el-icon-document"> {{ getFileName(file.name) }} </span>
         <div class="ele-upload-list__item-content-action">
           <el-link :underline="false" @click="handleDelete(index)" type="danger" v-if="!disabled">删除</el-link>
         </div>
@@ -43,6 +50,7 @@
 
 <script setup>
 import { getCsrfHeaders } from "@/utils/auth";
+import { sanitizeHttpUrl, sanitizeSafeLinkUrl } from "@/utils/validate";
 import Sortable from 'sortablejs';
 
 const props = defineProps({
@@ -195,6 +203,14 @@ function uploadedSuccessfully() {
     emit("update:modelValue", listToString(fileList.value));
     proxy.$modal.closeLoading();
   }
+}
+
+function safeFileHref(rawUrl) {
+  const u = String(rawUrl ?? '').trim()
+  if (!u) return ''
+  if (/^https?:\/\//i.test(u)) return sanitizeHttpUrl(u)
+  if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(u)) return ''
+  return sanitizeSafeLinkUrl(`${baseUrl}${u}`)
 }
 
 // 获取文件名称

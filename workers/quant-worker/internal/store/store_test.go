@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lusd2904/smart-finance-platform/services/klineread"
 	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
 	"github.com/lusd2904/smart-finance-platform/workers/quant-worker/internal/factorqc"
 )
@@ -202,5 +203,54 @@ func TestLoadActiveModelWeightsFallbackForQC(t *testing.T) {
 	}
 	if sum < 0.9999 || sum > 1.0001 {
 		t.Fatalf("expected normalized weights sum=1.0, got %v", sum)
+	}
+}
+
+func TestToFactorBarsPassesTurnover(t *testing.T) {
+	got := toFactorBars([]klineread.ValueBar{
+		{Date: "2026-12-20", Open: 10, High: 12, Low: 9, Close: 11, Volume: 500, Turnover: 5600},
+	})
+	if len(got) != 1 || got[0].Turnover != 5600 {
+		t.Fatalf("expected Turnover=5600 passed through toFactorBars, got %+v", got)
+	}
+}
+
+func TestAlphaLibraryPersistSkippedByDefaultAndEnabledByEnv(t *testing.T) {
+	// Default: ENABLE_ALPHA_LIBRARY_PERSIST unset -> skips quant_alpha101_value / quant_alpha158_value
+	t.Setenv("ENABLE_ALPHA_LIBRARY_PERSIST", "")
+	execDefault := &mockExec{}
+	if err := replaceAlphaForSignalExec(context.Background(), execDefault, "AAPL", "US", "2026-12-20", map[string]float64{"a1": 1}, map[string]float64{"k1": 2}); err != nil {
+		t.Fatal(err)
+	}
+	if len(execDefault.calls) != 0 {
+		t.Fatalf("expected 0 alpha DB writes by default, got %d", len(execDefault.calls))
+	}
+
+	connDefault := &storeFakeConnector{}
+	dbDefault := sql.OpenDB(connDefault)
+	defer dbDefault.Close()
+	svcDefault := &Service{db: dbDefault}
+	snaps := []factorSnap{{
+		symbol: "AAPL", market: "US", asOf: "2026-12-20",
+		score:   quantfactor.Score{Total: 75, RiskLevel: "low", TrendDirection: "up"},
+		metrics: quantfactor.Metrics{Alpha101N: 1, Alpha158N: 1, Alpha101: map[string]float64{"a1": 1}, Alpha158: map[string]float64{"k1": 2}},
+	}}
+	if err := svcDefault.persistFactorSnaps(context.Background(), snaps, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, ex := range connDefault.execs {
+		if strings.Contains(ex.query, "quant_alpha101_value") || strings.Contains(ex.query, "quant_alpha158_value") {
+			t.Fatalf("alpha tables must be skipped by default, saw: %s", ex.query)
+		}
+	}
+
+	// Enabled via ENABLE_ALPHA_LIBRARY_PERSIST=1 -> writes both alpha tables
+	t.Setenv("ENABLE_ALPHA_LIBRARY_PERSIST", "1")
+	execEnabled := &mockExec{}
+	if err := replaceAlphaForSignalExec(context.Background(), execEnabled, "AAPL", "US", "2026-12-20", map[string]float64{"a1": 1}, map[string]float64{"k1": 2}); err != nil {
+		t.Fatal(err)
+	}
+	if len(execEnabled.calls) != 4 {
+		t.Fatalf("expected 4 alpha SQL calls (2 deletes + 2 inserts) when ENABLE_ALPHA_LIBRARY_PERSIST=1, got %d", len(execEnabled.calls))
 	}
 }

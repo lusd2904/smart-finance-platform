@@ -184,9 +184,30 @@ func (kr *KeyRing) DecryptStrict(token string) (string, error) {
 	return "", ErrDecryptFailed
 }
 
+// RejectLegacyPlaintext reports whether CREDENTIAL_REJECT_LEGACY_PLAINTEXT is
+// enabled ("1", "true", "yes", "on", case-insensitive), instructing credential
+// decoders (DecryptOrRaw / DecryptCredential) to fail closed on legacy plaintext.
+func RejectLegacyPlaintext() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CREDENTIAL_REJECT_LEGACY_PLAINTEXT"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func looksLikeEncryptedToken(token string) bool {
+	trimmed := strings.TrimSpace(token)
+	return strings.HasPrefix(trimmed, versionPrefixV1) ||
+		strings.HasPrefix(trimmed, versionPrefixV2) ||
+		strings.HasPrefix(trimmed, "gAAAAA")
+}
+
 // DecryptOrRaw decrypts v2:/v1:/raw Fernet tokens with the keyring and returns ""
 // if any encrypted payload (including unprefixed Fernet tokens starting with "gAAAAA")
-// fails decryption; legacy unprefixed plaintext passes through.
+// fails decryption. When CREDENTIAL_REJECT_LEGACY_PLAINTEXT is enabled ("1"/"true"),
+// unencrypted legacy plaintext values are also rejected (fail-closed, returns "");
+// otherwise legacy plaintext passes through for staged migration compatibility.
 func (kr *KeyRing) DecryptOrRaw(token string) string {
 	if token == "" {
 		return ""
@@ -194,8 +215,10 @@ func (kr *KeyRing) DecryptOrRaw(token string) string {
 	if plain, err := kr.DecryptStrict(token); err == nil {
 		return plain
 	}
-	trimmed := strings.TrimSpace(token)
-	if strings.HasPrefix(token, versionPrefixV1) || strings.HasPrefix(token, versionPrefixV2) || strings.HasPrefix(trimmed, "gAAAAA") {
+	if looksLikeEncryptedToken(token) {
+		return ""
+	}
+	if RejectLegacyPlaintext() {
 		return ""
 	}
 	return token

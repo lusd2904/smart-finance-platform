@@ -166,6 +166,30 @@ func TestCleanSymbolMatchTermsAndFormatNewsReview(t *testing.T) {
 	}
 }
 
+func TestShortTickerDisallowsBareLike(t *testing.T) {
+	if terms := cleanSymbolMatchTerms("A", ""); len(terms) != 0 {
+		t.Fatalf("single-letter ticker must produce no bare LIKE terms, got %v", terms)
+	}
+	if terms := cleanSymbolMatchTerms("AI", "C3.ai"); len(terms) != 1 || terms[0] != "C3.ai" {
+		t.Fatalf("short ASCII ticker must not appear as bare term, got %v", terms)
+	}
+	if terms := cleanSymbolMatchTerms("JD.US", "京东集团"); len(terms) != 1 || terms[0] != "京东" {
+		t.Fatalf("short .US ticker must not appear as bare term, got %v", terms)
+	}
+	if pats := buildSymbolNewsMatchPatterns("A", ""); len(pats) != 0 {
+		t.Fatalf("single-letter ticker must produce no LIKE patterns, got %v", pats)
+	}
+	pats := buildSymbolNewsMatchPatterns("AI", "")
+	for _, p := range pats {
+		if p == "%AI%" {
+			t.Fatalf("bare short ticker LIKE pattern %%AI%% is forbidden: %v", pats)
+		}
+	}
+	if len(pats) == 0 {
+		t.Fatalf("expected delimited patterns for 2-3 char ticker AI")
+	}
+}
+
 func TestNegativeSentimentGuardAIConsistencyAndTieringSkip(t *testing.T) {
 	neg60 := -60.0
 	if blocked, _ := isNegativeSentimentBlocked(&neg60, 0); !blocked {

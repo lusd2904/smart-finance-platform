@@ -1,6 +1,7 @@
 package kline
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 )
 
 const (
@@ -94,7 +97,10 @@ func NewClient(sourceInterval float64) *Client {
 	}
 }
 
-func (c *Client) FetchReal(symbol, market string, years int) ([]Row, []string) {
+func (c *Client) FetchReal(ctx context.Context, symbol, market string, years int) ([]Row, []string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	mkt := strings.ToUpper(market)
 	order := []string{"sina", "tencent"}
 	if mkt == "HK" {
@@ -103,7 +109,10 @@ func (c *Client) FetchReal(symbol, market string, years int) ([]Row, []string) {
 	var used []string
 	var merged map[string]Row
 	for _, src := range order {
-		rows, err := c.fetchSource(src, symbol, mkt, years)
+		if ctx.Err() != nil {
+			break
+		}
+		rows, err := c.fetchSource(ctx, src, symbol, mkt, years)
 		if err != nil || len(rows) == 0 {
 			continue
 		}
@@ -117,7 +126,9 @@ func (c *Client) FetchReal(symbol, market string, years int) ([]Row, []string) {
 		if len(merged) >= 40 {
 			break
 		}
-		time.Sleep(time.Duration(c.interval * float64(time.Second)))
+		if err := ctxutil.Sleep(ctx, time.Duration(c.interval*float64(time.Second))); err != nil {
+			break
+		}
 	}
 	if merged == nil {
 		return nil, used
@@ -140,18 +151,18 @@ func sortRows(rows []Row) {
 	}
 }
 
-func (c *Client) fetchSource(source, symbol, market string, years int) ([]Row, error) {
+func (c *Client) fetchSource(ctx context.Context, source, symbol, market string, years int) ([]Row, error) {
 	switch source {
 	case "sina":
-		return c.fetchSina(symbol, market, years)
+		return c.fetchSina(ctx, symbol, market, years)
 	case "tencent":
-		return c.fetchTencent(symbol, market, years)
+		return c.fetchTencent(ctx, symbol, market, years)
 	default:
 		return nil, fmt.Errorf("unknown source")
 	}
 }
 
-func (c *Client) fetchSina(symbol, market string, years int) ([]Row, error) {
+func (c *Client) fetchSina(ctx context.Context, symbol, market string, years int) ([]Row, error) {
 	sinaSym := sinaSymbol(symbol, market)
 	var endpoint string
 	switch market {
@@ -171,7 +182,7 @@ func (c *Client) fetchSina(symbol, market string, years int) ([]Row, error) {
 	} else {
 		q.Set("___qn", "3n")
 	}
-	body, err := c.get(endpoint+"?"+q.Encode(), sinaHeaders())
+	body, err := c.get(ctx, endpoint+"?"+q.Encode(), sinaHeaders())
 	if err != nil {
 		return nil, err
 	}
@@ -222,13 +233,13 @@ func tencentDailyURL(endpoint, code string, years int) string {
 	return endpoint + "?" + q.Encode()
 }
 
-func (c *Client) fetchTencent(symbol, market string, years int) ([]Row, error) {
+func (c *Client) fetchTencent(ctx context.Context, symbol, market string, years int) ([]Row, error) {
 	code := tencentSymbol(symbol, market)
 	endpoint := tencentFQURL
 	if market == "HK" {
 		endpoint = tencentHKFQURL
 	}
-	body, err := c.get(tencentDailyURL(endpoint, code, years), defaultHeaders())
+	body, err := c.get(ctx, tencentDailyURL(endpoint, code, years), defaultHeaders())
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +252,10 @@ func (c *Client) fetchTencent(symbol, market string, years int) ([]Row, error) {
 	return rows, nil
 }
 
-func (c *Client) FetchMinute(symbol, market string) ([]Row, error) {
+func (c *Client) FetchMinute(ctx context.Context, symbol, market string) ([]Row, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	mkt := strings.ToUpper(market)
 	base := minuteURLs[mkt]
 	if base == "" {
@@ -249,7 +263,7 @@ func (c *Client) FetchMinute(symbol, market string) ([]Row, error) {
 	}
 	code := tencentSymbol(symbol, mkt)
 	endpoint := fmt.Sprintf("%s?code=%s", base, url.QueryEscape(code))
-	body, err := c.get(endpoint, defaultHeaders())
+	body, err := c.get(ctx, endpoint, defaultHeaders())
 	if err != nil {
 		return nil, err
 	}
@@ -507,18 +521,27 @@ func retryDelay(resp *http.Response, attempt int, base time.Duration) time.Durat
 	return d + jitter
 }
 
-func (c *Client) get(url string, headers map[string]string) ([]byte, error) {
+func (c *Client) get(ctx context.Context, rawURL string, headers map[string]string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	retries := c.maxRetries
 	if retries <= 0 {
 		retries = 2
 	}
-	waitFn := c.retryWait
-	if waitFn == nil {
-		waitFn = time.Sleep
+	sleep := func(d time.Duration) error {
+		if c.retryWait != nil {
+			c.retryWait(d)
+			return ctx.Err()
+		}
+		return ctxutil.Sleep(ctx, d)
 	}
 	var lastErr error
 	for attempt := 0; attempt <= retries; attempt++ {
-		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -527,9 +550,14 @@ func (c *Client) get(url string, headers map[string]string) ([]byte, error) {
 		}
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			lastErr = err
 			if attempt < retries {
-				waitFn(retryDelay(nil, attempt, 250*time.Millisecond))
+				if serr := sleep(retryDelay(nil, attempt, 250*time.Millisecond)); serr != nil {
+					return nil, serr
+				}
 				continue
 			}
 			return nil, lastErr
@@ -538,9 +566,14 @@ func (c *Client) get(url string, headers map[string]string) ([]byte, error) {
 		status := resp.StatusCode
 		_ = resp.Body.Close()
 		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			lastErr = readErr
 			if attempt < retries {
-				waitFn(retryDelay(nil, attempt, 250*time.Millisecond))
+				if serr := sleep(retryDelay(nil, attempt, 250*time.Millisecond)); serr != nil {
+					return nil, serr
+				}
 				continue
 			}
 			return nil, lastErr
@@ -548,7 +581,9 @@ func (c *Client) get(url string, headers map[string]string) ([]byte, error) {
 		if status >= 400 {
 			lastErr = fmt.Errorf("http %d", status)
 			if isRetryableStatus(status) && attempt < retries {
-				waitFn(retryDelay(resp, attempt, 250*time.Millisecond))
+				if serr := sleep(retryDelay(resp, attempt, 250*time.Millisecond)); serr != nil {
+					return nil, serr
+				}
 				continue
 			}
 			return nil, lastErr

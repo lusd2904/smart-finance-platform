@@ -107,8 +107,9 @@ func TestDailyListOpenEndToEndBearSingleScaleWithSideOnly(t *testing.T) {
 	if len(out) != 1 || len(broker.submits) != 1 {
 		t.Fatalf("expected 1 submitted order, outcomes=%+v submits=%d", out, len(broker.submits))
 	}
-	if broker.submits[0].Quantity != 15 {
-		t.Fatalf("expected bear order to respect the 15%% per-symbol cap, got %v", broker.submits[0].Quantity)
+	// Limit collar price = 100 * 1.015 = 101.5 -> floor(1500 / 101.5) = 14 shares (1421 USD <= 15% cap $1500).
+	if broker.submits[0].Quantity != 14 {
+		t.Fatalf("expected bear order to respect the 15%% per-symbol cap at collar limit price, got %v", broker.submits[0].Quantity)
 	}
 }
 

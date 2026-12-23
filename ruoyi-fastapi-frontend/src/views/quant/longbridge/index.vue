@@ -4,8 +4,12 @@
       <template #header>
         <div class="card-header">
           <span class="card-title">长桥 Longbridge 接入配置</span>
-          <el-tag v-if="statusChecked" :type="configured ? 'success' : 'info'" effect="dark">
-            {{ configured ? '已连接' : '未连接' }}
+          <el-tag
+            v-if="statusChecked"
+            :type="connected === true ? 'success' : connected === false ? 'danger' : configured ? 'warning' : 'info'"
+            effect="dark"
+          >
+            {{ connected === true ? '已连通' : connected === false ? '连通失败' : configured ? '已配置（待测试）' : '未配置' }}
           </el-tag>
         </div>
       </template>
@@ -69,10 +73,10 @@
 
       <div class="test-result" v-if="testResult">
         <div class="result-title">
-          <el-icon :color="testResult.configured ? '#67c23a' : '#f56c6c'">
-            <CircleCheck v-if="testResult.configured" /><CircleClose v-else />
+          <el-icon :color="Boolean(testResult.connected) ? '#67c23a' : '#f56c6c'">
+            <CircleCheck v-if="Boolean(testResult.connected)" /><CircleClose v-else />
           </el-icon>
-          <span>{{ testResult.configured ? '连接成功' : '连接失败' }}</span>
+          <span>{{ Boolean(testResult.connected) ? '连接成功' : '连接失败' }}</span>
         </div>
         <div class="result-msg">{{ testResult.message || '--' }}</div>
       </div>
@@ -93,6 +97,7 @@ const showToken = ref(false);
 const testResult = ref(null);
 const statusChecked = ref(false);
 const configured = ref(false);
+const connected = ref(null);
 
 const form = ref({
   appKey: '',
@@ -119,6 +124,7 @@ function getConfigData() {
       region: data.region || 'cn'
     };
     configured.value = !!(data.appKey && data.accessToken);
+    connected.value = typeof data.connected === 'boolean' ? data.connected : null;
     statusChecked.value = true;
     loading.value = false;
   }).catch(() => {
@@ -146,13 +152,16 @@ function handleTest() {
   testLoading.value = true;
   testResult.value = null;
   testLongbridge().then(response => {
-    testResult.value = response.data || {};
-    configured.value = !!testResult.value.configured;
+    const d = response.data || {};
+    const ok = Boolean(d.connected);
+    testResult.value = { ...d, connected: ok };
+    configured.value = d.configured != null ? Boolean(d.configured) : configured.value;
+    connected.value = ok;
     statusChecked.value = true;
-    if (testResult.value.configured) {
-      proxy.$modal.msgSuccess('连接成功');
+    if (ok) {
+      proxy.$modal.msgSuccess(d.message || '连接成功');
     } else {
-      proxy.$modal.msgWarning(testResult.value.message || '连接失败');
+      proxy.$modal.msgWarning(d.message || '连接失败');
     }
   }).finally(() => {
     testLoading.value = false;

@@ -44,6 +44,7 @@ import PullRefresh from '@/app/components/PullRefresh.vue'
 import EmptyState from '@/app/components/EmptyState.vue'
 import Skeleton from '@/app/components/Skeleton.vue'
 import { unwrapData } from '@/app/utils/payload'
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
 
 const router = useRouter()
 const markets = [{ key: '', label: '全部' }, { key: 'US', label: '美' }, { key: 'HK', label: '港' }, { key: 'CN', label: 'A' }]
@@ -55,11 +56,12 @@ const summary = ref(null)
 const loading = ref(false)
 const refreshing = ref(false)
 const error = ref('')
-const firstOnly = ref(false)
+const firstOnly = ref(true)
 const historyOpen = ref(false)
 const historyLoading = ref(false)
 const historyRows = ref([])
 const historyRow = ref(null)
+const latestReq = useLatestRequest()
 
 function num(value) { return value == null || value === '' || Number.isNaN(Number(value)) ? null : Number(value) }
 function pct(value) { const n = num(value); return n == null ? '--' : (n > 0 ? '+' : '') + n.toFixed(2) + '%' }
@@ -78,23 +80,22 @@ async function openHistory(row) {
   } catch { historyRows.value = Array.isArray(row.pickHistory) ? row.pickHistory : [] } finally { historyLoading.value = false }
 }
 
-let loadSequence = 0
 async function load() {
-  const current = ++loadSequence
+  const { signal, isLatest } = latestReq.next()
   loading.value = true
   error.value = ''
   try {
-    const data = unwrapData(await getStockPickRanking({ market: market.value || undefined, days: days.value, firstOnly: firstOnly.value }))
-    if (current !== loadSequence) return
+    const data = unwrapData(await getStockPickRanking({ market: market.value || undefined, days: days.value, firstOnly: firstOnly.value }, { signal, silent: true }))
+    if (!isLatest()) return
     rows.value = Array.isArray(data.items) ? data.items : []
     summary.value = data.summary || null
   } catch (e) {
-    if (current !== loadSequence) return
+    if (!isLatest() || isCanceledError(e)) return
     error.value = e?.message || '加载失败，请重试'
     rows.value = []
     summary.value = null
   } finally {
-    if (current === loadSequence) {
+    if (isLatest()) {
       loading.value = false
       refreshing.value = false
     }
@@ -102,6 +103,7 @@ async function load() {
 }
 async function refresh() { refreshing.value = true; await load() }
 onMounted(load)
+onBeforeUnmount(() => latestReq.cancel())
 </script>
 
 <style scoped>

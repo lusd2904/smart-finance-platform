@@ -72,8 +72,16 @@ func Success(w http.ResponseWriter, data interface{}) {
 	writeEnvelope(w, http.StatusOK, envelope{Code: 200, Msg: "操作成功", Success: true, Time: timeutil.NowBeijingRFC(), Data: data})
 }
 
+func SuccessDegraded(w http.ResponseWriter, data interface{}) {
+	writeEnvelope(w, http.StatusOK, envelope{Code: 200, Msg: "操作成功", Success: true, Degraded: true, Time: timeutil.NowBeijingRFC(), Data: data})
+}
+
 func SuccessMsg(w http.ResponseWriter, msg string, data interface{}) {
 	writeEnvelope(w, http.StatusOK, envelope{Code: 200, Msg: msg, Success: true, Time: timeutil.NowBeijingRFC(), Data: data})
+}
+
+func algoInternalError(w http.ResponseWriter, msg string) {
+	writeEnvelope(w, http.StatusInternalServerError, envelope{Code: 500, Msg: msg, Success: false, Time: timeutil.NowBeijingRFC()})
 }
 
 func SuccessPage(w http.ResponseWriter, page store.Page) {
@@ -102,11 +110,12 @@ func SuccessPageExtra(w http.ResponseWriter, page store.Page, extra map[string]i
 }
 
 type envelope struct {
-	Code    int         `json:"code"`
-	Msg     string      `json:"msg"`
-	Success bool        `json:"success"`
-	Time    string      `json:"time"`
-	Data    interface{} `json:"data,omitempty"`
+	Code     int         `json:"code"`
+	Msg      string      `json:"msg"`
+	Success  bool        `json:"success"`
+	Degraded bool        `json:"degraded,omitempty"`
+	Time     string      `json:"time"`
+	Data     interface{} `json:"data,omitempty"`
 }
 
 func writeEnvelope(w http.ResponseWriter, status int, body envelope) {

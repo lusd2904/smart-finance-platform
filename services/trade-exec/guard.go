@@ -72,53 +72,327 @@ func TodayBuyNotionalFromOrders(orders []Order) (count int, notional float64) {
 	return TodayBuyNotionalFromOrdersUSD(orders, NewFxRates())
 }
 
+func orderBuyNotionalUSD(row Order, fx FxRates) float64 {
+	if !IsBuySide(row.Side) {
+		return 0
+	}
+	cancelled := IsCancelledLikeStatus(row.Status)
+	var qty, price float64
+	if cancelled {
+		qty = row.ExecutedQuantity
+		price = row.ExecutedPrice
+		if price <= 0 {
+			price = row.Price
+		}
+	} else {
+		qty = row.Quantity
+		if qty <= 0 {
+			qty = row.ExecutedQuantity
+		}
+		price = row.Price
+		if price <= 0 {
+			price = row.ExecutedPrice
+		}
+	}
+	if qty <= 0 || price <= 0 {
+		return 0
+	}
+	cur := strings.ToUpper(strings.TrimSpace(row.Currency))
+	if cur == "" {
+		_, mkt := ParseSymbolMarket(row.Symbol, "US")
+		cur = fx.OrderCurrency(mkt)
+	}
+	return fx.ToUSD(qty*price, cur)
+}
+
 // TodayBuyNotionalFromOrdersUSD counts active/executed orders and converts all
 // buy notionals into USD. Partially-filled cancelled orders contribute their
 // executed notional instead of being ignored or overcounted.
 func TodayBuyNotionalFromOrdersUSD(orders []Order, fx FxRates) (count int, notionalUSD float64) {
+	if fx.USDHKD <= 0 || fx.USDCNY <= 0 {
+		fx = NewFxRates()
+	}
 	for _, row := range orders {
 		cancelled := IsCancelledLikeStatus(row.Status)
 		if cancelled && row.ExecutedQuantity <= 0 {
 			continue
 		}
 		count++
-		if !IsBuySide(row.Side) {
-			continue
-		}
-		var qty, price float64
-		if cancelled {
-			qty = row.ExecutedQuantity
-			price = row.ExecutedPrice
-			if price <= 0 {
-				price = row.Price
-			}
-		} else {
-			qty = row.Quantity
-			if qty <= 0 {
-				qty = row.ExecutedQuantity
-			}
-			price = row.Price
-			if price <= 0 {
-				price = row.ExecutedPrice
-			}
-		}
-		if qty <= 0 || price <= 0 {
-			continue
-		}
-		cur := strings.ToUpper(strings.TrimSpace(row.Currency))
-		if cur == "" {
-			_, mkt := ParseSymbolMarket(row.Symbol, "US")
-			cur = fx.OrderCurrency(mkt)
-		}
-		notionalUSD += fx.ToUSD(qty*price, cur)
+		notionalUSD += orderBuyNotionalUSD(row, fx)
 	}
 	return count, math.Round(notionalUSD*100) / 100
+}
+
+// LocalBuyRecord represents a same-day local DB order record from
+// plat_auto_trade_decision, quant_daily_list_item, or trade_order_intent.
+type LocalBuyRecord struct {
+	Source        string  // optional source tag: "decision" / "daily_list" / "manual_intent"
+	OrderID       string  // broker order_id if already assigned
+	ClientOrderID string  // client_order_id / broker Remark for pre-ack deduplication
+	Symbol        string  // bare or suffixed symbol
+	Market        string  // US / HK / CN (optional when symbol has suffix)
+	Side          string  // buy / sell (empty defaults to buy)
+	Status        string  // pending / submitting / submitted / filled / unknown / rejected / cancelled ...
+	Quantity      float64 // ordered quantity
+	Price         float64 // local-currency limit/reference price
+	Currency      string  // optional currency override; empty derives from market
+	NotionalUSD   float64 // optional precomputed USD notional
+}
+
+// TodayBuyExposure is the unified daily order/exposure summary merged across
+// broker TodayOrders and local DB tables (decisions, daily list, manual intents).
+type TodayBuyExposure struct {
+	OrderCount     int                 // total deduplicated active/executed orders (aligned with CheckDailyLimits)
+	BuyCount       int                 // deduplicated active/executed buy orders
+	BuyNotionalUSD float64             // deduplicated buy notional in USD (2dp)
+	BoughtSymbols  map[string]struct{} // market-scoped canonical symbols bought today (e.g. "AAPL.US", "700.HK")
+}
+
+func isInactiveLocalOrderStatus(status string) bool {
+	s := NormalizeOrderStatus(status)
+	if s == "" {
+		return false
+	}
+	if IsOpenOrderStatus(status) {
+		return false
+	}
+	switch s {
+	case "pending", "submitting", "submitted", "filled", "unknown", "open", "active", "pendingreplace", "replaced":
+		return false
+	case "skipped", "queued", "draft", "cancelled", "canceled", "rejected", "expired", "failed", "partialwithdrawal":
+		return true
+	}
+	return IsCancelledLikeStatus(status)
+}
+
+func localRecordBuyNotionalUSD(rec LocalBuyRecord, fx FxRates) float64 {
+	var calc float64
+	if rec.Quantity > 0 && rec.Price > 0 {
+		cur := strings.ToUpper(strings.TrimSpace(rec.Currency))
+		if cur == "" {
+			_, mkt := ParseSymbolMarket(rec.Symbol, rec.Market)
+			cur = fx.OrderCurrency(NormalizeMarket(mkt))
+		}
+		calc = fx.ToUSD(rec.Quantity*rec.Price, cur)
+	}
+	if rec.NotionalUSD > calc && !math.IsNaN(rec.NotionalUSD) && !math.IsInf(rec.NotionalUSD, 0) {
+		calc = rec.NotionalUSD
+	}
+	if calc < 0 || math.IsNaN(calc) || math.IsInf(calc, 0) {
+		return 0
+	}
+	return calc
+}
+
+// MergeTodayBuyExposure merges broker TodayOrders with local DB records
+// (plat_auto_trade_decision, quant_daily_list_item, trade_order_intent).
+// Matching deduplicates by OrderID first and ClientOrderID/Remark second; when
+// both sides report an order, buy notional takes the conservative max. Unkeyed
+// active local records are retained conservatively so manual/auto/daily-list
+// channels share one consistent daily exposure ceiling.
+func MergeTodayBuyExposure(brokerOrders []Order, localRecords []LocalBuyRecord, fx FxRates) TodayBuyExposure {
+	if fx.USDHKD <= 0 || fx.USDCNY <= 0 {
+		fx = NewFxRates()
+	}
+	brokerCount, brokerNotional := TodayBuyNotionalFromOrdersUSD(brokerOrders, fx)
+
+	type mergedEntry struct {
+		orderID     string
+		clientID    string
+		isBuy       bool
+		canonical   string
+		notionalUSD float64
+		absorbed    bool
+	}
+	entries := make([]mergedEntry, 0, len(brokerOrders)+len(localRecords))
+	byOrderID := make(map[string]int, len(brokerOrders)+len(localRecords))
+	byClientID := make(map[string]int, len(brokerOrders)+len(localRecords))
+	cancelledOrderID := make(map[string]struct{})
+	cancelledClientID := make(map[string]struct{})
+
+	mergeInto := func(dstIdx int, oid, cid string, isBuy bool, canonical string, notional float64) {
+		dst := &entries[dstIdx]
+		if dst.orderID == "" && oid != "" {
+			dst.orderID = oid
+		}
+		if dst.clientID == "" && cid != "" {
+			dst.clientID = cid
+		}
+		if isBuy {
+			dst.isBuy = true
+			if dst.canonical == "" && canonical != "" {
+				dst.canonical = canonical
+			}
+			if notional > dst.notionalUSD {
+				dst.notionalUSD = notional
+			}
+		}
+		if oid != "" {
+			byOrderID[oid] = dstIdx
+		}
+		if cid != "" {
+			byClientID[cid] = dstIdx
+		}
+	}
+
+	upsert := func(oid, cid string, isBuy bool, canonical string, notional float64) {
+		idx1, ok1 := -1, false
+		if oid != "" {
+			idx1, ok1 = byOrderID[oid]
+		}
+		idx2, ok2 := -1, false
+		if cid != "" {
+			idx2, ok2 = byClientID[cid]
+		}
+		switch {
+		case ok1 && ok2 && idx1 != idx2:
+			src := entries[idx2]
+			entries[idx2].absorbed = true
+			for k, v := range byOrderID {
+				if v == idx2 {
+					byOrderID[k] = idx1
+				}
+			}
+			for k, v := range byClientID {
+				if v == idx2 {
+					byClientID[k] = idx1
+				}
+			}
+			mergeInto(idx1, src.orderID, src.clientID, src.isBuy, src.canonical, src.notionalUSD)
+			mergeInto(idx1, oid, cid, isBuy, canonical, notional)
+		case ok1:
+			mergeInto(idx1, oid, cid, isBuy, canonical, notional)
+		case ok2:
+			mergeInto(idx2, oid, cid, isBuy, canonical, notional)
+		default:
+			idx := len(entries)
+			entries = append(entries, mergedEntry{
+				orderID:     oid,
+				clientID:    cid,
+				isBuy:       isBuy,
+				canonical:   canonical,
+				notionalUSD: notional,
+			})
+			if oid != "" {
+				byOrderID[oid] = idx
+			}
+			if cid != "" {
+				byClientID[cid] = idx
+			}
+		}
+	}
+
+	for _, row := range brokerOrders {
+		oid := strings.TrimSpace(row.OrderID)
+		cid := strings.TrimSpace(row.Remark)
+		if IsCancelledLikeStatus(row.Status) && row.ExecutedQuantity <= 0 {
+			if oid != "" {
+				cancelledOrderID[oid] = struct{}{}
+			}
+			if cid != "" {
+				cancelledClientID[cid] = struct{}{}
+			}
+			continue
+		}
+		isBuy := IsBuySide(row.Side)
+		canonical := ""
+		notional := 0.0
+		if isBuy {
+			canonical = CanonicalMarketSymbol(row.Symbol, "US")
+			notional = orderBuyNotionalUSD(row, fx)
+		}
+		upsert(oid, cid, isBuy, canonical, notional)
+	}
+
+	for _, rec := range localRecords {
+		if isInactiveLocalOrderStatus(rec.Status) {
+			continue
+		}
+		oid := strings.TrimSpace(rec.OrderID)
+		cid := strings.TrimSpace(rec.ClientOrderID)
+		if oid != "" {
+			if _, dead := cancelledOrderID[oid]; dead {
+				continue
+			}
+		}
+		if cid != "" {
+			if _, dead := cancelledClientID[cid]; dead {
+				continue
+			}
+		}
+		side := strings.TrimSpace(rec.Side)
+		isBuy := side == "" || IsBuySide(side)
+		canonical := ""
+		notional := 0.0
+		if isBuy {
+			canonical = CanonicalMarketSymbol(rec.Symbol, rec.Market)
+			notional = localRecordBuyNotionalUSD(rec, fx)
+		}
+		upsert(oid, cid, isBuy, canonical, notional)
+	}
+
+	out := TodayBuyExposure{
+		BoughtSymbols: make(map[string]struct{}),
+	}
+	for _, e := range entries {
+		if e.absorbed {
+			continue
+		}
+		out.OrderCount++
+		if e.isBuy {
+			out.BuyCount++
+			out.BuyNotionalUSD += e.notionalUSD
+			if e.canonical != "" {
+				out.BoughtSymbols[e.canonical] = struct{}{}
+			}
+		}
+	}
+	out.BuyNotionalUSD = math.Round(out.BuyNotionalUSD*100) / 100
+	if brokerCount > out.OrderCount {
+		out.OrderCount = brokerCount
+	}
+	if brokerNotional > out.BuyNotionalUSD {
+		out.BuyNotionalUSD = brokerNotional
+	}
+	return out
+}
+
+// MergeExposureTotals conservatively merges two exposure snapshots using max
+// for counts/notionals and set union for BoughtSymbols.
+func MergeExposureTotals(a, b TodayBuyExposure) TodayBuyExposure {
+	out := TodayBuyExposure{
+		OrderCount:     a.OrderCount,
+		BuyCount:       a.BuyCount,
+		BuyNotionalUSD: a.BuyNotionalUSD,
+		BoughtSymbols:  make(map[string]struct{}, len(a.BoughtSymbols)+len(b.BoughtSymbols)),
+	}
+	if b.OrderCount > out.OrderCount {
+		out.OrderCount = b.OrderCount
+	}
+	if b.BuyCount > out.BuyCount {
+		out.BuyCount = b.BuyCount
+	}
+	if b.BuyNotionalUSD > out.BuyNotionalUSD {
+		out.BuyNotionalUSD = b.BuyNotionalUSD
+	}
+	out.BuyNotionalUSD = math.Round(out.BuyNotionalUSD*100) / 100
+	for k := range a.BoughtSymbols {
+		out.BoughtSymbols[k] = struct{}{}
+	}
+	for k := range b.BoughtSymbols {
+		out.BoughtSymbols[k] = struct{}{}
+	}
+	return out
 }
 
 // OpenSellQuantity sums remaining unfilled shares on open sell orders for the
 // target symbol so stop-loss and manual sells cannot over-sell / open shorts.
 func OpenSellQuantity(orders []Order, symbol, market string) float64 {
 	_, targetMkt := ParseSymbolMarket(symbol, market)
+	targetMkt = NormalizeMarket(targetMkt)
+	if targetMkt == "" {
+		targetMkt = "US"
+	}
 	targetLB := ToLongbridgeSymbol(symbol, targetMkt)
 	targetKeys := SymbolMatchKeys(targetLB)
 	var sum float64
@@ -127,7 +401,7 @@ func OpenSellQuantity(orders []Order, symbol, market string) float64 {
 			continue
 		}
 		_, rowMkt := ParseSymbolMarket(row.Symbol, targetMkt)
-		if rowMkt != targetMkt {
+		if NormalizeMarket(rowMkt) != targetMkt {
 			continue
 		}
 		if !keysIntersect(targetKeys, SymbolMatchKeys(row.Symbol)) {
@@ -327,12 +601,39 @@ func TotalPositionMarketValue(positions []Position, fx *FxRates, lastPrices map[
 func ShouldSkipHeldBuy(pos *Position) bool { return PositionQuantity(pos) > 0 }
 
 func ShouldSkipDuplicateBuy(symbol string, todayBought map[string]struct{}) bool {
-	code, _ := ParseSymbolMarket(symbol, "US")
-	if code == "" || todayBought == nil {
+	return ShouldSkipDuplicateBuyMarket(symbol, "", todayBought)
+}
+
+// ShouldSkipDuplicateBuyMarket checks whether (symbol, market) was already bought today.
+// It supports both market-scoped keys produced by MergeTodayBuyExposure (e.g. "AAPL.US",
+// "700.HK") and legacy bare-code sets (e.g. "AAPL", "00700") without cross-market collisions.
+func ShouldSkipDuplicateBuyMarket(symbol, market string, todayBought map[string]struct{}) bool {
+	if len(todayBought) == 0 {
 		return false
 	}
-	_, ok := todayBought[code]
-	return ok
+	code, mkt := ParseSymbolMarket(symbol, market)
+	if code == "" {
+		return false
+	}
+	canonical := CanonicalMarketSymbol(symbol, mkt)
+	if canonical != "" {
+		if _, ok := todayBought[canonical]; ok {
+			return true
+		}
+	}
+	if _, ok := todayBought[code]; ok {
+		return true
+	}
+	if mkt == "HK" && isDigits(code) {
+		stripped := strings.TrimLeft(code, "0")
+		if stripped == "" {
+			stripped = "0"
+		}
+		if _, ok := todayBought[stripped]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 const MinTargetAmountUSD = 50

@@ -159,14 +159,18 @@ function loadMonitorData(showLoading = true) {
   })
 }
 
-function resetRefreshTimer() {
+function stopRefreshTimer() {
   if (refreshTimer) {
     clearInterval(refreshTimer)
     refreshTimer = null
   }
+}
+
+function resetRefreshTimer() {
+  stopRefreshTimer()
   if (autoRefresh.value) {
     refreshTimer = setInterval(() => {
-      loadMonitorData(false)
+      if (!document.hidden) loadMonitorData(false)
     }, 15000)
   }
 }
@@ -180,11 +184,16 @@ onMounted(() => {
   resetRefreshTimer()
 })
 
+onActivated(() => {
+  resetRefreshTimer()
+})
+
+onDeactivated(() => {
+  stopRefreshTimer()
+})
+
 onBeforeUnmount(() => {
-  if (refreshTimer) {
-    clearInterval(refreshTimer)
-    refreshTimer = null
-  }
+  stopRefreshTimer()
 })
 </script>
 

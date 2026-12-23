@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/auth"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/response"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/timeutil"
@@ -27,6 +28,27 @@ func (s *Server) FactorSnapshots(w http.ResponseWriter, r *http.Request) {
 	Success(w, items)
 }
 
+func csvSafeCell(v interface{}) string {
+	if v == nil {
+		return ""
+	}
+	s := fmt.Sprint(v)
+	if s == "" || s == "<nil>" {
+		return ""
+	}
+	trimmed := strings.TrimLeft(s, " \t\r\n")
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@':
+			return "'" + s
+		}
+	}
+	if s[0] == '\t' || s[0] == '\r' {
+		return "'" + s
+	}
+	return s
+}
+
 func (s *Server) FactorSnapshotsExport(w http.ResponseWriter, r *http.Request) {
 	items, err := s.DB.ListFactorSnapshots(r.Context(), 200)
 	if err != nil {
@@ -35,15 +57,15 @@ func (s *Server) FactorSnapshotsExport(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="factor_snapshots_%s.csv"`, time.Now().Format("20060102_150405")))
-	w.Write([]byte("\ufeff"))
+	_, _ = w.Write([]byte("\ufeff"))
 	writer := csv.NewWriter(w)
 	_ = writer.Write([]string{"symbol", "market", "asOf", "total", "riskLevel", "trendDirection", "alpha101Count", "alpha158Count", "alphaCsCount", "createTime"})
 	for _, it := range items {
 		_ = writer.Write([]string{
-			fmt.Sprint(it["symbol"]), fmt.Sprint(it["market"]), fmt.Sprint(it["asOf"]),
-			fmt.Sprint(it["total"]), fmt.Sprint(it["riskLevel"]), fmt.Sprint(it["trendDirection"]),
-			fmt.Sprint(it["alpha101Count"]), fmt.Sprint(it["alpha158Count"]), fmt.Sprint(it["alphaCsCount"]),
-			fmt.Sprint(it["createTime"]),
+			csvSafeCell(it["symbol"]), csvSafeCell(it["market"]), csvSafeCell(it["asOf"]),
+			csvSafeCell(it["total"]), csvSafeCell(it["riskLevel"]), csvSafeCell(it["trendDirection"]),
+			csvSafeCell(it["alpha101Count"]), csvSafeCell(it["alpha158Count"]), csvSafeCell(it["alphaCsCount"]),
+			csvSafeCell(it["createTime"]),
 		})
 	}
 	writer.Flush()
@@ -66,12 +88,17 @@ func (s *Server) FactorQCHistory(w http.ResponseWriter, r *http.Request) {
 	limit := intQuery(q.Get("limit"), 12)
 	data, err := s.DB.FactorQCHistory(r.Context(), market, horizon, limit, r.URL.Query().Get("factorKey"))
 	if err != nil {
-		Success(w, map[string]interface{}{
-			"market":  strings.ToUpper(strings.TrimSpace(market)),
-			"horizon": horizon,
-			"dates":   []string{},
-			"series":  []map[string]interface{}{},
-		})
+		if store.IsMySQLMissingTable(err) || store.IsMySQLUnknownColumn(err) {
+			SuccessDegraded(w, map[string]interface{}{
+				"market":   strings.ToUpper(strings.TrimSpace(market)),
+				"horizon":  horizon,
+				"dates":    []string{},
+				"series":   []map[string]interface{}{},
+				"degraded": true,
+			})
+			return
+		}
+		response.Error(w, "因子质检历史查询失败")
 		return
 	}
 	Success(w, data)

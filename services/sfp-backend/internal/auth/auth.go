@@ -17,24 +17,35 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/config"
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/store"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/rbac"
 )
 
 const (
-	accessTokenKey   = "access_token"
-	captchaCodesKey  = "captcha_codes"
-	currentUserKey   = "current_user"
-	currentUserEpoch = "current_user_epoch"
-	sysConfigKey     = "sys_config"
-	passwordErrKey   = "password_error_count"
-	accountLockKey   = "account_lock"
-	loginIPFailKey   = "login_ip_fail"
-	loginIPMaxFail   = 20
-	loginIPWindow    = 10 * time.Minute
-	loginFailMsg     = "用户名或密码错误"
+	accessTokenKey      = "access_token"
+	syncTokenPrefix     = "sync_token"
+	openTokenPrefix     = "open_token"
+	captchaCodesKey     = "captcha_codes"
+	currentUserKey      = "current_user"
+	currentUserEpoch    = "current_user_epoch"
+	sysConfigKey        = "sys_config"
+	passwordErrKey      = "password_error_count"
+	accountLockKey      = "account_lock"
+	loginIPFailKey      = "login_ip_fail"
+	loginIPMaxFail      = 20
+	loginIPWindow       = 10 * time.Minute
+	loginAccountFailKey = "login_account_fail"
+	loginAccountLockKey = "login_account_lock"
+	loginAccountMaxFail = 15
+	loginAccountWindow  = 15 * time.Minute
+	loginAccountLockTTL = 15 * time.Minute
+	loginFailMsg        = "用户名或密码错误"
+	loginAccountLockMsg = "账号登录失败次数过多，已临时锁定，请15分钟后再试"
 	// FIX 2026-11-22 (S10): user -> session key 索引，用于改密/停用/删除时吊销全部会话。
 	userSessionsKey = "user_sessions"
 )
+
+var loginFailWindowScript = redis.NewScript(httpx.FixedWindowLuaScript)
 
 // ErrUserLoadFailed 表示加载用户权限时数据库出错（R7）：调用方应返回 5xx 而不是 401，且不写缓存。
 var ErrUserLoadFailed = errors.New("用户信息加载失败，请稍后重试")
@@ -217,38 +228,75 @@ func (s *Service) Login(ctx context.Context, userName, password, code, uuid stri
 	return s.LoginFromIP(ctx, userName, password, code, uuid, captchaEnabled, "")
 }
 
-// recordLoginFailure counts a failed attempt per username (existing or not, so
-// responses do not reveal whether an account exists) and per client IP.
+func normalizeAccountKey(userName string) string {
+	return strings.ToLower(strings.TrimSpace(userName))
+}
+
+func (s *Service) incrFailWindow(ctx context.Context, key string, window time.Duration) (int64, error) {
+	return loginFailWindowScript.Run(ctx, s.redis, []string{key}, int64(window/time.Millisecond)).Int64()
+}
+
+// recordLoginFailure counts a failed attempt per IP, per global account (D1-14),
+// and per (username+IP) without revealing whether an account exists.
 func (s *Service) recordLoginFailure(ctx context.Context, userName, clientIP string) error {
+	normUser := normalizeAccountKey(userName)
+	clientIP = strings.TrimSpace(clientIP)
 	if clientIP != "" {
 		ipKey := fmt.Sprintf("%s:%s", loginIPFailKey, clientIP)
-		if n, err := s.redis.Incr(ctx, ipKey).Result(); err == nil && n == 1 {
-			_ = s.redis.Expire(ctx, ipKey, loginIPWindow).Err()
+		_, _ = s.incrFailWindow(ctx, ipKey, loginIPWindow)
+	}
+	accountLocked := false
+	if normUser != "" {
+		acctKey := fmt.Sprintf("%s:%s", loginAccountFailKey, normUser)
+		if acctN, err := s.incrFailWindow(ctx, acctKey, loginAccountWindow); err == nil && acctN >= loginAccountMaxFail {
+			accountLocked = true
+			_ = s.redis.Set(ctx, fmt.Sprintf("%s:%s", loginAccountLockKey, normUser), normUser, loginAccountLockTTL).Err()
+			_ = s.redis.Del(ctx, acctKey).Err()
 		}
 	}
-	// FIX 2026-11-22 (S8): 锁定维度改为"用户名+IP"，避免攻击者用错误密码定向锁死任意已知账号。
-	lockID := lockSubject(userName, clientIP)
+	// FIX 2026-11-22 (S8): 保留"用户名+IP"局部锁定（阈值 5），避免单 IP 误输即全局锁死；
+	// 同时叠加按账号维度的全局锁定兜底（D1-14，阈值 15），防止换 IP 无限爆破同一账号。
+	lockID := lockSubject(normUser, clientIP)
 	key := fmt.Sprintf("%s:%s", passwordErrKey, lockID)
-	n, _ := s.redis.Incr(ctx, key).Result()
-	if n == 1 {
-		_ = s.redis.Expire(ctx, key, 10*time.Minute).Err()
-	}
+	n, _ := s.incrFailWindow(ctx, key, 10*time.Minute)
 	if n > 5 {
 		_ = s.redis.Del(ctx, key).Err()
-		_ = s.redis.Set(ctx, fmt.Sprintf("%s:%s", accountLockKey, lockID), userName, 10*time.Minute).Err()
+		_ = s.redis.Set(ctx, fmt.Sprintf("%s:%s", accountLockKey, lockID), normUser, 10*time.Minute).Err()
+		if accountLocked {
+			return errors.New(loginAccountLockMsg)
+		}
 		return errors.New("10分钟内密码已输错超过5次，账号已锁定，请10分钟后再试")
+	}
+	if accountLocked {
+		return errors.New(loginAccountLockMsg)
 	}
 	return errors.New(loginFailMsg)
 }
 
 func (s *Service) LoginFromIP(ctx context.Context, userName, password, code, uuid string, captchaEnabled bool, clientIP string) (string, error) {
+	if s == nil || s.redis == nil || s.db == nil {
+		return "", errors.New("认证服务未就绪")
+	}
+	userName = strings.TrimSpace(userName)
+	clientIP = strings.TrimSpace(clientIP)
+	if userName == "" || password == "" {
+		return "", errors.New("用户名或密码不能为空")
+	}
+	normUser := normalizeAccountKey(userName)
 	if clientIP != "" {
 		if n, err := s.redis.Get(ctx, fmt.Sprintf("%s:%s", loginIPFailKey, clientIP)).Int64(); err == nil && n >= loginIPMaxFail {
 			return "", errors.New("登录失败次数过多，请10分钟后再试")
 		}
 	}
-	lock, _ := s.redis.Get(ctx, fmt.Sprintf("%s:%s", accountLockKey, lockSubject(userName, clientIP))).Result()
-	if lock != "" && subtle.ConstantTimeCompare([]byte(lock), []byte(userName)) == 1 {
+	if acctLock, _ := s.redis.Get(ctx, fmt.Sprintf("%s:%s", loginAccountLockKey, normUser)).Result(); acctLock != "" &&
+		subtle.ConstantTimeCompare([]byte(strings.ToLower(acctLock)), []byte(normUser)) == 1 {
+		return "", errors.New(loginAccountLockMsg)
+	}
+	if acctN, err := s.redis.Get(ctx, fmt.Sprintf("%s:%s", loginAccountFailKey, normUser)).Int64(); err == nil && acctN >= loginAccountMaxFail {
+		return "", errors.New(loginAccountLockMsg)
+	}
+	lock, _ := s.redis.Get(ctx, fmt.Sprintf("%s:%s", accountLockKey, lockSubject(normUser, clientIP))).Result()
+	if lock != "" && subtle.ConstantTimeCompare([]byte(strings.ToLower(lock)), []byte(normUser)) == 1 {
 		return "", errors.New("账号已锁定，请稍后再试")
 	}
 	if captchaEnabled {
@@ -263,15 +311,18 @@ func (s *Service) LoginFromIP(ctx context.Context, userName, password, code, uui
 	if user == nil {
 		// constant-ish time: still run a bcrypt compare to avoid a timing oracle
 		_ = bcrypt.CompareHashAndPassword([]byte("$2a$10$yhGaybKdlHbRgxVjm/1mBuERdVHFDs8HSaBdLpkFnVDne1QF8rTBa"), []byte(password))
-		return "", s.recordLoginFailure(ctx, userName, clientIP)
+		return "", s.recordLoginFailure(ctx, normUser, clientIP)
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)); err != nil {
-		return "", s.recordLoginFailure(ctx, userName, clientIP)
+		return "", s.recordLoginFailure(ctx, normUser, clientIP)
 	}
 	if user.Status == "1" {
 		return "", errors.New("用户已停用")
 	}
-	_ = s.redis.Del(ctx, fmt.Sprintf("%s:%s", passwordErrKey, lockSubject(userName, clientIP))).Err()
+	_ = s.redis.Del(ctx,
+		fmt.Sprintf("%s:%s", passwordErrKey, lockSubject(normUser, clientIP)),
+		fmt.Sprintf("%s:%s", loginAccountFailKey, normUser),
+	).Err()
 
 	sessionID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), user.UserID)
 	token, err := s.createToken(user, sessionID)
@@ -365,6 +416,11 @@ func (s *Service) InvalidateUser(ctx context.Context, userID int64) {
 	).Err()
 }
 
+// UserSessionsKey 返回用户活跃会话索引集合的 Redis Key（access_token / sync_token / open_token 共享）。
+func UserSessionsKey(userID int64) string {
+	return fmt.Sprintf("%s:%d", userSessionsKey, userID)
+}
+
 // lockSubject 返回登录失败计数 / 锁定所用的主体标识（S8：用户名+IP）。
 func lockSubject(userName, clientIP string) string {
 	if strings.TrimSpace(clientIP) == "" {
@@ -376,23 +432,112 @@ func lockSubject(userName, clientIP string) string {
 // trackSession 记录 user -> access_token key 的索引（S10）。
 // 集合 TTL 取 JWT 绝对有效期 + Redis 滑动有效期，保证不早于其中任一会话过期。
 func (s *Service) trackSession(ctx context.Context, userID int64, tokenKey string) {
-	setKey := fmt.Sprintf("%s:%d", userSessionsKey, userID)
-	pipe := s.redis.TxPipeline()
-	pipe.SAdd(ctx, setKey, tokenKey)
-	pipe.Expire(ctx, setKey, s.cfg.JWTExpire+s.cfg.JWTRedisExpire)
-	_, _ = pipe.Exec(ctx)
+	s.TrackUserSession(ctx, userID, tokenKey, s.cfg.JWTExpire+s.cfg.JWTRedisExpire)
 }
 
-// RevokeUserSessions 吊销用户全部已登录会话并清理权限 / 路由缓存（S10）。
-// 下游服务（trade-api、data-api、market-read、sfp-intel）同样校验 access_token:* 是否存在，因此会同步失效。
-func (s *Service) RevokeUserSessions(ctx context.Context, userID int64) {
-	if userID <= 0 {
+// TrackUserSession 将任意会话令牌 Key（access_token:* / sync_token:* / open_token:*）纳入 user_sessions:<uid>，
+// 且仅延长集合 TTL、不缩短已有长会话的索引 TTL。
+func (s *Service) TrackUserSession(ctx context.Context, userID int64, tokenKey string, ttl time.Duration) {
+	if s == nil || s.redis == nil || userID <= 0 || strings.TrimSpace(tokenKey) == "" {
 		return
 	}
-	setKey := fmt.Sprintf("%s:%d", userSessionsKey, userID)
-	keys, _ := s.redis.SMembers(ctx, setKey).Result()
-	keys = append(keys, fmt.Sprintf("%s:%d", accessTokenKey, userID), setKey)
-	_ = s.redis.Del(ctx, keys...).Err()
+	setKey := UserSessionsKey(userID)
+	_ = s.redis.SAdd(ctx, setKey, tokenKey).Err()
+	if ttl > 0 {
+		curTTL, err := s.redis.TTL(ctx, setKey).Result()
+		if err != nil || curTTL < ttl {
+			_ = s.redis.Expire(ctx, setKey, ttl).Err()
+		}
+	}
+}
+
+// tokenBelongsToUser 从 Redis 已存储的 JWT 字符串中解析 user_id，判断是否属于目标用户。
+func tokenBelongsToUser(rawToken string, userID int64) bool {
+	rawToken = strings.TrimSpace(rawToken)
+	if rawToken == "" || userID <= 0 {
+		return false
+	}
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(rawToken, claims); err != nil {
+		return false
+	}
+	switch v := claims["user_id"].(type) {
+	case string:
+		uid, err := parseInt64(strings.TrimSpace(v))
+		return err == nil && uid == userID
+	case float64:
+		return int64(v) == userID
+	case json.Number:
+		uid, err := v.Int64()
+		return err == nil && uid == userID
+	default:
+		return false
+	}
+}
+
+// findUserTokenKeys 通过非阻塞 SCAN 扫出指定前缀下归属于 userID 的令牌 Key（兜底清理未登记到 user_sessions 的 sync_token:* / open_token:*）。
+func (s *Service) findUserTokenKeys(ctx context.Context, userID int64, patterns ...string) []string {
+	if s == nil || s.redis == nil || userID <= 0 {
+		return nil
+	}
+	var matched []string
+	for _, pattern := range patterns {
+		var cursor uint64
+		for {
+			batch, nextCursor, err := s.redis.Scan(ctx, cursor, pattern, 100).Result()
+			if err != nil {
+				break
+			}
+			if len(batch) > 0 {
+				vals, merr := s.redis.MGet(ctx, batch...).Result()
+				if merr == nil {
+					for i, raw := range vals {
+						if tok, ok := raw.(string); ok && tokenBelongsToUser(tok, userID) {
+							matched = append(matched, batch[i])
+						}
+					}
+				}
+			}
+			cursor = nextCursor
+			if cursor == 0 {
+				break
+			}
+		}
+	}
+	return matched
+}
+
+// RevokeUserSessions 吊销用户全部已登录会话（含 access_token:*、sync_token:*、open_token:*）并清理权限 / 路由缓存（S10 / D1-13）。
+// 下游服务（trade-api、data-api、market-read、sfp-intel）同样校验对应令牌 Key 是否存在，因此会同步失效。
+func (s *Service) RevokeUserSessions(ctx context.Context, userID int64) {
+	if s == nil || s.redis == nil || userID <= 0 {
+		return
+	}
+	setKey := UserSessionsKey(userID)
+	members, _ := s.redis.SMembers(ctx, setKey).Result()
+	extra := s.findUserTokenKeys(ctx, userID, syncTokenPrefix+":*", openTokenPrefix+":*")
+	seen := make(map[string]struct{}, len(members)+len(extra)+2)
+	keys := make([]string, 0, len(members)+len(extra)+2)
+	addKey := func(k string) {
+		if k == "" {
+			return
+		}
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			keys = append(keys, k)
+		}
+	}
+	for _, k := range members {
+		addKey(k)
+	}
+	for _, k := range extra {
+		addKey(k)
+	}
+	addKey(fmt.Sprintf("%s:%d", accessTokenKey, userID))
+	addKey(setKey)
+	if len(keys) > 0 {
+		_ = s.redis.Del(ctx, keys...).Err()
+	}
 	s.InvalidateUser(ctx, userID)
 }
 

@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -29,10 +31,14 @@ var (
 		401: true, 402: true, 403: true, 408: true,
 		500: true, 502: true, 503: true, 504: true, 524: true, 529: true,
 	}
-	codeBlockRe     = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
-	thinkBlockRe    = regexp.MustCompile("(?is)<think>.*?</think>")
-	trailingCommaRe = regexp.MustCompile(`,\s*([}\]])`)
-	validDirections = map[string]bool{"利多": true, "利空": true, "中性": true}
+	codeBlockRe       = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
+	thinkBlockRe      = regexp.MustCompile("(?is)<think>.*?</think>")
+	trailingCommaRe   = regexp.MustCompile(`,\s*([}\]])`)
+	validDirections   = map[string]bool{"利多": true, "利空": true, "中性": true}
+	bearerSecretRe    = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._\-+/=]{8,}`)
+	skSecretRe        = regexp.MustCompile(`\bsk-[A-Za-z0-9_\-]{12,}\b`)
+	apiKeyParamRe     = regexp.MustCompile(`(?i)((?:api[_-]?key|access[_-]?token|secret|authorization)\s*[:=]\s*["']?)[^\s"',;}{]{6,}`)
+	upstreamErrMaxLen = 240
 )
 
 // ShouldFailover reports whether a non-rate-limit failure should fail over to the next model.
@@ -89,11 +95,58 @@ type AnalyzeResponse struct {
 }
 
 type Client struct {
-	http *http.Client
+	http     *http.Client
+	cbMu     sync.Mutex
+	breakers map[string]*llmwire.CircuitBreaker
 }
 
 func NewClient() *Client {
-	return &Client{http: httpx.NewLLMHTTPClient(300 * time.Second)}
+	return &Client{
+		http:     httpx.NewLLMHTTPClient(300 * time.Second),
+		breakers: map[string]*llmwire.CircuitBreaker{},
+	}
+}
+
+func (c *Client) breakerKey(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err == nil && u.Host != "" {
+		return strings.ToLower(u.Scheme + "://" + u.Host)
+	}
+	return strings.ToLower(strings.TrimSpace(rawURL))
+}
+
+func (c *Client) circuitBreakerFor(rawURL string) *llmwire.CircuitBreaker {
+	if c == nil {
+		return nil
+	}
+	key := c.breakerKey(rawURL)
+	c.cbMu.Lock()
+	defer c.cbMu.Unlock()
+	if c.breakers == nil {
+		c.breakers = map[string]*llmwire.CircuitBreaker{}
+	}
+	cb := c.breakers[key]
+	if cb == nil {
+		cb = llmwire.NewCircuitBreaker(llmwire.DefaultCircuitFailureThreshold, llmwire.DefaultCircuitOpenDuration)
+		c.breakers[key] = cb
+	}
+	return cb
+}
+
+// SanitizeUpstreamError redacts credential-like tokens and control characters
+// from upstream non-200 error bodies and truncates them to a safe length.
+func SanitizeUpstreamError(raw string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = upstreamErrMaxLen
+	}
+	s := strings.ReplaceAll(raw, "\x00", "")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = bearerSecretRe.ReplaceAllString(s, "${1}[REDACTED]")
+	s = skSecretRe.ReplaceAllString(s, "sk-[REDACTED]")
+	s = apiKeyParamRe.ReplaceAllString(s, "${1}[REDACTED]")
+	s = strings.Join(strings.Fields(s), " ")
+	return ClipRunes(s, maxRunes)
 }
 
 func (c *Client) Analyze(ctx context.Context, baseURL, apiKey, model string, news []NewsItem, temperature float64) AnalyzeResponse {
@@ -121,10 +174,11 @@ func (c *Client) Analyze(ctx context.Context, baseURL, apiKey, model string, new
 		return AnalyzeResponse{OK: false, Error: "模型调用过于频繁，请稍后再试", Code: 429, RetryAfter: retry}
 	}
 	if GatewayFailoverCodes[status] {
-		return AnalyzeResponse{OK: false, Error: fmt.Sprintf("网关错误 %d", status), Code: status, Raw: truncate(raw, 2000)}
+		return AnalyzeResponse{OK: false, Error: fmt.Sprintf("网关错误 %d", status), Code: status, Raw: SanitizeUpstreamError(raw, 500)}
 	}
 	if status >= 400 {
-		return AnalyzeResponse{OK: false, Error: fmt.Sprintf("http %d: %s", status, truncate(raw, 500)), Code: status, Raw: truncate(raw, 2000)}
+		safeErr := SanitizeUpstreamError(raw, upstreamErrMaxLen)
+		return AnalyzeResponse{OK: false, Error: fmt.Sprintf("http %d: %s", status, safeErr), Code: status, Raw: safeErr}
 	}
 	env, err := llmwire.DecodeNonStreamEnvelope(rawBytes)
 	if err != nil {

@@ -436,6 +436,13 @@ func TestAutoScanSellNotBlockedByLowConfOrZeroCashAndDistinguishesSides(t *testi
 
 func TestAutoScanPrefilterMaxSymbolsGroupedQuotesAndBuyAccounting(t *testing.T) {
 	ctx := context.Background()
+	et, _ := time.LoadLocation("America/New_York")
+	hkLoc, _ := time.LoadLocation("Asia/Hong_Kong")
+	usOpen := time.Date(2026, 6, 8, 10, 0, 0, 0, et)
+	hkOpen := time.Date(2026, 6, 8, 10, 0, 0, 0, hkLoc)
+
+	// 1) US regular session: first 3 opportunities are invalid (held BUY, duplicate today BUY, unheld SELL);
+	// maxSymbols=3 must keep the next 3 valid US opportunities (NVDA, META, AMZN) and skip HK closed session.
 	kv := newMemKV()
 	mr := &memRepo{
 		users:       []int{1},
@@ -447,8 +454,9 @@ func TestAutoScanPrefilterMaxSymbolsGroupedQuotesAndBuyAccounting(t *testing.T) 
 			{Symbol: "ALREADY", Market: "US"},
 			{Symbol: "NOHOLD", Market: "US"},
 			{Symbol: "NVDA", Market: "US"},
+			{Symbol: "META", Market: "US"},
+			{Symbol: "AMZN", Market: "US"},
 			{Symbol: "0700.HK", Market: "HK"},
-			{Symbol: "9988.HK", Market: "HK"},
 		},
 	}
 	broker := &fakeBroker{
@@ -458,43 +466,76 @@ func TestAutoScanPrefilterMaxSymbolsGroupedQuotesAndBuyAccounting(t *testing.T) 
 			{Symbol: "HELD.US", Quantity: 10, AvailableQuantity: 10, CostPrice: 100},
 		},
 		quotesByMkt: map[string][]tradeexec.Quote{
-			"US": {{Symbol: "NVDA.US", LastDone: 100}},
+			"US": {
+				{Symbol: "HELD.US", LastDone: 100},
+				{Symbol: "NVDA.US", LastDone: 100},
+				{Symbol: "META.US", LastDone: 200},
+				{Symbol: "AMZN.US", LastDone: 150},
+			},
 			"HK": {
 				{Symbol: "0700.HK", LastDone: 300},
-				{Symbol: "9988.HK", LastDone: 100},
 			},
 		},
 	}
-	// First 3 opportunities are invalid (held BUY, duplicate today BUY, unheld SELL);
-	// maxSymbols=3 must keep the next 3 valid opportunities (NVDA, 0700.HK, 9988.HK)!
 	strat := fakeStrategy{signals: []StrategySignal{
 		{Symbol: "HELD", Market: "US", Signal: "BUY", Confidence: 95, Score: 95, Price: 100},
 		{Symbol: "ALREADY", Market: "US", Signal: "BUY", Confidence: 92, Score: 92, Price: 100},
 		{Symbol: "NOHOLD", Market: "US", Signal: "SELL", Confidence: 90, Score: 90, Price: 100},
+		{Symbol: "0700.HK", Market: "HK", Signal: "BUY", Confidence: 89, Score: 89, Price: 300},
 		{Symbol: "NVDA", Market: "US", Signal: "BUY", Confidence: 88, Score: 88, Price: 100},
-		{Symbol: "0700.HK", Market: "HK", Signal: "BUY", Confidence: 85, Score: 85, Price: 300},
-		{Symbol: "9988.HK", Market: "HK", Signal: "BUY", Confidence: 82, Score: 82, Price: 100},
+		{Symbol: "META", Market: "US", Signal: "BUY", Confidence: 85, Score: 85, Price: 200},
+		{Symbol: "AMZN", Market: "US", Signal: "BUY", Confidence: 82, Score: 82, Price: 150},
 	}}
 
-	res, err := runWatchlistCycleWithStore(ctx, &Repo{mock: mr}, broker, strat, kv, EncKeys{}, 1, "balanced")
+	res, err := runWatchlistCycleAt(ctx, &Repo{mock: mr}, broker, strat, kv, EncKeys{}, 1, "balanced", usOpen)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res["submittedOrdersCount"] != 3 {
-		t.Fatalf("expected all 3 valid candidates submitted after filtering invalid ones, got %v skipped=%v", res["submittedOrdersCount"], res["skippedReasons"])
+		t.Fatalf("expected all 3 valid US candidates submitted after filtering invalid/closed ones, got %v skipped=%v", res["submittedOrdersCount"], res["skippedReasons"])
 	}
-	// Check market grouping in quoteCalls: US and HK queried separately
-	sawUS, sawHK := false, false
+	sawUS := false
 	for _, qc := range broker.quoteCalls {
-		if qc.market == "US" && len(qc.symbols) == 1 && qc.symbols[0] == "NVDA.US" {
+		if qc.market == "US" && len(qc.symbols) == 3 {
 			sawUS = true
 		}
+	}
+	if !sawUS {
+		t.Fatalf("expected grouped US candidate quote lookup, got %+v", broker.quoteCalls)
+	}
+
+	// 2) HK regular session: HK BUYs execute with grouped HK quote lookup while US BUY is blocked by regular session check.
+	brokerHK := &fakeBroker{
+		submitOK: true,
+		account:  tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 100000, AvailableCash: 100000}}},
+		quotesByMkt: map[string][]tradeexec.Quote{
+			"HK": {
+				{Symbol: "0700.HK", LastDone: 300},
+				{Symbol: "9988.HK", LastDone: 100},
+			},
+			"US": {{Symbol: "NVDA.US", LastDone: 100}},
+		},
+	}
+	stratHK := fakeStrategy{signals: []StrategySignal{
+		{Symbol: "NVDA", Market: "US", Signal: "BUY", Confidence: 90, Score: 90, Price: 100},
+		{Symbol: "0700.HK", Market: "HK", Signal: "BUY", Confidence: 85, Score: 85, Price: 300},
+		{Symbol: "9988.HK", Market: "HK", Signal: "BUY", Confidence: 82, Score: 82, Price: 100},
+	}}
+	resHK, err := runWatchlistCycleAt(ctx, &Repo{mock: mr}, brokerHK, stratHK, kv, EncKeys{}, 1, "balanced", hkOpen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resHK["submittedOrdersCount"] != 2 {
+		t.Fatalf("expected 2 HK candidates submitted during HK regular session, got %v skipped=%v", resHK["submittedOrdersCount"], resHK["skippedReasons"])
+	}
+	sawHK := false
+	for _, qc := range brokerHK.quoteCalls {
 		if qc.market == "HK" && len(qc.symbols) == 2 {
 			sawHK = true
 		}
 	}
-	if !sawUS || !sawHK {
-		t.Fatalf("expected separate RealtimeQuotes per market, got %+v", broker.quoteCalls)
+	if !sawHK {
+		t.Fatalf("expected grouped HK candidate quote lookup, got %+v", brokerHK.quoteCalls)
 	}
 }
 
@@ -522,8 +563,10 @@ func TestAutoScanLockAndStopLossCooldown(t *testing.T) {
 		account:  tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 20000, AvailableCash: 20000}}},
 		quotes:   []tradeexec.Quote{{Symbol: "AAPL.US", LastDone: 100}},
 	}
+	et, _ := time.LoadLocation("America/New_York")
+	usOpen := time.Date(2026, 6, 8, 10, 0, 0, 0, et)
 	strat := fakeStrategy{signals: []StrategySignal{{Symbol: "AAPL", Market: "US", Signal: "BUY", Confidence: 90, Score: 90, Price: 100}}}
-	res2, err := runWatchlistCycleWithStore(ctx, &Repo{mock: mr}, broker, strat, kv, EncKeys{}, 1, "balanced")
+	res2, err := runWatchlistCycleAt(ctx, &Repo{mock: mr}, broker, strat, kv, EncKeys{}, 1, "balanced", usOpen)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -867,7 +910,7 @@ func TestAutoScanDailyListSentimentGuardAndDynamicStopLoss(t *testing.T) {
 		{Symbol: "TSLA", Market: "US", Signal: "BUY", Confidence: 85, Score: 80, Price: 220},
 		{Symbol: "AAPL", Market: "US", Signal: "SELL", Confidence: 80, Score: 40, Price: 155},
 	}}
-	autoRes, err := runAutoTradeScanWithStore(ctx, &Repo{mock: mrAuto}, brokerAuto, stratAuto, newMemKV(), EncKeys{}, map[string]interface{}{"userId": 1})
+	autoRes, err := runAutoTradeScanAt(ctx, &Repo{mock: mrAuto}, brokerAuto, stratAuto, newMemKV(), EncKeys{}, map[string]interface{}{"userId": 1}, openET)
 	if err != nil {
 		t.Fatal(err)
 	}

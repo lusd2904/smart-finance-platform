@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-const DefaultTimezone = "Asia/Shanghai"
+const DefaultTimezone = "UTC"
 
 type Config struct {
 	ListenPort int
@@ -61,7 +61,7 @@ func envDurationSeconds(key string, fallback time.Duration) time.Duration {
 func Load() Config {
 	return Config{
 		ListenPort: envInt("SCHEDULER_PORT", envInt("WORKER_PORT", 9098)),
-		Timezone:   env("SCHEDULER_TZ", env("TZ", DefaultTimezone)),
+		Timezone:   env("SCHEDULER_TZ", DefaultTimezone),
 
 		RedisHost:     env("REDIS_HOST", "ruoyi-redis"),
 		RedisPort:     envInt("REDIS_PORT", 6379),

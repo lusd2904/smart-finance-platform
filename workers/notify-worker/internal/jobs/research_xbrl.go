@@ -122,11 +122,11 @@ func extractGAAPSeries(facts map[string]xbrlFactEntry, tags []string, unitPref [
 }
 
 func xbrlP4FlowSeries(facts map[string]xbrlFactEntry, tags, units []string) map[string]xbrlFactPoint {
-	type factPair struct {
-		q, ytd       xbrlFactPoint
-		hasQ, hasYTD bool
+	type factBucket struct {
+		q, ytd, ann            xbrlFactPoint
+		hasQ, hasYTD, hasAnn   bool
 	}
-	byEnd := map[string]factPair{}
+	byEnd := map[string]factBucket{}
 	for _, tag := range tags {
 		entry, ok := facts[tag]
 		if !ok {
@@ -141,20 +141,24 @@ func xbrlP4FlowSeries(facts map[string]xbrlFactEntry, tags, units []string) map[
 				if form != "10-Q" && form != "10-K" && form != "20-F" && form != "6-K" {
 					continue
 				}
-				end, e2 := time.Parse("2006-01-02", p.End[:10])
+				pEnd := p.End[:10]
+				end, e2 := time.Parse("2006-01-02", pEnd)
 				if e2 != nil {
 					continue
 				}
-				pair := byEnd[p.End[:10]]
+				isAnnualForm := form == "10-K" || form == "20-F" || strings.EqualFold(strings.TrimSpace(p.FP), "FY")
+				bucket := byEnd[pEnd]
 				if len(p.Start) < 10 {
-					// Some companyfacts points omit start; for 10-Q/6-K data the report
-					// end still identifies a direct quarter point.
-					if form == "10-Q" || form == "6-K" {
-						if !pair.hasQ || p.Filed > pair.q.Filed {
-							pair.q, pair.hasQ = p, true
+					if isAnnualForm {
+						if !bucket.hasAnn || p.Filed > bucket.ann.Filed {
+							bucket.ann, bucket.hasAnn = p, true
+						}
+					} else {
+						if !bucket.hasQ || p.Filed > bucket.q.Filed {
+							bucket.q, bucket.hasQ = p, true
 						}
 					}
-					byEnd[p.End[:10]] = pair
+					byEnd[pEnd] = bucket
 					continue
 				}
 				start, e1 := time.Parse("2006-01-02", p.Start[:10])
@@ -162,18 +166,24 @@ func xbrlP4FlowSeries(facts map[string]xbrlFactEntry, tags, units []string) map[
 					continue
 				}
 				dur := int(end.Sub(start).Hours() / 24)
-				if dur >= 70 && dur <= 125 {
-					if !pair.hasQ || p.Filed > pair.q.Filed {
-						pair.q = p
-						pair.hasQ = true
+				switch {
+				case dur >= 330 && dur <= 400:
+					// Full-year annual flow fact (10-K / 20-F / FY).
+					if !bucket.hasAnn || p.Filed > bucket.ann.Filed {
+						bucket.ann, bucket.hasAnn = p, true
 					}
-				} else if dur >= 150 && dur <= 400 {
-					if !pair.hasYTD || p.Filed > pair.ytd.Filed {
-						pair.ytd = p
-						pair.hasYTD = true
+				case dur >= 70 && dur <= 125:
+					// Standalone single-quarter flow fact.
+					if !bucket.hasQ || p.Filed > bucket.q.Filed {
+						bucket.q, bucket.hasQ = p, true
+					}
+				case dur >= 150 && dur <= 310:
+					// Intra-year YTD cumulative flow fact (e.g., 6m or 9m in 10-Q/6-K).
+					if !bucket.hasYTD || p.Filed > bucket.ytd.Filed {
+						bucket.ytd, bucket.hasYTD = p, true
 					}
 				}
-				byEnd[p.End[:10]] = pair
+				byEnd[pEnd] = bucket
 			}
 		}
 	}
@@ -182,37 +192,80 @@ func xbrlP4FlowSeries(facts map[string]xbrlFactEntry, tags, units []string) map[
 		ends = append(ends, end)
 	}
 	sort.Strings(ends)
+
 	out := map[string]xbrlFactPoint{}
-	prevYTD := map[int]float64{}
-	q1 := map[int]float64{}
+	// Key cumulative YTD baselines by fiscal-year start date (and FY when available)
+	// so both calendar-year and non-calendar-year issuers (e.g. AAPL/NVDA/MSFT)
+	// compute exact Q2=6m-Q1 and Q3=9m-6m single-quarter differences.
+	type ytdRecord struct {
+		end string
+		dur int
+		val float64
+	}
+	ytdByFiscalKey := map[string][]ytdRecord{}
+	fiscalKeyOf := func(p xbrlFactPoint) string {
+		startPrefix := ""
+		if len(p.Start) >= 10 {
+			startPrefix = p.Start[:10]
+		}
+		if p.FY > 0 {
+			return fmt.Sprintf("FY%d|%s", p.FY, startPrefix)
+		}
+		return "START|" + startPrefix
+	}
+	durDays := func(p xbrlFactPoint) int {
+		if len(p.Start) < 10 || len(p.End) < 10 {
+			return 0
+		}
+		st, e1 := time.Parse("2006-01-02", p.Start[:10])
+		en, e2 := time.Parse("2006-01-02", p.End[:10])
+		if e1 != nil || e2 != nil {
+			return 0
+		}
+		return int(en.Sub(st).Hours() / 24)
+	}
+
 	for _, end := range ends {
-		pair := byEnd[end]
-		dt, e := time.Parse("2006-01-02", end)
-		if e != nil {
-			continue
+		bucket := byEnd[end]
+		if bucket.hasAnn {
+			out[end+"|annual"] = bucket.ann
 		}
-		year, month := dt.Year(), dt.Month()
-		if pair.hasQ {
-			out[end+"|quarterly"] = pair.q
-			if month <= 3 {
-				q1[year] = pair.q.Val
+		if bucket.hasQ {
+			out[end+"|quarterly"] = bucket.q
+			if len(bucket.q.Start) >= 10 {
+				fk := fiscalKeyOf(bucket.q)
+				ytdByFiscalKey[fk] = append(ytdByFiscalKey[fk], ytdRecord{
+					end: end,
+					dur: durDays(bucket.q),
+					val: bucket.q.Val,
+				})
 			}
 		}
-		if pair.hasYTD && !pair.hasQ {
-			p := pair.ytd
-			switch month {
-			case 6:
-				if prior, ok := q1[year]; ok {
-					p.Val -= prior
+		if bucket.hasYTD {
+			fk := fiscalKeyOf(bucket.ytd)
+			curDur := durDays(bucket.ytd)
+			if !bucket.hasQ {
+				p := bucket.ytd
+				// Find the latest prior YTD (or Q1) record sharing the exact same fiscal start
+				// whose duration is roughly one quarter shorter (~60..125 days shorter).
+				bestIdx := -1
+				for i, rec := range ytdByFiscalKey[fk] {
+					if rec.end < end && curDur-rec.dur >= 60 && curDur-rec.dur <= 130 {
+						if bestIdx < 0 || rec.dur > ytdByFiscalKey[fk][bestIdx].dur {
+							bestIdx = i
+						}
+					}
 				}
-				prevYTD[year] = pair.ytd.Val
-			case 9:
-				if prior, ok := prevYTD[year]; ok {
-					p.Val -= prior
+				if bestIdx >= 0 {
+					p.Val = bucket.ytd.Val - ytdByFiscalKey[fk][bestIdx].val
+					out[end+"|quarterly"] = p
 				}
-				prevYTD[year] = pair.ytd.Val
 			}
-			out[end+"|quarterly"] = p
+			ytdByFiscalKey[fk] = append(ytdByFiscalKey[fk], ytdRecord{
+				end: end,
+				dur: curDur,
+				val: bucket.ytd.Val,
+			})
 		}
 	}
 	return out
@@ -445,12 +498,7 @@ func parseCompanyFactsPeriods(sym, filingURL string, raw []byte) ([]XBRLFinancia
 			if diffDays >= 325 && diffDays <= 405 {
 				periods[i].RevenueYoY = computeYoYIfMatch(periods[i].Revenue, periods[j].Revenue)
 				periods[i].NetIncomeYoY = computeYoYIfMatch(periods[i].NetIncome, periods[j].NetIncome)
-				if periods[i].EPSActual != nil && periods[j].EPSActual != nil && math.Abs(*periods[j].EPSActual) > 1e-4 {
-					// Proxy baseline prior-year EPS as baseline estimate if no external consensus stored yet
-					periods[i].EPSEstimate = optF64(*periods[j].EPSActual)
-					surp := ((*periods[i].EPSActual - *periods[j].EPSActual) / math.Abs(*periods[j].EPSActual)) * 100.0
-					periods[i].EPSSurprisePct = optF64(surp)
-				}
+				// 缺外部分析师一致预期时，eps_estimate 与 eps_surprise_pct 严格置空（严禁拿去年同期 EPS 冒充一致预期）。
 				break
 			}
 		}

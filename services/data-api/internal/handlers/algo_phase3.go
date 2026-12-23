@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/timeutil"
 )
 
@@ -17,8 +18,8 @@ func algoMissingTable(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "1146") || strings.Contains(msg, "doesn't exist") || strings.Contains(msg, "does not exist")
+	var mysqlErr *mysql.MySQLError
+	return errors.As(err, &mysqlErr) && mysqlErr.Number == 1146
 }
 func algoBadRequest(w http.ResponseWriter, msg string) {
 	writeEnvelope(w, http.StatusBadRequest, envelope{Code: 400, Msg: msg, Success: false, Time: timeutil.NowBeijingRFC()})
@@ -48,22 +49,32 @@ func (s *Server) AlgoDebateAB(w http.ResponseWriter, r *http.Request) {
 	query := `SELECT a.market,a.horizon,a.as_of AS asOf,a.window_days AS windowDays,a.sample_picks AS samplePicks,a.downgrade_count AS downgradeCount,a.pre_debate_avg_excess AS preDebateAvgExcess,a.post_debate_avg_excess AS postDebateAvgExcess,a.delta_alpha AS deltaAlpha,a.t_stat AS tStat,a.p_value AS pValue,a.debate_degraded AS debateDegraded,IFNULL(a.degrade_reason,'') AS degradeReason,IFNULL(a.detail_json,'{}') AS detailJson,DATE_FORMAT(DATE_ADD(a.update_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS updateTime
 FROM algo_debate_ab_attribution a JOIN (SELECT market,horizon,MAX(as_of) AS max_as_of FROM algo_debate_ab_attribution WHERE (?='' OR market=?) AND (?=0 OR horizon=?) GROUP BY market,horizon) l ON l.market=a.market AND l.horizon=a.horizon AND l.max_as_of=a.as_of WHERE (?='' OR a.market=?) AND (?=0 OR a.horizon=?) ORDER BY a.market,a.horizon`
 	rows, err := algoRows(r, s.DB.SQL(), query, m, m, h, h, m, m, h, h)
+	degraded := false
 	if algoMissingTable(err) {
-		Success(w, []map[string]interface{}{})
+		SuccessDegraded(w, []map[string]interface{}{})
 		return
 	}
 	if algoUnknownColumn(err) {
+		degraded = true
 		legacy := strings.Replace(query, ",a.debate_degraded AS debateDegraded,IFNULL(a.degrade_reason,'') AS degradeReason,IFNULL(a.detail_json,'{}') AS detailJson,DATE_FORMAT(DATE_ADD(a.update_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS updateTime", "", 1)
 		rows, err = algoRows(r, s.DB.SQL(), legacy, m, m, h, h, m, m, h, h)
 	}
 	if err != nil {
+		if algoMissingTable(err) || algoUnknownColumn(err) {
+			SuccessDegraded(w, []map[string]interface{}{})
+			return
+		}
 		slog.Error("algo debate-ab query failed", "err", err)
-		Success(w, []map[string]interface{}{})
+		algoInternalError(w, "辩论 A/B 归因查询失败")
 		return
 	}
 	for _, row := range rows {
 		row["debateDegraded"] = asBool(row["debateDegraded"])
 		row["detail"] = decodeJSONMap(row["detailJson"])
+	}
+	if degraded {
+		SuccessDegraded(w, rows)
+		return
 	}
 	Success(w, rows)
 }
@@ -80,13 +91,13 @@ func (s *Server) AlgoEventCalibration(w http.ResponseWriter, r *http.Request) {
 	}
 	query := `SELECT c.market,c.event_type AS eventType,c.as_of AS asOf,c.sample_count AS sampleCount,c.avg_excess_1d AS avgExcess1d,c.avg_excess_5d AS avgExcess5d,c.avg_excess_10d AS avgExcess10d,c.t_stat_5d AS tStat5d,c.recommended_weight AS recommendedWeight,c.recommended_half_life_hours AS recommendedHalfLifeHours,c.calibrated,IFNULL(c.detail_json,'{}') AS detailJson,c.update_time AS updateTime FROM sentiment_event_calibration c JOIN (SELECT market,event_type,MAX(as_of) AS max_as_of FROM sentiment_event_calibration WHERE (?='' OR market=?) GROUP BY market,event_type) l ON l.market=c.market AND l.event_type=c.event_type AND l.max_as_of=c.as_of WHERE (?='' OR c.market=?) AND (?=0 OR c.calibrated=1) ORDER BY c.market,c.event_type`
 	rows, err := algoRows(r, s.DB.SQL(), query, m, m, m, m, cal)
-	if algoMissingTable(err) {
-		Success(w, []map[string]interface{}{})
+	if algoMissingTable(err) || algoUnknownColumn(err) {
+		SuccessDegraded(w, []map[string]interface{}{})
 		return
 	}
 	if err != nil {
 		slog.Error("algo event-calibration query failed", "err", err)
-		Success(w, []map[string]interface{}{})
+		algoInternalError(w, "事件校准查询失败")
 		return
 	}
 	for _, row := range rows {
@@ -111,16 +122,22 @@ func (s *Server) AlgoEntityGraph(w http.ResponseWriter, r *http.Request) {
 	query := `SELECT ` + cols + `,IFNULL(source,'manual') AS source FROM symbol_entity_graph WHERE (?='' OR src_market=? OR dst_market=?) AND (?='' OR src_symbol=? OR dst_symbol=?) AND (?=0 OR enabled='1') ORDER BY src_market,src_symbol,relation_type,dst_market,dst_symbol LIMIT ?`
 	args := []interface{}{m, m, m, sym, sym, sym, enabled, clampInt(intQuery(q.Get("limit"), 100), 1, 500)}
 	rows, err := algoRows(r, s.DB.SQL(), query, args...)
+	degraded := false
 	if algoMissingTable(err) {
-		Success(w, []map[string]interface{}{})
+		SuccessDegraded(w, []map[string]interface{}{})
 		return
 	}
 	if algoUnknownColumn(err) {
+		degraded = true
 		rows, err = algoRows(r, s.DB.SQL(), `SELECT `+cols+` FROM symbol_entity_graph WHERE (?='' OR src_market=? OR dst_market=?) AND (?='' OR src_symbol=? OR dst_symbol=?) AND (?=0 OR enabled='1') ORDER BY src_market,src_symbol,relation_type,dst_market,dst_symbol LIMIT ?`, args...)
 	}
 	if err != nil {
+		if algoMissingTable(err) || algoUnknownColumn(err) {
+			SuccessDegraded(w, []map[string]interface{}{})
+			return
+		}
 		slog.Error("algo entity-graph query failed", "err", err)
-		Success(w, []map[string]interface{}{})
+		algoInternalError(w, "实体图谱查询失败")
 		return
 	}
 	for _, row := range rows {
@@ -128,6 +145,10 @@ func (s *Server) AlgoEntityGraph(w http.ResponseWriter, r *http.Request) {
 			row["source"] = "manual"
 		}
 		row["enabled"] = asBool(row["enabled"])
+	}
+	if degraded {
+		SuccessDegraded(w, rows)
+		return
 	}
 	Success(w, rows)
 }
@@ -142,13 +163,13 @@ func (s *Server) AlgoEntityGraphCandidates(w http.ResponseWriter, r *http.Reques
 	limit := clampInt(intQuery(q.Get("limit"), 50), 1, 200)
 	query := `SELECT id,src_symbol AS srcSymbol,src_market AS srcMarket,dst_symbol AS dstSymbol,dst_market AS dstMarket,relation_type AS relationType,suggested_weight AS suggestedWeight,cooccurrence_count AS cooccurrenceCount,return_corr AS returnCorr,IFNULL(evidence_json,'{}') AS evidenceJson,IFNULL(status,'pending') AS status,update_time AS updateTime FROM symbol_entity_graph_candidate WHERE (?='' OR status=?) AND (?='' OR src_market=? OR dst_market=?) ORDER BY cooccurrence_count DESC,id DESC LIMIT ?`
 	rows, err := algoRows(r, s.DB.SQL(), query, status, status, m, m, m, limit)
-	if algoMissingTable(err) {
-		Success(w, []map[string]interface{}{})
+	if algoMissingTable(err) || algoUnknownColumn(err) {
+		SuccessDegraded(w, []map[string]interface{}{})
 		return
 	}
 	if err != nil {
 		slog.Error("algo entity-graph candidates query failed", "err", err)
-		Success(w, []map[string]interface{}{})
+		algoInternalError(w, "实体图谱候选查询失败")
 		return
 	}
 	for _, row := range rows {

@@ -16,8 +16,8 @@
         <div class="brief-meta">
           <span v-if="b.sourceName" class="brief-source">{{ b.sourceName }}</span>
           <a
-            v-if="b.sourceLink"
-            :href="b.sourceLink"
+            v-if="sanitizeHttpUrl(b.sourceLink)"
+            :href="sanitizeHttpUrl(b.sourceLink)"
             target="_blank"
             rel="noopener noreferrer"
             class="brief-link"
@@ -33,6 +33,7 @@
 
 <script setup name="DashBriefingStream">
 import { sectionOk, sectionReason } from '../utils'
+import { sanitizeHttpUrl } from '@/utils/validate'
 
 const props = defineProps({
   section: { type: Object, default: null }

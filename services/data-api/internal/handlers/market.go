@@ -1,14 +1,17 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/sf"
 	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/kline"
 	"github.com/lusd2904/smart-finance-platform/services/market-read/pkg/response"
@@ -267,9 +270,44 @@ type overviewEntry struct {
 var (
 	overviewMu    sync.Mutex
 	overviewCache = map[string]overviewEntry{}
+	overviewSF    sf.Group[json.RawMessage]
 )
 
-const overviewTTL = 20 * time.Second
+const (
+	overviewTTL        = 20 * time.Second
+	overviewCacheMax   = 2000
+	overviewEvictBatch = 400
+)
+
+func evictOverviewCacheLocked(now time.Time) {
+	for k, entry := range overviewCache {
+		if now.Sub(entry.at) >= overviewTTL {
+			delete(overviewCache, k)
+		}
+	}
+	if len(overviewCache) < overviewCacheMax {
+		return
+	}
+	type agedKey struct {
+		key string
+		at  time.Time
+	}
+	items := make([]agedKey, 0, len(overviewCache))
+	for k, entry := range overviewCache {
+		items = append(items, agedKey{key: k, at: entry.at})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].at.Before(items[j].at) })
+	toEvict := len(overviewCache) - (overviewCacheMax - overviewEvictBatch)
+	if toEvict < 1 {
+		toEvict = 1
+	}
+	if toEvict > len(items) {
+		toEvict = len(items)
+	}
+	for i := 0; i < toEvict; i++ {
+		delete(overviewCache, items[i].key)
+	}
+}
 
 func overviewCacheParams(r *http.Request) (symbol, market, include string, limit int, key string) {
 	symbol = strings.ToUpper(pathParam(r.URL.Path, "/market/symbols/", "/overview"))
@@ -285,7 +323,7 @@ func overviewCacheParams(r *http.Request) (symbol, market, include string, limit
 }
 
 func (s *Server) SymbolOverview(w http.ResponseWriter, r *http.Request) {
-	_, _, _, _, key := overviewCacheParams(r)
+	symbol, market, include, limit, key := overviewCacheParams(r)
 	now := time.Now()
 	overviewMu.Lock()
 	if e, ok := overviewCache[key]; ok && now.Sub(e.at) < overviewTTL {
@@ -293,30 +331,38 @@ func (s *Server) SymbolOverview(w http.ResponseWriter, r *http.Request) {
 		Success(w, e.raw)
 		return
 	}
-	if len(overviewCache) > 2000 {
-		for k, entry := range overviewCache {
-			if now.Sub(entry.at) >= overviewTTL {
-				delete(overviewCache, k)
-			}
-		}
-		if len(overviewCache) > 2000 {
-			overviewCache = map[string]overviewEntry{}
-		}
-	}
 	overviewMu.Unlock()
-	data := s.symbolOverviewData(r)
-	if raw, err := json.Marshal(data); err == nil {
+
+	raw, err, _ := overviewSF.Do(key, func() (json.RawMessage, error) {
+		now := time.Now()
 		overviewMu.Lock()
-		overviewCache[key] = overviewEntry{raw: raw, at: time.Now()}
+		if e, ok := overviewCache[key]; ok && now.Sub(e.at) < overviewTTL {
+			overviewMu.Unlock()
+			return e.raw, nil
+		}
 		overviewMu.Unlock()
-		Success(w, json.RawMessage(raw))
+
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+		defer cancel()
+		data := s.symbolOverviewDataCtx(fetchCtx, symbol, market, include, limit)
+		encoded, merr := json.Marshal(data)
+		if merr != nil {
+			return nil, merr
+		}
+		overviewMu.Lock()
+		evictOverviewCacheLocked(time.Now())
+		overviewCache[key] = overviewEntry{raw: encoded, at: time.Now()}
+		overviewMu.Unlock()
+		return json.RawMessage(encoded), nil
+	})
+	if err == nil && len(raw) > 0 {
+		Success(w, raw)
 		return
 	}
-	Success(w, data)
+	Success(w, s.symbolOverviewDataCtx(r.Context(), symbol, market, include, limit))
 }
 
-func (s *Server) symbolOverviewData(r *http.Request) map[string]interface{} {
-	symbol, market, include, limit, _ := overviewCacheParams(r)
+func (s *Server) symbolOverviewDataCtx(ctx context.Context, symbol, market, include string, limit int) map[string]interface{} {
 	var (
 		instrument map[string]interface{}
 		bars       []kline.Bar
@@ -327,19 +373,19 @@ func (s *Server) symbolOverviewData(r *http.Request) map[string]interface{} {
 	go func() {
 		defer wg.Done()
 		if s != nil && s.DB != nil {
-			instrument, _ = s.DB.GetInstrumentBySymbol(r.Context(), symbol)
+			instrument, _ = s.DB.GetInstrumentBySymbol(ctx, symbol)
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		if s != nil && s.Influx != nil {
-			bars, _ = s.Influx.GetKlineSeries(r.Context(), market, symbol, "daily", "-1y", "now()", &limit)
+			bars, _ = s.Influx.GetKlineSeries(ctx, market, symbol, "daily", "-1y", "now()", &limit)
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		if s != nil && s.DB != nil {
-			latestAI, _ = s.DB.LatestAIAnalysis(r.Context(), symbol, market)
+			latestAI, _ = s.DB.LatestAIAnalysis(ctx, symbol, market)
 		}
 	}()
 	wg.Wait()
@@ -357,7 +403,7 @@ func (s *Server) symbolOverviewData(r *http.Request) map[string]interface{} {
 		"latestTrendScan":  nil,
 		"meta":             map[string]interface{}{"include": "core", "priceSource": "history"},
 	}
-	s.enrichSymbolDetail(r.Context(), symbol, market, core)
+	s.enrichSymbolDetail(ctx, symbol, market, core)
 	if include != "all" {
 		return core
 	}

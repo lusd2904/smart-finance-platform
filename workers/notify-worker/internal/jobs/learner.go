@@ -6,7 +6,9 @@ package jobs
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -474,6 +476,33 @@ func maxDiff(a, b map[string]float64) float64 {
 	return m
 }
 
+func lrnCryptoSeed() int64 {
+	var b [8]byte
+	if _, err := cryptorand.Read(b[:]); err == nil {
+		seed := int64(binary.LittleEndian.Uint64(b[:]) & 0x7fffffffffffffff)
+		if seed != 0 {
+			return seed
+		}
+	}
+	seed := time.Now().UnixNano() & 0x7fffffffffffffff
+	if seed == 0 {
+		return 1
+	}
+	return seed
+}
+
+func lrnResolvePromotedScoringMode(actMode string, weights map[string]float64) string {
+	if hasMultiWeights(weights) {
+		return factor.ModeCSNeutralV1
+	}
+	switch strings.TrimSpace(actMode) {
+	case "", factor.ModeLegacy, factor.ModeCSNeutralV1:
+		return factor.ModeCSNeutralV1
+	default:
+		return strings.TrimSpace(actMode)
+	}
+}
+
 func lrnP4ExploreWeights(cache *lrnCache, prior map[string]float64, seed int64) []map[string]float64 {
 	keys := []string{"trend", "priceAction", "momentum", "breakout", "volumeFlow", "reversion", "volatility", "liquidity", "fundamental", "sentiment", "sectorFlow"}
 	sort.Strings(keys)
@@ -481,9 +510,10 @@ func lrnP4ExploreWeights(cache *lrnCache, prior map[string]float64, seed int64) 
 		return nil
 	}
 	decay := math.Exp(math.Log(0.5) / 40.0)
-	means, weights := map[string]float64{}, map[string]float64{}
+	means, stdErrs, weights := map[string]float64{}, map[string]float64{}, map[string]float64{}
 	for _, key := range keys {
 		w := 0.0
+		dailyICs := make([]float64, 0, len(cache.days))
 		for i := 0; i < len(cache.days); i++ {
 			day := cache.days[i]
 			xs, ys := make([]float64, 0, len(day.Rows)), make([]float64, 0, len(day.Rows))
@@ -520,9 +550,23 @@ func lrnP4ExploreWeights(cache *lrnCache, prior map[string]float64, seed int64) 
 				}
 			}
 			ic := lrnP4Correlation(xs, ys)
+			if len(xs) >= 8 {
+				dailyICs = append(dailyICs, ic)
+			}
 			w = w*decay + ic*(1-decay)
 		}
 		means[key] = math.Max(0, w*math.Sqrt(252))
+		se := 0.20
+		if len(dailyICs) >= 2 {
+			_, sd := lrnMeanSD(dailyICs)
+			se = (sd * math.Sqrt(252)) / math.Sqrt(float64(len(dailyICs)))
+			if se < 0.05 {
+				se = 0.05
+			} else if se > 0.35 {
+				se = 0.35
+			}
+		}
+		stdErrs[key] = se
 	}
 	priorNorm := lrnP4NormalizeWeights(prior)
 	for _, lambda := range []float64{0.5} {
@@ -546,7 +590,7 @@ func lrnP4ExploreWeights(cache *lrnCache, prior map[string]float64, seed int64) 
 		armKeys := append([]string(nil), keys...)
 		draw := make(map[string]float64, len(keys))
 		for _, key := range armKeys {
-			draw[key] = math.Max(0, means[key]+rng.NormFloat64()*0.20)
+			draw[key] = math.Max(0, means[key]+rng.NormFloat64()*stdErrs[key])
 		}
 		sort.Slice(armKeys, func(i, j int) bool {
 			if draw[armKeys[i]] == draw[armKeys[j]] {
@@ -712,7 +756,7 @@ func (s *Service) learnerTune(ctx context.Context, mkt string, dry bool) (map[st
 		for idx, w := range lrnP4ExploreWeights(cache, aw, 0) {
 			add(fmt.Sprintf("ewmaIC:%d", idx+1), "", w, act.ScoringRule)
 		}
-		for idx, w := range lrnP4ExploreWeights(cache, aw, 0x4c524e5034) {
+		for idx, w := range lrnP4ExploreWeights(cache, aw, lrnCryptoSeed()) {
 			add(fmt.Sprintf("thompsonPair:%d", idx+1), "", w, act.ScoringRule)
 		}
 	}
@@ -934,10 +978,7 @@ func (s *Service) lrnPromote(ctx context.Context, mkt string, act PickModel, c *
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM algo_model_versions WHERE learner='pick_weights' AND market=? FOR UPDATE`, mkt).Scan(&ver); err != nil {
 		return 0, err
 	}
-	scoringMode := factor.ModeLegacy
-	if hasMultiWeights(c.Weights) {
-		scoringMode = factor.ModeCSNeutralV1
-	}
+	scoringMode := lrnResolvePromotedScoringMode(act.ScoringMode, c.Weights)
 	pj, _ := json.Marshal(map[string]interface{}{"preset": c.Name, "weights": c.Weights, "scoringRule": c.Rule, "scoringMode": scoringMode})
 	bm, _ := json.Marshal(map[string]interface{}{
 		"all": c.All, "h1": c.H1, "h2": c.H2,

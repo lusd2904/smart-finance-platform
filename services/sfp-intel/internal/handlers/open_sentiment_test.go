@@ -1,15 +1,23 @@
 package handlers
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/config"
+	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/store"
 )
 
 func TestOpenSentimentAuth(t *testing.T) {
@@ -214,5 +222,54 @@ func TestCanonicalQueryWhitelistsParameters(t *testing.T) {
 	reqSym := httptest.NewRequest(http.MethodGet, "/open/sentiment/symbols?junk=99&symbols=AAPL&limit=10", nil)
 	if got := canonicalQuery("/open/sentiment/symbols", reqSym); got != "limit=10&symbols=AAPL&" {
 		t.Fatalf("expected whitelisted symbols query, got %q", got)
+	}
+}
+
+func TestOpenSentimentDoesNotCacheStoreErrors(t *testing.T) {
+	sum := sha256.Sum256([]byte("err-tok"))
+	t.Setenv("OPEN_SENTIMENT_TOKEN_SHA256", hex.EncodeToString(sum[:]))
+	t.Setenv("OPEN_SENTIMENT_RATE_PER_MIN", "60")
+
+	var fail atomic.Bool
+	fail.Store(true)
+	db := sql.OpenDB(&stubSQLConnector{
+		queryFn: func(_ context.Context, _ string, _ []driver.NamedValue) (*stubSQLRows, error) {
+			if fail.Load() {
+				return nil, errors.New("mysql transient outage")
+			}
+			return &stubSQLRows{
+				cols: []string{"cluster_id", "event_type", "rep_title", "rep_source", "sentiment", "surprise", "novelty", "horizon_hours", "news_count", "source_count", "last_seen_at"},
+				rows: [][]driver.Value{{int64(7), "earnings", "业绩超预期", "reuters", 0.8, 0.5, 0.9, 24.0, int64(3), int64(2), time.Now().UTC()}},
+			}, nil
+		},
+	})
+	defer func() { _ = db.Close() }()
+
+	o := NewOpenSentiment(store.NewWithDB(db, &config.Config{}))
+
+	for _, path := range []string{"/open/sentiment/clusters?market=US", "/open/sentiment/impacts?market=US"} {
+		recFail := httptest.NewRecorder()
+		reqFail := httptest.NewRequest(http.MethodGet, path, nil)
+		reqFail.Header.Set("X-Sentiment-Token", "err-tok")
+		o.ServeHTTP(recFail, reqFail)
+		if recFail.Code != http.StatusBadGateway {
+			t.Fatalf("%s expected 502 on store error, got %d (%s)", path, recFail.Code, recFail.Body.String())
+		}
+		o.mu.Lock()
+		cachedCount := len(o.cache)
+		o.mu.Unlock()
+		if cachedCount != 0 {
+			t.Fatalf("%s store error must NEVER be cached, cache size=%d", path, cachedCount)
+		}
+	}
+
+	// Once DB recovers, /clusters succeeds and populates cache cleanly.
+	fail.Store(false)
+	recOK := httptest.NewRecorder()
+	reqOK := httptest.NewRequest(http.MethodGet, "/open/sentiment/clusters?market=US", nil)
+	reqOK.Header.Set("X-Sentiment-Token", "err-tok")
+	o.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK || !strings.Contains(recOK.Body.String(), "业绩超预期") {
+		t.Fatalf("expected 200 with real data after recovery, got %d (%s)", recOK.Code, recOK.Body.String())
 	}
 }

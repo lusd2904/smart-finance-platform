@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"testing"
 )
@@ -111,5 +112,93 @@ func TestWatchlistHighRiskRiskMarkerReturned(t *testing.T) {
 	(&Service{}).applyHighRiskEventVeto(row, []map[string]interface{}{{"highRisk": true, "sentiment": -1.0, "summary": "监管调查"}})
 	if row["recommendation"] != "观望" || !boolFrom(row["sentimentBlocked"], false) || !containsString(row["tags"].([]string), "高危事件否决") {
 		t.Fatalf("watchlist risk marker missing: %#v", row)
+	}
+}
+
+func TestWatchP4CorrelationAndPortfolioAlignByCommonTradeDate(t *testing.T) {
+	// Stock A (US) and Stock B (HK) have different market holidays, but identical returns
+	// on their 4 common trade dates and opposite noise on non-overlapping dates.
+	a := map[string]float64{
+		"2026-12-01": 0.01,
+		"2026-12-02": -0.02,
+		"2026-12-03": 0.05,  // US-only day (HK holiday)
+		"2026-12-04": 0.03,
+		"2026-12-07": -0.01,
+	}
+	b := map[string]float64{
+		"2026-12-01": 0.01,
+		"2026-12-02": -0.02,
+		"2026-12-04": 0.03,
+		"2026-12-05": -0.08, // HK-only day (US holiday)
+		"2026-12-07": -0.01,
+	}
+	rho, overlap := watchP4CorrelationByDate(a, b)
+	if overlap != 4 || math.Abs(rho-1.0) > 1e-9 {
+		t.Fatalf("expected exact intersection correlation 1.0 over 4 common days, got rho=%v overlap=%d", rho, overlap)
+	}
+
+	// Disjoint dates must yield 0 correlation instead of pairing mismatched days by tail index.
+	disjoint := map[string]float64{
+		"2026-11-01": 0.01,
+		"2026-11-02": -0.02,
+		"2026-11-03": 0.03,
+		"2026-11-04": -0.01,
+	}
+	if rhoDisjoint, ov := watchP4CorrelationByDate(a, disjoint); ov != 0 || rhoDisjoint != 0 {
+		t.Fatalf("disjoint dates must produce zero overlap/correlation, got rho=%v ov=%d", rhoDisjoint, ov)
+	}
+
+	items := []watchP4Item{
+		{market: "US", symbol: "AAPL", key: "US:AAPL"},
+		{market: "HK", symbol: "0700.HK", key: "HK:0700.HK"},
+	}
+	port := watchP4AlignedPortfolioReturns(items, map[string]map[string]float64{
+		"US:AAPL":    a,
+		"HK:0700.HK": b,
+	})
+	if len(port) != 4 {
+		t.Fatalf("expected 4 aligned portfolio return days, got %d (%v)", len(port), port)
+	}
+	want := []float64{0.01, -0.02, 0.03, -0.01}
+	for i := range want {
+		if math.Abs(port[i]-want[i]) > 1e-9 {
+			t.Fatalf("aligned portfolio return[%d] = %v, want %v", i, port[i], want[i])
+		}
+	}
+}
+
+func TestWatchP4PortfolioRiskEarningsClusterQueriesOnlyUSMarket(t *testing.T) {
+	var seenQuery string
+	var seenArgs []driver.NamedValue
+	conn := &p12Connector{
+		query: func(q string, args []driver.NamedValue) (driver.Rows, error, bool) {
+			if strings.Contains(q, "research_earnings_calendar") {
+				seenQuery = q
+				seenArgs = append([]driver.NamedValue(nil), args...)
+				return &symbolPhase3Rows{cols: []string{"cnt"}, data: [][]driver.Value{{int64(2)}}}, nil, true
+			}
+			return nil, nil, false
+		},
+	}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+	svc := &Service{db: db}
+	// First target is HK (old bug used targets[0].Market and skipped US or queried HK in US calendar).
+	risk := svc.watchP4PortfolioRisk(context.Background(), []watchlistTarget{
+		{Market: "HK", Symbol: "00700.HK"},
+		{Market: "US", Symbol: "AAPL"},
+		{Market: "CN", Symbol: "600519.SH"},
+		{Market: "US", Symbol: "NVDA"},
+	})
+	if intFrom(risk["earningsCluster7d"]) != 2 {
+		t.Fatalf("expected earningsCluster7d=2 for US subset, got %+v", risk)
+	}
+	if seenQuery == "" || len(seenArgs) != 2 {
+		t.Fatalf("expected earnings query with only 2 US symbols, got query=%q args=%+v", seenQuery, seenArgs)
+	}
+	for _, a := range seenArgs {
+		if a.Value != "AAPL" && a.Value != "NVDA" {
+			t.Fatalf("non-US symbol leaked into US earnings query: %+v", seenArgs)
+		}
 	}
 }

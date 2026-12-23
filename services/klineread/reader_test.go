@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -400,14 +402,14 @@ func TestSQLStoreAutoQFQAndPreventsDoubleAdjust(t *testing.T) {
 	db := sql.OpenDB(conn)
 	defer db.Close()
 
-	// 1. Default NewSQL adjusts unadjusted HK rows using split_factor (0.5 -> 400*0.5=200, vol=2000)
+	// 1. Default NewSQL uses AdjQFQTotal (price uses total_adj_factor 0.4 -> 400*0.4=160, volume uses split_factor 0.5 -> 2000)
 	r := NewSQL(db)
 	bars, err := r.QueryDaily(context.Background(), "HK", "0700.HK", "2026-01-01", "2026-01-05", nil)
 	if err != nil || len(bars) != 2 {
 		t.Fatalf("QueryDaily failed: bars=%d err=%v", len(bars), err)
 	}
-	if deref(bars[0].Close) != 200.0 || deref(bars[0].Volume) != 2000.0 {
-		t.Fatalf("expected QFQ split adjust close=200 vol=2000, got close=%v vol=%v", deref(bars[0].Close), deref(bars[0].Volume))
+	if deref(bars[0].Close) != 160.0 || deref(bars[0].Volume) != 2000.0 {
+		t.Fatalf("expected default AdjQFQTotal close=160 vol=2000, got close=%v vol=%v", deref(bars[0].Close), deref(bars[0].Volume))
 	}
 
 	// 2. Explicit AdjNone returns raw unadjusted prices without touching market_adj_factor
@@ -416,17 +418,17 @@ func TestSQLStoreAutoQFQAndPreventsDoubleAdjust(t *testing.T) {
 		t.Fatalf("AdjNone must return raw 400, got %v err=%v", deref(rawBars[0].Close), err)
 	}
 
-	// 3. Explicit AdjQFQTotal separates dividend price factor (0.4 -> 160) from split volume factor (0.5 -> 2000)
-	totReader := NewSQLWithAdj(db, AdjQFQTotal)
-	totBars, err := totReader.QueryDaily(context.Background(), "HK", "0700.HK", "2026-01-01", "2026-01-05", nil)
-	if err != nil || deref(totBars[0].Close) != 160.0 || deref(totBars[0].Volume) != 2000.0 {
-		t.Fatalf("AdjQFQTotal expected close=160 vol=2000, got close=%v vol=%v err=%v", deref(totBars[0].Close), deref(totBars[0].Volume), err)
+	// 3. Explicit AdjQFQSplit is respected (price uses split_factor 0.5 -> 200, volume -> 2000)
+	splitReader := NewSQLWithAdj(db, AdjQFQSplit)
+	splitBars, err := splitReader.QueryDaily(context.Background(), "HK", "0700.HK", "2026-01-01", "2026-01-05", nil)
+	if err != nil || deref(splitBars[0].Close) != 200.0 || deref(splitBars[0].Volume) != 2000.0 {
+		t.Fatalf("AdjQFQSplit expected close=200 vol=2000, got close=%v vol=%v err=%v", deref(splitBars[0].Close), deref(splitBars[0].Volume), err)
 	}
 
-	// 4. QueryDailyMany applies batch adjustment cleanly
+	// 4. QueryDailyMany applies default AdjQFQTotal batch adjustment cleanly
 	many, err := r.QueryDailyMany(context.Background(), "HK", []string{"0700.HK"}, "2026-01-01", 60)
-	if err != nil || len(many["0700.HK"]) != 2 || deref(many["0700.HK"][0].Close) != 200.0 {
-		t.Fatalf("QueryDailyMany expected adjusted close=200, got %+v err=%v", many, err)
+	if err != nil || len(many["0700.HK"]) != 2 || deref(many["0700.HK"][0].Close) != 160.0 || deref(many["0700.HK"][0].Volume) != 2000.0 {
+		t.Fatalf("QueryDailyMany expected default AdjQFQTotal close=160 vol=2000, got %+v err=%v", many, err)
 	}
 
 	// 5. Already adjusted US rows ("sina|qfq") must NEVER be double-adjusted
@@ -445,5 +447,111 @@ func TestSQLStoreAutoQFQAndPreventsDoubleAdjust(t *testing.T) {
 	missBars, err := NewSQL(missDB).QueryDaily(context.Background(), "CN", "600519.SH", "2026-01-01", "2026-01-05", nil)
 	if err != nil || deref(missBars[0].Close) != 400.0 {
 		t.Fatalf("missing adj table must gracefully return raw 400, got %v err=%v", deref(missBars[0].Close), err)
+	}
+}
+
+func TestApplyAdjFactorsAnchorsBeforeFirstFactorDate(t *testing.T) {
+	c0, c1, c2 := 1000.0, 1000.0, 100.0
+	v0, v1, v2 := 100.0, 100.0, 1000.0
+	bars := []Bar{
+		{Date: "2019-12-31", Close: &c0, Volume: &v0}, // strictly earlier than first factor date
+		{Date: "2020-01-02", Close: &c1, Volume: &v1}, // first factor date
+		{Date: "2026-01-02", Close: &c2, Volume: &v2}, // latest factor date (10:1 split)
+	}
+	priceFactors := map[string]float64{"2020-01-02": 0.08, "2026-01-02": 1.0}
+	splitFactors := map[string]float64{"2020-01-02": 0.10, "2026-01-02": 1.0}
+	adj := ApplyAdjFactorsWithSplits(bars, priceFactors, splitFactors, AdjQFQTotal)
+	// Earlier bar must anchor backward to firstFactor/latestFactor (0.08 price, 0.10 split),
+	// staying continuous with 2020-01-02 instead of creating a -92% phantom crash.
+	if deref(adj[0].Close) != 80.0 || deref(adj[1].Close) != 80.0 || deref(adj[2].Close) != 100.0 {
+		t.Fatalf("pre-first-factor close discontinuity: %v -> %v -> %v", deref(adj[0].Close), deref(adj[1].Close), deref(adj[2].Close))
+	}
+	if deref(adj[0].Volume) != 1000.0 || deref(adj[1].Volume) != 1000.0 || deref(adj[2].Volume) != 1000.0 {
+		t.Fatalf("pre-first-factor volume discontinuity: %v -> %v -> %v", deref(adj[0].Volume), deref(adj[1].Volume), deref(adj[2].Volume))
+	}
+}
+
+type minute1054StubConnector struct {
+	errOnTurnover error
+	turnoverCalls atomic.Int64
+	legacyCalls   atomic.Int64
+}
+
+func (c *minute1054StubConnector) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *minute1054StubConnector) Driver() driver.Driver                        { return nil }
+func (c *minute1054StubConnector) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
+func (c *minute1054StubConnector) Close() error                                 { return nil }
+func (c *minute1054StubConnector) Begin() (driver.Tx, error)                    { return nil, errors.New("unused") }
+func (c *minute1054StubConnector) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "turnover") {
+		c.turnoverCalls.Add(1)
+		return nil, c.errOnTurnover
+	}
+	c.legacyCalls.Add(1)
+	return &p4StubRows{
+		cols: []string{"bar_time_fmt", "open_price", "high_price", "low_price", "close_price", "volume"},
+		rows: []p4SqlRow{
+			{vals: []driver.Value{"2026-09-11 09:31", 100.0, 101.0, 99.0, 100.5, 500.0}},
+		},
+	}, nil
+}
+
+func TestQueryMinute1054ProbedOnceAndCached(t *testing.T) {
+	// 1. MySQL Error 1054 probes turnover once, falls back, and caches the missing-column state.
+	conn := &minute1054StubConnector{
+		errOnTurnover: errors.New("Error 1054 (42S22): Unknown column 'turnover' in 'field list'"),
+	}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+	r := NewSQL(db)
+
+	lim := 10
+	bars, err := r.QueryMinute(context.Background(), "US", "AAPL", "2026-09-11 09:30:00", "2026-09-11 10:00:00", &lim)
+	if err != nil || len(bars) != 1 || deref(bars[0].Close) != 100.5 {
+		t.Fatalf("first QueryMinute fallback failed: bars=%+v err=%v", bars, err)
+	}
+	if conn.turnoverCalls.Load() != 1 || conn.legacyCalls.Load() != 1 {
+		t.Fatalf("expected 1 turnover probe + 1 legacy query, got turnover=%d legacy=%d",
+			conn.turnoverCalls.Load(), conn.legacyCalls.Load())
+	}
+
+	// Subsequent concurrent requests must hit legacy directly with zero additional 1054 probes.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(useLimit bool) {
+			defer wg.Done()
+			var l *int
+			if useLimit {
+				v := 5
+				l = &v
+			}
+			got, qErr := r.QueryMinute(context.Background(), "US", "AAPL", "2026-09-11 09:30:00", "2026-09-11 10:00:00", l)
+			if qErr != nil || len(got) != 1 {
+				t.Errorf("cached QueryMinute failed: bars=%d err=%v", len(got), qErr)
+			}
+		}(i%2 == 0)
+	}
+	wg.Wait()
+	if conn.turnoverCalls.Load() != 1 {
+		t.Fatalf("expected turnover probe only once after caching 1054, got %d", conn.turnoverCalls.Load())
+	}
+	if conn.legacyCalls.Load() != 7 {
+		t.Fatalf("expected 7 total legacy queries, got %d", conn.legacyCalls.Load())
+	}
+
+	// 2. Non-1054 errors (e.g. deadlock / timeout) must fail fast without retrying legacy SQL.
+	deadlockConn := &minute1054StubConnector{
+		errOnTurnover: errors.New("Error 1213 (40001): Deadlock found when trying to get lock"),
+	}
+	deadlockDB := sql.OpenDB(deadlockConn)
+	defer deadlockDB.Close()
+	_, err = NewSQL(deadlockDB).QueryMinute(context.Background(), "US", "AAPL", "2026-09-11 09:30:00", "2026-09-11 10:00:00", nil)
+	if err == nil {
+		t.Fatal("expected non-1054 error to propagate without fallback")
+	}
+	if deadlockConn.turnoverCalls.Load() != 1 || deadlockConn.legacyCalls.Load() != 0 {
+		t.Fatalf("non-1054 error must not trigger legacy retry: turnover=%d legacy=%d",
+			deadlockConn.turnoverCalls.Load(), deadlockConn.legacyCalls.Load())
 	}
 }

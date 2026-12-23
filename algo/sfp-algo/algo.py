@@ -10,6 +10,7 @@ import math
 import os
 import re
 import statistics
+import subprocess
 import sys
 import time
 import traceback
@@ -134,6 +135,38 @@ def _chunks(seq, size=500):
 # ---------- 1. 选股回测 ----------
 # 双边交易成本（百分点：%）：含双边佣金、滑点及港股/A股卖出印花税
 BT_COST_PCT = {"US": 0.14, "HK": 0.24, "CN": 0.15}
+BENCH_SYMBOLS = {
+    "US": ("^GSPC", "SPY"),
+    "HK": ("HSI.HK", "^HSI", "02800.HK"),
+    "CN": ("000001.SH", "000300.SH"),
+}
+
+
+def _cn_limit_threshold(symbol="", name=""):
+    """A 股分板块涨跌停判定阈值（Q-09）：ST 4.8%、创/科 19.5%、北交所 29.5%、主板 9.5%。"""
+    if "ST" in str(name or "").upper():
+        return 0.048
+    code = str(symbol or "").strip().upper()
+    code = re.sub(r"\.(?:SH|SZ|BJ)$", "", code)
+    code = re.sub(r"^(?:SH|SZ|BJ)(?=\d)", "", code)
+    if code.startswith(("300", "301", "688", "689")):
+        return 0.195
+    if code.startswith(("4", "8", "920")):
+        return 0.295
+    return 0.095
+
+
+def _safe_adj_price(price, ratio, adj_series=None):
+    """安全复权价计算（Q-05）：避免 ratio=None 触发 price*None 崩溃；早于首因子日向后锚定。"""
+    px = float(price)
+    if ratio is not None and math.isfinite(float(ratio)) and float(ratio) > 0:
+        return px * float(ratio)
+    if adj_series:
+        f_first = float(adj_series[0][1])
+        f_latest = float(adj_series[-1][1])
+        if math.isfinite(f_first) and math.isfinite(f_latest) and f_first > 0 and f_latest > 0:
+            return px * (f_first / f_latest)
+    return px
 
 
 def closes(c, symbol, start):
@@ -171,6 +204,20 @@ def compound_range(series_dates, bench, start_excl, end_incl):
     if not end_incl or end_incl <= start_excl:
         return None
     lo = bisect.bisect_right(series_dates, start_excl)
+    hi = bisect.bisect_right(series_dates, end_incl)
+    if lo >= hi:
+        return None
+    r = 1.0
+    for i in range(lo, hi):
+        r *= 1.0 + bench[series_dates[i]] / 100.0
+    return (r - 1.0) * 100.0
+
+
+def compound_range_inclusive(series_dates, bench, start_incl, end_incl):
+    """按闭区间 [start_incl, end_incl] 严格对齐计算大盘复利基准收益(%)。"""
+    if not start_incl or not end_incl or end_incl < start_incl:
+        return None
+    lo = bisect.bisect_left(series_dates, start_incl)
     hi = bisect.bisect_right(series_dates, end_incl)
     if lo >= hi:
         return None
@@ -297,24 +344,33 @@ def adj_ratios_to_latest(adj_series, trade_dates, sources=None):
 
 
 def adjusted_daily_bars(bars, adj_series):
-    """将完整日线 OHLC 对齐最新基准；保留已前复权行及旧短元组的历史约定。"""
+    """将完整日线 OHLC 对齐最新基准；保留已前复权行及旧短元组的历史约定；早于首因子日安全锚定。"""
     ratios = adj_ratios_to_latest(adj_series, [b[0] for b in bars], [b[6] if len(b) > 6 else None for b in bars])
+    anchor_ratio = None
+    if adj_series:
+        f_first, f_latest = float(adj_series[0][1]), float(adj_series[-1][1])
+        if math.isfinite(f_first) and math.isfinite(f_latest) and f_first > 0 and f_latest > 0:
+            anchor_ratio = f_first / f_latest
     out = []
     for bar, ratio in zip(bars, ratios):
-        if len(bar) <= 6 or ratio is None or ratio == 1.0:
+        if len(bar) <= 6:
+            out.append(bar)
+            continue
+        eff_ratio = ratio if ratio is not None else anchor_ratio
+        if eff_ratio is None or eff_ratio == 1.0:
             out.append(bar)
             continue
         adjusted = list(bar)
         for i in (1, 2, 3, 4):
             if adjusted[i] is not None:
-                adjusted[i] *= ratio
+                adjusted[i] *= eff_ratio
         adjusted[6] = str(bar[6] or "") + "|qfq"
         out.append(tuple(adjusted))
     return out
 
 
-def _is_untradable_t1(bar, prev_close, market):
-    """判定 T+1 日线是否不可买入：停牌 (volume<=0) 或 A 股一字涨停板。"""
+def _is_untradable_t1(bar, prev_close, market, symbol="", name=""):
+    """判定 T+1 日线是否不可买入：停牌 (volume<=0) 或 A 股分板块一字涨停板（使用复权价判断）。"""
     if bar is None:
         return True
     op, cl = bar[1], bar[2]
@@ -328,17 +384,14 @@ def _is_untradable_t1(bar, prev_close, market):
         if hi is not None and lo is not None and hi > 0 and lo > 0:
             one_line = abs(hi - lo) <= 1e-6 * op and abs(op - cl) <= 1e-6 * op
             if one_line and prev_close is not None and prev_close > 0:
-                if (op / prev_close - 1.0) >= 0.095:
+                limit_pct = _cn_limit_threshold(symbol=symbol, name=name)
+                if (op / prev_close - 1.0) >= limit_pct:
                     return True
     return False
 
 
-def resolve_entry_price(sess, td, item_price, bars, adj_series=None, market=""):
-    """确定同源可成交入场价，消除前视偏差与除权混除失真。
-    收盘版强制以 T+1 开盘价成交，不可成交（未开盘/停牌/A股一字涨停）返回 (0.0, [])；
-    盘中版优先复权盘中价，否则退回 T+1 开盘价。
-    返回 (entry_price, after_bars)，其中 after_bars 为 trade_date > td 的日线序列。
-    """
+def _resolve_entry_with_mode(sess, td, item_price, bars, adj_series=None, market="", symbol="", name=""):
+    """确定同源可成交入场价及入场模式/入场日期，返回 (entry_price, after_bars, entry_mode, entry_date)。"""
     bars = adjusted_daily_bars(bars, adj_series) if bars else []
     prev_close = None
     after = []
@@ -355,7 +408,7 @@ def resolve_entry_price(sess, td, item_price, bars, adj_series=None, market=""):
 
     t1_bar = after[0] if after else None
     t1_open = t1_bar[1] if t1_bar and t1_bar[1] is not None and t1_bar[1] > 0 else None
-    t1_untradable = _is_untradable_t1(t1_bar, prev_close, market)
+    t1_untradable = _is_untradable_t1(t1_bar, prev_close, market, symbol=symbol, name=name)
     ratio = adj_ratio_to_latest(adj_series, td)
     raw_price = float(item_price)
     is_intraday = (sess or "").strip().lower() == "intraday"
@@ -364,19 +417,31 @@ def resolve_entry_price(sess, td, item_price, bars, adj_series=None, market=""):
         # 盘中版：若有复权因子，保留真实盘中价并乘以复权比对齐前复权日线；
         # 否则退回 T+1 可成交开盘价（禁止使用 T 日收盘价引发前视）。
         if ratio is not None:
-            return raw_price * ratio, after
+            return raw_price * ratio, after, "intraday", td
         if t1_open is not None and not t1_untradable:
-            return t1_open, after
-        return 0.0, []
+            return t1_open, after, "t1_open", t1_bar[0]
+        return 0.0, [], "", None
 
     # 收盘版：强制采用 T+1 开盘价，过滤尚未开盘、停牌与 A 股一字涨停样本。
     if t1_open is not None and not t1_untradable:
-        return t1_open, after
-    return 0.0, []
+        return t1_open, after, "t1_open", t1_bar[0]
+    return 0.0, [], "", None
 
 
-def _is_untradable_exit(bar, prev_close, market):
-    """退出日停牌或 A 股一字跌停时不能卖出。"""
+def resolve_entry_price(sess, td, item_price, bars, adj_series=None, market="", symbol="", name=""):
+    """确定同源可成交入场价，消除前视偏差与除权混除失真。
+    收盘版强制以 T+1 开盘价成交，不可成交（未开盘/停牌/A股一字涨停）返回 (0.0, [])；
+    盘中版优先复权盘中价，否则退回 T+1 开盘价。
+    返回 (entry_price, after_bars)，其中 after_bars 为 trade_date > td 的日线序列。
+    """
+    entry_price, after, _, _ = _resolve_entry_with_mode(
+        sess, td, item_price, bars, adj_series=adj_series, market=market, symbol=symbol, name=name
+    )
+    return entry_price, after
+
+
+def _is_untradable_exit(bar, prev_close, market, symbol="", name=""):
+    """退出日停牌或 A 股分板块一字跌停时不能卖出（使用复权价判断）。"""
     if bar is None:
         return True
     volume = bar[5] if len(bar) > 5 else None
@@ -385,16 +450,17 @@ def _is_untradable_exit(bar, prev_close, market):
     if str(market or "").upper() == "CN" and len(bar) > 4:
         high, low, close = bar[3], bar[4], bar[2]
         if high is not None and low is not None and close > 0 and prev_close and prev_close > 0:
-            if abs(high - low) <= 1e-6 * close and close / prev_close - 1.0 <= -0.095:
+            limit_pct = _cn_limit_threshold(symbol=symbol, name=name)
+            if abs(high - low) <= 1e-6 * close and close / prev_close - 1.0 <= -limit_pct:
                 return True
     return False
 
 
-def _find_exit_bar(after, k, market, entry_prev_close=None):
+def _find_exit_bar(after, k, market, entry_prev_close=None, symbol="", name=""):
     """从目标持有期退出日开始，最多顺延五个交易日寻找可卖收盘日。"""
     for idx in range(k - 1, min(len(after), k + 5)):
         prev_close = after[idx - 1][2] if idx > 0 else entry_prev_close
-        if not _is_untradable_exit(after[idx], prev_close, market):
+        if not _is_untradable_exit(after[idx], prev_close, market, symbol=symbol, name=name):
             return after[idx]
     return None
 
@@ -506,6 +572,7 @@ def backtest(c):
 
     benches = {}
     bench_dates = {}
+    bench_ohlc = {}
     daily_bars = {}
     adj_factors = {}
     for mkt, syms in mkt_syms.items():
@@ -513,8 +580,17 @@ def backtest(c):
         benches[mkt] = b
         bench_dates[mkt] = sorted(b)
         history_start = (dt.date.fromisoformat(mkt_min_td[mkt][:10]) - dt.timedelta(days=40)).isoformat()
-        daily_bars[mkt] = load_daily_bars_batch(c, mkt, syms, history_start)
+        bench_candidates = BENCH_SYMBOLS.get(str(mkt or "").upper(), ())
+        daily_bars[mkt] = load_daily_bars_batch(c, mkt, set(syms) | set(bench_candidates), history_start)
         adj_factors[mkt] = load_adj_factors_batch(c, mkt, syms, mkt_min_td[mkt])
+        # 选取首个有日线数据的基准指数 OHLC，用于与个股入场 Open / 出场 Close 精确对齐（Q-09）
+        mkt_bench_bars = {}
+        for bsym in bench_candidates:
+            bbars = daily_bars[mkt].get(bsym)
+            if bbars:
+                mkt_bench_bars = {bar[0]: (bar[1], bar[2]) for bar in bbars}
+                break
+        bench_ohlc[mkt] = mkt_bench_bars
 
     now = NOW()
     bt_cols = table_columns(c, "algo_pick_backtest")
@@ -526,33 +602,49 @@ def backtest(c):
         mkt = im or pm
         b = benches.get(mkt, {})
         bdates = bench_dates.get(mkt, [])
+        b_ohlc = bench_ohlc.get(mkt, {})
         bars = daily_bars.get(mkt, {}).get(sym, [])
         sym_adj = adj_factors.get(mkt, {}).get(sym)
 
-        entry_price, after = resolve_entry_price(sess, td_s, price, bars, sym_adj, market=mkt)
+        entry_price, after, entry_mode, entry_date = _resolve_entry_with_mode(
+            sess, td_s, price, bars, sym_adj, market=mkt, symbol=sym, name=name
+        )
         cost_pct = _backtest_cost_pct(bars, td_s, mkt)
         adjusted = adjusted_daily_bars(bars, sym_adj)
-        prior_closes = [bar[2] for bar in adjusted if bar[0] <= td_s]
+        prior_cutoff = entry_date if (entry_mode == "t1_open" and entry_date) else td_s
+        prior_closes = [bar[2] for bar in adjusted if (bar[0] < prior_cutoff if entry_mode == "t1_open" and entry_date else bar[0] <= td_s)]
         entry_prev_close = prior_closes[-1] if prior_closes else None
+
+        def _aligned_bench_ret(end_d):
+            if entry_mode == "t1_open" and entry_date:
+                # 优先使用基准指数真实 entry_date Open -> end_d Close，彻底消除隔夜跳空与停牌顺延错配
+                b_in = b_ohlc.get(entry_date)
+                b_out = b_ohlc.get(end_d)
+                if b_in and b_in[0] and b_in[0] > 0 and b_out and b_out[1] and b_out[1] > 0:
+                    return (b_out[1] / b_in[0] - 1.0) * 100.0
+                return compound_range_inclusive(bdates, b, entry_date, end_d)
+            b_in = b_ohlc.get(td_s)
+            b_out = b_ohlc.get(end_d)
+            if b_in and b_in[1] and b_in[1] > 0 and b_out and b_out[1] and b_out[1] > 0:
+                return (b_out[1] / b_in[1] - 1.0) * 100.0
+            return compound_range(bdates, b, td_s, end_d)
 
         def ret_and_bench(k):
             if len(after) >= k and entry_price > 0:
-                exit_k = k + 1 if mkt == "CN" and (sess or "").strip().lower() != "intraday" and k == 1 else k
+                exit_k = k + 1 if mkt == "CN" and entry_mode != "intraday" and k == 1 else k
                 if len(after) < exit_k:
                     exit_bar = None
                 else:
-                    exit_bar = _find_exit_bar(after, exit_k, mkt, entry_prev_close)
+                    exit_bar = _find_exit_bar(after, exit_k, mkt, entry_prev_close, symbol=sym, name=name)
                 if exit_bar is None:
-                    b_fallback = compound(bdates, b, td_s, k)
-                    return None, (round(b_fallback, 4) if b_fallback is not None else None)
+                    return None, None
                 end_d = exit_bar[0]
                 exit_close = exit_bar[2]
                 raw_ret = (exit_close / entry_price - 1.0) * 100.0
                 r_val = round(raw_ret - cost_pct, 4)
-                b_val = compound_range(bdates, b, td_s, end_d)
+                b_val = _aligned_bench_ret(end_d)
                 return r_val, (round(b_val, 4) if b_val is not None else None)
-            b_fallback = compound(bdates, b, td_s, k)
-            return None, (round(b_fallback, 4) if b_fallback is not None else None)
+            return None, None
 
         r1, b1 = ret_and_bench(1)
         r5, b5 = ret_and_bench(5)
@@ -2095,13 +2187,15 @@ def _compute_divergences(c, today, current_scores):
     if not syms or not price_cols:
         return out
     market_expr = "COALESCE(market,'')" if "market" in price_cols else "''"
+    has_source = "source" in price_cols
+    source_expr = ", source" if has_source else ""
     closes_map = {}
     for batch in _chunks(syms, 200):
         ph = ",".join(["%s"] * len(batch))
         try:
             rows = q(
                 c,
-                f"SELECT symbol, trade_date, close_price, {market_expr} FROM market_price_history_daily "
+                f"SELECT symbol, trade_date, close_price, {market_expr}{source_expr} FROM market_price_history_daily "
                 f"WHERE trade_date >= DATE_SUB(%s, INTERVAL 10 DAY) AND trade_date <= %s "
                 f"AND close_price > 0 AND symbol IN ({ph}) ORDER BY symbol, trade_date DESC",
                 [str(today), str(today), *batch],
@@ -2109,31 +2203,44 @@ def _compute_divergences(c, today, current_scores):
         except (pymysql.MySQLError, RuntimeError):
             break
         for row in rows:
-            if len(row) >= 4: sym, _td, cl, mkt = row[0], row[1], row[2], row[3]
-            else: mkt, sym, _td, cl = "", row[0], row[1], row[2]
+            if has_source and len(row) >= 5:
+                sym, _td, cl, mkt, src = row[0], row[1], row[2], row[3], row[4]
+            elif len(row) >= 4:
+                sym, _td, cl, mkt, src = row[0], row[1], row[2], row[3], None
+            else:
+                mkt, sym, _td, cl, src = "", row[0], row[1], row[2], None
             key = _resolve_score_key(sym, mkt, current_scores)
-            if not key: continue
-            closes_map.setdefault(key, []).append((str(_td), float(cl)))
+            if not key:
+                continue
+            closes_map.setdefault(key, []).append((str(_td), float(cl), src))
+    try:
+        adj_min_td = (dt.date.fromisoformat(str(today)[:10]) - dt.timedelta(days=12)).isoformat()
+    except ValueError:
+        adj_min_td = str(today)
     adj = {}
     for market in {key[0] for key in current_scores}:
         keys = [key[1] for key in current_scores if key[0] == market]
         try:
-            adj.update({(market, sym): vals for sym, vals in load_adj_factors_batch(c, market, keys, str(today)).items()})
+            adj.update({(market, sym): vals for sym, vals in load_adj_factors_batch(c, market, keys, adj_min_td).items()})
         except (pymysql.MySQLError, RuntimeError):
             pass
     for key, cur_score in current_scores.items():
         daily = closes_map.get(key, [])
         if len(daily) < 2:
             continue
-        daily.sort()
+        daily.sort(key=lambda item: item[0])
         factors = adj.get(key)
         if factors:
-            daily = [(day, price * adj_ratio_to_latest(factors, day)) for day, price in daily]
-        closes = [price for _day, price in daily if price > 0]
-        if len(closes) < 2: continue
+            ratios = adj_ratios_to_latest(factors, [d for d, _, _ in daily], [s for _, _, s in daily])
+            closes = [_safe_adj_price(price, ratio, factors) for (_day, price, _src), ratio in zip(daily, ratios)]
+        else:
+            closes = [price for _day, price, _src in daily]
+        closes = [price for price in closes if math.isfinite(price) and price > 0]
+        if len(closes) < 2:
+            continue
         horizon = 3 if len(closes) >= 4 else 1
-        chg_pct = 100.0 * (closes[-1] / closes[-1-horizon] - 1.0)
-        returns = [closes[i] / closes[i-1] - 1.0 for i in range(1, len(closes)) if closes[i-1] > 0]
+        chg_pct = 100.0 * (closes[-1] / closes[-1 - horizon] - 1.0)
+        returns = [closes[i] / closes[i - 1] - 1.0 for i in range(1, len(closes)) if closes[i - 1] > 0]
         vol = statistics.pstdev(returns) if len(returns) >= 3 else 0.01
         vol = max(vol, 0.005)
         sent_z = max(-3.0, min(3.0, cur_score / 33.3))
@@ -2205,6 +2312,8 @@ def mine_entity_graph_candidates(c, lookback_days=90, min_cooccurrence=2):
 def _load_symbol_returns(c, keys, lookback_days=61):
     cols = table_columns(c, "market_price_history_daily")
     if not {"symbol", "trade_date", "close_price"}.issubset(cols): return {}
+    has_source = "source" in cols
+    source_expr = ",source" if has_source else ""
     out = {}
     by_market = {}
     for market, symbol in keys: by_market.setdefault(market, set()).add(symbol)
@@ -2212,27 +2321,38 @@ def _load_symbol_returns(c, keys, lookback_days=61):
         for batch in _chunks(sorted(symbols), 300):
             try:
                 ph=','.join(['%s']*len(batch))
-                rows=q(c,f"SELECT symbol,trade_date,close_price FROM market_price_history_daily WHERE COALESCE(market,'')=%s AND symbol IN ({ph}) AND trade_date >= DATE_SUB(CURDATE(), INTERVAL {int(lookback_days)} DAY) AND close_price>0 ORDER BY symbol,trade_date DESC",[market,*batch])
+                rows=q(c,f"SELECT symbol,trade_date,close_price{source_expr} FROM market_price_history_daily WHERE COALESCE(market,'')=%s AND symbol IN ({ph}) AND trade_date >= DATE_SUB(CURDATE(), INTERVAL {int(lookback_days)} DAY) AND close_price>0 ORDER BY symbol,trade_date DESC",[market,*batch])
             except (pymysql.MySQLError, RuntimeError):
                 rows=[]
             if rows and len(rows[0]) == 2:
                 # legacy cursor stubs sometimes expose the old per-symbol row shape
+                expanded = []
                 for symbol in batch:
                     try: legacy=q(c,"SELECT trade_date,close_price FROM market_price_history_daily WHERE symbol=%s AND COALESCE(market,'')=%s AND close_price>0 ORDER BY trade_date DESC LIMIT 61",(symbol,market))
                     except (pymysql.MySQLError,RuntimeError): legacy=[]
-                    rows.extend((symbol,*r) for r in legacy)
+                    expanded.extend((symbol,*r) for r in legacy)
+                rows = expanded
             grouped={s:[] for s in batch}
             for row in rows:
                 if len(row)>=3 and str(row[0]).upper() in grouped:
                     day,price=row[1],row[2]
-                    if price and float(price)>0: grouped[str(row[0]).upper()].append((str(day),float(price)))
-            adj=load_adj_factors_batch(c,market,batch,(dt.date.today()-dt.timedelta(days=lookback_days+2)).isoformat())
+                    src = row[3] if (has_source and len(row) >= 4) else None
+                    if price and float(price)>0:
+                        grouped[str(row[0]).upper()].append((str(day),float(price),src))
+            adj=load_adj_factors_batch(c,market,batch,(NOW().date()-dt.timedelta(days=lookback_days+2)).isoformat())
             for symbol,closes in grouped.items():
-                closes.reverse()
+                closes.sort(key=lambda item: item[0])
                 factors=adj.get(symbol)
                 if factors:
-                    closes=[(day,price*adj_ratio_to_latest(factors,day)) for day,price in closes]
-                out[(market,symbol)]={closes[i][0]:closes[i][1]/closes[i-1][1]-1.0 for i in range(1,len(closes))}
+                    ratios=adj_ratios_to_latest(factors,[d for d,_,_ in closes],[s for _,_,s in closes])
+                    adj_closes=[(day,_safe_adj_price(price,ratio,factors)) for (day,price,_src),ratio in zip(closes,ratios)]
+                else:
+                    adj_closes=[(day,price) for day,price,_src in closes]
+                out[(market,symbol)]={
+                    adj_closes[i][0]: adj_closes[i][1] / adj_closes[i-1][1] - 1.0
+                    for i in range(1, len(adj_closes))
+                    if adj_closes[i-1][1] > 0 and adj_closes[i][1] > 0
+                }
     return out
 
 
@@ -2299,10 +2419,8 @@ def symsent(c):
         age = _effective_decay_hours(eff_t, now, key[0])
         w = math.exp(-age / 24.0) * sw
         a = acc.setdefault(key, {"m": key[0], "n": name, "s": 0.0, "w": 0.0, "c": 0, "mentions": 0, "pols": [], "t": (eff_t, title)})
-        # polarity() is normalized with a Bayesian denominator; invert that shrinkage here
-        # before applying the independent per-symbol prior below.
-        signal = math.copysign(abs(pol) / max(0.05, 1.0 - 2.0 * abs(pol)), pol) if pol else 0.0
-        signal = max(-1.0, min(1.0, signal))
+        # Q-10: 直接使用有上界的原始单调极性 pol，消除 1 - 2*|pol| 伪反演导致的过饱和失真
+        signal = max(-1.0, min(1.0, float(pol))) if pol else 0.0
         a["s"] += signal * w
         a["w"] += w * (0.35 if abs(pol) < 1e-12 else 1.0)
         a["mentions"] += 1
@@ -2851,8 +2969,9 @@ def _load_symbol_turnover_history(c, market, trade_date, symbols):
     return hist
 
 def intraday_progress(market, snap_time):
-    """盘中 U 型成交进度；开收盘更活跃，午间休市不计入 CN/HK 交易时长。"""
-    zone, close_h, close_m = MARKET_SESSION.get(str(market or "").upper(), (TZ_UTC, 16, 0))
+    """盘中经验 U 型累计成交进度（Q-10）：开盘 30m ~0.25、午盘 ~0.55、尾盘 30m 加速至 1.0。"""
+    mkt = str(market or "").upper()
+    zone, close_h, close_m = MARKET_SESSION.get(mkt, (TZ_UTC, 16, 0))
     ts = _to_utc_naive(snap_time)
     if ts is None:
         return 1.0
@@ -2861,19 +2980,42 @@ def intraday_progress(market, snap_time):
     close = close_h * 60 + close_m
     if local.weekday() >= 5 or minute >= close:
         return 1.0
-    if str(market).upper() == "CN":
-        if minute < 570: return 0.12
-        if minute <= 690: progress = (minute - 570) / 120 * 0.5
-        elif minute < 780: progress = 0.5
-        else: progress = 0.5 + min(1.0, (minute - 780) / 120) * 0.5
-    elif str(market).upper() == "HK":
-        if minute < 570: return 0.12
-        if minute <= 720: progress = (minute - 570) / 150 * 0.5
-        elif minute < 780: progress = 0.5
-        else: progress = 0.5 + min(1.0, (minute - 780) / 180) * 0.5
+    if minute < 570:
+        return 0.05
+    if mkt == "CN":
+        total_mins, midday_mins = 240.0, 120.0
+        if minute <= 690:
+            elapsed = float(minute - 570)
+        elif minute < 780:
+            elapsed = 120.0
+        else:
+            elapsed = 120.0 + min(120.0, float(minute - 780))
+    elif mkt == "HK":
+        total_mins, midday_mins = 330.0, 150.0
+        if minute <= 720:
+            elapsed = float(minute - 570)
+        elif minute < 780:
+            elapsed = 150.0
+        else:
+            elapsed = 150.0 + min(180.0, float(minute - 780))
     else:
-        progress = min(1.0, max(0.0, (minute - 570) / max(1, close - 570)))
-    return max(0.12, min(1.0, 0.12 + 0.88 * (progress ** 1.6)))
+        total_mins = float(max(60, close - 570))
+        midday_mins = total_mins * 0.5
+        elapsed = min(total_mins, max(0.0, float(minute - 570)))
+    # 经验 U 型累计曲线分段锚点：t=0 -> 0.05, t=30m -> 0.25, t=midday -> 0.55, t=close-30m -> 0.78, t=close -> 1.00
+    knots = (
+        (0.0, 0.05),
+        (30.0, 0.25),
+        (midday_mins, 0.55),
+        (max(midday_mins + 1.0, total_mins - 30.0), 0.78),
+        (total_mins, 1.00),
+    )
+    for (t0, y0), (t1, y1) in zip(knots, knots[1:]):
+        if elapsed <= t1:
+            span = max(t1 - t0, 1e-9)
+            frac = max(0.0, min(1.0, (elapsed - t0) / span))
+            return round(y0 + (y1 - y0) * frac, 4)
+    return 1.0
 
 def robust_mad_z(value, history):
     if not history: return None
@@ -2979,9 +3121,9 @@ def micro_features(bars):
     support = sum(b[5] for b in clean if b[4] >= vwap)/total_vol if total_vol else 0.0
     rets = [math.log(clean[i][4]/clean[i-1][4]) for i in range(1,n) if clean[i-1][4]>0]
     rv = sum(r*r for r in rets); bv = (math.pi/2)*sum(abs(rets[i])*abs(rets[i-1]) for i in range(1,len(rets)))
-    jump = math.sqrt(max(0.0, rv-bv)) * 100.0
+    jump = math.sqrt(max(0.0, rv-bv))
     hhi = sum((b[5]/total_vol)**2 for b in clean) if total_vol else 0.0
-    score = max(-50.0,min(50.0, div*2.0 + dev*3.0 + (support-.5)*40.0 - jump*2.0 - hhi*10.0))
+    score = max(-50.0,min(50.0, div*2.0 + dev*3.0 + (support-.5)*40.0 - jump*100.0 - hhi*10.0))
     return {"open30_ret": round(op_ret,6), "close30_ret": round(close_ret,6), "open_close_div": round(div,6), "vwap_dev_pct": round(dev,6), "vwap_support_ratio": round(support,6), "realized_jump_vol": round(jump,6), "vol_concentration_hhi": round(hhi,6), "micro_score": round(score,4)}
 
 
@@ -3008,27 +3150,80 @@ def apply_micro_anomaly_type(kind, open_close_div, vwap_dev_pct):
 
 
 def micro(c):
-    cols = table_columns(c, "market_microstructure_daily")
-    required = {"market","symbol","trade_date","bar_count","open30_ret","close30_ret","open_close_div","vwap_dev_pct","vwap_support_ratio","realized_jump_vol","vol_concentration_hhi","micro_score"}
-    minute_cols = table_columns(c, "market_price_history_minute")
-    if not required.issubset(cols) or not {"market","symbol","trade_date","bar_time","open_price","high_price","low_price","close_price","volume"}.issubset(minute_cols):
-        return "micro rows=0 (schema unavailable)"
-    today = NOW().date(); start = (today-dt.timedelta(days=5)).isoformat()
-    rows=[]
-    for mkt in ("US","HK","CN"):
-        try:
-            days=q(c,"SELECT DISTINCT trade_date FROM market_price_history_minute WHERE market=%s AND trade_date >= %s ORDER BY trade_date",(mkt,start))
-            for (day,) in days:
-                missing=q(c,"SELECT m.symbol,COUNT(*) AS bar_count FROM market_price_history_minute m LEFT JOIN market_microstructure_daily d ON d.market=m.market AND d.symbol=m.symbol AND d.trade_date=m.trade_date WHERE m.market=%s AND m.trade_date=%s GROUP BY m.symbol,d.symbol,d.bar_count HAVING COUNT(*)>=4 AND (d.symbol IS NULL OR COUNT(*)>d.bar_count)",(mkt,day))
-                for sym, bar_count in missing:
-                    bars=q(c,"SELECT bar_time,open_price,high_price,low_price,close_price,volume FROM market_price_history_minute WHERE market=%s AND symbol=%s AND trade_date=%s ORDER BY bar_time",(mkt,sym,day))
-                    if len(bars) >= 4:
-                        f=micro_features(bars); rows.append((mkt,sym,day,bar_count,*(f[k] for k in ("open30_ret","close30_ret","open_close_div","vwap_dev_pct","vwap_support_ratio","realized_jump_vol","vol_concentration_hhi","micro_score"))))
-        except (pymysql.MySQLError, RuntimeError):
-            return "micro rows=0 (schema unavailable)"
-    if rows:
-        ex(c,"INSERT INTO market_microstructure_daily (market,symbol,trade_date,bar_count,open30_ret,close30_ret,open_close_div,vwap_dev_pct,vwap_support_ratio,realized_jump_vol,vol_concentration_hhi,micro_score) VALUES ("+",".join(["%s"]*12)+") ON DUPLICATE KEY UPDATE open30_ret=IF(VALUES(bar_count)>bar_count,VALUES(open30_ret),open30_ret),close30_ret=IF(VALUES(bar_count)>bar_count,VALUES(close30_ret),close30_ret),open_close_div=IF(VALUES(bar_count)>bar_count,VALUES(open_close_div),open_close_div),vwap_dev_pct=IF(VALUES(bar_count)>bar_count,VALUES(vwap_dev_pct),vwap_dev_pct),vwap_support_ratio=IF(VALUES(bar_count)>bar_count,VALUES(vwap_support_ratio),vwap_support_ratio),realized_jump_vol=IF(VALUES(bar_count)>bar_count,VALUES(realized_jump_vol),realized_jump_vol),vol_concentration_hhi=IF(VALUES(bar_count)>bar_count,VALUES(vol_concentration_hhi),vol_concentration_hhi),micro_score=IF(VALUES(bar_count)>bar_count,VALUES(micro_score),micro_score),bar_count=GREATEST(bar_count,VALUES(bar_count))",rows)
-    return f"micro rows={len(rows)}"
+    """Q-07: 停用与 market-worker 冲突的 market_microstructure_daily 写库任务，保留 CLI 别名安全跳过。"""
+    return "micro skipped: delegated to market-worker (single source of truth)"
+
+
+def _load_news_resonance_keys(c, rows):
+    """Q-10: 批量复用 sentiment_entity_impact 与 algo_symbol_sentiment 判断新闻共振，彻底消除全表 LIKE '%sym%'。"""
+    resonant = set()
+    if not rows:
+        return resonant
+    by_mkt = {}
+    mkt_dates = {}
+    for row in rows:
+        mkt, td_s, sym = str(row[0] or "").upper(), str(row[1]), str(row[2] or "").strip().upper()
+        if not mkt or not sym:
+            continue
+        by_mkt.setdefault(mkt, set()).add(sym)
+        if mkt not in mkt_dates or td_s > mkt_dates[mkt]:
+            mkt_dates[mkt] = td_s
+
+    def _mark(mkt, sym):
+        sym_u = str(sym or "").strip().upper()
+        if not sym_u:
+            return
+        resonant.add((mkt, sym_u))
+        canon = _canonicalize_market_symbol(sym_u, mkt)
+        if canon:
+            resonant.add(canon)
+
+    impact_cols = table_columns(c, "sentiment_entity_impact")
+    if {"symbol", "market", "event_time"}.issubset(impact_cols):
+        revoked_filter = " AND COALESCE(revoked,0)=0" if "revoked" in impact_cols else ""
+        for mkt, syms in by_mkt.items():
+            for batch in _chunks(sorted(syms), 300):
+                ph = ",".join(["%s"] * len(batch))
+                try:
+                    found = q(
+                        c,
+                        f"SELECT DISTINCT symbol FROM sentiment_entity_impact "
+                        f"WHERE market=%s AND symbol IN ({ph}) "
+                        f"AND event_time>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL 24 HOUR){revoked_filter}",
+                        [mkt, *batch],
+                    )
+                except (pymysql.MySQLError, RuntimeError):
+                    break
+                for (sym,) in found:
+                    _mark(mkt, sym)
+
+    sent_cols = table_columns(c, "algo_symbol_sentiment")
+    if {"symbol", "market", "as_of"}.issubset(sent_cols):
+        activity_conds = []
+        if "news_count" in sent_cols:
+            activity_conds.append("COALESCE(news_count,0)>0")
+        if "event_count" in sent_cols:
+            activity_conds.append("COALESCE(event_count,0)>0")
+        activity_sql = f"({' OR '.join(activity_conds)})" if activity_conds else "score IS NOT NULL"
+        for mkt, syms in by_mkt.items():
+            td_s = mkt_dates.get(mkt)
+            if not td_s:
+                continue
+            for batch in _chunks(sorted(syms), 300):
+                ph = ",".join(["%s"] * len(batch))
+                try:
+                    found = q(
+                        c,
+                        f"SELECT DISTINCT symbol FROM algo_symbol_sentiment "
+                        f"WHERE market=%s AND symbol IN ({ph}) "
+                        f"AND as_of>=DATE_SUB(%s,INTERVAL 1 DAY) AND as_of<=%s AND {activity_sql}",
+                        [mkt, *batch, td_s, td_s],
+                    )
+                except (pymysql.MySQLError, RuntimeError):
+                    break
+                for (sym,) in found:
+                    _mark(mkt, sym)
+    return resonant
 
 
 def anomaly(c):
@@ -3109,21 +3304,25 @@ def anomaly(c):
     anomaly_cols = table_columns(c, "algo_heat_anomaly")
     feature_names = [x for x in ("anomaly_type","clv","atr_ratio","chip_conc","chip_z","news_resonance") if x in anomaly_cols]
     if feature_names and rows:
+        resonant_keys = _load_news_resonance_keys(c, rows) if "news_resonance" in feature_names else set()
+        mcols = table_columns(c, "market_microstructure_daily")
+        has_micro_cols = {"open_close_div", "vwap_dev_pct"}.issubset(mcols)
         for idx,row in enumerate(rows):
             mkt, td_s, sym = row[:3]
+            mkt_u, sym_u = str(mkt or "").upper(), str(sym or "").strip().upper()
+            canon = _canonicalize_market_symbol(sym_u, mkt_u)
+            has_resonance = (mkt_u, sym_u) in resonant_keys or (canon in resonant_keys if canon else False)
             try:
                 bars=q(c,"SELECT trade_date,high_price,low_price,close_price,volume,turnover FROM market_price_history_daily WHERE market=%s AND symbol=%s AND trade_date<=%s ORDER BY trade_date DESC LIMIT 61",(mkt,sym,td_s))
                 bars=list(reversed(bars))
-                news=q(c,"SELECT COUNT(*) FROM sentiment_news n WHERE (n.title LIKE %s OR n.content LIKE %s) AND COALESCE(n.pub_time,n.create_time)>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL 24 HOUR)",(f"%{sym}%",f"%{sym}%"))
-                feat=anomaly_features(bars,row[4],bool(news and news[0][0]))
-                mcols=table_columns(c,"market_microstructure_daily")
-                if {"open_close_div","vwap_dev_pct"}.issubset(mcols):
+                feat=anomaly_features(bars,row[4],has_resonance)
+                if has_micro_cols:
                     micro_rows=q(c,"SELECT open_close_div,vwap_dev_pct FROM market_microstructure_daily WHERE market=%s AND symbol=%s AND trade_date=%s LIMIT 1",(mkt,sym,td_s))
                     if micro_rows:
                         div,dev=(float(x or 0) for x in micro_rows[0])
                         feat["anomaly_type"] = apply_micro_anomaly_type(feat["anomaly_type"],div,dev)
             except (pymysql.MySQLError, RuntimeError, ValueError, TypeError, IndexError):
-                feat=classify_anomaly_features(row[4],None,None,None,None,False)
+                feat=classify_anomaly_features(row[4],None,None,None,None,has_resonance)
             rows[idx]=row+tuple(feat[k] for k in feature_names)
     cutoff_60d = (now.replace(tzinfo=TZ_UTC).astimezone(TZ_CN).date() - dt.timedelta(days=60)).isoformat()
     tx_active = False
@@ -3209,41 +3408,243 @@ def _graph_mine_task(c):
     return f"graph_mine candidates={mined} synced={synced}"
 
 
-def event_cal(c):
-    """Daily idempotent, schema-aware event calibration from realized adjusted closes."""
-    cols=table_columns(c,"sentiment_event_calibration")
-    required={"market","event_type","as_of","sample_count","recommended_weight","recommended_half_life_hours","calibrated","update_time"}
-    if not required.issubset(cols): return "event_cal skipped: legacy schema"
-    today=NOW().date().isoformat()
-    if q(c,"SELECT 1 FROM sentiment_event_calibration WHERE as_of=%s LIMIT 1",(today,)): return "event_cal skipped: already calibrated today"
-    impact_cols=table_columns(c,"sentiment_entity_impact")
-    if not {"market","symbol","event_type","event_time"}.issubset(impact_cols): return "event_cal skipped: no impact schema"
-    pairs=q(c,"SELECT DISTINCT COALESCE(market,''),symbol,event_type FROM sentiment_entity_impact WHERE role='direct' AND event_time>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL 90 DAY)")
-    keys={( _normalize_market(m),str(s or "").upper()) for m,s,_ in pairs if m and s}
-    bars=_load_symbol_returns(c,keys)
-    grouped={}
-    for market,symbol,event_type in pairs:
-        returns=bars.get((_normalize_market(market),str(symbol or "").upper()),{})
-        vals=list(returns.values())[-5:]
-        if vals: grouped.setdefault((_normalize_market(market),str(event_type or "general").lower()),[]).append(sum(vals))
-    rows=[]
-    for (market,event_type),vals in grouped.items():
-        avg=statistics.mean(vals); sd=statistics.pstdev(vals) if len(vals)>1 else 0.0
-        tstat=avg/(sd/math.sqrt(len(vals))) if sd>1e-12 and len(vals)>1 else 0.0
-        weight=max(0.25,min(1.5,1.0+avg*3.0))
-        half=max(6.0,min(96.0,24.0*(1.0+max(-0.75,min(3.0,avg)))))
-        rows.append((market,event_type,today,len(vals),avg,avg,tstat,weight,half,int(len(vals)>=20),json.dumps({"source":"event_cal","n":len(vals)},separators=(",",":")),NOW()))
-    if not rows: return "event_cal rows=0"
-    names=["market","event_type","as_of","sample_count","avg_excess_1d","avg_excess_5d","t_stat_5d","recommended_weight","recommended_half_life_hours","calibrated","detail_json","update_time"]
-    names=[n for n in names if n in cols]
-    indexes=[("market","event_type","as_of","sample_count","avg_excess_1d","avg_excess_5d","t_stat_5d","recommended_weight","recommended_half_life_hours","calibrated","detail_json","update_time").index(n) for n in names]
-    payload=[tuple(row[i] for i in indexes) for row in rows]
-    ex(c,f"INSERT INTO sentiment_event_calibration ({','.join(names)}) VALUES ({','.join(['%s']*len(names))}) ON DUPLICATE KEY UPDATE sample_count=VALUES(sample_count),recommended_weight=VALUES(recommended_weight),recommended_half_life_hours=VALUES(recommended_half_life_hours),calibrated=VALUES(calibrated),update_time=VALUES(update_time)",payload)
-    return f"event_cal rows={len(payload)}"
+_EVENT_CAL_HALF_LIFE_BUCKETS = (6.0, 24.0, 72.0, 168.0, 360.0, 720.0)
+MIN_EVENT_CAL_SAMPLES = 20
+
+
+def _estimate_event_half_life_hours(avg_1d, avg_5d, avg_10d):
+    """按互不重叠边际窗口超额收益 (0->1d, 1->5d, 5->10d) 估计方向性衰减半衰期。"""
+    if avg_1d is None or avg_5d is None or avg_10d is None:
+        return 24.0
+    p1 = max(0.0, float(avg_1d))
+    p2 = max(0.0, float(avg_5d) - float(avg_1d))
+    p3 = max(0.0, float(avg_10d) - float(avg_5d))
+    if p1 + p2 + p3 <= 1e-12:
+        return 6.0
+    m1, m2, m3 = p1 / 1.0, p2 / 4.0, p3 / 5.0
+    if m3 > 1e-12:
+        if m2 > 1e-12:
+            ratio = m3 / m2
+            est = 720.0 if ratio >= 1.0 else 108.0 * math.log(0.5) / math.log(ratio)
+        elif m1 > 1e-12:
+            ratio = m3 / m1
+            est = 720.0 if ratio >= 1.0 else 168.0 * math.log(0.5) / math.log(ratio)
+        else:
+            est = 360.0
+    elif m2 > 1e-12:
+        half_target = 0.5 * (p1 + p2)
+        if p1 >= half_target:
+            ratio = m2 / m1 if m1 > 1e-12 else 0.5
+            est = 60.0 * math.log(0.5) / math.log(ratio) if 0.0 < ratio < 1.0 else 24.0 * (half_target / max(p1, 1e-12))
+        else:
+            est = 24.0 + 96.0 * (half_target - p1) / max(p2, 1e-12)
+    else:
+        est = 6.0
+    est = min(720.0, max(6.0, est))
+    return min(_EVENT_CAL_HALF_LIFE_BUCKETS, key=lambda b: abs(math.log(max(est, 1e-9) / b)))
+
+
+def event_cal(c, min_samples=MIN_EVENT_CAL_SAMPLES):
+    """Q-03: 严格按 event_time 方向性行业中性 T+1 Open -> T+1/T+5/T+10 Close 计算校准；
+    禁止用无方向近期涨幅毒化 sentiment_event_calibration，样本不足或缺少必要结构时拒绝覆写。
+    """
+    cols = table_columns(c, "sentiment_event_calibration")
+    required = {
+        "market", "event_type", "as_of", "sample_count",
+        "recommended_weight", "recommended_half_life_hours", "calibrated", "update_time",
+    }
+    if not required.issubset(cols):
+        return "event_cal skipped: legacy schema"
+    today = NOW().date().isoformat()
+    if q(c, "SELECT 1 FROM sentiment_event_calibration WHERE as_of=%s LIMIT 1", (today,)):
+        return "event_cal skipped: already calibrated today"
+
+    impact_cols = table_columns(c, "sentiment_entity_impact")
+    if not {"market", "symbol", "event_type", "event_time", "sentiment"}.issubset(impact_cols):
+        return "event_cal skipped: no directional impact schema"
+    ind_cols = table_columns(c, "market_symbol_industry")
+    if not {"market", "symbol", "industry"}.issubset(ind_cols):
+        return "event_cal skipped: no industry schema (refused overwrite)"
+    price_cols = table_columns(c, "market_price_history_daily")
+    if not {"market", "symbol", "trade_date", "open_price", "close_price"}.issubset(price_cols):
+        return "event_cal skipped: no ohlc price schema (refused overwrite)"
+
+    revoked_filter = " AND COALESCE(revoked,0)=0" if "revoked" in impact_cols else ""
+    role_filter = "role='direct' AND " if "role" in impact_cols else ""
+    impacts = q(
+        c,
+        "SELECT COALESCE(market,''), symbol, COALESCE(event_type,'general'), sentiment, event_time "
+        f"FROM sentiment_entity_impact WHERE {role_filter}sentiment IS NOT NULL AND sentiment<>0 "
+        f"AND event_time>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL 180 DAY){revoked_filter} ORDER BY event_time ASC",
+    )
+    if not impacts:
+        return "event_cal skipped: no directional impacts (refused overwrite)"
+
+    ind_by_sym = {}
+    peers_by_ind = {}
+    for sym, mkt, ind in q(c, "SELECT symbol, COALESCE(market,''), COALESCE(industry,'') FROM market_symbol_industry"):
+        mkt_n = _normalize_market(mkt)
+        sym_u = str(sym or "").strip().upper()
+        ind_s = str(ind or "").strip()
+        if mkt_n and sym_u and ind_s:
+            ind_by_sym[(mkt_n, sym_u)] = ind_s
+            peers_by_ind.setdefault((mkt_n, ind_s), set()).add(sym_u)
+
+    parsed_impacts = []
+    mkt_syms = {}
+    mkt_min_td = {}
+    for mkt, sym, ev_type, sent, ev_time in impacts:
+        mkt_n = _normalize_market(mkt)
+        sym_u = str(sym or "").strip().upper()
+        ts = _to_utc_naive(ev_time)
+        try:
+            sent_f = float(sent)
+        except (TypeError, ValueError):
+            continue
+        if not mkt_n or not sym_u or ts is None or not math.isfinite(sent_f) or sent_f == 0.0:
+            continue
+        ind_s = ind_by_sym.get((mkt_n, sym_u))
+        if not ind_s:
+            continue
+        zone = MARKET_SESSION.get(mkt_n, (TZ_UTC, 16, 0))[0]
+        ev_local_date = ts.replace(tzinfo=TZ_UTC).astimezone(zone).date().isoformat()
+        if ev_local_date >= today:
+            continue
+        parsed_impacts.append((mkt_n, sym_u, str(ev_type or "general").strip().lower(), 1.0 if sent_f > 0 else -1.0, ev_local_date, ind_s))
+        sym_set = mkt_syms.setdefault(mkt_n, set())
+        sym_set.add(sym_u)
+        sym_set.update(peers_by_ind.get((mkt_n, ind_s), set()))
+        if mkt_n not in mkt_min_td or ev_local_date < mkt_min_td[mkt_n]:
+            mkt_min_td[mkt_n] = ev_local_date
+
+    if not parsed_impacts:
+        return "event_cal skipped: insufficient directional samples (refused overwrite)"
+
+    bar_map = {}
+    market_dates = {}
+    for mkt_n, syms in mkt_syms.items():
+        raw_bars = load_daily_bars_batch(c, mkt_n, syms, mkt_min_td[mkt_n])
+        adj_map = load_adj_factors_batch(c, mkt_n, syms, mkt_min_td[mkt_n])
+        m_dates = set()
+        for sym_raw, bars in raw_bars.items():
+            sym_u = str(sym_raw or "").strip().upper()
+            adj_bars = adjusted_daily_bars(bars, adj_map.get(sym_raw) or adj_map.get(sym_u))
+            sym_lookup = {}
+            for bar in adj_bars:
+                td_s, op, cl = bar[0], bar[1], bar[2]
+                if td_s <= today:
+                    sym_lookup[td_s] = (op, cl)
+                    m_dates.add(td_s)
+            bar_map[(mkt_n, sym_u)] = sym_lookup
+        market_dates[mkt_n] = sorted(m_dates)
+
+    grouped = {}
+    for mkt_n, sym_u, ev_type, sign, ev_date, ind_s in parsed_impacts:
+        mdates = market_dates.get(mkt_n, [])
+        pos = bisect.bisect_right(mdates, ev_date)
+        after_days = mdates[pos:]
+        if len(after_days) < 10:
+            continue
+        entry_day = after_days[0]
+        sym_bars = bar_map.get((mkt_n, sym_u), {})
+        entry_bar = sym_bars.get(entry_day)
+        if not entry_bar or entry_bar[0] is None or entry_bar[0] <= 0:
+            continue
+        entry_open = float(entry_bar[0])
+        peers = peers_by_ind.get((mkt_n, ind_s), set()) - {sym_u}
+        if not peers:
+            continue
+        horizons = {}
+        for h in (1, 5, 10):
+            exit_day = after_days[h - 1]
+            exit_bar = sym_bars.get(exit_day)
+            if not exit_bar or exit_bar[1] is None or exit_bar[1] <= 0:
+                break
+            stock_ret = float(exit_bar[1]) / entry_open - 1.0
+            peer_rets = []
+            for peer in peers:
+                pb = bar_map.get((mkt_n, peer), {})
+                p_in = pb.get(entry_day)
+                p_out = pb.get(exit_day)
+                if p_in and p_in[0] and p_in[0] > 0 and p_out and p_out[1] and p_out[1] > 0:
+                    peer_rets.append(float(p_out[1]) / float(p_in[0]) - 1.0)
+            if not peer_rets:
+                break
+            horizons[h] = sign * (stock_ret - statistics.fmean(peer_rets))
+        if len(horizons) == 3 and all(math.isfinite(v) for v in horizons.values()):
+            grouped.setdefault((mkt_n, ev_type), []).append((horizons[1], horizons[5], horizons[10]))
+
+    min_n = max(2, int(min_samples))
+    refused_groups = 0
+    rows = []
+    now_dt = NOW()
+    for (mkt_n, ev_type), samples in sorted(grouped.items()):
+        n_samp = len(samples)
+        if n_samp < min_n:
+            refused_groups += 1
+            continue
+        r1 = [s[0] for s in samples]
+        r5 = [s[1] for s in samples]
+        r10 = [s[2] for s in samples]
+        avg1 = statistics.fmean(r1)
+        avg5 = statistics.fmean(r5)
+        avg10 = statistics.fmean(r10)
+        sd5 = statistics.stdev(r5) if n_samp > 1 else 0.0
+        tstat5 = avg5 / (sd5 / math.sqrt(n_samp)) if sd5 > 1e-12 else (99.0 if avg5 > 0 else (-99.0 if avg5 < 0 else 0.0))
+        calibrated = int(avg5 > 0.0 and tstat5 >= 1.0)
+        weight = round(min(1.0, max(0.25, min(2.0, tstat5) / 2.0)), 4) if calibrated else 0.0
+        half_life = _estimate_event_half_life_hours(avg1, avg5, avg10)
+        detail = json.dumps(
+            {
+                "source": "event_cal_directional_pit",
+                "n": n_samp,
+                "min_samples": min_n,
+                "avg_excess_1d": round(avg1, 6),
+                "avg_excess_5d": round(avg5, 6),
+                "avg_excess_10d": round(avg10, 6),
+            },
+            separators=(",", ":"),
+        )
+        rows.append(
+            (mkt_n, ev_type, today, n_samp, round(avg1, 6), round(avg5, 6), round(avg10, 6),
+             round(tstat5, 4), weight, half_life, calibrated, detail, now_dt)
+        )
+
+    if not rows:
+        print(
+            time.strftime("%F %T"),
+            "event_cal",
+            f"WARN refused overwrite: no group reached min_samples={min_n} (refused_groups={refused_groups})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return f"event_cal skipped: insufficient directional samples (refused_groups={refused_groups})"
+
+    all_cols = (
+        "market", "event_type", "as_of", "sample_count",
+        "avg_excess_1d", "avg_excess_5d", "avg_excess_10d", "t_stat_5d",
+        "recommended_weight", "recommended_half_life_hours", "calibrated", "detail_json", "update_time",
+    )
+    names = [n for n in all_cols if n in cols]
+    indexes = [all_cols.index(n) for n in names]
+    payload = [tuple(row[i] for i in indexes) for row in rows]
+    update_cols = [
+        n for n in names
+        if n not in {"market", "event_type", "as_of"}
+    ]
+    ex(
+        c,
+        f"INSERT INTO sentiment_event_calibration ({','.join(names)}) VALUES ({','.join(['%s'] * len(names))}) "
+        f"ON DUPLICATE KEY UPDATE {','.join(f'{col}=VALUES({col})' for col in update_cols)}",
+        payload,
+    )
+    return f"event_cal rows={len(payload)} refused_groups={refused_groups}"
 
 
 # E6b: 进程内累计的任务失败次数（task -> count）
 TASK_FAILURES = {}
+HEARTBEAT_PATH = os.getenv("ALGO_HEARTBEAT_PATH", "/tmp/algo_heartbeat")
+DEFAULT_MAX_TASK_SECONDS = int(os.getenv("ALGO_MAX_TASK_SECONDS", "1200"))
 
 TASKS = {
     "backtest": backtest,
@@ -3259,6 +3660,67 @@ TASKS = {
     "anomaly": anomaly,
     "rating": rating,
 }
+
+
+def write_heartbeat(path=None, ts=None):
+    """ARCH-05: 原子更新心跳时间戳文件，供 Docker HEALTHCHECK 校验。"""
+    target = path or os.getenv("ALGO_HEARTBEAT_PATH", HEARTBEAT_PATH)
+    now_ts = time.time() if ts is None else float(ts)
+    parent = os.path.dirname(target) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{target}.{os.getpid()}.{int(now_ts * 1000)}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(f"{int(now_ts)}\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, target)
+    return target
+
+
+def run_tasks_isolated(names, max_task_seconds=None, heartbeat_path=None, script_path=None):
+    """ARCH-05: 以独立子进程逐个执行任务，退出即归还内存给 OS，每轮结束原子写心跳。"""
+    timeout_sec = (
+        int(max_task_seconds)
+        if max_task_seconds is not None
+        else int(os.getenv("ALGO_MAX_TASK_SECONDS", str(DEFAULT_MAX_TASK_SECONDS)))
+    )
+    entry_script = script_path or __file__
+    failed = []
+    for task in names:
+        if task not in TASKS:
+            print(time.strftime("%F %T"), task, "SKIP unknown task", file=sys.stderr, flush=True)
+            continue
+        t0 = time.time()
+        try:
+            proc = subprocess.run([sys.executable, entry_script, task], timeout=timeout_sec)
+            if proc.returncode != 0:
+                failed.append(task)
+                TASK_FAILURES[task] = TASK_FAILURES.get(task, 0) + 1
+                print(
+                    time.strftime("%F %T"),
+                    task,
+                    f"SUBPROCESS_ERROR rc={proc.returncode} {time.time() - t0:.1f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except subprocess.TimeoutExpired:
+            failed.append(task)
+            TASK_FAILURES[task] = TASK_FAILURES.get(task, 0) + 1
+            print(
+                time.strftime("%F %T"),
+                task,
+                f"TIMEOUT after {timeout_sec}s",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception as exc:
+            failed.append(task)
+            TASK_FAILURES[task] = TASK_FAILURES.get(task, 0) + 1
+            print(time.strftime("%F %T"), task, "SUBPROCESS_EXC", repr(exc)[:300], file=sys.stderr, flush=True)
+    if failed:
+        print(time.strftime("%F %T"), "TASK_FAILURES", json.dumps(TASK_FAILURES, ensure_ascii=False), file=sys.stderr, flush=True)
+    write_heartbeat(path=heartbeat_path)
+    return failed
 
 
 def run(names, use_lock=None):
@@ -3306,11 +3768,17 @@ if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--") and not a.isdigit()]
     names = list(TASKS) if not args or args == ["all"] else args
     if "--loop" in sys.argv:
-        every = int(sys.argv[sys.argv.index("--loop") + 1]) if len(sys.argv) > sys.argv.index("--loop") + 1 else 30
+        loop_idx = sys.argv.index("--loop")
+        every = int(sys.argv[loop_idx + 1]) if len(sys.argv) > loop_idx + 1 and sys.argv[loop_idx + 1].isdigit() else 30
+        max_task_sec = None
+        if "--max-task-seconds" in sys.argv:
+            ts_idx = sys.argv.index("--max-task-seconds")
+            if len(sys.argv) > ts_idx + 1 and sys.argv[ts_idx + 1].isdigit():
+                max_task_sec = int(sys.argv[ts_idx + 1])
         names = [n for n in names if not n.isdigit()]
         while True:
             try:
-                run(names)
+                run_tasks_isolated(names, max_task_seconds=max_task_sec)
             except Exception:
                 traceback.print_exc(file=sys.stderr)
             time.sleep(every * 60)

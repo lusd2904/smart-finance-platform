@@ -142,6 +142,7 @@
 <script setup name="MarketKline">
 import echarts from '@/utils/echarts'
 import { applyChartTheme } from '@/utils/echartsTheme';
+import { calcIndicators } from '@/utils/techIndicators';
 import { listInstrument, getKline, getIndicators, syncMarket, aiAnalyze, getLatestAi, pollMarketJob } from '@/api/market';
 import { getQuotesHub } from '@/composables/useMarketQuotesWs'
 import { useIsPhone } from '@/composables/useIsPhone'
@@ -407,60 +408,7 @@ function loadIndicators() {
   });
 }
 
-/** 本地按当前K线计算指标（周K/月K，或服务端日线指标与K线不对齐时使用） */
-function calcIndicators(list) {
-  const n = list.length;
-  const close = list.map(d => Number(d.close));
-  const high = list.map(d => Number(d.high));
-  const low = list.map(d => Number(d.low));
-  const vol = list.map(d => Number(d.volume) || 0);
-  const r = v => (v == null || !isFinite(v) ? null : Math.round(v * 10000) / 10000);
-  const sma = (arr, p) => {
-    const out = new Array(n).fill(null); let sum = 0;
-    for (let i = 0; i < n; i++) { sum += arr[i]; if (i >= p) sum -= arr[i - p]; if (i >= p - 1) out[i] = r(sum / p); }
-    return out;
-  };
-  const emaRaw = (arr, p) => {
-    const out = new Array(n).fill(null); const k = 2 / (p + 1); let prev = null;
-    for (let i = 0; i < n; i++) { prev = prev == null ? arr[i] : arr[i] * k + prev * (1 - k); out[i] = prev; }
-    return out;
-  };
-  const ma = {}; [5, 10, 20, 30, 60].forEach(p => { ma['ma' + p] = sma(close, p); });
-  const e12 = emaRaw(close, 12), e26 = emaRaw(close, 26);
-  const dif = e12.map((v, i) => v - e26[i]);
-  const dea = emaRaw(dif, 9);
-  const macd = { macd: dif.map(r), signal: dea.map(r), hist: dif.map((v, i) => r(v - dea[i])) };
-  const mid = sma(close, 20);
-  const boll = { mid, upper: new Array(n).fill(null), lower: new Array(n).fill(null) };
-  for (let i = 19; i < n; i++) {
-    let s2 = 0; for (let j = i - 19; j <= i; j++) s2 += (close[j] - mid[i]) ** 2;
-    const sd = Math.sqrt(s2 / 20); boll.upper[i] = r(mid[i] + 2 * sd); boll.lower[i] = r(mid[i] - 2 * sd);
-  }
-  const rsiOf = p => {
-    const out = new Array(n).fill(null); let ag = 0, al = 0;
-    for (let i = 1; i < n; i++) {
-      const ch = close[i] - close[i - 1], g = Math.max(ch, 0), l = Math.max(-ch, 0);
-      if (i <= p) { ag += g / p; al += l / p; } else { ag = (ag * (p - 1) + g) / p; al = (al * (p - 1) + l) / p; }
-      if (i >= p) out[i] = r(al === 0 ? 100 : 100 - 100 / (1 + ag / al));
-    }
-    return out;
-  };
-  const kdj = { k: new Array(n).fill(null), d: new Array(n).fill(null), j: new Array(n).fill(null) };
-  let K = 50, D = 50;
-  for (let i = 0; i < n; i++) {
-    const s0 = Math.max(0, i - 8); const hh = Math.max(...high.slice(s0, i + 1)); const ll = Math.min(...low.slice(s0, i + 1));
-    const rsv = hh === ll ? 50 : (close[i] - ll) / (hh - ll) * 100;
-    K = (2 * K + rsv) / 3; D = (2 * D + K) / 3;
-    if (i >= 8) { kdj.k[i] = r(K); kdj.d[i] = r(D); kdj.j[i] = r(3 * K - 2 * D); }
-  }
-  return {
-    ma, ema: { ema12: e12.map(r), ema26: e26.map(r) }, boll, macd,
-    rsi: { rsi6: rsiOf(6), rsi12: rsiOf(12), rsi24: rsiOf(24) }, kdj,
-    volMa: { volMa5: sma(vol, 5), volMa10: sma(vol, 10) }
-  };
-}
-
-/** 当前图表实际使用的指标：日K且服务端指标与K线逐根对齐时用服务端，否则本地计算 */
+/** 当前图表实际使用的指标：日K且服务端指标与K线逐根对齐时用服务端，否则复用公共纯函数本地计算 */
 function effectiveIndicators() {
   const list = klineData.value || [];
   const srv = indicators.value || {};
@@ -710,6 +658,19 @@ onMounted(() => {
   applyRouteTarget(); // 有 symbol 参数时立即加载对应标的，不等列表、也不落到默认的第一个
   loadInstruments();
   window.addEventListener('resize', handleResize);
+});
+
+onActivated(() => {
+  syncQuoteSub();
+  handleResize();
+});
+
+onDeactivated(() => {
+  dropQuoteSub();
+  if (resizeTimer) {
+    clearTimeout(resizeTimer);
+    resizeTimer = null;
+  }
 });
 
 onBeforeUnmount(() => {

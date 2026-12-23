@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/llmwire"
@@ -420,10 +421,15 @@ func doHeatLLMStream(ctx context.Context, targetURL, apiKey string, body []byte,
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
-		if !isResponses && llmwire.ShouldFallbackToResponses(resp.StatusCode, string(raw)) {
-			return "", "", 0, nil, true, fmt.Errorf("llm http %d", resp.StatusCode)
+		snippet := sanitizeLLMErrorBody(raw, 300)
+		errOut := fmt.Errorf("llm http %d", resp.StatusCode)
+		if snippet != "" {
+			errOut = fmt.Errorf("llm http %d: %s", resp.StatusCode, snippet)
 		}
-		return "", "", 0, nil, false, fmt.Errorf("llm http %d", resp.StatusCode)
+		if !isResponses && llmwire.ShouldFallbackToResponses(resp.StatusCode, string(raw)) {
+			return "", "", 0, nil, true, errOut
+		}
+		return "", "", 0, nil, false, errOut
 	}
 	var content, reasoning strings.Builder
 	finish := ""
@@ -502,6 +508,30 @@ func doHeatLLMStream(ctx context.Context, targetURL, apiKey string, body []byte,
 		}
 	}
 	return content.String(), finish, len([]rune(reasoning.String())), usage, false, nil
+}
+
+var (
+	llmBearerSecretRe = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._\-+/=]{6,}`)
+	llmKeySecretRe    = regexp.MustCompile(`(?i)\b(?:sk-[A-Za-z0-9_\-]{8,}|(?:api[_-]?key|token|secret)\s*[:=]\s*["']?[A-Za-z0-9._\-+/=]{6,}["']?)`)
+)
+
+// sanitizeLLMErrorBody strips potential credentials, collapses whitespace, and
+// truncates to at most maxBytes bytes without splitting multi-byte UTF-8 runes.
+func sanitizeLLMErrorBody(raw []byte, maxBytes int) string {
+	if len(raw) == 0 || maxBytes <= 0 {
+		return ""
+	}
+	s := strings.Join(strings.Fields(string(raw)), " ")
+	s = llmBearerSecretRe.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = llmKeySecretRe.ReplaceAllString(s, "[REDACTED]")
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(s[:cut])
 }
 
 var numRe = regexp.MustCompile(`\d+(?:\.\d+)?`)

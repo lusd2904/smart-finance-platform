@@ -18,7 +18,10 @@ func TestLoadDoesNotRequireInfluxToken(t *testing.T) {
 	if len(cfg.WSAllowedOrigins) != 2 || cfg.WSAllowedOrigins[0] != "https://portal.example.com" || cfg.WSAllowedOrigins[1] != "app.example.com" {
 		t.Fatalf("unexpected WSAllowedOrigins: %#v", cfg.WSAllowedOrigins)
 	}
-	if !strings.Contains(cfg.MySQLDSN(), "loc=Asia%2FShanghai") {
-		t.Fatalf("MySQLDSN missing loc=Asia%%2FShanghai: %s", cfg.MySQLDSN())
+	if !strings.Contains(cfg.MySQLDSN(), "loc=UTC") {
+		t.Fatalf("MySQLDSN missing loc=UTC: %s", cfg.MySQLDSN())
+	}
+	if strings.Contains(cfg.MySQLDSN(), "Asia") {
+		t.Fatalf("MySQLDSN must not use non-UTC loc: %s", cfg.MySQLDSN())
 	}
 }

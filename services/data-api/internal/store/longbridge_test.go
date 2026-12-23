@@ -2,13 +2,17 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	sharedcrypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
+	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
@@ -65,5 +69,65 @@ func TestEncryptCredentialDevEncryptsAsFernet(t *testing.T) {
 	}
 	if enc == "secret-123" || !strings.HasPrefix(enc, "v1:gAAAA") {
 		t.Fatalf("expected versioned Fernet ciphertext, got %q", enc)
+	}
+}
+
+func TestReadHaltStateMapsKeysAndFailsClosed(t *testing.T) {
+	var seenArgs []driver.NamedValue
+	db := sql.OpenDB(streakConnector{query: func(q string, args []driver.NamedValue) (driver.Rows, error) {
+		seenArgs = args
+		return &streakRows{count: 4, rows: [][]driver.Value{{int64(1), "运维停机", "admin", "2026-12-23 15:00:00"}}}, nil
+	}})
+	defer db.Close()
+	st, found, err := (&DB{sql: db}).ReadHaltState(context.Background(), sharedhalt.UserKey(42))
+	if err != nil || !found || !st.Halted || st.Reason != "运维停机" {
+		t.Fatalf("unexpected ReadHaltState: st=%+v found=%v err=%v", st, found, err)
+	}
+	if len(seenArgs) != 2 || seenArgs[0].Value != "user:42" || seenArgs[1].Value != "sfp:trade:halt:user:42" {
+		t.Fatalf("unexpected halt_key args: %#v", seenArgs)
+	}
+}
+
+func TestCheckSentimentGuardBlocksHighRiskScoreAndDBError(t *testing.T) {
+	// 1. High-risk 24h event blocks
+	dbHR := sql.OpenDB(streakConnector{query: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(q, "FROM plat_risk_rule") {
+			return &streakRows{count: 3, rows: [][]driver.Value{{"全局舆情熔断", "", 30.0}}}, nil
+		}
+		if strings.Contains(q, "FROM sentiment_entity_impact") {
+			return &streakRows{count: 4, rows: [][]driver.Value{{"regulatory", "SEC调查", -0.8, -0.7}}}, nil
+		}
+		return &streakRows{count: 3}, nil
+	}})
+	defer dbHR.Close()
+	if blocked, reason := (&DB{sql: dbHR}).CheckSentimentGuard(context.Background(), 7, "AAPL", "US"); !blocked || !strings.Contains(reason, "高危事件") {
+		t.Fatalf("expected high-risk block, got blocked=%v reason=%q", blocked, reason)
+	}
+
+	// 2. 72h negative score <= -threshold blocks
+	dbScore := sql.OpenDB(streakConnector{query: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(q, "FROM plat_risk_rule") {
+			return &streakRows{count: 3, rows: [][]driver.Value{{"全局舆情熔断", "", 30.0}}}, nil
+		}
+		if strings.Contains(q, "FROM sentiment_entity_impact") {
+			return &streakRows{count: 4}, nil
+		}
+		if strings.Contains(q, "FROM algo_symbol_sentiment") {
+			return &streakRows{count: 3, rows: [][]driver.Value{{-45.0, int64(5), "财报不及预期"}}}, nil
+		}
+		return &streakRows{count: 3}, nil
+	}})
+	defer dbScore.Close()
+	if blocked, reason := (&DB{sql: dbScore}).CheckSentimentGuard(context.Background(), 7, "AAPL", "US"); !blocked || !strings.Contains(reason, "负面舆情熔断") {
+		t.Fatalf("expected negative score block, got blocked=%v reason=%q", blocked, reason)
+	}
+
+	// 3. DB error fails closed
+	dbErr := sql.OpenDB(streakConnector{query: func(string, []driver.NamedValue) (driver.Rows, error) {
+		return nil, errors.New("mysql gone away")
+	}})
+	defer dbErr.Close()
+	if blocked, reason := (&DB{sql: dbErr}).CheckSentimentGuard(context.Background(), 7, "AAPL", "US"); !blocked || !strings.Contains(reason, "Fail-Closed") {
+		t.Fatalf("expected Fail-Closed on DB error, got blocked=%v reason=%q", blocked, reason)
 	}
 }

@@ -45,7 +45,10 @@ func (s *Server) Health(w http.ResponseWriter, _ *http.Request) {
 
 var captchaRateScript = redis.NewScript(httpx.FixedWindowLuaScript)
 
-const captchaIPMaxPerMin = 30
+const (
+	captchaIPMaxPerMin    = 30
+	loginAccountMaxPerMin = 30
+)
 
 func (s *Server) CaptchaImage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -80,9 +83,22 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 		response.Warn(w, "登录失败")
 		return
 	}
+	if s.Auth == nil {
+		response.Error(w, "认证服务未就绪")
+		return
+	}
 	ctx := r.Context()
+	username := strings.TrimSpace(r.FormValue("username"))
+	// D1-14: 按账号维度的全局请求速率兜底，避免换 IP 高频刷登录/验证码接口。
+	if s.Redis != nil && username != "" {
+		acctKey := httpx.FixedWindowKey("login_account_rate", strings.ToLower(username), time.Minute, time.Now())
+		if n, err := captchaRateScript.Run(ctx, s.Redis, []string{acctKey}, int64(time.Minute/time.Millisecond)).Int64(); err == nil && n > loginAccountMaxPerMin {
+			response.Warn(w, "该账号登录请求过于频繁，请稍后再试")
+			return
+		}
+	}
 	captchaEnabled := s.Auth.ConfigFlag(ctx, "sys.account.captchaEnabled", true)
-	token, err := s.Auth.LoginFromIP(ctx, r.FormValue("username"), r.FormValue("password"),
+	token, err := s.Auth.LoginFromIP(ctx, username, r.FormValue("password"),
 		r.FormValue("code"), r.FormValue("uuid"), captchaEnabled, loginClientIP(r))
 	if err != nil {
 		response.Warn(w, httpx.PublicErrorMsg("sfp-backend", err))

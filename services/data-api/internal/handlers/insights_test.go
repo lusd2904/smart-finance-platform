@@ -3,7 +3,6 @@ package handlers
 import (
 	"database/sql/driver"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -12,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 )
 
@@ -35,7 +35,7 @@ func TestAlgoEntityGraphLinkageBFS(t *testing.T) {
 			strings.Contains(query, "FROM algo_symbol_sentiment"),
 			strings.Contains(query, "FROM market_price_history_daily"),
 			strings.Contains(query, "FROM market_adj_factor"):
-			return algoStubResult{err: errors.New("Error 1146: table doesn't exist")}
+			return algoStubResult{err: &mysql.MySQLError{Number: 1146, Message: "table doesn't exist"}}
 		default:
 			t.Fatalf("unexpected query: %s", query)
 			return algoStubResult{}
@@ -52,7 +52,7 @@ func TestAlgoEntityGraphLinkageBFS(t *testing.T) {
 func TestPicksAttributionGroupingAndWilsonCI(t *testing.T) {
 	db := openAlgoStubDB(t, func(query string, _ []driver.Value) algoStubResult {
 		if strings.Contains(query, "b.ret_10d") {
-			return algoStubResult{err: errors.New("Error 1054: Unknown column 'b.ret_10d'")}
+			return algoStubResult{err: &mysql.MySQLError{Number: 1054, Message: "Unknown column 'b.ret_10d'"}}
 		}
 		cols := []string{"market", "regime", "recommendation", "pickScore", "source", "ruleRecommendation", "aiDegraded", "debateDowngraded", "ret_1d", "ret_5d", "ret_20d", "bench_1d", "bench_5d", "bench_20d"}
 		return algoStubResult{cols: cols, rows: [][]driver.Value{
@@ -170,7 +170,7 @@ func TestAlgoEntityGraphLinkageEnrichAndCorrelations(t *testing.T) {
 func TestAlgoMLEvalTrendFallback(t *testing.T) {
 	db := openAlgoStubDB(t, func(query string, _ []driver.Value) algoStubResult {
 		if strings.Contains(query, "net_top10_excess") {
-			return algoStubResult{err: errors.New("Error 1054: Unknown column 'net_top10_excess'")}
+			return algoStubResult{err: &mysql.MySQLError{Number: 1054, Message: "Unknown column 'net_top10_excess'"}}
 		}
 		cols := []string{"market", "horizon", "modelName", "asOf", "rankIcMean", "rankIcIr", "netTop5Excess", "psiMax", "weightedPsi", "monoSpearman", "conceptDrift", "gatePassed"}
 		return algoStubResult{cols: cols, rows: [][]driver.Value{{"US", 5, "ensemble", "2026-12-20", 0.08, 1.2, 0.9, 0.3, 0.3, nil, "true", 0}}}
@@ -186,7 +186,7 @@ func TestAlgoMLEvalTrendFallback(t *testing.T) {
 
 func TestNewInsightEndpointsDegradeWhenTablesAreMissing(t *testing.T) {
 	db := openAlgoStubDB(t, func(query string, _ []driver.Value) algoStubResult {
-		return algoStubResult{err: errors.New("Error 1146: table doesn't exist")}
+		return algoStubResult{err: &mysql.MySQLError{Number: 1146, Message: "table doesn't exist"}}
 	})
 	srv := &Server{DB: store.NewWithSQL(db)}
 	checks := []struct {
@@ -203,8 +203,206 @@ func TestNewInsightEndpointsDegradeWhenTablesAreMissing(t *testing.T) {
 	for _, check := range checks {
 		rec := httptest.NewRecorder()
 		check.fn(rec, httptest.NewRequest(http.MethodGet, check.path, nil))
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "\"success\":true") {
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "\"success\":true") || !strings.Contains(rec.Body.String(), "\"degraded\":true") {
 			t.Errorf("%s status=%d body=%s", check.path, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestAlgoEntityGraphLinkageSQLPushdownTotalAdjAndEmptyMarketBFS(t *testing.T) {
+	sentCalls := 0
+	var sawHeatPushdown, sawSentPushdown, sawTotalAdjAnchor bool
+	db := openAlgoStubDB(t, func(query string, _ []driver.Value) algoStubResult {
+		switch {
+		case strings.Contains(query, "FROM symbol_entity_graph"):
+			return algoStubResult{
+				cols: []string{"srcSymbol", "srcMarket", "dstSymbol", "dstMarket", "relationType", "weight", "source"},
+				rows: [][]driver.Value{
+					{"SUPP", "US", "AAPL", "US", "supplier", 0.8, "manual"},
+					{"UP", "US", "SUPP", "US", "upstream", 0.5, "manual"},
+					{"AAPL", "US", "MSFT", "US", "partner", 0.9, "manual"},
+				},
+			}
+		case strings.Contains(query, "FROM market_heat_snapshot"):
+			if strings.Contains(query, "WHERE (market=") && !strings.Contains(query, "WHERE (h.market=") {
+				t.Fatalf("outer WHERE on market_heat_snapshot lacks h. alias (1052 risk): %s", query)
+			}
+			if strings.Contains(query, "FROM market_heat_snapshot WHERE (market=? AND symbol IN") && strings.Contains(query, "WHERE (h.market=? AND h.symbol IN") {
+				sawHeatPushdown = true
+			}
+			return algoStubResult{cols: []string{"market", "symbol", "changePct", "heat", "turnover"}}
+		case strings.Contains(query, "FROM algo_symbol_sentiment"):
+			sentCalls++
+			if strings.Contains(query, "FROM algo_symbol_sentiment WHERE (market=? AND symbol IN") && strings.Contains(query, "WHERE (a.market=? AND a.symbol IN") {
+				sawSentPushdown = true
+			}
+			return algoStubResult{cols: []string{"market", "symbol", "score", "absaScore", "propagatedScore"}}
+		case strings.Contains(query, "FROM market_price_history_daily"):
+			return algoStubResult{
+				cols: []string{"market", "symbol", "tradeDate", "closePrice", "source"},
+				rows: [][]driver.Value{{"US", "AAPL", "2026-12-01", 100.0, "raw"}},
+			}
+		case strings.Contains(query, "FROM market_adj_factor"):
+			if strings.Contains(query, " adj_factor") || strings.Contains(query, ",adj_factor") || strings.Contains(query, ".adj_factor") {
+				t.Fatalf("legacy broken adj_factor column queried: %s", query)
+			}
+			if strings.Contains(query, "total_adj_factor") && strings.Contains(query, "ROW_NUMBER() OVER (PARTITION BY market,symbol ORDER BY trade_date DESC)") && strings.Contains(query, "trade_date < ?") {
+				sawTotalAdjAnchor = true
+			}
+			return algoStubResult{cols: []string{"market", "symbol", "tradeDate", "adjFactor"}}
+		default:
+			t.Fatalf("unexpected query: %s", query)
+			return algoStubResult{}
+		}
+	})
+	srv := &Server{DB: store.NewWithSQL(db)}
+	rec := httptest.NewRecorder()
+	// Empty market must trigger bidirectional 2-hop BFS (AAPL <- SUPP <- UP and AAPL -> MSFT).
+	srv.AlgoEntityGraphLinkage(rec, httptest.NewRequest(http.MethodGet, "/?symbol=AAPL", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Success bool                     `json:"success"`
+		Data    []map[string]interface{} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if !resp.Success || len(resp.Data) != 3 {
+		t.Fatalf("expected 3 bidirectional edges for empty market BFS, got %d: %s", len(resp.Data), rec.Body.String())
+	}
+	if !sawHeatPushdown || !sawSentPushdown || !sawTotalAdjAnchor {
+		t.Fatalf("missing SQL hardening heat=%v sent=%v adj=%v", sawHeatPushdown, sawSentPushdown, sawTotalAdjAnchor)
+	}
+	if sentCalls != 1 {
+		t.Fatalf("expected 1 sentiment query without useless empty fallback, got %d", sentCalls)
+	}
+}
+
+func TestPicksAttributionJSONPathAnd180DayWindowAndDBError(t *testing.T) {
+	var sawSQL string
+	var sawArgs []driver.Value
+	db := openAlgoStubDB(t, func(query string, args []driver.Value) algoStubResult {
+		sawSQL = query
+		sawArgs = args
+		return algoStubResult{cols: []string{"market", "regime", "recommendation", "pickScore", "source", "ruleRecommendation", "aiDegraded", "debateDowngraded", "ret_1d", "ret_5d", "ret_20d", "bench_1d", "bench_5d", "bench_20d", "ret_10d", "bench_10d"}}
+	})
+	srv := &Server{DB: store.NewWithSQL(db)}
+	rec := httptest.NewRecorder()
+	srv.PicksAttribution(rec, httptest.NewRequest(http.MethodGet, "/market/picks/attribution?market=US", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(sawSQL, "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(p.context_json,'$.run.regime')), JSON_UNQUOTE(JSON_EXTRACT(p.context_json,'$.regime')), 'unknown')") {
+		t.Fatalf("missing fixed regime JSON path: %s", sawSQL)
+	}
+	if !strings.Contains(sawSQL, "b.trade_date >= ?") || strings.Contains(sawSQL, "?=''") || len(sawArgs) != 2 {
+		t.Fatalf("expected 180d date window + dynamic market filter, sql=%s args=%v", sawSQL, sawArgs)
+	}
+
+	// Non-1146/1054 DB error must fail closed (HTTP 500) rather than degrading silently.
+	errDB := openAlgoStubDB(t, func(string, []driver.Value) algoStubResult {
+		return algoStubResult{err: fmt.Errorf("context deadline exceeded")}
+	})
+	errRec := httptest.NewRecorder()
+	(&Server{DB: store.NewWithSQL(errDB)}).PicksAttribution(errRec, httptest.NewRequest(http.MethodGet, "/market/picks/attribution", nil))
+	if errRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on timeout, got %d body=%s", errRec.Code, errRec.Body.String())
+	}
+}
+
+func TestAlgoGovernanceLatestUniverseAndAggregatedFields(t *testing.T) {
+	var sawLatestUnivJoin bool
+	db := openAlgoStubDB(t, func(query string, _ []driver.Value) algoStubResult {
+		switch {
+		case strings.Contains(query, "FROM algo_feature_rollout_config"):
+			return algoStubResult{
+				cols: []string{"market", "module", "mode", "activeVersion", "shadowVersion", "configJson", "updatedBy", "updateTime"},
+				rows: [][]driver.Value{{"US", "ml_ranker", "active", "v2", "", "{}", "admin", "2026-12-23 10:00"}},
+			}
+		case strings.Contains(query, "FROM sentiment_eval_run"):
+			return algoStubResult{
+				cols: []string{"runId", "datasetVersion", "modelName", "promptVersion", "market", "sampleCount", "entityPrecision", "entityRecall", "eventMacroF1", "sentimentMacroF1", "highRiskPrecision", "highRiskRecall", "gatePassed", "createTime"},
+				rows: [][]driver.Value{{int64(1), "ds1", "m1", "p1", "US", int64(50), 0.9, 0.88, 0.85, 0.86, 0.92, 0.9, int64(1), "2026-12-23 09:00"}},
+			}
+		case strings.Contains(query, "FROM algo_ml_universe_snapshot"):
+			if strings.Contains(query, "JOIN (SELECT market,universe_version,MAX(trade_date) AS max_td FROM algo_ml_universe_snapshot") {
+				sawLatestUnivJoin = true
+			}
+			return algoStubResult{
+				cols: []string{"market", "universeVersion", "tradeDate", "totalCount", "eligibleCount", "excludedCount"},
+				rows: [][]driver.Value{{"US", "pit-v1", "2026-12-22", int64(500), int64(480), int64(20)}},
+			}
+		case strings.Contains(query, "FROM algo_ai_ab_attribution"):
+			return algoStubResult{
+				cols: []string{"market", "horizon", "asOf", "deltaAlpha", "aiDegraded", "degradeReason", "updateTime"},
+				rows: [][]driver.Value{{"US", int64(5), "2026-12-22", -0.8, int64(1), "AI负增量", "2026-12-23 08:00"}},
+			}
+		case strings.Contains(query, "FROM algo_debate_ab_attribution"):
+			return algoStubResult{
+				cols: []string{"market", "horizon", "asOf", "deltaAlpha", "debateDegraded", "degradeReason", "updateTime"},
+				rows: [][]driver.Value{{"US", int64(5), "2026-12-22", 0.4, int64(0), "", "2026-12-23 08:05"}},
+			}
+		case strings.Contains(query, "FROM market_stock_pick"):
+			return algoStubResult{
+				cols: []string{"market", "tradeDate", "contextJson", "updateTime"},
+				rows: [][]driver.Value{{"US", "2026-12-22", `{"run":{"regime":"low_vol_trend","portfolio":{"avgCvar95":0.0325}}}`, "2026-12-23 08:30"}},
+			}
+		default:
+			t.Fatalf("unexpected query: %s", query)
+			return algoStubResult{}
+		}
+	})
+	srv := &Server{DB: store.NewWithSQL(db)}
+	rec := httptest.NewRecorder()
+	srv.AlgoGovernance(rec, httptest.NewRequest(http.MethodGet, "/market/algo/governance?market=US", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !sawLatestUnivJoin {
+		t.Fatal("expected universe snapshot query to join MAX(trade_date) per (market, universe_version)")
+	}
+	var resp struct {
+		Success bool                   `json:"success"`
+		Data    map[string]interface{} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	d := resp.Data
+	if d["regime"] != "low_vol_trend" || d["cvar95"] != 0.0325 || d["abStatus"] != "degraded" || d["status"] != "degraded" || d["degraded"] != true {
+		t.Fatalf("unexpected governance aggregate fields: %#v", d)
+	}
+	if !strings.Contains(fmt.Sprint(d["degradeReason"]), "AI负增量") {
+		t.Fatalf("missing degradeReason: %#v", d)
+	}
+}
+
+func TestSectorRotationTradeDateAndPerMarketLatest(t *testing.T) {
+	var queries []string
+	var argLists [][]driver.Value
+	db := openAlgoStubDB(t, func(query string, args []driver.Value) algoStubResult {
+		queries = append(queries, query)
+		argLists = append(argLists, args)
+		return algoStubResult{
+			cols: []string{"market", "tradeDate", "sectorType", "sectorName", "mainlineScore"},
+			rows: [][]driver.Value{{"US", "2026-12-20", "industry", "Tech", 90.0}},
+		}
+	})
+	srv := &Server{DB: store.NewWithSQL(db)}
+
+	// 1. Explicit tradeDate
+	rec1 := httptest.NewRecorder()
+	srv.SectorRotation(rec1, httptest.NewRequest(http.MethodGet, "/market/heat/sector-rotation?market=US&tradeDate=2026-12-20", nil))
+	if rec1.Code != http.StatusOK || !strings.Contains(queries[0], "d.trade_date = ?") || argLists[0][0] != "2026-12-20" {
+		t.Fatalf("tradeDate not applied: sql=%s args=%v", queries[0], argLists[0])
+	}
+
+	// 2. Empty tradeDate + empty market groups latest MAX(trade_date) per market
+	rec2 := httptest.NewRecorder()
+	srv.SectorRotation(rec2, httptest.NewRequest(http.MethodGet, "/market/heat/sector-rotation", nil))
+	if rec2.Code != http.StatusOK || !strings.Contains(queries[1], "GROUP BY market") || strings.Contains(queries[1], "?=''") {
+		t.Fatalf("expected per-market latest date join, sql=%s", queries[1])
 	}
 }

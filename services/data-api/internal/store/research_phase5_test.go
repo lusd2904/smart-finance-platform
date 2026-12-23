@@ -1,6 +1,12 @@
 package store
 
-import "testing"
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"strings"
+	"testing"
+)
 
 func TestAttachResearchFinancialQualityAcceptsBothJSONKeys(t *testing.T) {
 	raw := "{\"quality\":{\"piotroskiFScore\":7,\"accruals\":0.12,\"ocfToNi\":0.8}}"
@@ -16,5 +22,30 @@ func TestAttachResearchFinancialQualityAcceptsBothJSONKeys(t *testing.T) {
 		if _, ok := row["raw_json"]; ok {
 			t.Errorf("raw JSON leaked through raw_json: %#v", row)
 		}
+	}
+}
+
+func TestResearchListPageSizeMatchesPaginateCap200(t *testing.T) {
+	var sawLimit int64
+	db := sql.OpenDB(streakConnector{query: func(q string, args []driver.NamedValue) (driver.Rows, error) {
+		switch {
+		case strings.Contains(q, "SELECT COUNT(*)"):
+			return &streakRows{count: 1, rows: [][]driver.Value{{int64(500)}}}, nil
+		case strings.Contains(q, "SELECT p.batch_id"):
+			return &streakRows{count: 1}, nil
+		default:
+			if len(args) >= 2 {
+				sawLimit, _ = args[len(args)-2].Value.(int64)
+			}
+			return &streakRows{count: 1}, nil
+		}
+	}})
+	defer db.Close()
+	page, err := (&DB{sql: db}).ResearchList(context.Background(), ResearchQuery{BatchID: 1, PageNum: 1, PageSize: 500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sawLimit != 200 || page.PageSize != 200 || !page.HasNext {
+		t.Fatalf("expected SQL LIMIT=200 and PageSize=200, got limit=%d page=%+v", sawLimit, page)
 	}
 }

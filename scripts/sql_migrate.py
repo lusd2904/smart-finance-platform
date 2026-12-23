@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import subprocess
 import sys
@@ -68,11 +69,23 @@ BASELINE_FILES = (
     "plat-feishu-push.sql",
 )
 
+MIGRATE_LOCK_NAME = "sfp_sql_migrate"
+MIGRATE_LOCK_TIMEOUT = 30
+
 SCHEMA_VERSION_DDL = (
     "CREATE TABLE IF NOT EXISTS schema_version ("
-    "name VARCHAR(255) PRIMARY KEY, applied_at DATETIME) "
-    "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+    "name VARCHAR(255) PRIMARY KEY, applied_at DATETIME, sha256 CHAR(64) NULL) "
+    "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"
 )
+
+
+def _sql_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def file_sha256(path: Path) -> str:
+    """计算 SQL 文件内容的 SHA-256 十六进制指纹。"""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 class MigrationError(Exception):
@@ -119,6 +132,7 @@ class CliBackend:
         self.container = container
         self.database = database
         self.password = password
+        self._lock_proc: subprocess.Popen[str] | None = None
 
     def _base(self, stdin: bool) -> list[str]:
         cmd = ["docker", "exec"]
@@ -158,6 +172,58 @@ class CliBackend:
         if r.returncode != 0:
             raise MigrationError(f"脚本执行失败（退出码 {r.returncode}）")
 
+    def acquire_lock(self, lock_name: str = MIGRATE_LOCK_NAME, timeout: int = MIGRATE_LOCK_TIMEOUT) -> None:
+        """启动长驻 mysql 会话申请 MySQL GET_LOCK，确保迁移全过程持有会话锁。"""
+        if self._lock_proc is not None:
+            return
+        escaped = _sql_escape(lock_name)
+        proc = subprocess.Popen(
+            self._base(stdin=True) + ["-N", "-B", "--unbuffered"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            proc.stdin.write(f"SELECT GET_LOCK('{escaped}', {int(timeout)});\n")
+            proc.stdin.flush()
+            result = proc.stdout.readline().strip()
+        except OSError as exc:
+            proc.kill()
+            proc.wait()
+            raise MigrationError(f"获取 MySQL 迁移锁 {lock_name} 失败：{exc}") from exc
+        if result != "1":
+            err_msg = ""
+            try:
+                proc.stdin.close()
+                _, err_msg = proc.communicate(timeout=5)
+            except Exception:  # noqa: BLE001
+                proc.kill()
+                proc.wait()
+            detail = f"（返回值={result or 'EOF'}）"
+            if err_msg.strip():
+                detail += f" {err_msg.strip()}"
+            raise MigrationError(f"获取 MySQL 迁移锁 {lock_name} 超时或失败{detail}")
+        self._lock_proc = proc
+
+    def release_lock(self, lock_name: str = MIGRATE_LOCK_NAME) -> None:
+        """显式执行 RELEASE_LOCK 并关闭持锁会话。"""
+        proc = self._lock_proc
+        self._lock_proc = None
+        if proc is None:
+            return
+        escaped = _sql_escape(lock_name)
+        try:
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.write(f"SELECT RELEASE_LOCK('{escaped}');\nEXIT;\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+            proc.wait(timeout=10)
+        except Exception:  # noqa: BLE001
+            proc.kill()
+            proc.wait()
+
 
 class PymysqlBackend:
     """直连后端：提供 --host 时使用 pymysql（不经 docker）。"""
@@ -173,7 +239,7 @@ class PymysqlBackend:
     def query(self, sql: str) -> list[list[str]]:
         with self.conn.cursor() as cur:
             cur.execute(sql)
-            return [[str(c) for c in row] for row in cur.fetchall()]
+            return [[str(c) if c is not None else "" for c in row] for row in cur.fetchall()]
 
     def execute(self, sql: str) -> None:
         with self.conn.cursor() as cur:
@@ -189,19 +255,44 @@ class PymysqlBackend:
                 except Exception as e:  # noqa: BLE001 —— 定位到具体语句再抛出
                     raise MigrationError(f"第 {idx} 条语句失败: {head}… ({e})") from e
 
+    def acquire_lock(self, lock_name: str = MIGRATE_LOCK_NAME, timeout: int = MIGRATE_LOCK_TIMEOUT) -> None:
+        escaped = _sql_escape(lock_name)
+        rows = self.query(f"SELECT GET_LOCK('{escaped}', {int(timeout)})")
+        if not rows or rows[0][0] != "1":
+            val = rows[0][0] if rows and rows[0] else "EMPTY"
+            raise MigrationError(f"获取 MySQL 迁移锁 {lock_name} 超时或失败（返回值={val}）")
+
+    def release_lock(self, lock_name: str = MIGRATE_LOCK_NAME) -> None:
+        escaped = _sql_escape(lock_name)
+        try:
+            self.query(f"SELECT RELEASE_LOCK('{escaped}')")
+        except Exception:  # noqa: BLE001
+            pass
+
 
 def split_mysql_statements(text: str) -> list[str]:
-    """按分隔符切分 SQL 语句；处理 DELIMITER 指令、跨行引号与三种注释。"""
+    """按分隔符切分 SQL 语句；处理 DELIMITER/\\d 指令、跨行引号与注释，并保留 MySQL 条件执行注释 /*! ... */。"""
     stmts: list[str] = []
     buf: list[str] = []
     delim = ";"
     in_block_comment = False
+    in_cond_comment = False
     in_quote: str | None = None
 
     for raw_line in text.splitlines(keepends=True):
         stripped = raw_line.strip()
         low = stripped.lower()
-        if not in_block_comment and in_quote is None and (low.startswith("delimiter ") or low.startswith("delimiter\t")):
+        if (
+            not in_block_comment
+            and not in_cond_comment
+            and in_quote is None
+            and (
+                low.startswith("delimiter ")
+                or low.startswith("delimiter\t")
+                or stripped.startswith("\\d ")
+                or stripped.startswith("\\d\t")
+            )
+        ):
             parts = stripped.split()
             if len(parts) == 2:
                 if "".join(buf).strip():
@@ -241,12 +332,24 @@ def split_mysql_statements(text: str) -> list[str]:
                 buf.append(c)
                 j += 1
                 continue
-            if c == "/" and raw_line[j:j + 2] == "/*":
+            if in_cond_comment and c == "*" and raw_line[j:j + 2] == "*/":
+                buf.append("*/")
+                in_cond_comment = False
+                j += 2
+                continue
+            if not in_cond_comment and c == "/" and raw_line[j:j + 2] == "/*":
+                if raw_line[j:j + 3] == "/*!":
+                    buf.append("/*!")
+                    in_cond_comment = True
+                    j += 3
+                    continue
                 end = raw_line.find("*/", j + 2)
                 if end == -1:
                     in_block_comment = True
                     j = n
                 else:
+                    if buf and not buf[-1].isspace():
+                        buf.append(" ")
                     j = end + 2
                 continue
             if c == "-" and raw_line[j:j + 2] == "--":
@@ -283,27 +386,103 @@ def registry_table_exists(backend) -> bool:
     return rows and rows[0][0] not in ("0", "")
 
 
+def registry_has_sha256(backend) -> bool:
+    rows = backend.query(
+        "SELECT COUNT(*) FROM information_schema.columns "
+        "WHERE table_schema = DATABASE() AND table_name = 'schema_version' AND column_name = 'sha256'"
+    )
+    return bool(rows and rows[0][0] not in ("0", ""))
+
+
+def acquire_migration_lock(
+    backend, lock_name: str = MIGRATE_LOCK_NAME, timeout: int = MIGRATE_LOCK_TIMEOUT
+) -> None:
+    if hasattr(backend, "acquire_lock"):
+        backend.acquire_lock(lock_name, timeout)
+        return
+    escaped = _sql_escape(lock_name)
+    rows = backend.query(f"SELECT GET_LOCK('{escaped}', {int(timeout)})")
+    if not rows or rows[0][0] != "1":
+        val = rows[0][0] if rows and rows[0] else "EMPTY"
+        raise MigrationError(f"获取 MySQL 迁移锁 {lock_name} 超时或失败（返回值={val}）")
+
+
+def release_migration_lock(backend, lock_name: str = MIGRATE_LOCK_NAME) -> None:
+    if hasattr(backend, "release_lock"):
+        backend.release_lock(lock_name)
+        return
+    escaped = _sql_escape(lock_name)
+    try:
+        backend.query(f"SELECT RELEASE_LOCK('{escaped}')")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def ensure_registry(backend) -> None:
-    """建表；若为本工具首次接管（表新建），预登记 compose 基线，防止重复执行全量初始化。"""
+    """建表并幂等补齐 sha256 列；首次接管时预登记 compose 基线与指纹。"""
     fresh = not registry_table_exists(backend)
     backend.execute(SCHEMA_VERSION_DDL)
+    if not fresh and not registry_has_sha256(backend):
+        backend.execute("ALTER TABLE schema_version ADD COLUMN sha256 CHAR(64) NULL")
     if fresh:
         seeds = [name for name in BASELINE_FILES if (SQL_DIR / name).exists()]
-        values = ", ".join(f"('{name}', NOW())" for name in seeds)
+        values = ", ".join(
+            f"('{_sql_escape(name)}', NOW(), '{file_sha256(SQL_DIR / name)}')"
+            for name in seeds
+        )
         if values:
-            backend.execute(f"INSERT IGNORE INTO schema_version (name, applied_at) VALUES {values}")
+            backend.execute(
+                f"INSERT IGNORE INTO schema_version (name, applied_at, sha256) VALUES {values}"
+            )
         print(f"-- 首次初始化 schema_version：预登记 {len(seeds)} 个 compose 基线文件")
 
 
+def applied_records(backend) -> dict[str, str]:
+    """返回 {文件名: 已登记 sha256(旧库可能为空串)}。"""
+    if registry_has_sha256(backend):
+        rows = backend.query("SELECT name, COALESCE(sha256, '') FROM schema_version")
+        return {row[0]: (row[1] if len(row) > 1 else "") for row in rows if row}
+    return {row[0]: "" for row in backend.query("SELECT name FROM schema_version") if row}
+
+
 def applied_names(backend) -> set[str]:
-    return {row[0] for row in backend.query("SELECT name FROM schema_version")}
+    return set(applied_records(backend).keys())
 
 
-def record_applied(backend, name: str) -> None:
-    escaped = name.replace("\\", "\\\\").replace("'", "\\'")
-    backend.execute(
-        f"INSERT INTO schema_version (name, applied_at) VALUES ('{escaped}', NOW())"
-    )
+def record_applied(backend, name: str, sha256: str | None = None) -> None:
+    escaped = _sql_escape(name)
+    if sha256:
+        escaped_sha = _sql_escape(sha256)
+        backend.execute(
+            f"INSERT INTO schema_version (name, applied_at, sha256) "
+            f"VALUES ('{escaped}', NOW(), '{escaped_sha}')"
+        )
+    else:
+        backend.execute(
+            f"INSERT INTO schema_version (name, applied_at) VALUES ('{escaped}', NOW())"
+        )
+
+
+def check_checksum_drift(
+    done_records: dict[str, str], file_map: dict[str, Path]
+) -> list[tuple[str, str, str]]:
+    """检查已应用迁移文件与磁盘当前内容的 SHA-256 是否漂移，并打印明显 WARN。"""
+    drifted: list[tuple[str, str, str]] = []
+    for name, path in file_map.items():
+        if name not in done_records:
+            continue
+        recorded = (done_records[name] or "").strip().lower()
+        if not recorded:
+            continue
+        actual = file_sha256(path).lower()
+        if actual != recorded:
+            drifted.append((name, recorded, actual))
+            print(
+                f"WARN: 已应用迁移文件指纹变更（严禁修改历史 SQL）: {name} "
+                f"(recorded={recorded}, current={actual})",
+                file=sys.stderr,
+            )
+    return drifted
 
 
 def print_plan(names: list[str], args: argparse.Namespace, single_file: bool) -> None:
@@ -346,35 +525,49 @@ def cmd_apply(args: argparse.Namespace) -> int:
         return 0
 
     backend = make_backend(args, resolve_password(args))
-    ensure_registry(backend)
-    done = applied_names(backend)
+    acquire_migration_lock(backend, MIGRATE_LOCK_NAME, MIGRATE_LOCK_TIMEOUT)
+    try:
+        ensure_registry(backend)
+        done_records = applied_records(backend)
+        drifted = check_checksum_drift(done_records, file_map)
+        if drifted and getattr(args, "strict_checksum", False):
+            print(
+                f"!! 严格指纹校验模式阻断：检测到 {len(drifted)} 个已应用迁移文件被修改",
+                file=sys.stderr,
+            )
+            return 1
 
-    pending = [n for n in names if n not in done]
-    if not pending:
-        print("无待执行增量，schema 已是最新。")
+        done = set(done_records.keys())
+        pending = [n for n in names if n not in done]
+        if not pending:
+            print("无待执行增量，schema 已是最新。")
+            return 0
+        print(f"待执行 {len(pending)} 个（已登记 {len(done & set(names)) if args.file else len(done)} 个跳过）")
+
+        failed: list[str] = []
+        for name in pending:
+            print(f"--> 执行 {name}")
+            try:
+                raw = file_map[name].read_bytes()
+                digest = hashlib.sha256(raw).hexdigest()
+                backend.run_script(raw)
+                record_applied(backend, name, sha256=digest)
+                print(f"    OK 已登记 schema_version ← {name}（sha256={digest[:12]}…，{datetime.now():%Y-%m-%d %H:%M:%S}）")
+            except Exception as e:  # noqa: BLE001 —— 单文件失败不影响 --keep-going 续传
+                print(f"    !! {name} 失败: {e}", file=sys.stderr)
+                failed.append(name)
+                if not args.keep_going:
+                    print("中止（未使用 --keep-going）。修复后重跑 apply 将从该文件续传。", file=sys.stderr)
+                    return 1
+
+        if failed:
+            print(f"!! 完成，但有 {len(failed)} 个失败（未登记，可修复后重跑）: {', '.join(failed)}",
+                  file=sys.stderr)
+            return 1
+        print(f"全部完成：本次应用 {len(pending)} 个增量并登记。")
         return 0
-    print(f"待执行 {len(pending)} 个（已登记 {len(done & set(names)) if args.file else len(done)} 个跳过）")
-
-    failed: list[str] = []
-    for name in pending:
-        print(f"--> 执行 {name}")
-        try:
-            backend.run_script(file_map[name].read_bytes())
-            record_applied(backend, name)
-            print(f"    OK 已登记 schema_version ← {name}（{datetime.now():%Y-%m-%d %H:%M:%S}）")
-        except Exception as e:  # noqa: BLE001 —— 单文件失败不影响 --keep-going 续传
-            print(f"    !! {name} 失败: {e}", file=sys.stderr)
-            failed.append(name)
-            if not args.keep_going:
-                print("中止（未使用 --keep-going）。修复后重跑 apply 将从该文件续传。", file=sys.stderr)
-                return 1
-
-    if failed:
-        print(f"!! 完成，但有 {len(failed)} 个失败（未登记，可修复后重跑）: {', '.join(failed)}",
-              file=sys.stderr)
-        return 1
-    print(f"全部完成：本次应用 {len(pending)} 个增量并登记。")
-    return 0
+    finally:
+        release_migration_lock(backend, MIGRATE_LOCK_NAME)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -384,7 +577,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("schema_version 表不存在（迁移器尚未接管）。首次 apply 时将建表并预登记 compose 基线。")
         print(f"当前磁盘上的增量文件共 {len(names)} 个。运行 `apply --dry-run` 查看计划。")
         return 0
-    done = applied_names(backend)
+    done_records = applied_records(backend)
+    check_checksum_drift(done_records, {n: SQL_DIR / n for n in names})
+    done = set(done_records.keys())
     baseline = [n for n in BASELINE_FILES if (SQL_DIR / n).exists()]
     print(f"已登记 {len(done)} 个，其中 compose 基线 {len([n for n in baseline if n in done])}"
           f"/{len(baseline)} 个；磁盘扫描 {len(names)} 个。")
@@ -413,6 +608,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply = sub.add_parser("apply", parents=[common], help="执行未登记增量并登记")
     p_apply.add_argument("--dry-run", action="store_true", help="不连库，仅列出待执行计划")
     p_apply.add_argument("--keep-going", action="store_true", help="单个失败不中断，最后汇总")
+    p_apply.add_argument("--strict-checksum", action="store_true", help="严格模式：若已应用文件 SHA-256 变更则阻断退出")
     p_apply.add_argument("--file", help="单文件追加执行并登记（供 DDL 迁出流程消费）")
 
     sub.add_parser("status", parents=[common], help="查看已登记/待执行清单（只读）")

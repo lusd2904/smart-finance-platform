@@ -60,8 +60,9 @@ IFNULL(p.shap_json,'{}') AS shapJson, IFNULL(p.psi_status,'ok') AS psiStatus, IF
 DATE_FORMAT(DATE_ADD(p.update_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS updateTime`
 
 	var (
-		rows []map[string]interface{}
-		err  error
+		rows     []map[string]interface{}
+		err      error
+		degraded bool
 	)
 	if sym != "" {
 		rawH := strings.TrimSpace(q.Get("horizon"))
@@ -81,6 +82,7 @@ WHERE p.symbol=? AND (?='' OR p.market=?) AND (?=0 OR p.horizon=?)
 ORDER BY p.horizon ASC LIMIT 10`
 		rows, err = algoRows(r, s.DB.SQL(), query, sym, mkt, mkt, hFilter, hFilter, sym, mkt, mkt, hFilter, hFilter)
 		if algoUnknownColumn(err) {
+			degraded = true
 			legacyCols := strings.Replace(cols, " p.pred_uncertainty AS predUncertainty, p.pred_ci_low AS predCiLow, p.pred_ci_high AS predCiHigh,\n", "", 1)
 			legacyCols = strings.Replace(legacyCols, ", IFNULL(p.universe_version,'') AS universeVersion, IFNULL(p.cost_model_version,'') AS costModelVersion, p.shadow_mode AS shadowMode", "", 1)
 			legacyQuery := strings.Replace(query, cols, legacyCols, 1)
@@ -100,6 +102,7 @@ WHERE (?='' OR p.market=?) AND p.horizon=?
 ORDER BY p.ensemble_score DESC LIMIT ?`
 		rows, err = algoRows(r, s.DB.SQL(), query, mkt, mkt, h, mkt, mkt, h, limit)
 		if algoUnknownColumn(err) {
+			degraded = true
 			legacyCols := strings.Replace(cols, " p.pred_uncertainty AS predUncertainty, p.pred_ci_low AS predCiLow, p.pred_ci_high AS predCiHigh,\n", "", 1)
 			legacyCols = strings.Replace(legacyCols, ", IFNULL(p.universe_version,'') AS universeVersion, IFNULL(p.cost_model_version,'') AS costModelVersion, p.shadow_mode AS shadowMode", "", 1)
 			legacyQuery := strings.Replace(query, cols, legacyCols, 1)
@@ -107,12 +110,20 @@ ORDER BY p.ensemble_score DESC LIMIT ?`
 		}
 	}
 	if err != nil {
+		if algoMissingTable(err) || algoUnknownColumn(err) {
+			SuccessDegraded(w, []map[string]interface{}{})
+			return
+		}
 		slog.Error("algo ml-predictions query failed", "path", r.URL.Path, "err", err)
-		Success(w, []map[string]interface{}{})
+		algoInternalError(w, "ML 预测查询失败")
 		return
 	}
 	for _, row := range rows {
 		row["shap"] = decodeJSONMap(row["shapJson"])
+	}
+	if degraded {
+		SuccessDegraded(w, rows)
+		return
 	}
 	Success(w, rows)
 }
@@ -154,14 +165,20 @@ JOIN (
 WHERE (?='' OR e.market=?) AND (?=0 OR e.horizon=?)
 ORDER BY e.market, e.horizon, FIELD(e.model_name,'ensemble','lgbm_regressor','lgbm_ranker','ridge')`
 	rows, err := algoRows(r, s.DB.SQL(), query, mkt, mkt, hFilter, hFilter, mkt, mkt, hFilter, hFilter)
+	degraded := false
 	if algoUnknownColumn(err) {
+		degraded = true
 		legacyQuery := strings.Replace(query, "e.mono_spearman AS monoSpearman, e.top_bottom_spread AS topBottomSpread, e.concept_drift AS conceptDrift, e.weighted_psi AS weightedPsi,\n", "", 1)
 		legacyQuery = strings.Replace(legacyQuery, ",\nIFNULL(e.model_version,'') AS modelVersion, IFNULL(e.universe_version,'') AS universeVersion, IFNULL(e.cost_model_version,'') AS costModelVersion,\ne.coverage_ratio AS coverageRatio, e.pit_verified AS pitVerified, e.net_top5_excess AS netTop5Excess, e.net_top10_excess AS netTop10Excess,\ne.win_rate AS winRate, e.max_drawdown AS maxDrawdown, e.turnover_rate AS turnoverRate, e.fill_rate AS fillRate, e.capacity_est AS capacityEst,\nIFNULL(e.sensitivity_json,'{}') AS sensitivityJson, IFNULL(e.regime_metrics_json,'{}') AS regimeMetricsJson", "", 1)
 		rows, err = algoRows(r, s.DB.SQL(), legacyQuery, mkt, mkt, hFilter, hFilter, mkt, mkt, hFilter, hFilter)
 	}
 	if err != nil {
+		if algoMissingTable(err) || algoUnknownColumn(err) {
+			SuccessDegraded(w, []map[string]interface{}{})
+			return
+		}
 		slog.Error("algo ml-eval query failed", "path", r.URL.Path, "err", err)
-		Success(w, []map[string]interface{}{})
+		algoInternalError(w, "ML 评估查询失败")
 		return
 	}
 	for _, row := range rows {
@@ -181,6 +198,10 @@ ORDER BY e.market, e.horizon, FIELD(e.model_name,'ensemble','lgbm_regressor','lg
 			row["regimeMetrics"] = decodeJSONMap(raw)
 		}
 		row["foldMetrics"] = decodeJSONSliceAny(row["foldMetricsJson"])
+	}
+	if degraded {
+		SuccessDegraded(w, rows)
+		return
 	}
 	Success(w, rows)
 }
@@ -215,8 +236,12 @@ WHERE (?='' OR a.market=?) AND (?=0 OR a.horizon=?)
 ORDER BY a.market, a.horizon`
 	rows, err := algoRows(r, s.DB.SQL(), query, mkt, mkt, hFilter, hFilter, mkt, mkt, hFilter, hFilter)
 	if err != nil {
+		if algoMissingTable(err) || algoUnknownColumn(err) {
+			SuccessDegraded(w, []map[string]interface{}{})
+			return
+		}
 		slog.Error("algo ai-ab query failed", "path", r.URL.Path, "err", err)
-		Success(w, []map[string]interface{}{})
+		algoInternalError(w, "AI A/B 归因查询失败")
 		return
 	}
 	for _, row := range rows {

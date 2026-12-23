@@ -1,7 +1,7 @@
 <template>
   <div class="app-container finance-news">
     <div class="toolbar">
-      <el-radio-group v-model="market" size="default" class="mkt-radio" @change="loadData">
+      <el-radio-group v-model="market" size="default" class="mkt-radio" @change="() => loadData(false)">
         <el-radio-button label="">全部</el-radio-button>
         <el-radio-button label="US">美股</el-radio-button>
         <el-radio-button label="CN">A股</el-radio-button>
@@ -84,7 +84,9 @@
 <script setup name="MarketFinanceNewsIndex">
 import { getFinanceBriefings } from '@/api/market'
 import { useIsPhone } from '@/composables/useIsPhone'
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
 const isPhone = useIsPhone()
+const latestReq = useLatestRequest()
 
 
 const market = ref('')
@@ -141,23 +143,26 @@ function filterLocal() {
 }
 
 function loadData(refresh = false) {
+  const { isLatest } = latestReq.next()
   loading.value = true
   getFinanceBriefings({
     market: market.value || undefined,
     limit: 60,
-    refresh: !!refresh
+    refresh: refresh === true
   })
     .then(res => {
+      if (!isLatest()) return
       const payload = res.data || {}
       list.value = payload.data || payload.items || []
       notice.value = payload.message || payload.meta?.message || ''
     })
-    .catch(() => {
+    .catch((err) => {
+      if (!isLatest() || isCanceledError(err)) return
       list.value = []
       notice.value = '财经资讯源暂时不可用，已返回空列表，请稍后重试'
     })
     .finally(() => {
-      loading.value = false
+      if (isLatest()) loading.value = false
     })
 }
 
@@ -166,6 +171,7 @@ function handleRefresh() {
 }
 
 onMounted(() => loadData(false))
+onBeforeUnmount(() => latestReq.cancel())
 </script>
 
 <style lang="scss" scoped>

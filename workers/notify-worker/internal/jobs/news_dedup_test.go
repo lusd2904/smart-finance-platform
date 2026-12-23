@@ -57,6 +57,13 @@ func TestTitleDeduperNearDuplicateAndShortTitles(t *testing.T) {
 	if d.SeenOrAdd("快讯") || d.SeenOrAdd("短评") || d.SeenOrAdd("快讯") {
 		t.Fatal("short titles must never be dropped by deduper")
 	}
+	// Opposing directional headlines must never deduplicate each other
+	if d.SeenOrAdd("高盛宣布上调苹果公司目标价并维持买入评级") {
+		t.Fatal("first upgrade headline must not be seen")
+	}
+	if d.SeenOrAdd("高盛宣布下调苹果公司目标价并下调至卖出评级") {
+		t.Fatal("opposing downgrade headline must not be deduplicated against upgrade headline")
+	}
 }
 
 func TestPickTiering(t *testing.T) {

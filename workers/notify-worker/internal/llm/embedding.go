@@ -356,35 +356,116 @@ func extractEntityAnchorsBase(text string) []string {
 }
 
 // ExtractEventTopicTags maps common English and Chinese event language to shared labels.
+// Opposite-polarity actions (e.g. guidance_up vs guidance_down, rating_upgrade vs rating_downgrade,
+// insider_buy vs insider_sell) are separated so opposing stories never merge into one cluster.
 func ExtractEventTopicTags(text string) []string {
 	s := strings.ToLower(text)
 	terms := map[string][]string{
-		"earnings_beat": {"beat", "beats", "超预期", "业绩优于", "盈利超"}, "earnings_miss": {"miss", "misses", "低于预期", "不及预期", "业绩下滑", "盈利预警"},
-		"guidance":         {"guidance", "outlook", "forecast", "指引", "展望", "预期上调", "上调指引", "下调指引"},
-		"regulatory_probe": {"probe", "investigation", "antitrust", "regulatory", "立案调查", "反垄断", "监管调查", "调查"},
-		"litigation":       {"lawsuit", "litigation", "sued", "诉讼", "起诉", "被告"}, "buyback": {"buyback", "repurchase", "回购"},
-		"ma": {"merger", "acquisition", "takeover", "并购", "收购", "合并"}, "delisting_risk": {"delist", "delisting", "退市", "摘牌"},
-		"supply_chain":   {"supply chain", "supplier", "shortage", "供应链", "供应商", "缺货", "断供"},
-		"product_launch": {"launch", "unveils", "release", "发布", "推出"}, "dividend": {"dividend", "distribution", "分红", "派息"},
-		"shareholder_reduce": {"stake sale", "sell shares", "shareholder reduction", "减持", "出售股份"},
-		"insider_trade":      {"insider buying", "insider selling", "form 4", "増持", "增持", "减持", "高管持股"},
-		"rating_change":      {"upgrade", "downgrade", "price target", "上调评级", "下调评级", "上调目标价", "下调目标价", "首次覆盖"},
+		"earnings_beat":      {"beat", "beats", "超预期", "业绩优于", "盈利超"},
+		"earnings_miss":      {"miss", "misses", "低于预期", "不及预期", "业绩下滑", "盈利预警"},
+		"guidance_up":        {"raise guidance", "raises guidance", "raised guidance", "guidance raised", "raised outlook", "raises outlook", "raise outlook", "上调指引", "预期上调", "上调业绩指引", "上调展望"},
+		"guidance_down":      {"cut guidance", "cuts guidance", "lowered guidance", "lowers guidance", "lower guidance", "guidance cut", "guidance lowered", "lowered outlook", "cuts outlook", "下调指引", "下调业绩指引", "下调展望", "预期下调"},
+		"regulatory_probe":   {"probe", "investigation", "antitrust", "regulatory", "立案调查", "反垄断", "监管调查", "调查"},
+		"litigation":         {"lawsuit", "litigation", "sued", "诉讼", "起诉", "被告"},
+		"buyback":            {"buyback", "repurchase", "回购"},
+		"ma":                 {"merger", "acquisition", "takeover", "并购", "收购", "合并"},
+		"delisting_risk":     {"delist", "delisting", "退市", "摘牌"},
+		"supply_chain":       {"supply chain", "supplier", "shortage", "供应链", "供应商", "缺货", "断供"},
+		"product_launch":     {"launch", "unveils", "release", "发布", "推出"},
+		"dividend":           {"dividend", "distribution", "分红", "派息"},
+		"shareholder_reduce": {"stake sale", "sell shares", "shareholder reduction", "大股东减持", "拟减持", "清仓减持", "出售股份"},
+		"insider_buy":        {"insider buying", "insider purchase", "高管增持", "增持", "増持"},
+		"insider_sell":       {"insider selling", "insider sale", "高管减持", "减持"},
+		"rating_upgrade":     {"upgrade", "upgraded", "upgrades", "price target raised", "raised price target", "上调评级", "上调目标价"},
+		"rating_downgrade":   {"downgrade", "downgraded", "downgrades", "price target cut", "lowered price target", "cut price target", "下调评级", "下调目标价"},
+		"rating_init":        {"initiates coverage", "initiated coverage", "首次覆盖"},
 		"capital_raise":      {"secondary offering", "private placement", "convertible", "定向增发", "定增", "配股", "可转债", "增发"},
 		"management_change":  {"resign", "step down", "appointed", "ceo transition", "辞职", "卸任", "换帅", "任命", "新任ceo", "新任董事长"},
 		"clinical_approval":  {"fda approval", "phase 3", "clinical trial", "获批", "临床试验", "新药", "突破性疗法"},
 		"contract_order":     {"contract win", "major order", "awarded contract", "中标", "重大合同", "中选", "战略合作协议", "定点通知"},
 	}
-	var out []string
+	found := make(map[string]bool)
 	for tag, needles := range terms {
 		for _, needle := range needles {
 			if strings.Contains(s, strings.ToLower(needle)) {
-				out = append(out, tag)
+				found[tag] = true
 				break
 			}
 		}
 	}
+	if !found["guidance_up"] && !found["guidance_down"] {
+		hasGuidanceWord := containsAnySubstring(s, "guidance", "outlook", "forecast", "指引", "展望")
+		if hasGuidanceWord {
+			hasUp := containsAnySubstring(s, "raise", "raises", "raised", "boost", "boosted", "higher", "上调", "提高", "调高")
+			hasDown := containsAnySubstring(s, "cut", "cuts", "lower", "lowers", "lowered", "slash", "slashed", "trim", "trimmed", "下调", "调低", "调降")
+			if hasUp && !hasDown {
+				found["guidance_up"] = true
+			} else if hasDown && !hasUp {
+				found["guidance_down"] = true
+			} else {
+				found["guidance_neutral"] = true
+			}
+		}
+	}
+	if !found["rating_upgrade"] && !found["rating_downgrade"] {
+		hasRatingWord := containsAnySubstring(s, "rating", "price target", "评级", "目标价")
+		if hasRatingWord {
+			hasUp := containsAnySubstring(s, "raise", "raises", "raised", "boost", "higher", "上调", "提高", "调高")
+			hasDown := containsAnySubstring(s, "cut", "cuts", "lower", "lowers", "lowered", "slash", "下调", "调低", "调降")
+			if hasUp && !hasDown {
+				found["rating_upgrade"] = true
+			} else if hasDown && !hasUp {
+				found["rating_downgrade"] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(found))
+	for tag := range found {
+		out = append(out, tag)
+	}
 	sort.Strings(out)
 	return out
+}
+
+func containsAnySubstring(s string, needles ...string) bool {
+	for _, n := range needles {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
+}
+
+var opposingTopicPairs = [][2]string{
+	{"earnings_beat", "earnings_miss"},
+	{"guidance_up", "guidance_down"},
+	{"rating_upgrade", "rating_downgrade"},
+	{"insider_buy", "insider_sell"},
+	{"insider_buy", "shareholder_reduce"},
+}
+
+// HasOpposingTopicTags reports whether two event topic sets express opposite
+// directional polarity on the same financial dimension.
+func HasOpposingTopicTags(topicsA, topicsB []string) bool {
+	if len(topicsA) == 0 || len(topicsB) == 0 {
+		return false
+	}
+	setA := make(map[string]bool, len(topicsA))
+	for _, t := range topicsA {
+		setA[t] = true
+	}
+	setB := make(map[string]bool, len(topicsB))
+	for _, t := range topicsB {
+		setB[t] = true
+	}
+	for _, pair := range opposingTopicPairs {
+		pos, neg := pair[0], pair[1]
+		if (setA[pos] && !setA[neg] && setB[neg] && !setB[pos]) ||
+			(setA[neg] && !setA[pos] && setB[pos] && !setB[neg]) {
+			return true
+		}
+	}
+	return false
 }
 
 // CrossLingualClusterScore scores same-entity, same-topic news within a 24-hour window.
@@ -392,7 +473,7 @@ func CrossLingualClusterScore(anchorsA, topicsA, anchorsB, topicsB []string, tim
 	if timeGapHours < 0 {
 		timeGapHours = -timeGapHours
 	}
-	if timeGapHours > 24 {
+	if timeGapHours > 24 || HasOpposingTopicTags(topicsA, topicsB) {
 		return 0
 	}
 	sharedAnchors, sharedTopics := 0, 0

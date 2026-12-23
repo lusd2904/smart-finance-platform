@@ -115,154 +115,271 @@
       </el-col>
     </el-row>
 
-    <!-- 舆情-大盘涨跌相关性验证 -->
+    <!-- 深度舆情与产业链分析（按 Tab 懒加载，避免首屏并发请求过多） -->
     <el-card shadow="never" class="panel-card" style="margin-top: 16px">
-      <template #header>
-        <div class="panel-header">
-          <span class="panel-title">舆情-大盘涨跌相关性验证（30D / 90D）</span>
-          <span class="panel-sub">Pearson &amp; Spearman · t-stat 显著性检验（&alpha;=0.05）</span>
-        </div>
-      </template>
-      <el-table :data="sentimentCorrRows" size="small" v-loading="corrLoading">
-        <el-table-column label="市场" width="80">
-          <template #default="{ row }">{{ corrMarketLabel(row.market) }}</template>
-        </el-table-column>
-        <el-table-column label="窗口" width="75" align="center">
-          <template #default="{ row }">{{ row.windowDays }}D</template>
-        </el-table-column>
-        <el-table-column prop="n" label="样本日" width="80" align="center" />
-        <el-table-column label="当日 Pearson" width="115" align="right">
-          <template #default="{ row }">{{ fmtCorrVal(row.corrSame, row.n) }}</template>
-        </el-table-column>
-        <el-table-column label="当日 Spearman" width="120" align="right">
-          <template #default="{ row }">{{ fmtCorrVal(row.spearmanSame, row.n) }}</template>
-        </el-table-column>
-        <el-table-column label="当日 t-stat" width="100" align="right">
-          <template #default="{ row }">{{ fmtStatVal(row.tStatSame) }}</template>
-        </el-table-column>
-        <el-table-column label="次日 Pearson" width="115" align="right">
-          <template #default="{ row }">{{ fmtCorrVal(row.corrNext, row.n) }}</template>
-        </el-table-column>
-        <el-table-column label="次日 Spearman" width="120" align="right">
-          <template #default="{ row }">{{ fmtCorrVal(row.spearmanNext, row.n) }}</template>
-        </el-table-column>
-        <el-table-column label="次日 t-stat" width="100" align="right">
-          <template #default="{ row }">{{ fmtStatVal(row.tStatNext) }}</template>
-        </el-table-column>
-        <el-table-column label="次日方向命中率" min-width="120" align="right">
-          <template #default="{ row }">{{ row.hitNext != null ? Number(row.hitNext).toFixed(1) + '%' : '--' }}</template>
-        </el-table-column>
-      </el-table>
-      <el-empty v-if="!sentimentCorrRows.length && !corrLoading" description="暂无相关性验证数据（需积累 >= 10 个对应交易日分析样本）" :image-size="60" />
-    </el-card>
+      <el-tabs v-model="analyticsTab" @tab-change="onAnalyticsTabChange">
+        <el-tab-pane label="48h 语义事件簇 & 预期差" name="clusters">
+          <div class="panel-header cluster-header mb16">
+            <div>
+              <span class="panel-title">48h 语义事件簇 &amp; 预期差监控</span>
+              <span class="panel-sub" style="margin-left: 10px">同事件跨源聚类 · ABSA 多实体定向影响</span>
+            </div>
+            <div class="cluster-toolbar">
+              <el-select
+                v-model="clusterEventType"
+                size="small"
+                clearable
+                placeholder="全部事件类型"
+                style="width: 136px"
+                @change="getEventClustersData"
+              >
+                <el-option v-for="opt in clusterEventOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
+              </el-select>
+              <el-select
+                v-model="clusterMarket"
+                size="small"
+                aria-label="市场筛选"
+                placeholder="全部市场"
+                style="width: 112px"
+                @change="getEventClustersData"
+              >
+                <el-option label="全部市场" value="" />
+                <el-option label="美股" value="US" />
+                <el-option label="港股" value="HK" />
+                <el-option label="A股" value="CN" />
+              </el-select>
+              <el-switch v-model="clusterHighRiskOnly" size="small" active-text="仅高危风控" @change="getEventClustersData" />
+              <el-button size="small" plain @click="openEntityGraphReview">图谱候选审核（{{ pendingNum }}）</el-button>
+            </div>
+          </div>
+          <el-table v-if="eventClusters.length" :data="eventClusters" size="small" v-loading="clusterLoading">
+            <el-table-column label="事件主标题" min-width="260">
+              <template #default="{ row }">
+                <div class="cluster-title-row">
+                  <el-tag v-if="row.hasHighRisk" size="small" type="danger" effect="dark" style="margin-right: 6px">高危</el-tag>
+                  <a
+                    v-if="sanitizeHttpUrl(row.repUrl)"
+                    :href="sanitizeHttpUrl(row.repUrl)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="cluster-link"
+                  >{{ row.repTitle }}</a>
+                  <span v-else>{{ row.repTitle }}</span>
+                  <el-tooltip v-if="row.multiSourceSummary" :content="row.multiSourceSummary" placement="top" effect="light">
+                    <el-tag size="small" type="info" effect="plain" class="summary-tag">多源聚合摘要</el-tag>
+                  </el-tooltip>
+                </div>
+                <div class="cluster-meta">
+                  {{ row.repSource || '综合信源' }} · {{ row.newsCount || 1 }}篇/{{ row.sourceCount || 1 }}源
+                </div>
+                <div v-if="Array.isArray(row.entityAnchors) && row.entityAnchors.length" class="cluster-anchors">
+                  <el-tag v-for="(anchor, idx) in row.entityAnchors.slice(0, 4)" :key="idx" size="small" effect="plain">
+                    {{ entityAnchorLabel(anchor) }}
+                  </el-tag>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="类型" width="88" align="center">
+              <template #default="{ row }">
+                <el-tag size="small" effect="plain">{{ clusterEventLabel(row.eventType) }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="预期差" width="88" align="right">
+              <template #default="{ row }">{{ fmtSignedNum(row.surprise) }}</template>
+            </el-table-column>
+            <el-table-column label="情感分" width="88" align="right">
+              <template #default="{ row }">
+                <span :style="{ color: Number(row.sentiment) > 0 ? '#f56c6c' : Number(row.sentiment) < 0 ? '#67c23a' : '' }">
+                  {{ fmtSignedNum(row.sentiment) }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="影响标的" min-width="220">
+              <template #default="{ row }">
+                <div v-if="row.entityImpacts && row.entityImpacts.length" class="impact-list">
+                  <span v-for="(imp, idx) in row.entityImpacts.slice(0, 5)" :key="idx" class="impact-chip">
+                    <el-button link size="small" :type="imp.highRisk ? 'danger' : 'primary'" @click="goSymbol(imp.symbol, imp.market || 'US')">
+                      {{ imp.symbol }}
+                    </el-button>
+                    <span class="impact-score">{{ fmtSignedNum(imp.sentiment) }}</span>
+                    <el-tag v-if="imp.role" size="small" effect="plain">{{ imp.role }}</el-tag>
+                    <span v-if="imp.salience != null" class="impact-score">{{ salienceLabel(imp.salience) }}</span>
+                    <el-tag v-if="imp.highRisk" size="small" type="danger" effect="plain">高危</el-tag>
+                  </span>
+                </div>
+                <span v-else style="color: #909399">待ABSA解析</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="新颖度/级联速度" width="150" align="right">
+              <template #default="{ row }">{{ fmtMetric(row.novelty) }} / {{ fmtMetric(row.cascadeVelocity) }}</template>
+            </el-table-column>
+            <el-table-column label="ABSA / 核验" width="150">
+              <template #default="{ row }">{{ row.absaStatus || '--' }} · {{ row.verificationState || '--' }}</template>
+            </el-table-column>
+            <el-table-column label="生命周期 / Burst Z" width="160">
+              <template #default="{ row }">{{ row.lifecycleStage || '--' }} · {{ fmtMetric(row.burstZscore) }}</template>
+            </el-table-column>
+            <el-table-column prop="lastSeenAt" label="更新时间" width="145" />
+          </el-table>
+          <el-empty v-else-if="!clusterLoading" :description="clusterError ? `事件簇加载失败：${clusterError}` : '暂无48小时语义事件簇（请等待舆情聚类任务完成）'" :image-size="60">
+            <el-button v-if="clusterError" size="small" type="primary" plain @click="getEventClustersData">重新加载</el-button>
+          </el-empty>
+        </el-tab-pane>
 
-    <!-- 48h 语义事件簇 & 预期差监控 -->
-    <el-card shadow="never" class="panel-card" style="margin-top: 16px">
-      <template #header>
-        <div class="panel-header cluster-header">
-          <div>
-            <span class="panel-title">48h 语义事件簇 &amp; 预期差监控</span>
-            <span class="panel-sub" style="margin-left: 10px">同事件跨源聚类 · ABSA 多实体定向影响</span>
+        <el-tab-pane label="突发个股热度 / 校准 / 图谱" name="insights">
+          <el-row :gutter="16" class="insight-panels">
+            <el-col :xs="24" :xl="8">
+              <el-card shadow="never" class="panel-card">
+                <template #header>
+                  <div class="panel-header">
+                    <span class="panel-title">突发个股热度榜</span>
+                    <el-button v-if="impactError" link type="primary" size="small" @click="loadInsightPanels(true)">重试</el-button>
+                  </div>
+                </template>
+                <el-table v-if="impactRows.length" :data="impactRows" size="small" v-loading="impactLoading">
+                  <el-table-column label="标的" width="100">
+                    <template #default="{ row }">
+                      <el-button v-if="row.symbol && row.symbol !== '--'" link type="primary" @click="goSymbol(row.symbol, row.market || 'US')">{{ row.symbol }}</el-button>
+                      <span v-else>--</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="market" label="市场" width="66" />
+                  <el-table-column label="事件" min-width="150" show-overflow-tooltip>
+                    <template #default="{ row }">{{ row.repTitle || row.multiSourceSummary || clusterEventLabel(row.eventType) }}</template>
+                  </el-table-column>
+                  <el-table-column label="Burst Z" width="84" align="right">
+                    <template #default="{ row }">{{ fmtMetric(row.burstZscore) }}</template>
+                  </el-table-column>
+                  <el-table-column label="情感/置信" width="90" align="right">
+                    <template #default="{ row }">{{ row.confidence != null ? fmtMetric(row.confidence) : fmtSignedNum(row.impactSentiment) }}</template>
+                  </el-table-column>
+                </el-table>
+                <el-empty v-else-if="!impactLoading" :description="impactError ? `突发热度加载失败：${impactError}` : '暂无突发热度数据'" :image-size="48">
+                  <el-button v-if="impactError" size="small" type="primary" plain @click="loadInsightPanels(true)">重新加载</el-button>
+                </el-empty>
+              </el-card>
+            </el-col>
+            <el-col :xs="24" :xl="8">
+              <el-card shadow="never" class="panel-card">
+                <template #header>
+                  <div class="panel-header">
+                    <span class="panel-title">事件收益校准（参数与事后 CAR）</span>
+                    <el-button v-if="calibrationError" link type="primary" size="small" @click="loadInsightPanels(true)">重试</el-button>
+                  </div>
+                </template>
+                <el-table v-if="calibrationRows.length" :data="calibrationRows" size="small" v-loading="calibrationLoading">
+                  <el-table-column prop="market" label="市场" width="65" />
+                  <el-table-column label="事件" min-width="100"><template #default="{ row }">{{ clusterEventLabel(row.eventType) }}</template></el-table-column>
+                  <el-table-column prop="recommendedWeight" label="权重" width="70" />
+                  <el-table-column prop="recommendedHalfLifeHours" label="半衰期(h)" width="86" />
+                  <el-table-column prop="sampleCount" label="样本" width="65" />
+                  <el-table-column prop="avgExcess1d" label="CAR 1D" width="80" />
+                  <el-table-column prop="avgExcess5d" label="CAR 5D" width="80" />
+                  <el-table-column prop="avgExcess10d" label="CAR 10D" width="85" />
+                </el-table>
+                <el-empty v-else-if="!calibrationLoading" :description="calibrationError ? `事件校准加载失败：${calibrationError}` : '暂无校准记录'" :image-size="48">
+                  <el-button v-if="calibrationError" size="small" type="primary" plain @click="loadInsightPanels(true)">重新加载</el-button>
+                </el-empty>
+              </el-card>
+            </el-col>
+            <el-col :xs="24" :xl="8">
+              <el-card shadow="never" class="panel-card">
+                <template #header>
+                  <div class="panel-header">
+                    <span class="panel-title">已生效产业链图谱</span>
+                    <el-button v-if="graphError" link type="primary" size="small" @click="loadInsightPanels(true)">重试</el-button>
+                  </div>
+                </template>
+                <el-table v-if="activeGraphRows.length" :data="activeGraphRows" size="small" v-loading="graphLoading">
+                  <el-table-column label="关系" min-width="160"><template #default="{ row }">{{ candidateSymbol(row, 'src') }} → {{ candidateSymbol(row, 'dst') }}</template></el-table-column>
+                  <el-table-column label="类型" width="75"><template #default="{ row }">{{ relationTypeLabel(row.relationType || row.relation_type) }}</template></el-table-column>
+                  <el-table-column prop="weight" label="权重" width="75" />
+                  <el-table-column prop="note" label="备注" min-width="100" show-overflow-tooltip />
+                </el-table>
+                <el-empty v-else-if="!graphLoading" :description="graphError ? `产业链图谱加载失败：${graphError}` : '暂无已生效关系'" :image-size="48">
+                  <el-button v-if="graphError" size="small" type="primary" plain @click="loadInsightPanels(true)">重新加载</el-button>
+                </el-empty>
+              </el-card>
+            </el-col>
+          </el-row>
+        </el-tab-pane>
+
+        <el-tab-pane label="舆情-大盘相关性验证" name="corr">
+          <div class="panel-header mb16">
+            <span class="panel-sub">Pearson &amp; Spearman · t-stat 显著性检验（&alpha;=0.05，30D / 90D）</span>
+            <el-button v-if="corrError" link type="primary" size="small" @click="getSentimentCorrData(true)">重试</el-button>
           </div>
-          <div class="cluster-toolbar">
-            <el-select
-              v-model="clusterEventType"
-              size="small"
-              clearable
-              placeholder="全部事件类型"
-              style="width: 136px"
-              @change="getEventClustersData"
-            >
-              <el-option v-for="opt in clusterEventOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
+          <el-table v-if="sentimentCorrRows.length" :data="sentimentCorrRows" size="small" v-loading="corrLoading">
+            <el-table-column label="市场" width="80">
+              <template #default="{ row }">{{ corrMarketLabel(row.market) }}</template>
+            </el-table-column>
+            <el-table-column label="窗口" width="75" align="center">
+              <template #default="{ row }">{{ row.windowDays }}D</template>
+            </el-table-column>
+            <el-table-column prop="n" label="样本日" width="80" align="center" />
+            <el-table-column label="当日 Pearson" width="115" align="right">
+              <template #default="{ row }">{{ fmtCorrVal(row.corrSame, row.n) }}</template>
+            </el-table-column>
+            <el-table-column label="当日 Spearman" width="120" align="right">
+              <template #default="{ row }">{{ fmtCorrVal(row.spearmanSame, row.n) }}</template>
+            </el-table-column>
+            <el-table-column label="当日 t-stat" width="100" align="right">
+              <template #default="{ row }">{{ fmtStatVal(row.tStatSame) }}</template>
+            </el-table-column>
+            <el-table-column label="次日 Pearson" width="115" align="right">
+              <template #default="{ row }">{{ fmtCorrVal(row.corrNext, row.n) }}</template>
+            </el-table-column>
+            <el-table-column label="次日 Spearman" width="120" align="right">
+              <template #default="{ row }">{{ fmtCorrVal(row.spearmanNext, row.n) }}</template>
+            </el-table-column>
+            <el-table-column label="次日 t-stat" width="100" align="right">
+              <template #default="{ row }">{{ fmtStatVal(row.tStatNext) }}</template>
+            </el-table-column>
+            <el-table-column label="次日方向命中率" min-width="120" align="right">
+              <template #default="{ row }">{{ row.hitNext != null ? Number(row.hitNext).toFixed(1) + '%' : '--' }}</template>
+            </el-table-column>
+          </el-table>
+          <el-empty v-else-if="!corrLoading" :description="corrError ? `相关性验证加载失败：${corrError}` : '暂无相关性验证数据（需积累 >= 10 个对应交易日分析样本）'" :image-size="60">
+            <el-button v-if="corrError" size="small" type="primary" plain @click="getSentimentCorrData(true)">重新加载</el-button>
+          </el-empty>
+        </el-tab-pane>
+
+        <el-tab-pane label="近期评级变动" name="ratings">
+          <div class="panel-header mb16">
+            <el-select v-model="ratingMarket" size="small" clearable placeholder="全部市场" style="width: 110px" @change="() => getRatingChangesData(true)">
+              <el-option label="美股" value="US" /><el-option label="港股" value="HK" /><el-option label="A股" value="CN" />
             </el-select>
-            <el-select
-              v-model="clusterMarket"
-              size="small"
-              aria-label="市场筛选"
-              placeholder="全部市场"
-              style="width: 112px"
-              @change="getEventClustersData"
-            >
-              <el-option label="全部市场" value="" />
-              <el-option label="美股" value="US" />
-              <el-option label="港股" value="HK" />
-              <el-option label="A股" value="CN" />
-            </el-select>
-            <el-switch v-model="clusterHighRiskOnly" size="small" active-text="仅高危风控" @change="getEventClustersData" />
-            <el-button size="small" plain @click="openEntityGraphReview">图谱候选审核（{{ pendingNum }}）</el-button>
+            <span class="panel-sub">最新 {{ ratingChanges.length }} 条 · 财报/重分析版本对比</span>
           </div>
-        </div>
-      </template>
-      <el-table :data="eventClusters" size="small" v-loading="clusterLoading">
-        <el-table-column label="事件主标题" min-width="260">
-          <template #default="{ row }">
-            <div class="cluster-title-row">
-              <el-tag v-if="row.hasHighRisk" size="small" type="danger" effect="dark" style="margin-right: 6px">高危</el-tag>
-              <a
-                v-if="safeClusterUrl(row.repUrl)"
-                :href="safeClusterUrl(row.repUrl)"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="cluster-link"
-              >{{ row.repTitle }}</a>
-              <span v-else>{{ row.repTitle }}</span>
-              <el-tooltip v-if="row.multiSourceSummary" :content="row.multiSourceSummary" placement="top" effect="light">
-                <el-tag size="small" type="info" effect="plain" class="summary-tag">多源聚合摘要</el-tag>
-              </el-tooltip>
-            </div>
-            <div class="cluster-meta">
-              {{ row.repSource || '综合信源' }} · {{ row.newsCount || 1 }}篇/{{ row.sourceCount || 1 }}源
-            </div>
-            <div v-if="Array.isArray(row.entityAnchors) && row.entityAnchors.length" class="cluster-anchors">
-              <el-tag v-for="(anchor, idx) in row.entityAnchors.slice(0, 4)" :key="idx" size="small" effect="plain">
-                {{ entityAnchorLabel(anchor) }}
-              </el-tag>
-            </div>
-          </template>
-        </el-table-column>
-        <el-table-column label="类型" width="88" align="center">
-          <template #default="{ row }">
-            <el-tag size="small" effect="plain">{{ clusterEventLabel(row.eventType) }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="预期差" width="88" align="right">
-          <template #default="{ row }">{{ fmtSignedNum(row.surprise) }}</template>
-        </el-table-column>
-        <el-table-column label="情感分" width="88" align="right">
-          <template #default="{ row }">
-            <span :style="{ color: Number(row.sentiment) > 0 ? '#f56c6c' : Number(row.sentiment) < 0 ? '#67c23a' : '' }">
-              {{ fmtSignedNum(row.sentiment) }}
-            </span>
-          </template>
-        </el-table-column>
-        <el-table-column label="影响标的" min-width="220">
-          <template #default="{ row }">
-            <div v-if="row.entityImpacts && row.entityImpacts.length" class="impact-list">
-              <span v-for="(imp, idx) in row.entityImpacts.slice(0, 5)" :key="idx" class="impact-chip">
-                <el-button link size="small" :type="imp.highRisk ? 'danger' : 'primary'" @click="goSymbol(imp.symbol, imp.market || 'US')">
-                  {{ imp.symbol }}
-                </el-button>
-                <span class="impact-score">{{ fmtSignedNum(imp.sentiment) }}</span>
-                <el-tag v-if="imp.role" size="small" effect="plain">{{ imp.role }}</el-tag>
-                <span v-if="imp.salience != null" class="impact-score">{{ salienceLabel(imp.salience) }}</span>
-                <el-tag v-if="imp.highRisk" size="small" type="danger" effect="plain">高危</el-tag>
-              </span>
-            </div>
-            <span v-else style="color: #909399">待ABSA解析</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="新颖度/级联速度" width="150" align="right">
-          <template #default="{ row }">{{ fmtMetric(row.novelty) }} / {{ fmtMetric(row.cascadeVelocity) }}</template>
-        </el-table-column>
-        <el-table-column label="ABSA / 核验" width="150">
-          <template #default="{ row }">{{ row.absaStatus || '--' }} · {{ row.verificationState || '--' }}</template>
-        </el-table-column>
-        <el-table-column label="生命周期 / Burst Z" width="160">
-          <template #default="{ row }">{{ row.lifecycleStage || '--' }} · {{ fmtMetric(row.burstZscore) }}</template>
-        </el-table-column>
-        <el-table-column prop="lastSeenAt" label="更新时间" width="145" />
-      </el-table>
-      <el-empty v-if="!eventClusters.length && !clusterLoading" description="暂无48小时语义事件簇（请等待舆情聚类任务完成）" :image-size="60" />
+          <el-table v-if="ratingChanges.length" :data="ratingChanges" size="small" v-loading="ratingsLoading">
+            <el-table-column label="标的" width="100">
+              <template #default="{ row }">
+                <el-button link type="primary" @click="goSymbol(row.symbol, row.market)">{{ row.symbol }}</el-button>
+              </template>
+            </el-table-column>
+            <el-table-column label="版本" width="70" align="center">
+              <template #default="{ row }">v{{ row.versionNo }}</template>
+            </el-table-column>
+            <el-table-column label="评级变化" min-width="180">
+              <template #default="{ row }">{{ row.oldRating || '--' }} &rarr; {{ row.newRating || '--' }}</template>
+            </el-table-column>
+            <el-table-column label="评分变化" width="140" align="right">
+              <template #default="{ row }">{{ row.oldScore ?? '--' }} &rarr; {{ row.newScore ?? '--' }}</template>
+            </el-table-column>
+            <el-table-column label="方向" width="84" align="center">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.direction === 'up' ? 'danger' : row.direction === 'down' ? 'success' : 'info'" effect="plain">
+                  {{ row.direction === 'up' ? '上调' : row.direction === 'down' ? '下调' : '调整' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="changeTime" label="变动时间" width="150" />
+          </el-table>
+          <el-empty v-else-if="!ratingsLoading" :description="ratingsError ? `评级变动加载失败：${ratingsError}` : '暂无评级变动'" :image-size="48">
+            <el-button v-if="ratingsError" size="small" type="primary" plain @click="getRatingChangesData(true)">重新加载</el-button>
+          </el-empty>
+        </el-tab-pane>
+      </el-tabs>
     </el-card>
 
     <el-drawer v-model="entityGraphReviewVisible" title="产业链图谱候选审核" :size="isPhone ? '92%' : '760px'" destroy-on-close>
@@ -301,88 +418,6 @@
       </el-table>
       <el-empty v-if="!entityGraphCandidates.length && !entityGraphCandidatesLoading" description="暂无待审核图谱候选" :image-size="80" />
     </el-drawer>
-
-    <el-row :gutter="16" class="insight-panels">
-      <el-col :xs="24" :xl="8">
-        <el-card shadow="never" class="panel-card">
-          <template #header><div class="panel-header"><span class="panel-title">突发个股热度榜</span></div></template>
-          <el-table :data="impactRows" size="small" v-loading="impactLoading">
-            <el-table-column prop="symbol" label="标的" width="100" />
-            <el-table-column prop="market" label="市场" width="70" />
-            <el-table-column label="事件" min-width="160"><template #default="{ row }">{{ row.repTitle || row.multiSourceSummary || clusterEventLabel(row.eventType) }}</template></el-table-column>
-            <el-table-column prop="burstZscore" label="Burst Z" width="90" />
-            <el-table-column prop="confidence" label="置信度" width="85"><template #default="{ row }">{{ fmtMetric(row.confidence) }}</template></el-table-column>
-          </el-table>
-          <el-empty v-if="!impactRows.length && !impactLoading" description="暂无突发热度数据" :image-size="48" />
-        </el-card>
-      </el-col>
-      <el-col :xs="24" :xl="8">
-        <el-card shadow="never" class="panel-card">
-          <template #header><div class="panel-header"><span class="panel-title">事件收益校准（参数与事后 CAR）</span></div></template>
-          <el-table :data="calibrationRows" size="small" v-loading="calibrationLoading">
-            <el-table-column prop="market" label="市场" width="65" />
-            <el-table-column label="事件" min-width="100"><template #default="{ row }">{{ clusterEventLabel(row.eventType) }}</template></el-table-column>
-            <el-table-column prop="recommendedWeight" label="权重" width="70" />
-            <el-table-column prop="recommendedHalfLifeHours" label="半衰期(h)" width="86" />
-            <el-table-column prop="sampleCount" label="样本" width="65" />
-            <el-table-column prop="avgExcess1d" label="CAR 1D" width="80" />
-            <el-table-column prop="avgExcess5d" label="CAR 5D" width="80" />
-            <el-table-column prop="avgExcess10d" label="CAR 10D" width="85" />
-          </el-table>
-          <el-empty v-if="!calibrationRows.length && !calibrationLoading" description="暂无校准记录" :image-size="48" />
-        </el-card>
-      </el-col>
-      <el-col :xs="24" :xl="8">
-        <el-card shadow="never" class="panel-card">
-          <template #header><div class="panel-header"><span class="panel-title">已生效产业链图谱</span></div></template>
-          <el-table :data="activeGraphRows" size="small" v-loading="graphLoading">
-            <el-table-column label="关系" min-width="160"><template #default="{ row }">{{ candidateSymbol(row, 'src') }} → {{ candidateSymbol(row, 'dst') }}</template></el-table-column>
-            <el-table-column label="类型" width="75"><template #default="{ row }">{{ relationTypeLabel(row.relationType || row.relation_type) }}</template></el-table-column>
-            <el-table-column prop="weight" label="权重" width="75" />
-            <el-table-column prop="note" label="备注" min-width="100" show-overflow-tooltip />
-          </el-table>
-          <el-empty v-if="!activeGraphRows.length && !graphLoading" description="暂无已生效关系" :image-size="48" />
-        </el-card>
-      </el-col>
-    </el-row>
-
-    <!-- 评级变动 -->
-    <el-card shadow="never" class="panel-card" style="margin-top: 16px">
-      <template #header>
-        <div class="panel-header">
-          <span class="panel-title">近期评级变动</span>
-          <el-select v-model="ratingMarket" size="small" clearable placeholder="全部市场" style="width: 110px" @change="getRatingChangesData">
-            <el-option label="美股" value="US"/><el-option label="港股" value="HK"/><el-option label="A股" value="CN"/>
-          </el-select>
-          <span class="panel-sub">最新 {{ ratingChanges.length }} 条 · 财报/重分析版本对比</span>
-        </div>
-      </template>
-      <el-table :data="ratingChanges" size="small">
-        <el-table-column label="标的" width="100">
-          <template #default="{ row }">
-            <el-button link type="primary" @click="goSymbol(row.symbol, row.market)">{{ row.symbol }}</el-button>
-          </template>
-        </el-table-column>
-        <el-table-column label="版本" width="70" align="center">
-          <template #default="{ row }">v{{ row.versionNo }}</template>
-        </el-table-column>
-        <el-table-column label="评级变化" min-width="180">
-          <template #default="{ row }">{{ row.oldRating || '--' }} &rarr; {{ row.newRating || '--' }}</template>
-        </el-table-column>
-        <el-table-column label="评分变化" width="140" align="right">
-          <template #default="{ row }">{{ row.oldScore ?? '--' }} &rarr; {{ row.newScore ?? '--' }}</template>
-        </el-table-column>
-        <el-table-column label="方向" width="84" align="center">
-          <template #default="{ row }">
-            <el-tag size="small" :type="row.direction === 'up' ? 'danger' : row.direction === 'down' ? 'success' : 'info'" effect="plain">
-              {{ row.direction === 'up' ? '上调' : row.direction === 'down' ? '下调' : '调整' }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="changeTime" label="变动时间" width="150" />
-      </el-table>
-      <el-empty v-if="!ratingChanges.length" description="暂无评级变动" :image-size="48" />
-    </el-card>
   </div>
 </template>
 
@@ -392,7 +427,10 @@ import { useEChart } from '@/composables/useEChart';
 import { getStats, getTrend, listAnalysis, collectNews, runAnalysis } from '@/api/sentiment';
 import { getAlgoSentimentCorr, getAlgoRatingChanges, getAlgoEventClusters, getAlgoEntityGraphCandidates, reviewAlgoEntityGraphCandidate } from '@/api/market';
 import { formatBeijingTime, formatBeijingTimeShort } from '@/utils/beijingTime';
+import { sanitizeHttpUrl } from '@/utils/validate';
+import { expandEventClusterImpacts, symbolKey } from '@/utils/symbolKey';
 import { useIsPhone } from '@/composables/useIsPhone';
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest';
 import { getAlgoEventCalibration, getAlgoEntityGraph } from '@/api/market/phase4Insights';
 
 const { proxy } = getCurrentInstance();
@@ -412,19 +450,32 @@ const retryLeft = ref(0);
 const rateLimitMessage = ref('');
 const sentimentCorrRows = ref([]);
 const corrLoading = ref(false);
+const corrError = ref('');
 const ratingChanges = ref([]);
 const ratingMarket = ref('');
+const ratingsLoading = ref(false);
+const ratingsError = ref('');
 const impactRows = ref([]);
 const impactLoading = ref(false);
+const impactError = ref('');
 const calibrationRows = ref([]);
 const calibrationLoading = ref(false);
+const calibrationError = ref('');
 const activeGraphRows = ref([]);
 const graphLoading = ref(false);
+const graphError = ref('');
 const eventClusters = ref([]);
 const clusterLoading = ref(false);
+const clusterError = ref('');
 const clusterHighRiskOnly = ref(false);
 const clusterEventType = ref('');
 const clusterMarket = ref('');
+const analyticsTab = ref('clusters');
+const tabLoaded = reactive({ clusters: false, insights: false, corr: false, ratings: false });
+const clusterReq = useLatestRequest();
+const insightReq = useLatestRequest();
+const ratingReq = useLatestRequest();
+let rawAllClustersCache = null;
 const entityGraphReviewVisible = ref(false);
 const entityGraphCandidates = ref([]);
 const entityGraphCandidatesLoading = ref(false);
@@ -627,25 +678,39 @@ function fmtStatVal(v) {
   if (v == null || v === '') return '--';
   return Number(v).toFixed(2);
 }
-async function getSentimentCorrData() {
+async function getSentimentCorrData(force = false) {
+  if (tabLoaded.corr && !force) return;
   corrLoading.value = true;
+  corrError.value = '';
   try {
     const res = await getAlgoSentimentCorr();
     sentimentCorrRows.value = res.data || [];
-  } catch {
+    tabLoaded.corr = true;
+  } catch (err) {
     sentimentCorrRows.value = [];
+    if (!isCanceledError(err)) corrError.value = err?.message || '接口请求失败';
   } finally {
     corrLoading.value = false;
   }
 }
 
-async function getRatingChangesData() {
+async function getRatingChangesData(force = false) {
+  if (tabLoaded.ratings && !force) return;
+  const { isLatest } = ratingReq.next();
+  ratingsLoading.value = true;
+  ratingsError.value = '';
   try {
     const res = await getAlgoRatingChanges(ratingMarket.value ? { market: ratingMarket.value } : {});
+    if (!isLatest()) return;
     const rows = Array.isArray(res?.data) ? res.data : (res?.data?.items || res?.data?.rows || []);
     ratingChanges.value = rows.slice(0, 20);
-  } catch {
+    tabLoaded.ratings = true;
+  } catch (err) {
+    if (!isLatest() || isCanceledError(err)) return;
     ratingChanges.value = [];
+    ratingsError.value = err?.message || '接口请求失败';
+  } finally {
+    if (isLatest()) ratingsLoading.value = false;
   }
 }
 
@@ -679,11 +744,6 @@ function evidenceText(value) {
   if (!value) return '暂无证据摘要';
   if (Array.isArray(value)) return value.map(v => typeof v === 'string' ? v : (v.title || v.url || JSON.stringify(v))).join('；');
   return typeof value === 'string' ? value : JSON.stringify(value);
-}
-
-function safeClusterUrl(raw) {
-  if (!raw || typeof raw !== 'string') return '';
-  return /^https?:\/\//i.test(raw.trim()) ? raw.trim() : '';
 }
 
 function entityAnchorLabel(anchor) {
@@ -759,34 +819,111 @@ async function reviewEntityGraphCandidate(row, action) {
   }
 }
 
+function buildImpactLeaderboard(clusters) {
+  const expanded = expandEventClusterImpacts(clusters);
+  expanded.sort((a, b) => Number(b.burstZscore || 0) - Number(a.burstZscore || 0));
+  const seen = new Set();
+  const deduped = [];
+  for (const row of expanded) {
+    const k = symbolKey(row.market, row.symbol);
+    if (row.symbol && row.symbol !== '--') {
+      if (seen.has(k)) continue;
+      seen.add(k);
+    }
+    deduped.push(row);
+    if (deduped.length >= 20) break;
+  }
+  return deduped;
+}
+
 async function getEventClustersData() {
+  const { isLatest } = clusterReq.next();
   clusterLoading.value = true;
+  clusterError.value = '';
   try {
-    const params = { limit: 20 };
+    const unfiltered = !clusterEventType.value && !clusterMarket.value && !clusterHighRiskOnly.value;
+    const params = { limit: unfiltered ? 50 : 20 };
     if (clusterEventType.value) params.eventType = clusterEventType.value;
     if (clusterMarket.value) params.market = clusterMarket.value;
     if (clusterHighRiskOnly.value) params.highRiskOnly = 1;
     const res = await getAlgoEventClusters(params);
-    eventClusters.value = Array.isArray(res?.data?.items) ? res.data.items : Array.isArray(res?.data) ? res.data : [];
-  } catch {
+    if (!isLatest()) return;
+    const list = Array.isArray(res?.data?.items) ? res.data.items : Array.isArray(res?.data) ? res.data : [];
+    eventClusters.value = list;
+    tabLoaded.clusters = true;
+    if (unfiltered) {
+      rawAllClustersCache = list;
+      impactRows.value = buildImpactLeaderboard(list);
+    }
+  } catch (err) {
+    if (!isLatest() || isCanceledError(err)) return;
     eventClusters.value = [];
+    clusterError.value = err?.message || '接口请求失败';
   } finally {
-    clusterLoading.value = false;
+    if (isLatest()) clusterLoading.value = false;
   }
 }
 
-async function loadInsightPanels() {
-  impactLoading.value = true; calibrationLoading.value = true; graphLoading.value = true;
+async function loadInsightPanels(force = false) {
+  if (tabLoaded.insights && !force) return;
+  const { signal, isLatest } = insightReq.next();
+  const opts = { signal, silent: true };
+  impactLoading.value = true;
+  calibrationLoading.value = true;
+  graphLoading.value = true;
+  impactError.value = '';
+  calibrationError.value = '';
+  graphError.value = '';
+
+  const rowsOf = value => {
+    const d = value?.data;
+    return Array.isArray(d) ? d : (d?.items || d?.rows || d?.records || d?.rankings || d?.edges || []);
+  };
+  const impactPromise = (!force && Array.isArray(rawAllClustersCache) && rawAllClustersCache.length)
+    ? Promise.resolve({ data: rawAllClustersCache })
+    : getAlgoEventClusters({ limit: 50 });
+
   const [impact, calibration, graph] = await Promise.allSettled([
-    getAlgoEventClusters({ limit: 100 }),
-    getAlgoEventCalibration({ limit: 50 }),
-    getAlgoEntityGraph({ enabledOnly: 1, limit: 100 })
+    impactPromise,
+    getAlgoEventCalibration({ limit: 50 }, opts),
+    getAlgoEntityGraph({ enabledOnly: 1, limit: 100 }, opts)
   ]);
-  const rowsOf = value => { const d = value?.data; return Array.isArray(d) ? d : (d?.items || d?.rows || d?.records || d?.rankings || d?.edges || []); };
-  impactRows.value = impact.status === 'fulfilled' ? rowsOf(impact.value).sort((a, b) => Number(b.burstZscore || 0) - Number(a.burstZscore || 0)).slice(0, 20) : [];
-  calibrationRows.value = calibration.status === 'fulfilled' ? rowsOf(calibration.value) : [];
-  activeGraphRows.value = graph.status === 'fulfilled' ? rowsOf(graph.value) : [];
-  impactLoading.value = false; calibrationLoading.value = false; graphLoading.value = false;
+  if (!isLatest()) return;
+
+  if (impact.status === 'fulfilled') {
+    const raw = rowsOf(impact.value);
+    rawAllClustersCache = raw;
+    impactRows.value = buildImpactLeaderboard(raw);
+  } else if (!isCanceledError(impact.reason)) {
+    impactRows.value = [];
+    impactError.value = impact.reason?.message || '接口请求失败';
+  }
+
+  if (calibration.status === 'fulfilled') {
+    calibrationRows.value = rowsOf(calibration.value);
+  } else if (!isCanceledError(calibration.reason)) {
+    calibrationRows.value = [];
+    calibrationError.value = calibration.reason?.message || '接口请求失败';
+  }
+
+  if (graph.status === 'fulfilled') {
+    activeGraphRows.value = rowsOf(graph.value);
+  } else if (!isCanceledError(graph.reason)) {
+    activeGraphRows.value = [];
+    graphError.value = graph.reason?.message || '接口请求失败';
+  }
+
+  tabLoaded.insights = !impactError.value && !calibrationError.value && !graphError.value;
+  impactLoading.value = false;
+  calibrationLoading.value = false;
+  graphLoading.value = false;
+}
+
+function onAnalyticsTabChange(tabName) {
+  if (tabName === 'clusters' && !tabLoaded.clusters) getEventClustersData();
+  else if (tabName === 'insights' && !tabLoaded.insights) loadInsightPanels();
+  else if (tabName === 'corr' && !tabLoaded.corr) getSentimentCorrData();
+  else if (tabName === 'ratings' && !tabLoaded.ratings) getRatingChangesData();
 }
 
 function goSymbol(sym, mkt = 'US') {
@@ -794,16 +931,17 @@ function goSymbol(sym, mkt = 'US') {
   router.push({ path: '/market/symbol', query: { symbol: sym, market: mkt || 'US' } });
 }
 
-/** 刷新全部数据 */
+/** 刷新全部核心数据 + 当前激活的分析 Tab */
 function refreshAll() {
+  rawAllClustersCache = null;
   getStatsData();
   getLatestAnalysis();
   getTrendData();
-  getSentimentCorrData();
-  getEventClustersData();
   loadEntityGraphCandidates();
-  getRatingChangesData();
-  loadInsightPanels();
+  if (analyticsTab.value === 'clusters') getEventClustersData();
+  else if (analyticsTab.value === 'insights') loadInsightPanels(true);
+  else if (analyticsTab.value === 'corr') getSentimentCorrData(true);
+  else if (analyticsTab.value === 'ratings') getRatingChangesData(true);
   indexStripRef.value && indexStripRef.value.loadQuotes();
 }
 
@@ -815,6 +953,9 @@ onMounted(() => {
 watch(isPhone, () => getTrendData());
 
 onBeforeUnmount(() => {
+  clusterReq.cancel();
+  insightReq.cancel();
+  ratingReq.cancel();
   if (retryTimer) {
     clearInterval(retryTimer);
     retryTimer = null;

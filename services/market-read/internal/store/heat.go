@@ -316,7 +316,7 @@ func SerializeHeat(row *HeatRow) map[string]interface{} {
 	stale := false
 	status := nullString(row.Status, "ok")
 	if row.AsOfTime.Valid {
-		if timeutil.NowBeijing().Sub(row.AsOfTime.Time) > 36*time.Hour && status == "ok" {
+		if timeutil.NowBeijing().Sub(timeutil.ToBeijing(row.AsOfTime.Time)) > 36*time.Hour && status == "ok" {
 			stale = true
 			status = "stale"
 		}
