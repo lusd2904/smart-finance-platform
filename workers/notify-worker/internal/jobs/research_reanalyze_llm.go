@@ -19,29 +19,25 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/llmwire"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 )
 
 var rrLLMHTTP = httpx.NewLLMHTTPClient(430 * time.Second)
 
-type rrChatResp struct {
-	Choices []struct {
-		Message struct {
-			Content string `json:"content"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage struct {
-		Prompt     int `json:"prompt_tokens"`
-		Completion int `json:"completion_tokens"`
-	} `json:"usage"`
+type rrHTTPStatusError struct {
+	code int
+	body string
+}
+
+func (e *rrHTTPStatusError) Error() string {
+	return fmt.Sprintf("http %d: %s", e.code, rrTrunc(e.body, 300))
 }
 
 func rrChat(ctx context.Context, baseURL, apiKey, model string, messages []map[string]string, temp float64, maxTokens int, extra map[string]interface{}, stream bool) (string, rrUsage, error) {
-	url := strings.TrimRight(baseURL, "/")
-	if !strings.HasSuffix(url, "/chat/completions") {
-		url += "/chat/completions"
-	}
+	useResponses := llmwire.IsResponsesURL(baseURL)
+	chatURL := llmwire.ChatCompletionsURL(baseURL)
+	respURL := llmwire.ResponsesURL(baseURL)
 	// 流式调用：sub2api 在 Cloudflare 后面，非流式长输出会 524 超时
 	req := map[string]interface{}{"model": model, "messages": messages, "temperature": temp, "max_tokens": maxTokens}
 	if stream {
@@ -51,7 +47,11 @@ func rrChat(ctx context.Context, baseURL, apiKey, model string, messages []map[s
 	for k, v := range extra { // research_prompt.params_json.extra_body，可在库里调参
 		req[k] = v
 	}
-	body, _ := json.Marshal(req)
+	chatBody, _ := json.Marshal(req)
+	tVal := temp
+	respReq := llmwire.BuildResponsesPayload(model, llmwire.StringMessagesToAny(messages), &tVal, maxTokens, stream, nil, nil)
+	respBody, _ := json.Marshal(respReq)
+
 	var lastErr error
 	var waitNext time.Duration
 	for attempt := 0; attempt < 2; attempt++ {
@@ -63,7 +63,17 @@ func rrChat(ctx context.Context, baseURL, apiKey, model string, messages []map[s
 				return "", rrUsage{}, err
 			}
 		}
-		content, u, retry, wait, err := rrChatStream(ctx, url, apiKey, body)
+		targetURL, body := chatURL, chatBody
+		if useResponses {
+			targetURL, body = respURL, respBody
+		}
+		content, u, retry, wait, err := rrChatStream(ctx, targetURL, apiKey, body, useResponses)
+		if err != nil && !useResponses {
+			if httpErr, ok := err.(*rrHTTPStatusError); ok && llmwire.ShouldFallbackToResponses(httpErr.code, httpErr.body) {
+				useResponses = true
+				content, u, retry, wait, err = rrChatStream(ctx, respURL, apiKey, respBody, true)
+			}
+		}
 		if err == nil {
 			if strings.TrimSpace(content) == "" {
 				return "", u, fmt.Errorf("empty model response")
@@ -79,7 +89,7 @@ func rrChat(ctx context.Context, baseURL, apiKey, model string, messages []map[s
 	return "", rrUsage{}, lastErr
 }
 
-func rrChatStream(ctx context.Context, url, apiKey string, body []byte) (string, rrUsage, bool, time.Duration, error) {
+func rrChatStream(ctx context.Context, url, apiKey string, body []byte, isResponses bool) (string, rrUsage, bool, time.Duration, error) {
 	cctx, cancel := context.WithTimeout(ctx, 420*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(cctx, http.MethodPost, url, bytes.NewReader(body))
@@ -96,7 +106,7 @@ func rrChatStream(ctx context.Context, url, apiKey string, body []byte) (string,
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
-		e := fmt.Errorf("http %d: %s", resp.StatusCode, rrTrunc(string(raw), 300))
+		e := &rrHTTPStatusError{code: resp.StatusCode, body: string(raw)}
 		var wait time.Duration
 		if ra, perr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); perr == nil && ra > 0 && ra <= 60 {
 			wait = time.Duration(ra) * time.Second
@@ -110,18 +120,18 @@ func rrChatStream(ctx context.Context, url, apiKey string, body []byte) (string,
 		if rerr != nil {
 			return "", rrUsage{}, true, 0, fmt.Errorf("read response: %w", rerr)
 		}
-		var data rrChatResp
-		if err := json.Unmarshal(raw, &data); err != nil {
+		env, err := llmwire.DecodeNonStreamEnvelope(raw)
+		if err != nil {
 			return "", rrUsage{}, false, 0, err
 		}
-		u := rrUsage{Prompt: data.Usage.Prompt, Completion: data.Usage.Completion}
-		if len(data.Choices) == 0 {
-			return "", u, false, 0, fmt.Errorf("empty model response")
+		var u rrUsage
+		if env.Usage != nil {
+			u = rrUsage{Prompt: env.Usage.PromptTokens, Completion: env.Usage.CompletionTokens}
 		}
-		if data.Choices[0].FinishReason == "length" {
-			return data.Choices[0].Message.Content, u, false, 0, fmt.Errorf("输出被截断(finish_reason=length)")
+		if env.FinishReason == "length" {
+			return env.Content, u, false, 0, fmt.Errorf("输出被截断(finish_reason=length)")
 		}
-		return data.Choices[0].Message.Content, u, false, 0, nil
+		return env.Content, u, false, 0, nil
 	}
 	var sb strings.Builder
 	var u rrUsage
@@ -140,6 +150,28 @@ func rrChatStream(ctx context.Context, url, apiKey string, body []byte) (string,
 		if d == "[DONE]" {
 			sawDone = true
 			break
+		}
+		if isResponses {
+			delta, ok := llmwire.ParseResponsesSSELine(d)
+			if !ok {
+				continue
+			}
+			if delta.Error != "" {
+				return sb.String(), u, false, 0, fmt.Errorf("%s", delta.Error)
+			}
+			sb.WriteString(delta.Content)
+			reasoning += len([]rune(delta.Reasoning))
+			if delta.FinishReason != "" {
+				finish = delta.FinishReason
+			}
+			if delta.Usage != nil {
+				u.Prompt, u.Completion = delta.Usage.PromptTokens, delta.Usage.CompletionTokens
+			}
+			if delta.Done {
+				sawDone = true
+				break
+			}
+			continue
 		}
 		var chunk struct {
 			Choices []struct {

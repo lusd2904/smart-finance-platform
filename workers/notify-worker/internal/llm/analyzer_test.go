@@ -135,3 +135,40 @@ func TestTruncateIsRuneSafe(t *testing.T) {
 		t.Fatalf("truncate corrupted utf8: %q", out)
 	}
 }
+
+func TestResponsesFallbackAndDirectEndpoints(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path == "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"use /v1/responses"}`))
+			return
+		}
+		if r.URL.Path == "/v1/responses" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\"summary\":\"ok\",\"us\":{\"direction\":\"利多\",\"score\":5,\"reason\":\"r\"},\"hk\":{\"direction\":\"中性\",\"score\":0,\"reason\":\"r\"},\"a\":{\"direction\":\"利空\",\"score\":-3,\"reason\":\"r\"},\"risk_events\":\"无\"}"}]}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	c := &Client{http: srv.Client()}
+	res := c.Analyze(context.Background(), srv.URL+"/v1", "k", "gpt-6.2-sol", []NewsItem{{Title: "t"}}, 0.2)
+	if !res.OK || res.Result == nil || res.Result.US.Score != 5 {
+		t.Fatalf("Analyze fallback failed: %+v", res)
+	}
+	if len(paths) != 2 || paths[0] != "/v1/chat/completions" || paths[1] != "/v1/responses" {
+		t.Fatalf("unexpected fallback paths: %v", paths)
+	}
+
+	paths = nil
+	txt, err := c.ChatCompletion(context.Background(), srv.URL+"/v1/responses", "k", "gpt-6.2-sol", "sys", nil, "hi", 0.2)
+	if err != nil || !strings.Contains(txt, `"summary":"ok"`) {
+		t.Fatalf("direct ChatCompletion /responses failed: txt=%q err=%v", txt, err)
+	}
+	if len(paths) != 1 || paths[0] != "/v1/responses" {
+		t.Fatalf("expected single direct /responses call, got %v", paths)
+	}
+}

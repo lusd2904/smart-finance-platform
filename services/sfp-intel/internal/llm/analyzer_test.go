@@ -189,3 +189,62 @@ func TestShouldFailoverAndRepairJSONAndDirectionNorm(t *testing.T) {
 		t.Fatalf("unexpected HTTPStatusError format: %s", httpErr.Error())
 	}
 }
+
+func TestResponsesFallbackStreamAndTools(t *testing.T) {
+	var paths []string
+	cli := &Client{
+		http: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				paths = append(paths, req.URL.Path)
+				if req.URL.Path == "/v1/chat/completions" {
+					return &http.Response{
+						StatusCode: http.StatusBadRequest,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`{"error":"chat/completions is not supported, use /v1/responses"}`)),
+					}, nil
+				}
+				rawReq, _ := io.ReadAll(req.Body)
+				var payload map[string]interface{}
+				_ = json.Unmarshal(rawReq, &payload)
+				if stream, _ := payload["stream"].(bool); stream {
+					h := make(http.Header)
+					h.Set("Content-Type", "text/event-stream")
+					sse := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n"
+					return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader(sse))}, nil
+				}
+				resp := `{"object":"response","status":"completed","output":[{"type":"function_call","call_id":"call_9","name":"get_quote","arguments":"{\"symbol\":\"AAPL\"}"}],"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}`
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(resp))}, nil
+			}),
+		},
+	}
+
+	var streamed strings.Builder
+	sr, err := cli.StreamChat(context.Background(), StreamRequest{
+		BaseURL: "https://llm.example/v1", APIKey: "k", Model: "gpt-6.2-sol",
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+	}, "run-1", func(ev StreamEvent) error {
+		if ev.Type == "content" {
+			streamed.WriteString(ev.Content)
+		}
+		return nil
+	})
+	if err != nil || sr.Content != "Hello" || streamed.String() != "Hello" {
+		t.Fatalf("StreamChat fallback failed: sr=%+v streamed=%q err=%v", sr, streamed.String(), err)
+	}
+	if len(paths) != 2 || paths[0] != "/v1/chat/completions" || paths[1] != "/v1/responses" {
+		t.Fatalf("unexpected StreamChat paths: %v", paths)
+	}
+
+	paths = nil
+	_, calls, usage, finish, err := cli.completeChatRound(context.Background(), StreamRequest{
+		BaseURL: "https://llm.example/v1/responses", APIKey: "k", Model: "gpt-6.2-sol",
+		Messages: []ChatMessage{{Role: "user", Content: "quote AAPL"}},
+		Tools:    []ToolDef{{Type: "function", Function: ToolFunctionDef{Name: "get_quote"}}},
+	})
+	if err != nil || len(calls) != 1 || calls[0].ID != "call_9" || finish != "tool_calls" || usage == nil || usage.TotalTokens != 8 {
+		t.Fatalf("completeChatRound /responses failed: calls=%+v usage=%+v finish=%q err=%v", calls, usage, finish, err)
+	}
+	if len(paths) != 1 || paths[0] != "/v1/responses" {
+		t.Fatalf("expected direct /responses path, got %v", paths)
+	}
+}

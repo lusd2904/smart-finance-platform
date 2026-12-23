@@ -1,16 +1,15 @@
 package llm
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
-	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/llmwire"
 )
 
 type ABSAClusterInput struct {
@@ -166,52 +165,31 @@ func (c *Client) AnalyzeEventClusterABSA(ctx context.Context, baseURL, apiKey, m
 	if c == nil || c.http == nil {
 		c = NewClient()
 	}
-	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if !strings.HasSuffix(u, "/chat/completions") {
-		u += "/chat/completions"
-	}
-	payload := chatPayload(model, []map[string]string{
+	status, _, rawBytes, err := c.postDualProtocol(ctx, baseURL, apiKey, model, []map[string]string{
 		{"role": "system", "content": absaSystemPrompt},
 		{"role": "user", "content": buildABSAUserPrompt(input)},
 	}, temperature)
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
+		if status > 0 {
+			return ABSAResponse{OK: false, Error: fmt.Sprintf("read absa response: %v", err), Code: status}
+		}
 		return ABSAResponse{OK: false, Error: err.Error()}
-	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return ABSAResponse{OK: false, Error: err.Error()}
-	}
-	defer resp.Body.Close()
-	rawBytes, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if rerr != nil {
-		return ABSAResponse{OK: false, Error: fmt.Sprintf("read absa response: %v", rerr)}
 	}
 	raw := string(rawBytes)
-	if resp.StatusCode == 429 || GatewayFailoverCodes[resp.StatusCode] || resp.StatusCode >= 400 {
-		return ABSAResponse{OK: false, Error: fmt.Sprintf("http %d", resp.StatusCode), Code: resp.StatusCode, Raw: truncate(raw, 1000)}
+	if status == 429 || GatewayFailoverCodes[status] || status >= 400 {
+		return ABSAResponse{OK: false, Error: fmt.Sprintf("http %d", status), Code: status, Raw: truncate(raw, 1000)}
 	}
-	var data struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(rawBytes, &data); err != nil {
+	env, err := llmwire.DecodeNonStreamEnvelope(rawBytes)
+	if err != nil {
+		if err.Error() == "模型返回为空" {
+			return ABSAResponse{OK: false, Error: "empty absa choices", Raw: truncate(raw, 1000)}
+		}
 		return ABSAResponse{OK: false, Error: "decode absa envelope failed", Raw: truncate(raw, 1000)}
 	}
-	if len(data.Choices) == 0 {
-		return ABSAResponse{OK: false, Error: "empty absa choices", Raw: truncate(raw, 1000)}
+	if env.FinishReason == "length" {
+		return ABSAResponse{OK: false, Error: "absa output truncated", Raw: truncate(env.Content, 1000)}
 	}
-	if data.Choices[0].FinishReason == "length" {
-		return ABSAResponse{OK: false, Error: "absa output truncated", Raw: truncate(data.Choices[0].Message.Content, 1000)}
-	}
-	content := data.Choices[0].Message.Content
+	content := env.Content
 	parsed, perr := parseABSAJSON(content)
 	if perr != nil {
 		return ABSAResponse{OK: false, Error: perr.Error(), Raw: truncate(content, 1000)}

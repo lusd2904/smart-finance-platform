@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/llmwire"
 )
 
 var ccyName = map[string]string{"CNY": "元", "HKD": "港元", "USD": "美元"}
@@ -325,7 +326,11 @@ type llmModel struct {
 func pickModel(ctx context.Context, db *sql.DB) (*llmModel, error) {
 	var base, key, code sql.NullString
 	err := db.QueryRowContext(ctx, `SELECT base_url, api_key, model_code FROM ai_models
-WHERE status='0' AND model_code LIKE 'deepseek-v4-flash%' AND base_url<>'' ORDER BY model_sort, model_id LIMIT 1`).Scan(&base, &key, &code)
+WHERE status='0' AND model_code LIKE 'deepseek%flash%' AND base_url<>'' ORDER BY model_sort, model_id LIMIT 1`).Scan(&base, &key, &code)
+	if err == sql.ErrNoRows {
+		err = db.QueryRowContext(ctx, `SELECT base_url, api_key, model_code FROM ai_models
+WHERE status='0' AND base_url<>'' ORDER BY model_sort, model_id LIMIT 1`).Scan(&base, &key, &code)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -363,36 +368,62 @@ func callLLM(ctx context.Context, m *llmModel, system, user string) (string, err
 }
 
 func callLLMWith(ctx context.Context, m *llmModel, system, user string, extra map[string]any) (string, error) {
+	msgs := []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": user}}
 	reqBody := map[string]any{
 		"model": m.Code, "temperature": 0.3, "max_tokens": llmMaxTokens, "stream": true,
 		"stream_options": map[string]any{"include_usage": true},
-		"messages":       []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": user}},
+		"messages":       msgs,
 	}
 	for k, v := range extra {
 		reqBody[k] = v
 	}
-	body, _ := json.Marshal(reqBody)
+	temp := 0.3
+	respBodyMap := llmwire.BuildResponsesPayload(m.Code, llmwire.StringMessagesToAny(msgs), &temp, llmMaxTokens, true, nil, nil)
+	chatBody, _ := json.Marshal(reqBody)
+	respBody, _ := json.Marshal(respBodyMap)
+
 	cctx, cancel := context.WithTimeout(ctx, llmTimeout)
 	defer cancel()
-	url := m.BaseURL
-	if !strings.HasSuffix(url, "/chat/completions") {
-		url += "/chat/completions"
+	t0 := time.Now()
+	useResponses := llmwire.IsResponsesURL(m.BaseURL)
+	targetURL, body := llmwire.ChatCompletionsURL(m.BaseURL), chatBody
+	if useResponses {
+		targetURL, body = llmwire.ResponsesURL(m.BaseURL), respBody
 	}
-	req, err := http.NewRequestWithContext(cctx, "POST", url, bytes.NewReader(body))
+	txt, finish, reasoningLen, usage, fallback, err := doHeatLLMStream(cctx, targetURL, m.Key, body, useResponses, t0)
+	if fallback {
+		txt, finish, reasoningLen, usage, _, err = doHeatLLMStream(cctx, llmwire.ResponsesURL(m.BaseURL), m.Key, respBody, true, t0)
+	}
 	if err != nil {
 		return "", err
+	}
+	txt = strings.TrimSpace(thinkRe.ReplaceAllString(txt, ""))
+	if txt == "" {
+		return "", fmt.Errorf("llm empty content: finish=%s reasoning=%d usage=%v", finish, reasoningLen, usage)
+	}
+	log.Printf("heatsnap llm ok: model=%s took=%s finish=%s chars=%d usage=%v", m.Code, time.Since(t0).Round(time.Second), finish, len([]rune(txt)), usage)
+	return txt, nil
+}
+
+func doHeatLLMStream(ctx context.Context, targetURL, apiKey string, body []byte, isResponses bool, t0 time.Time) (string, string, int, map[string]any, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
+	if err != nil {
+		return "", "", 0, nil, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("Authorization", "Bearer "+m.Key)
-	t0 := time.Now()
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 	resp, err := llmHTTPClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", "", 0, nil, false, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("llm http %d", resp.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
+		if !isResponses && llmwire.ShouldFallbackToResponses(resp.StatusCode, string(raw)) {
+			return "", "", 0, nil, true, fmt.Errorf("llm http %d", resp.StatusCode)
+		}
+		return "", "", 0, nil, false, fmt.Errorf("llm http %d", resp.StatusCode)
 	}
 	var content, reasoning strings.Builder
 	finish := ""
@@ -408,6 +439,27 @@ func callLLMWith(ctx context.Context, m *llmModel, system, user string, extra ma
 			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if data == "[DONE]" {
 				break
+			}
+			if isResponses {
+				delta, ok := llmwire.ParseResponsesSSELine(data)
+				if !ok {
+					continue
+				}
+				if delta.Error != "" {
+					return "", "", 0, nil, false, fmt.Errorf("llm stream error: %s", delta.Error)
+				}
+				content.WriteString(delta.Content)
+				reasoning.WriteString(delta.Reasoning)
+				if delta.FinishReason != "" {
+					finish = delta.FinishReason
+				}
+				if delta.Usage != nil {
+					usage = map[string]any{"prompt_tokens": delta.Usage.PromptTokens, "completion_tokens": delta.Usage.CompletionTokens, "total_tokens": delta.Usage.TotalTokens}
+				}
+				if delta.Done {
+					break
+				}
+				continue
 			}
 			var ev struct {
 				Choices []struct {
@@ -434,33 +486,22 @@ func callLLMWith(ctx context.Context, m *llmModel, system, user string, extra ma
 			}
 		}
 		if err := sc.Err(); err != nil {
-			return "", fmt.Errorf("llm stream: %w (got %d chars in %s)", err, content.Len(), time.Since(t0).Round(time.Second))
+			return "", "", 0, nil, false, fmt.Errorf("llm stream: %w (got %d chars in %s)", err, content.Len(), time.Since(t0).Round(time.Second))
 		}
 	} else {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		var out struct {
-			Choices []struct {
-				Message struct {
-					Content          string `json:"content"`
-					ReasoningContent string `json:"reasoning_content"`
-				} `json:"message"`
-				FinishReason string `json:"finish_reason"`
-			} `json:"choices"`
-			Usage map[string]any `json:"usage"`
+		env, derr := llmwire.DecodeNonStreamEnvelope(raw)
+		if derr != nil {
+			return "", "", 0, nil, false, fmt.Errorf("llm bad response")
 		}
-		if err := json.Unmarshal(raw, &out); err != nil || len(out.Choices) == 0 {
-			return "", fmt.Errorf("llm bad response")
+		content.WriteString(env.Content)
+		reasoning.WriteString(env.Reasoning)
+		finish = env.FinishReason
+		if env.Usage != nil {
+			usage = map[string]any{"prompt_tokens": env.Usage.PromptTokens, "completion_tokens": env.Usage.CompletionTokens, "total_tokens": env.Usage.TotalTokens}
 		}
-		content.WriteString(out.Choices[0].Message.Content)
-		reasoning.WriteString(out.Choices[0].Message.ReasoningContent)
-		finish, usage = out.Choices[0].FinishReason, out.Usage
 	}
-	txt := strings.TrimSpace(thinkRe.ReplaceAllString(content.String(), ""))
-	if txt == "" {
-		return "", fmt.Errorf("llm empty content: finish=%s reasoning=%d usage=%v", finish, len([]rune(reasoning.String())), usage)
-	}
-	log.Printf("heatsnap llm ok: model=%s took=%s finish=%s chars=%d usage=%v", m.Code, time.Since(t0).Round(time.Second), finish, len([]rune(txt)), usage)
-	return txt, nil
+	return content.String(), finish, len([]rune(reasoning.String())), usage, false, nil
 }
 
 var numRe = regexp.MustCompile(`\d+(?:\.\d+)?`)

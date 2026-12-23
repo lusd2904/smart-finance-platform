@@ -1,13 +1,11 @@
 package llm
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"regexp"
@@ -16,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/llmwire"
 )
 
 const (
@@ -98,68 +97,46 @@ func NewClient() *Client {
 }
 
 func (c *Client) Analyze(ctx context.Context, baseURL, apiKey, model string, news []NewsItem, temperature float64) AnalyzeResponse {
-	url := strings.TrimRight(baseURL, "/")
-	if !strings.HasSuffix(url, "/chat/completions") {
-		url += "/chat/completions"
+	if c == nil || c.http == nil {
+		c = NewClient()
 	}
 	sysPrompt, userPrompt := buildPrompts(news)
-	payload := map[string]interface{}{
-		"model":       model,
-		"temperature": temperature,
-		"max_tokens":  defaultAnalyzeMaxTokens,
-		"messages": []map[string]string{
-			{"role": "system", "content": sysPrompt},
-			{"role": "user", "content": userPrompt},
-		},
-	}
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	msgs := llmwire.StringMessagesToAny([]map[string]string{
+		{"role": "system", "content": sysPrompt},
+		{"role": "user", "content": userPrompt},
+	})
+	status, hdr, rawBytes, err := c.postChatOrResponses(ctx, baseURL, apiKey, model, msgs, temperature, defaultAnalyzeMaxTokens, nil, nil)
 	if err != nil {
-		return AnalyzeResponse{OK: false, Error: err.Error()}
-	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return AnalyzeResponse{OK: false, Error: err.Error()}
-	}
-	defer resp.Body.Close()
-	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMResponseBytes))
-	if err != nil {
+		if status > 0 {
+			return AnalyzeResponse{OK: false, Error: err.Error(), Code: status}
+		}
 		return AnalyzeResponse{OK: false, Error: err.Error()}
 	}
 	raw := string(rawBytes)
-	if resp.StatusCode == 429 {
+	if status == 429 {
 		retry := 60
-		if v := resp.Header.Get("Retry-After"); v != "" {
+		if v := hdr.Get("Retry-After"); v != "" {
 			fmt.Sscanf(v, "%d", &retry)
 		}
 		return AnalyzeResponse{OK: false, Error: "模型调用过于频繁，请稍后再试", Code: 429, RetryAfter: retry}
 	}
-	if GatewayFailoverCodes[resp.StatusCode] {
-		return AnalyzeResponse{OK: false, Error: fmt.Sprintf("网关错误 %d", resp.StatusCode), Code: resp.StatusCode, Raw: truncate(raw, 2000)}
+	if GatewayFailoverCodes[status] {
+		return AnalyzeResponse{OK: false, Error: fmt.Sprintf("网关错误 %d", status), Code: status, Raw: truncate(raw, 2000)}
 	}
-	if resp.StatusCode >= 400 {
-		return AnalyzeResponse{OK: false, Error: fmt.Sprintf("http %d: %s", resp.StatusCode, truncate(raw, 500)), Code: resp.StatusCode, Raw: truncate(raw, 2000)}
+	if status >= 400 {
+		return AnalyzeResponse{OK: false, Error: fmt.Sprintf("http %d: %s", status, truncate(raw, 500)), Code: status, Raw: truncate(raw, 2000)}
 	}
-	var data struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(rawBytes, &data); err != nil {
+	env, err := llmwire.DecodeNonStreamEnvelope(rawBytes)
+	if err != nil {
+		if err.Error() == "模型返回为空" {
+			return AnalyzeResponse{OK: false, Error: "模型返回为空", Raw: truncate(raw, 2000)}
+		}
 		return AnalyzeResponse{OK: false, Error: "解析模型响应失败", Raw: truncate(raw, 2000)}
 	}
-	if len(data.Choices) == 0 {
-		return AnalyzeResponse{OK: false, Error: "模型返回为空", Raw: truncate(raw, 2000)}
+	if env.FinishReason == "length" {
+		return AnalyzeResponse{OK: false, Error: "模型输出被截断(finish_reason=length)", Raw: truncate(env.Content, 2000)}
 	}
-	if data.Choices[0].FinishReason == "length" {
-		return AnalyzeResponse{OK: false, Error: "模型输出被截断(finish_reason=length)", Raw: truncate(data.Choices[0].Message.Content, 2000)}
-	}
-	content := data.Choices[0].Message.Content
+	content := env.Content
 	parsed, err := parseJSON(content)
 	if err != nil {
 		return AnalyzeResponse{OK: false, Error: err.Error(), Raw: truncate(content, 2000)}

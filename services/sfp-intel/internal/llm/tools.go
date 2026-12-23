@@ -1,15 +1,14 @@
 package llm
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
 	"sync"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/llmwire"
 )
 
 const (
@@ -87,68 +86,43 @@ func stripToolsFromRequest(req StreamRequest) StreamRequest {
 
 // completeChatRound executes a single non-streaming round with optional Tools.
 func (c *Client) completeChatRound(ctx context.Context, req StreamRequest) (string, []ToolCall, *usagePayload, string, error) {
-	url := chatCompletionsURL(req.BaseURL)
-	payload := map[string]interface{}{
-		"model":       req.Model,
-		"messages":    req.Messages,
-		"temperature": req.Temperature,
-		"stream":      false,
-	}
-	if req.MaxTokens > 0 {
-		payload["max_tokens"] = req.MaxTokens
-	}
-	if len(req.Tools) > 0 {
-		payload["tools"] = req.Tools
-		if req.ToolChoice != nil {
-			payload["tool_choice"] = req.ToolChoice
-		} else {
-			payload["tool_choice"] = "auto"
+	status, _, rawBytes, err := c.postChatOrResponses(ctx, req.BaseURL, req.APIKey, req.Model, chatMessagesToAny(req.Messages), req.Temperature, req.MaxTokens, toolsToAny(req.Tools), req.ToolChoice)
+	if err != nil {
+		if status > 0 {
+			return "", nil, nil, "", fmt.Errorf("读取模型响应失败: %w", err)
 		}
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
 		return "", nil, nil, "", err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if status >= 400 {
+		return "", nil, nil, "", &HTTPStatusError{StatusCode: status, Body: truncate(string(rawBytes), 500)}
+	}
+	env, err := llmwire.DecodeNonStreamEnvelope(rawBytes)
 	if err != nil {
-		return "", nil, nil, "", err
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+req.APIKey)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.http.Do(httpReq)
-	if err != nil {
-		return "", nil, nil, "", err
-	}
-	defer resp.Body.Close()
-	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMResponseBytes))
-	if err != nil {
-		return "", nil, nil, "", fmt.Errorf("读取模型响应失败: %w", err)
-	}
-	if resp.StatusCode >= 400 {
-		return "", nil, nil, "", &HTTPStatusError{StatusCode: resp.StatusCode, Body: truncate(string(rawBytes), 500)}
-	}
-	var data struct {
-		Choices []struct {
-			Message struct {
-				Content   string     `json:"content"`
-				ToolCalls []ToolCall `json:"tool_calls"`
-			} `json:"message"`
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-		Usage *usagePayload `json:"usage"`
-	}
-	if err := json.Unmarshal(rawBytes, &data); err != nil {
+		if err.Error() == "模型返回为空" {
+			return "", nil, nil, "", err
+		}
 		return "", nil, nil, "", fmt.Errorf("解析模型响应失败")
 	}
-	if len(data.Choices) == 0 {
-		return "", nil, nil, "", fmt.Errorf("模型返回为空")
+	toolCalls := make([]ToolCall, 0, len(env.ToolCalls))
+	for _, tc := range env.ToolCalls {
+		toolCalls = append(toolCalls, ToolCall{
+			ID:       tc.ID,
+			Type:     tc.Type,
+			Function: ToolCallFunction{Name: tc.Function.Name, Arguments: tc.Function.Arguments},
+		})
 	}
-	ch := data.Choices[0]
-	if ch.FinishReason == "length" && len(ch.Message.ToolCalls) == 0 {
-		return "", nil, nil, ch.FinishReason, fmt.Errorf("模型输出被截断(finish_reason=length)")
+	var usage *usagePayload
+	if env.Usage != nil {
+		usage = &usagePayload{
+			PromptTokens:     env.Usage.PromptTokens,
+			CompletionTokens: env.Usage.CompletionTokens,
+			TotalTokens:      env.Usage.TotalTokens,
+		}
 	}
-	return ch.Message.Content, ch.Message.ToolCalls, data.Usage, ch.FinishReason, nil
+	if env.FinishReason == "length" && len(toolCalls) == 0 {
+		return "", nil, nil, env.FinishReason, fmt.Errorf("模型输出被截断(finish_reason=length)")
+	}
+	return env.Content, toolCalls, usage, env.FinishReason, nil
 }
 
 // executeToolCalls bounds parallel work and stores each result at its original call index.
@@ -364,8 +338,19 @@ func (c *Client) StreamChatWithTools(ctx context.Context, req StreamRequest, run
 	return c.StreamChatWithMessagesPayload(ctx, finalReq, runID, emit)
 }
 
-// StreamChatWithMessagesPayload streams chat completions preserving full ChatMessage fields (tool roles).
+// StreamChatWithMessagesPayload streams chat completions preserving full ChatMessage fields (tool roles)
+// with automatic /responses compatibility.
 func (c *Client) StreamChatWithMessagesPayload(ctx context.Context, req StreamRequest, runID string, emit func(StreamEvent) error) (*StreamResult, error) {
+	temp := req.Temperature
+	respPayload := llmwire.BuildResponsesPayload(req.Model, chatMessagesToAny(req.Messages), &temp, req.MaxTokens, true, nil, nil)
+	if llmwire.IsResponsesURL(req.BaseURL) {
+		body, err := json.Marshal(respPayload)
+		if err != nil {
+			return nil, err
+		}
+		res, _, err := c.doStreamHTTP(ctx, llmwire.ResponsesURL(req.BaseURL), req.APIKey, body, req.Reasoning, runID, true, emit)
+		return res, err
+	}
 	url := chatCompletionsURL(req.BaseURL)
 	payload := map[string]interface{}{
 		"model":          req.Model,
@@ -381,5 +366,13 @@ func (c *Client) StreamChatWithMessagesPayload(ctx context.Context, req StreamRe
 	if err != nil {
 		return nil, err
 	}
-	return c.doStreamHTTP(ctx, url, req.APIKey, body, req.Reasoning, runID, emit)
+	res, fallback, err := c.doStreamHTTP(ctx, url, req.APIKey, body, req.Reasoning, runID, false, emit)
+	if fallback {
+		rbody, merr := json.Marshal(respPayload)
+		if merr != nil {
+			return nil, merr
+		}
+		res, _, err = c.doStreamHTTP(ctx, llmwire.ResponsesURL(req.BaseURL), req.APIKey, rbody, req.Reasoning, runID, true, emit)
+	}
+	return res, err
 }
