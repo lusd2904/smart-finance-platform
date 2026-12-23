@@ -275,8 +275,8 @@ func (s *Service) SyncMinutes(ctx context.Context, market string, interval float
 		if ctx.Err() != nil {
 			break
 		}
-		rows, err := s.kline.FetchMinute(ctx, sym, market)
-		if err != nil || len(rows) == 0 {
+		rows, fetchErr := s.kline.FetchMinute(ctx, sym, market)
+		if fetchErr != nil || len(rows) == 0 {
 			failed = append(failed, sym)
 			continue
 		}
@@ -285,20 +285,20 @@ func (s *Service) SyncMinutes(ctx context.Context, market string, interval float
 		if s.influx != nil {
 			influxW = s.influx
 		}
-		n, err := writeMinutesDual(ctx, influxW, s.db, market, minuteSource(rows), bars)
-		if err != nil || n == 0 {
+		n, writeErr := writeMinutesDual(ctx, influxW, s.db, market, minuteSource(rows), bars)
+		if writeErr != nil || n == 0 {
 			failed = append(failed, sym)
 			continue
 		}
 		synced = append(synced, sym)
 		total += n
 		if interval > 0 && i < len(targets)-1 {
-			if err := ctxutil.Sleep(ctx, time.Duration(interval*float64(time.Second))); err != nil {
+			if sleepErr := ctxutil.Sleep(ctx, time.Duration(interval*float64(time.Second))); sleepErr != nil {
 				break
 			}
 		}
 	}
-	return map[string]interface{}{
+	return map[string]interface{}{ //nolint:nilerr // 上下文取消时返回已同步的部分统计结果
 		"market": market, "scanned": len(targets),
 		"synced_symbols": synced, "failed": failed, "total_points": total,
 	}, nil

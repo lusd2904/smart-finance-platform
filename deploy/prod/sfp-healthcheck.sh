@@ -246,25 +246,24 @@ check_disks() {
       name="${pair%%=*}"
       ip="${pair#*=}"
       is_configured "$ip" || continue
-      pct="$(curl -fsS --max-time 5 "http://${ip}:${SFP_NODE_EXPORTER_PORT}/metrics" 2>/dev/null | python3 - <<'PY' || true
+      pct="$(curl -fsS --max-time 5 "http://${ip}:${SFP_NODE_EXPORTER_PORT}/metrics" 2>/dev/null | python3 -c '
 import re, sys
 avail = size = None
 for line in sys.stdin:
     if line.startswith("#"):
         continue
-    if 'mountpoint="/"' in line and 'fstype!="rootfs"' not in line:
+    if "mountpoint=\"/\"" in line and "fstype!=\"rootfs\"" not in line:
         if line.startswith("node_filesystem_avail_bytes{"):
-            m = re.search(r'\s([0-9.eE+-]+)\s*$', line)
+            m = re.search(r"\s([0-9.eE+-]+)\s*$", line)
             if m:
                 avail = float(m.group(1))
         elif line.startswith("node_filesystem_size_bytes{"):
-            m = re.search(r'\s([0-9.eE+-]+)\s*$', line)
+            m = re.search(r"\s([0-9.eE+-]+)\s*$", line)
             if m:
                 size = float(m.group(1))
 if avail is not None and size and size > 0:
     print(int(round((1.0 - avail / size) * 100)))
-PY
-      )"
+' || true)"
       if [ -z "$pct" ]; then
         emit_alert "disk_node_${name}_unreachable" "SFP 节点 ${name} 磁盘指标不可达" "无法从节点 ${name}:${SFP_NODE_EXPORTER_PORT}/metrics 获取根盘使用率"
       elif [ "$pct" -ge "$SFP_DISK_WARN_PCT" ]; then

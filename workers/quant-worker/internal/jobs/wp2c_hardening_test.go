@@ -13,7 +13,6 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/klineread"
 	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
-	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
 	tradeexec "github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/redis/go-redis/v9"
 )
@@ -571,7 +570,7 @@ func TestReadHaltFailClosedWithDBMySQLFallback(t *testing.T) {
 	}
 
 	// Verify haltDBHook interface compiles and works with custom DBReadFunc
-	var _ sharedhalt.DBReadFunc = NewDBHaltReader(db)
+	var _ = NewDBHaltReader(db)
 }
 
 func TestReconcileCallsHistoryOrdersDaysAndSQLUsesUTCTimestamp(t *testing.T) {

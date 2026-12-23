@@ -453,7 +453,7 @@ func (c *Client) doStreamHTTP(ctx context.Context, targetURL, apiKey string, bod
 		}
 		var chunk streamChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			return nil
+			return nil //nolint:nilerr // 忽略单帧解析异常，继续读取后续 SSE 帧
 		}
 		if chunk.Usage != nil {
 			result.Metrics = usageMetrics(chunk.Usage)

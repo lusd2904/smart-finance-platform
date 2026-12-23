@@ -37,15 +37,16 @@ type p6InsertedItem struct {
 }
 
 type stockPickP6Connector struct {
-	base           stockPickP5Connector
-	gatePassed     int64
-	psiStatus      string
-	aiDegraded     int64
-	degradeReason  string
-	rolloutMode    string
-	provideAIModel bool
-	insertedItems  []p6InsertedItem
-	runContextJSON string
+	base              stockPickP5Connector
+	gatePassed        int64
+	psiStatus         string
+	aiDegraded        int64
+	degradeReason     string
+	rolloutMode       string
+	provideAIModel    bool
+	boostPositiveRule bool
+	insertedItems     []p6InsertedItem
+	runContextJSON    string
 }
 
 func (c *stockPickP6Connector) Connect(context.Context) (driver.Conn, error) {
@@ -103,6 +104,42 @@ func (c *stockPickP6Conn) QueryContext(ctx context.Context, q string, args []dri
 			cols: []string{"model_id", "base_url", "api_key", "model_code", "temperature", "scope"},
 			rows: [][]driver.Value{{int64(1), "https://mock.local/v1", "sk-test", "mock-gpt", 0.2, "all"}},
 		}, nil
+	case c.c.boostPositiveRule && strings.Contains(q, "FROM research_company_rating"):
+		var rows [][]driver.Value
+		for i, sym := range p5PickSymbols() {
+			if sym == "UNH" || sym == "META" {
+				rows = append(rows, []driver.Value{sym, 94.0, 88.0, 90.0, 88.0, 90.0, 38.0, 120.0})
+			} else {
+				rows = append(rows, []driver.Value{sym, 48.0 + float64(i), 45.0, 45.0, 45.0, 45.0, -5.0, 120.0})
+			}
+		}
+		return &stockPickP5Rows{
+			cols: []string{"symbol", "total_score", "score_valuation", "score_growth", "score_financial", "score_moat", "target_upside", "market_cap_b"},
+			rows: rows,
+		}, nil
+	case c.c.boostPositiveRule && strings.Contains(q, "FROM algo_symbol_sentiment") && strings.Contains(q, "ts_zscore"):
+		var rows [][]driver.Value
+		for _, sym := range p5PickSymbols() {
+			if sym == "UNH" || sym == "META" {
+				rows = append(rows, []driver.Value{sym, 85.0, 2.4, 0.95, 0.0, 0.88, 0.45})
+			} else {
+				rows = append(rows, []driver.Value{sym, 15.0, -0.5, 0.3, 0.4, 0.1, 0.0})
+			}
+		}
+		return &stockPickP5Rows{
+			cols: []string{"symbol", "score", "ts_zscore", "cs_rank", "divergence", "absa_score", "propagated_score"},
+			rows: rows,
+		}, nil
+	case c.c.boostPositiveRule && strings.Contains(q, "FROM algo_symbol_sentiment"):
+		var rows [][]driver.Value
+		for _, sym := range p5PickSymbols() {
+			if sym == "UNH" || sym == "META" {
+				rows = append(rows, []driver.Value{sym, 85.0})
+			} else {
+				rows = append(rows, []driver.Value{sym, 15.0})
+			}
+		}
+		return &stockPickP5Rows{cols: []string{"symbol", "score"}, rows: rows}, nil
 	default:
 		baseConn := &stockPickP5Conn{c: &c.c.base}
 		return baseConn.QueryContext(ctx, q, args)
@@ -262,11 +299,12 @@ func TestRunStockPickP6AIDegradedAdvisoryOnlyPreservesRuleReco(t *testing.T) {
 	pickModelMu.Unlock()
 
 	conn := &stockPickP6Connector{
-		gatePassed:     0,
-		psiStatus:      "ok",
-		aiDegraded:     1,
-		degradeReason:  "AI近期增量Alpha=-1.25%(t=-2.40)，已自动降级为仅解释",
-		provideAIModel: true,
+		gatePassed:        0,
+		psiStatus:         "ok",
+		aiDegraded:        1,
+		degradeReason:     "AI近期增量Alpha=-1.25%(t=-2.40)，已自动降级为仅解释",
+		provideAIModel:    true,
+		boostPositiveRule: true,
 	}
 	db := sql.OpenDB(conn)
 	defer db.Close()
@@ -324,6 +362,10 @@ func TestRunStockPickP6AIDegradedAdvisoryOnlyPreservesRuleReco(t *testing.T) {
 		}
 	}
 	if posRuleCount == 0 {
-		t.Fatal("expected at least one positive rule pick to verify AI override block")
+		var diag []string
+		for _, it := range conn.insertedItems {
+			diag = append(diag, fmt.Sprintf("%s(score=%.2f,rule=%s,final=%s)", it.Symbol, it.PickScore, it.RuleReco, it.Reco))
+		}
+		t.Fatalf("expected at least one positive rule pick to verify AI override block, items=%s", strings.Join(diag, ", "))
 	}
 }

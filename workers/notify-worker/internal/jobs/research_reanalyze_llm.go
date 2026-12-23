@@ -190,7 +190,7 @@ func rrChatStream(ctx context.Context, url, apiKey string, body []byte, isRespon
 				} `json:"usage"`
 			}
 			if json.Unmarshal([]byte(d), &chunk) != nil {
-				return nil
+				return nil //nolint:nilerr // 忽略单帧解析异常，继续读取后续 SSE 帧
 			}
 			for _, c := range chunk.Choices {
 				sb.WriteString(c.Delta.Content)

@@ -157,7 +157,10 @@ func TestNewLLMHTTPClientBlocksPrivateAndDisablesRedirects(t *testing.T) {
 	// 1. Without allowlist, loopback httptest server is blocked.
 	t.Setenv(llmAllowedPrivateHostsEnv, "")
 	client := NewLLMHTTPClient(5 * time.Second)
-	if _, err := client.Get(srv.URL + "/ok"); err == nil || !strings.Contains(err.Error(), "blocked private IP") {
+	if resp, err := client.Get(srv.URL + "/ok"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected loopback dial to be blocked without allowlist, got nil error")
+	} else if !strings.Contains(err.Error(), "blocked private IP") {
 		t.Fatalf("expected loopback dial to be blocked without allowlist, got err=%v", err)
 	}
 

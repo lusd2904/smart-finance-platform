@@ -536,9 +536,10 @@ func ApplyQCDynamicWeights(baseWeights map[string]float64, states []FactorQCStat
 	if baseMax > maxW {
 		maxW = math.Min(1.0, baseMax*1.25)
 	}
-	if k == 2 {
+	switch k {
+	case 2:
 		maxW = math.Max(maxW, 0.65)
-	} else if k == 1 {
+	case 1:
 		maxW = 1.0
 	}
 	maxW = math.Max(maxW, 1.0/float64(k))

@@ -28,7 +28,10 @@ func decodeAsSfpsharedHalt(raw []byte) (sfpsharedHaltState, error) {
 		return st, err
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return st, fmt.Errorf("trailing token: %v", err)
+		if err != nil {
+			return st, fmt.Errorf("trailing token: %w", err)
+		}
+		return st, fmt.Errorf("trailing token")
 	}
 	return st, nil
 }

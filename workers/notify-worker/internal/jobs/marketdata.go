@@ -458,7 +458,7 @@ func isShortASCIITicker(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
 			return false
 		}
 	}
@@ -494,7 +494,7 @@ func cleanSymbolMatchTerms(symbol, name string) []string {
 	bare := stripSymbolMarketSuffix(symTrim)
 	// Do not emit bare short ASCII tickers (e.g. "A", "AI", "JD", "AMD") or "<short>.US"
 	// into substring LIKE queries; rely on company name or explicit delimited ticker tokens.
-	if !(strings.HasSuffix(strings.ToUpper(symTrim), ".US") && isShortASCIITicker(bare)) {
+	if !strings.HasSuffix(strings.ToUpper(symTrim), ".US") || !isShortASCIITicker(bare) {
 		add(symTrim)
 	}
 	add(bare)

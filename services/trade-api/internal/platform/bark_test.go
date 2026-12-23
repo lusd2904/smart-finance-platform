@@ -303,7 +303,7 @@ func TestBarkConfigEncryptPreserveAndMask(t *testing.T) {
 	}
 
 	// 2. PUT saves v1: ciphertext and returns masked ****<last4>
-	const plainKey = "BarkSecretKeyABCD9876"
+	const plainKey = "test-0000-0000-9876" // gitleaks:allow
 	saved, err := svc.SaveBarkConfig(ctx, 42, map[string]interface{}{
 		"enabled":           true,
 		"serverUrl":         "https://bark.example.com/",
@@ -365,7 +365,7 @@ func TestBarkConfigEncryptPreserveAndMask(t *testing.T) {
 
 func TestBarkTestPushPayloadLoggingAndRedaction(t *testing.T) {
 	db, st := newBarkTestDB(t)
-	const secretKey = "SuperSecretBarkDeviceKeyXYZ7"
+	const secretKey = "test-0000-0000-xyz7" // gitleaks:allow
 	var capturedReq *http.Request
 	var capturedBody map[string]interface{}
 	respondFail := false
