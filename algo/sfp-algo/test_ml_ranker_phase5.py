@@ -124,6 +124,40 @@ class TestPhase5Features(unittest.TestCase):
         self.assertFalse(any("FROM market_microstructure_daily " in sql for sql, _ in queries))
         self.assertFalse(any("raw_json" in sql for sql, _ in queries))
 
+    def test_universe_snapshot_exclude_reason_never_none(self):
+        upper = "2026-12-10"
+        start = dt.date(2026, 11, 15)
+        bars = [("AAA", (start + dt.timedelta(days=i)).isoformat(), 100.0, 100.0 + i / 10,
+                 102.0 + i / 10, 98.0 + i / 10, 1000.0, 100000.0) for i in range(26)]
+        captured = []
+
+        class FakeCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def executemany(self, sql, rows):
+                if "algo_ml_universe_snapshot" in sql:
+                    captured.extend(rows)
+
+        class FakeConn:
+            def cursor(self):
+                return FakeCursor()
+
+        universe_cols = {"market", "trade_date", "symbol", "universe_version", "eligible",
+                         "exclude_reason", "rolling_dv_60", "valid_days", "symbol_name", "create_time"}
+        with mock.patch.object(ml_ranker, "_q", side_effect=lambda _c, sql, _args=None: bars if "FROM market_price_history_daily" in sql else []), \
+             mock.patch.object(ml_ranker, "_table_columns", side_effect=lambda _c, t: universe_cols if t == "algo_ml_universe_snapshot" else set()), \
+             mock.patch.object(ml_ranker, "_now_utc_naive", return_value="2026-12-10 00:00:00"), \
+             mock.patch.object(ml_ranker, "MIN_CROSS_SECTION", 1):
+            ml_ranker._load_market_panels(FakeConn(), "US", [5], as_of_date=upper)
+
+        eligible_rows = [row for row in captured if row[4] == 1]
+        self.assertTrue(eligible_rows)
+        self.assertTrue(all(row[5] == "" for row in eligible_rows))
+
 
 if __name__ == "__main__":
     unittest.main()

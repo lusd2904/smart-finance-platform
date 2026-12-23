@@ -977,7 +977,7 @@ func ScoreCrossSection(rows []CrossSectionInput, weights map[string]float64, opt
 			}
 			if validCnt >= 3 {
 				win := WinsorizeMAD(col, madK)
-				resid := win
+				var resid []float64
 				if key != "sectorFlow" {
 					resid = NeutralizeOLS(win, industries, logCaps)
 				} else {

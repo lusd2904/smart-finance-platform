@@ -1931,7 +1931,7 @@ def _load_market_panels(c: Any, market: str, horizons: Sequence[int], as_of_date
             adv = rolling_dv_by_sym.get(sym, [0.0])[idx] if idx is not None else 0.0
             if reason is None:
                 eligible.append((sym, name, adv, valid_days))
-            universe_rows.append((market, td, sym, UNIVERSE_VERSION, int(reason is None), reason, adv, valid_days, name, _now_utc_naive()))
+            universe_rows.append((market, td, sym, UNIVERSE_VERSION, int(reason is None), reason or "", adv, valid_days, name, _now_utc_naive()))
         eligible.sort(key=lambda item: (-item[2], item[0]))
         eligible = eligible[:POOL_CAP]
         raw_list: List[Dict[str, Any]] = []

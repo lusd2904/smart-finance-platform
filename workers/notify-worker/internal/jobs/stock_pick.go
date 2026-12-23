@@ -171,9 +171,10 @@ func pickP4ATRLevels(price, atr, distanceLow20, distanceHigh20 float64, regime f
 		return map[string]interface{}{}
 	}
 	stopMult, tpMult := 1.5, 2.0
-	if regime.Regime == factor.RegimeBear {
+	switch regime.Regime {
+	case factor.RegimeBear:
 		stopMult, tpMult = 1, 1.5
-	} else if regime.Regime == factor.RegimeLowVolTrend {
+	case factor.RegimeLowVolTrend:
 		stopMult, tpMult = 1.8, 2.5
 	}
 	stop := price - atr*stopMult

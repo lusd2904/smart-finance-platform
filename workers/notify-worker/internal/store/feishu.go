@@ -1200,9 +1200,10 @@ func pushHighRiskEventAlertsWithSender(
 				continue
 			}
 			route := routeHighRisk(it.Urgency, it.RepSource, it.SourceCount, it.Role)
-			if route == "P0" {
+			switch route {
+			case "P0":
 				plans[sub.userID].red = append(plans[sub.userID].red, it)
-			} else if route == "P1" {
+			case "P1":
 				plans[sub.userID].orange = append(plans[sub.userID].orange, it)
 			}
 		}

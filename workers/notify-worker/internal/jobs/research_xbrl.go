@@ -200,16 +200,16 @@ func xbrlP4FlowSeries(facts map[string]xbrlFactEntry, tags, units []string) map[
 		}
 		if pair.hasYTD && !pair.hasQ {
 			p := pair.ytd
-			if month == 6 {
+			switch month {
+			case 6:
 				if prior, ok := q1[year]; ok {
 					p.Val -= prior
 				}
-			} else if month == 9 {
+				prevYTD[year] = pair.ytd.Val
+			case 9:
 				if prior, ok := prevYTD[year]; ok {
 					p.Val -= prior
 				}
-			}
-			if month == 6 || month == 9 {
 				prevYTD[year] = pair.ytd.Val
 			}
 			out[end+"|quarterly"] = p

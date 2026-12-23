@@ -63,7 +63,7 @@ axios.defaults.headers['Content-Type'] = 'application/json;charset=utf-8'
 // 创建axios实例
 const service = axios.create({
   // axios中请求配置有baseURL选项，表示请求URL公共部分
-  baseURL: import.meta.env.VITE_APP_BASE_API,
+  baseURL: import.meta.env.VITE_APP_BASE_API || '/docker-api',
   // 携带同源 HttpOnly 会话 Cookie 与 CSRF Cookie
   withCredentials: true,
   // 超时：行情/分析等慢接口常超过 10s，默认至少 60s

@@ -230,16 +230,13 @@ func parseJin10(body []byte) []Item {
 		if title == "" {
 			title = Truncate(content, 80)
 		}
-		id := asString(raw.ID)
-		hashKey := id
-		if id == "" {
-			id = title
-		}
+		rawID := strings.TrimSpace(asString(raw.ID))
+		hashKey := rawID
 		if hashKey == "" {
 			hashKey = title
 		}
 		detailURL := ""
-		if strings.TrimSpace(asString(raw.ID)) != "" {
+		if rawID != "" {
 			detailURL = "https://flash.jin10.com/detail/" + url.PathEscape(hashKey)
 		}
 		out = append(out, Item{
