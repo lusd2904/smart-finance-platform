@@ -19,11 +19,10 @@ import (
 )
 
 const (
-	sinaUSDailyURL = "https://stock.finance.sina.com.cn/usstock/api/jsonp_v2.php/var%20t=/US_MinKService.getDailyK"
-	sinaHKDailyURL = "https://stock.finance.sina.com.cn/hkstock/api/jsonp_v2.php/var%20t=/HK_MinKService.getDailyK"
-	sinaCNDailyURL = "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
-	tencentFQURL   = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
-	tencentHKFQURL = "https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get"
+	sinaUSDailyURL  = "https://stock.finance.sina.com.cn/usstock/api/jsonp_v2.php/var%20t=/US_MinKService.getDailyK"
+	sinaHKDailyURL  = "https://stock.finance.sina.com.cn/hkstock/api/jsonp_v2.php/var%20t=/HK_MinKService.getDailyK"
+	sinaCNDailyURL  = "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
+	tencentKlineURL = "https://web.ifzq.gtimg.cn/appstock/app/kline/kline"
 )
 
 var minuteURLs = map[string]string{
@@ -97,15 +96,27 @@ func NewClient(sourceInterval float64) *Client {
 	}
 }
 
+// sourceOrder returns vendor preference per market.
+// HK uses Tencent unadjusted kline/kline only (Sina HK daily endpoint is retired).
+// CN prefers Tencent first to avoid Sina rate-limiting, keeping Sina as fallback (e.g. BSE).
+// US prefers Sina first (faster publication & turnover), keeping Tencent as fallback.
+func sourceOrder(market string) []string {
+	switch strings.ToUpper(market) {
+	case "HK":
+		return []string{"tencent"}
+	case "CN":
+		return []string{"tencent", "sina"}
+	default:
+		return []string{"sina", "tencent"}
+	}
+}
+
 func (c *Client) FetchReal(ctx context.Context, symbol, market string, years int) ([]Row, []string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	mkt := strings.ToUpper(market)
-	order := []string{"sina", "tencent"}
-	if mkt == "HK" {
-		order = []string{"tencent", "sina"}
-	}
+	order := sourceOrder(mkt)
 	var used []string
 	var merged map[string]Row
 	for _, src := range order {
@@ -217,6 +228,9 @@ func parseSinaBars(arr []interface{}, symbol, market, start string) []Row {
 				// Sina CN volume is in shares; the stored CN convention (Tencent) is lots (手).
 				row.Volume = math.Round(row.Volume / 100)
 			}
+			if amt := toFloat(sinaField(m, "a", "amount")); amt > 0 {
+				row.Turnover = amt
+			}
 			rows = append(rows, row)
 		}
 	}
@@ -235,11 +249,7 @@ func tencentDailyURL(endpoint, code string, years int) string {
 
 func (c *Client) fetchTencent(ctx context.Context, symbol, market string, years int) ([]Row, error) {
 	code := tencentSymbol(symbol, market)
-	endpoint := tencentFQURL
-	if market == "HK" {
-		endpoint = tencentHKFQURL
-	}
-	body, err := c.get(ctx, tencentDailyURL(endpoint, code, years), defaultHeaders())
+	body, err := c.get(ctx, tencentDailyURL(tencentKlineURL, code, years), defaultHeaders())
 	if err != nil {
 		return nil, err
 	}
@@ -595,7 +605,7 @@ func (c *Client) get(ctx context.Context, rawURL string, headers map[string]stri
 
 func defaultHeaders() map[string]string {
 	return map[string]string{
-		"User-Agent": "Mozilla/5.0 (compatible; SFP-MarketWorker/1.0)",
+		"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
 		"Accept":     "*/*",
 	}
 }

@@ -20,10 +20,7 @@ func (c *Client) FetchRecent(ctx context.Context, symbol, market, from, to strin
 		ctx = context.Background()
 	}
 	mkt := strings.ToUpper(market)
-	order := []string{"sina", "tencent"}
-	if mkt == "HK" {
-		order = []string{"tencent", "sina"}
-	}
+	order := sourceOrder(mkt)
 	merged := map[string]Row{}
 	var used []string
 	for i, src := range order {

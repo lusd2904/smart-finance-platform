@@ -27,6 +27,7 @@ type Config struct {
 
 	SymbolInterval       float64
 	SourceInterval       float64
+	EODConcurrency       int
 	SkipMinBars          int
 	SkipFreshDays        int
 	VisibilityTimeout    time.Duration
@@ -97,6 +98,7 @@ func Load() Config {
 
 		SymbolInterval:    envFloat("KLINE_SYMBOL_INTERVAL", 0.4),
 		SourceInterval:    envFloat("KLINE_SOURCE_INTERVAL", 0.8),
+		EODConcurrency:    clampInt(envInt("KLINE_EOD_CONCURRENCY", 4), 1, 16),
 		SkipMinBars:       envInt("KLINE_SKIP_MIN_BARS", 200),
 		SkipFreshDays:     envInt("KLINE_SKIP_FRESH_DAYS", 10),
 		VisibilityTimeout: time.Duration(envInt("JOB_VISIBILITY_TIMEOUT_S", 900)) * time.Second,
@@ -115,6 +117,16 @@ func Load() Config {
 		LongbridgeRegion:      envOr("cn", "LONGPORT_REGION", "LONGBRIDGE_REGION"),
 		LongbridgeHTTPURL:     firstEnv("LONGPORT_HTTP_URL", "LONGBRIDGE_HTTP_URL"),
 	}
+}
+
+func clampInt(v, minV, maxV int) int {
+	if v < minV {
+		return minV
+	}
+	if v > maxV {
+		return maxV
+	}
+	return v
 }
 
 func firstEnv(keys ...string) string {

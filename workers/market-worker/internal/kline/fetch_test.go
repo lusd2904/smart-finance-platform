@@ -97,9 +97,9 @@ func TestVendorIndexAndTencentSymbol(t *testing.T) {
 }
 
 func TestTencentDailyURLIsRawParam(t *testing.T) {
-	got := tencentDailyURL(tencentFQURL, "sh000001", 3)
-	if !strings.Contains(got, "param=sh000001%2Cday%2C%2C%2C780") {
-		t.Fatalf("raw param missing dynamic bar count: %s", got)
+	got := tencentDailyURL(tencentKlineURL, "sh000001", 3)
+	if !strings.Contains(got, "/appstock/app/kline/kline") || !strings.Contains(got, "param=sh000001%2Cday%2C%2C%2C780") {
+		t.Fatalf("raw param missing dynamic bar count or wrong endpoint: %s", got)
 	}
 	if strings.Contains(got, "qfq") {
 		t.Fatalf("must fetch unadjusted day bars without qfq: %s", got)
@@ -107,9 +107,37 @@ func TestTencentDailyURLIsRawParam(t *testing.T) {
 	if strings.Contains(got, "%7B%22param%22") {
 		t.Fatalf("must not JSON-wrap param: %s", got)
 	}
-	hk := tencentDailyURL(tencentHKFQURL, "hkHSI", 1)
-	if !strings.Contains(hk, "hkfqkline") || !strings.Contains(hk, "hkHSI") || !strings.Contains(hk, "%2Cday%2C%2C%2C260") {
+	hk := tencentDailyURL(tencentKlineURL, "hkHSI", 1)
+	if !strings.Contains(hk, "/appstock/app/kline/kline") || !strings.Contains(hk, "hkHSI") || !strings.Contains(hk, "%2Cday%2C%2C%2C260") {
 		t.Fatalf("HK daily URL=%s", hk)
+	}
+}
+
+func TestSourceOrderByMarket(t *testing.T) {
+	cases := []struct {
+		market string
+		want   []string
+	}{
+		{"HK", []string{"tencent"}},
+		{"hk", []string{"tencent"}},
+		{"CN", []string{"tencent", "sina"}},
+		{"US", []string{"sina", "tencent"}},
+	}
+	for _, tc := range cases {
+		got := sourceOrder(tc.market)
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Fatalf("sourceOrder(%q)=%v want %v", tc.market, got, tc.want)
+		}
+	}
+}
+
+func TestParseSinaBarsReadsTurnoverAmount(t *testing.T) {
+	arr := []interface{}{
+		map[string]interface{}{"d": "2026-12-23", "o": "342.47", "h": "343.11", "l": "340.38", "c": "342.43", "v": "24360735", "a": "8337020000"},
+	}
+	rows := parseSinaBars(arr, "AAPL", "US", "2026-01-01")
+	if len(rows) != 1 || rows[0].Turnover != 8337020000 {
+		t.Fatalf("expected Turnover=8337020000, got %+v", rows)
 	}
 }
 

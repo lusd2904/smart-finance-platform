@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -179,24 +181,7 @@ func (s *Service) SyncEODMarket(ctx context.Context, market string, opt EODOptio
 		return n, has && err == nil, err
 	}
 	pass := func(list []Instrument) []Instrument {
-		var missing []Instrument
-		for i, t := range list {
-			if ctx.Err() != nil {
-				break
-			}
-			pts, has, err := syncOne(t)
-			details[t.Symbol] = pts
-			total += pts
-			if !has || err != nil {
-				missing = append(missing, t)
-			}
-			if interval > 0 && i < len(list)-1 {
-				if err := ctxutil.Sleep(ctx, time.Duration(interval*float64(time.Second))); err != nil {
-					break
-				}
-			}
-		}
-		return missing
+		return runBoundedEODPass(ctx, list, s.cfg.EODConcurrency, interval, syncOne, details, &total)
 	}
 	var work []Instrument
 	for _, t := range targets {
@@ -261,6 +246,67 @@ func (s *Service) SyncEODMarket(ctx context.Context, market string, opt EODOptio
 		"completeness": cov,
 		"minute":       minute,
 	}, nil
+}
+
+func runBoundedEODPass(
+	ctx context.Context,
+	list []Instrument,
+	concurrency int,
+	interval float64,
+	syncOne func(Instrument) (int, bool, error),
+	details map[string]int,
+	total *int,
+) []Instrument {
+	if len(list) == 0 {
+		return nil
+	}
+	workers := concurrency
+	if workers <= 0 {
+		workers = 1
+	}
+	if workers > len(list) {
+		workers = len(list)
+	}
+	jobs := make(chan Instrument, len(list))
+	for _, t := range list {
+		jobs <- t
+	}
+	close(jobs)
+
+	var mu sync.Mutex
+	var missing []Instrument
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			first := true
+			for t := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if !first && interval > 0 {
+					if err := ctxutil.Sleep(ctx, time.Duration(interval*float64(time.Second))); err != nil {
+						return
+					}
+				}
+				first = false
+				pts, has, err := syncOne(t)
+				mu.Lock()
+				details[t.Symbol] = pts
+				*total += pts
+				if !has || err != nil {
+					missing = append(missing, t)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	sort.Slice(missing, func(i, j int) bool {
+		return missing[i].Symbol < missing[j].Symbol
+	})
+	return missing
 }
 
 func (s *Service) SyncMinutes(ctx context.Context, market string, interval float64) (map[string]interface{}, error) {

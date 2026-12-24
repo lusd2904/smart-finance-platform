@@ -4,10 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"io"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/workers/market-worker/internal/config"
 )
 
 func TestGapAwareFrom(t *testing.T) {
@@ -121,5 +124,70 @@ func TestHolidayCacheRespects10MinuteTTLAndEODSessionDate(t *testing.T) {
 	})
 	if gotSession.Format("2006-01-02") != "2026-08-11" {
 		t.Fatalf("eodSessionDateWith=%s want 2026-08-11", gotSession.Format("2006-01-02"))
+	}
+}
+
+func TestConfigLoadEODConcurrencyBounds(t *testing.T) {
+	t.Setenv("KLINE_EOD_CONCURRENCY", "")
+	if got := config.Load().EODConcurrency; got != 4 {
+		t.Fatalf("default EODConcurrency=%d want 4", got)
+	}
+	t.Setenv("KLINE_EOD_CONCURRENCY", "0")
+	if got := config.Load().EODConcurrency; got != 1 {
+		t.Fatalf("lower clamp EODConcurrency=%d want 1", got)
+	}
+	t.Setenv("KLINE_EOD_CONCURRENCY", "99")
+	if got := config.Load().EODConcurrency; got != 16 {
+		t.Fatalf("upper clamp EODConcurrency=%d want 16", got)
+	}
+	t.Setenv("KLINE_EOD_CONCURRENCY", "8")
+	if got := config.Load().EODConcurrency; got != 8 {
+		t.Fatalf("valid EODConcurrency=%d want 8", got)
+	}
+}
+
+func TestRunBoundedEODPassRaceFreeAndDeterministic(t *testing.T) {
+	list := []Instrument{
+		{Symbol: "MSFT"},
+		{Symbol: "AAPL"},
+		{Symbol: "NVDA"},
+		{Symbol: "TSLA"},
+		{Symbol: "AMZN"},
+		{Symbol: "GOOGL"},
+	}
+	details := map[string]int{}
+	total := 0
+	var active, peak atomic.Int32
+
+	missing := runBoundedEODPass(context.Background(), list, 4, 0, func(inst Instrument) (int, bool, error) {
+		cur := active.Add(1)
+		for {
+			prev := peak.Load()
+			if cur <= prev || peak.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		active.Add(-1)
+		if inst.Symbol == "TSLA" {
+			return 0, false, errors.New("vendor timeout")
+		}
+		if inst.Symbol == "AAPL" {
+			return 3, false, nil
+		}
+		return 5, true, nil
+	}, details, &total)
+
+	if total != 23 {
+		t.Fatalf("total=%d want 23", total)
+	}
+	if len(details) != len(list) {
+		t.Fatalf("details len=%d want %d", len(details), len(list))
+	}
+	if len(missing) != 2 || missing[0].Symbol != "AAPL" || missing[1].Symbol != "TSLA" {
+		t.Fatalf("missing=%+v want [AAPL TSLA]", missing)
+	}
+	if peak.Load() < 2 {
+		t.Fatalf("expected concurrent execution, peak=%d", peak.Load())
 	}
 }
