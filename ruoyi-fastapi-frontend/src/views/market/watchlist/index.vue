@@ -109,8 +109,8 @@
               <span>{{ row.name || '--' }}</span>
             </div>
             <div class="sym-quote">
-              <span>{{ formatNum(row.last) }}</span>
-              <span :class="chgClass(row.changeRate)">{{ formatPct(row.changeRate) }}</span>
+              <span>{{ formatNum(row.last ?? row.price ?? row.analysis?.price) }}</span>
+              <span :class="chgClass(rowChangePct(row))">{{ formatPct(rowChangePct(row)) }}</span>
             </div>
           </div>
           <el-empty v-if="!filteredItems.length" description="当前分组没有标的" :image-size="56" />
@@ -147,8 +147,8 @@
             </div>
           </template>
           <div class="quote-line">
-            <b :class="chgClass(current.changeRate)">{{ formatNum(current.last) }}</b>
-            <span :class="chgClass(current.changeRate)">{{ formatPct(current.changeRate) }}</span>
+            <b :class="chgClass(rowChangePct(current))">{{ formatNum(current.last ?? current.price ?? current.analysis?.price) }}</b>
+            <span :class="chgClass(rowChangePct(current))">{{ formatPct(rowChangePct(current)) }}</span>
           </div>
           <div class="meta-grid">
             <div><span>市场</span><b>{{ marketLabel(current.market) }}</b></div>
@@ -187,8 +187,8 @@
           </el-tabs>
           <div class="hist-block">
             <div class="hist-title">分析历史</div>
-            <div v-show="historySeries.length" ref="histRef" class="hist-chart"></div>
-            <el-empty v-if="!historySeries.length" description="暂无历史" :image-size="40" />
+            <div v-if="historySeries.length" ref="histRef" class="hist-chart"></div>
+            <el-empty v-else description="暂无历史" :image-size="40" />
           </div>
         </el-card>
         <el-card shadow="never" class="panel" v-else>
@@ -262,7 +262,24 @@ const historySeries = ref([])
 const histRef = ref(null)
 const { setOption: setHistOption, dispose: disposeHist } = useEChart(histRef)
 const items = computed(() => overview.value.items || [])
-const groups = computed(() => overview.value.groups || [])
+const groups = computed(() => {
+  const raw = overview.value.groups || []
+  const list = items.value
+  return raw
+    .map(g => {
+      if (typeof g === 'string') {
+        const name = g.trim()
+        if (!name) return null
+        const count = list.filter(row => Array.isArray(row.groups) && row.groups.includes(name)).length
+        return { name, count }
+      }
+      if (g && typeof g === 'object' && g.name) {
+        return { name: String(g.name), count: g.count ?? 0 }
+      }
+      return null
+    })
+    .filter(Boolean)
+})
 const activeGroup = ref('')
 const keyword = ref('')
 const period = ref('daily')
@@ -296,14 +313,14 @@ const backtestLoading = ref(false)
 const corr = ref({ symbols: [], names: [], matrix: [], message: '' })
 const corrLoading = ref(false)
 const corrRef = ref(null)
-const { setOption: setCorrOption } = useEChart(corrRef)
+const { setOption: setCorrOption, dispose: disposeCorr } = useEChart(corrRef)
 let quoteTimer = null
 let unsubQuotes = null
 
 const statCards = computed(() => [
   { label: '自选数量', value: overview.value.count || 0, tone: 't-blue' },
-  { label: '偏多', value: overview.value.bullish || 0, tone: 't-green' },
-  { label: '偏空', value: overview.value.bearish || 0, tone: 't-red' },
+  { label: '偏多', value: overview.value.bullish || 0, tone: 't-red' },
+  { label: '偏空', value: overview.value.bearish || 0, tone: 't-green' },
   { label: '中性', value: overview.value.neutral || 0, tone: 't-gray' }
 ])
 const backtestCards = computed(() => [
@@ -316,6 +333,10 @@ const backtestCards = computed(() => [
 function marketLabel(market) {
   const map = { US: '美股', HK: '港股', CN: 'A股', A: 'A股' }
   return map[String(market || '').toUpperCase()] || market || ''
+}
+function rowChangePct(row) {
+  if (!row) return null
+  return row.changeRate ?? row.changePct ?? row.changePercent ?? row.analysis?.changePercent ?? null
 }
 function formatNum(v) {
   if (v == null || v === '') return '--'
@@ -388,29 +409,63 @@ async function loadChart() {
   }
 }
 
+function normalizeHistorySeries(raw) {
+  const arr = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.series)
+      ? raw.series
+      : Array.isArray(raw?.items)
+        ? raw.items
+        : []
+  return arr
+    .filter(item => item && typeof item === 'object')
+    .map(item => {
+      const conf = item.confidence != null && item.confidence !== '' ? Number(item.confidence) : null
+      return {
+        time: String(item.time || item.analysisTime || item.createTime || ''),
+        confidence: Number.isFinite(conf) ? conf : null,
+        recommendation: item.recommendation || '',
+        stance: item.stance || ''
+      }
+    })
+    .filter(item => item.time || item.confidence != null)
+    .sort((a, b) => a.time.localeCompare(b.time))
+}
+
 function loadHistory(row) {
   if (!row || !row.symbol) {
     historySeries.value = []
+    disposeHist()
     return
   }
+  const targetId = row.id
   getMarketWatchlistAnalysis({ symbol: row.symbol, market: row.market || 'US', limit: 24 }).then(res => {
-    const data = res.data || {}
-    historySeries.value = data.series || []
+    if (current.value && current.value.id !== targetId) return
+    historySeries.value = normalizeHistorySeries(res?.data)
+    if (!historySeries.value.length) {
+      disposeHist()
+      return
+    }
     nextTick(renderHistory)
   }).catch(() => {
+    if (current.value && current.value.id !== targetId) return
     historySeries.value = []
+    disposeHist()
   })
 }
 
 function renderHistory() {
-  if (!histRef.value) return
   const series = historySeries.value
+  if (!series.length || !histRef.value) {
+    disposeHist()
+    return
+  }
   setHistOption({
-    tooltip: { trigger: 'axis' },
+    tooltip: { trigger: 'axis', confine: true },
     grid: { left: 36, right: 12, top: 16, bottom: 24 },
     xAxis: { type: 'category', data: series.map(s => (s.time || '').slice(5, 16)), axisLabel: { fontSize: 10 } },
     yAxis: { type: 'value', min: 0, max: 100, splitNumber: 4 },
-    series: [{ type: 'line', data: series.map(s => s.confidence), smooth: true, symbol: 'circle', areaStyle: { opacity: 0.12 } }]
+    series: [{ type: 'line', name: '置信度', data: series.map(s => s.confidence), smooth: true, symbol: 'circle', areaStyle: { opacity: 0.12 } }]
   }, true)
 }
 
@@ -459,7 +514,10 @@ function renderCorr() {
   const symbols = corr.value.symbols || []
   const names = corr.value.names || symbols
   const matrix = corr.value.matrix || []
-  if (symbols.length < 2) return
+  if (symbols.length < 2) {
+    disposeCorr()
+    return
+  }
   const labels = names.map((n, i) => n || symbols[i])
   const data = []
   matrix.forEach((row, i) => {
@@ -469,14 +527,18 @@ function renderCorr() {
     })
   })
   const phone = isPhone.value
-  const short = (t) => (phone && String(t).length > 5 ? String(t).slice(0, 5) : t)
+  const maxLen = phone ? 5 : 8
+  const short = (t) => {
+    const str = String(t || '')
+    return str.length > maxLen ? `${str.slice(0, maxLen)}…` : str
+  }
   setCorrOption({
     tooltip: { confine: true, formatter: (p) => `${labels[p.value[1]]} × ${labels[p.value[0]]}: ${p.value[2]}` },
-    grid: phone ? { left: 56, right: 8, top: 8, bottom: 70 } : { left: 72, right: 24, top: 16, bottom: 48 },
-    xAxis: { type: 'category', data: labels, axisLabel: { rotate: phone ? 60 : 40, fontSize: phone ? 10 : 11, formatter: short } },
-    yAxis: { type: 'category', data: labels, axisLabel: { fontSize: phone ? 10 : 11, formatter: short } },
+    grid: phone ? { left: 74, right: 10, top: 10, bottom: 104 } : { left: 112, right: 24, top: 16, bottom: 108 },
+    xAxis: { type: 'category', data: labels, axisLabel: { interval: 0, rotate: phone ? 55 : 40, margin: 10, fontSize: phone ? 10 : 11, formatter: short } },
+    yAxis: { type: 'category', data: labels, axisLabel: { interval: 0, margin: 8, fontSize: phone ? 10 : 11, formatter: short } },
     visualMap: {
-      min: -1, max: 1, calculable: true, orient: 'horizontal', left: 'center', bottom: 0,
+      min: -1, max: 1, calculable: true, orient: 'horizontal', left: 'center', bottom: 4, itemHeight: 110,
       inRange: { color: ['#26a69a', '#f8fafc', '#ef5350'] }
     },
     series: [{ type: 'heatmap', data, label: { show: symbols.length <= (phone ? 5 : 8), formatter: (p) => p.value[2] } }]
@@ -696,6 +758,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
   disposeHist()
   disposeChart()
+  disposeCorr()
 })
 </script>
 
@@ -778,7 +841,7 @@ onBeforeUnmount(() => {
   b { font-size: 13px; font-weight: 600; }
 }
 .row-acts { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
-.corr-chart { height: 320px; width: 100%; }
+.corr-chart { height: 380px; width: 100%; }
 
 @media (max-width: 1100px) {
   .watch-shell { grid-template-columns: 240px minmax(0, 1fr); }

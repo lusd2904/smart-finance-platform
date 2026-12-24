@@ -247,6 +247,15 @@ func buildSummary(ctx context.Context, db *sql.DB, market string, mc marketConf,
 	s.Breadth = b
 
 	tf := TurnoverFact{Total: math.Round(total), Currency: mc.Currency}
+	// PrevDayTotal: always query the immediately preceding trading day (< tradeDate)
+	// with turnover_total > 0, regardless of is_final, so a demoted previous day
+	// does not cause prevDayTotal to skip back 2 trading days.
+	var prevDayDate string
+	var prevDayVal float64
+	hasPrevDayMeta := db.QueryRowContext(ctx,
+		`SELECT trade_date, turnover_total FROM market_heat_snapshot_meta WHERE market=? AND trade_date<? AND turnover_total>0 ORDER BY trade_date DESC LIMIT 1`,
+		market, tradeDate).Scan(&prevDayDate, &prevDayVal) == nil && prevDayVal > 0
+
 	// avg5: prefer our own previous final snapshots, else DB daily estimate
 	prevTotals := []float64{}
 	rs, err := db.QueryContext(ctx, `SELECT turnover_total FROM market_heat_snapshot_meta WHERE market=? AND trade_date<? AND is_final=1 AND turnover_total>0 ORDER BY trade_date DESC LIMIT 5`, market, tradeDate)
@@ -257,15 +266,28 @@ func buildSummary(ctx context.Context, db *sql.DB, market string, mc marketConf,
 				prevTotals = append(prevTotals, v)
 			}
 		}
-		rs.Close()
+		_ = rs.Close()
 	}
 	if len(prevTotals) >= 3 {
 		a := mean(prevTotals)
 		tf.Avg5, tf.Avg5Source = &a, "snapshot"
-		tf.PrevTotal = &prevTotals[0]
-	} else if a, last, ok := dbTurnoverAvg5(stats, rows, tradeDate, mc.VolUnit); ok {
+		if hasPrevDayMeta {
+			v := prevDayVal
+			tf.PrevTotal = &v
+		} else {
+			tf.PrevTotal = &prevTotals[0]
+		}
+	} else if a, last, lastDate, ok := dbTurnoverAvg5(stats, rows, tradeDate, mc.VolUnit); ok {
 		tf.Avg5, tf.Avg5Source = &a, "daily_kline_estimate"
-		tf.PrevTotal = &last
+		if hasPrevDayMeta && prevDayDate >= lastDate {
+			v := prevDayVal
+			tf.PrevTotal = &v
+		} else {
+			tf.PrevTotal = &last
+		}
+	} else if hasPrevDayMeta {
+		v := prevDayVal
+		tf.PrevTotal = &v
 	}
 	if tf.Avg5 != nil && *tf.Avg5 > 0 {
 		tf.RatioAvg5 = p2((total / *tf.Avg5 - 1) * 100)
@@ -370,12 +392,15 @@ func buildSummary(ctx context.Context, db *sql.DB, market string, mc marketConf,
 		v := prev.Top50Share
 		s.PrevTop50Share = &v
 	}
-	for i := 0; i < len(sorted) && i < 8; i++ {
+	for i := 0; i < len(sorted) && len(s.TurnoverLeaders) < 8; i++ {
+		if isMicroPennyNoise(market, sorted[i]) {
+			continue
+		}
 		s.TurnoverLeaders = append(s.TurnoverLeaders, mover(sorted[i]))
 	}
 	liquid := []*Row{}
 	for _, r := range rows {
-		if r.Turnover >= mc.LiquidMin {
+		if r.Turnover >= mc.LiquidMin && !isMicroPennyNoise(market, r) {
 			liquid = append(liquid, r)
 		}
 	}
@@ -444,16 +469,7 @@ func buildSummary(ctx context.Context, db *sql.DB, market string, mc marketConf,
 		str = clamp((b.ProfitEffect+breadthStrength)/2, 0, 100)
 	}
 	comp["strength"] = r2(str)
-	structure := 50.0
-	if len(s.Indices) > 0 {
-		above := 0.0
-		for _, ix := range s.Indices {
-			if ix.VsMA20 != nil && *ix.VsMA20 > 0 {
-				above++
-			}
-		}
-		structure = 100 * above / float64(len(s.Indices))
-	}
+	structure := computeStructureScore(s.Indices, inds, b)
 	comp["structure"] = r2(structure)
 	weights := map[string]float64{"breadth": 0.25, "activity": 0.20, "momentum": 0.20, "strength": 0.20, "structure": 0.15}
 	score := calcHeatScore(comp, weights)
@@ -534,10 +550,91 @@ func detectDivergences(idx IndexFact, b Breadth, tf TurnoverFact, final bool) []
 	if !final && tf.Pace != nil {
 		volDelta = tf.Pace
 	}
-	if idx.Chg20 != nil && *idx.Chg20 > 0 && volDelta != nil && *volDelta < -10 {
+	if idx.Chg20 != nil && *idx.Chg20 > 0 && idx.Pos60 != nil && *idx.Pos60 >= 90 && volDelta != nil && *volDelta < -10 {
 		out = append(out, "缩量新高")
 	}
 	return out
+}
+
+// isMicroPennyNoise identifies US micro-cap penny stocks (< $1 or abnormal turnover spikes)
+// that distort hot/gainer boards. Note: r.Last > 0 guards unit-test fixtures that omit Last.
+func isMicroPennyNoise(market string, r *Row) bool {
+	if market != "US" || r == nil {
+		return false
+	}
+	if r.Last > 0 && r.Last < 1.0 {
+		return true
+	}
+	if r.TurnoverRate != nil && !math.IsNaN(*r.TurnoverRate) && !math.IsInf(*r.TurnoverRate, 0) {
+		tr := *r.TurnoverRate
+		if r.Last > 0 && r.Last < 2.0 && tr > 200 {
+			return true
+		}
+		if tr > 500 && (r.MarketCap == nil || *r.MarketCap < 5e7) {
+			return true
+		}
+	}
+	return false
+}
+
+// computeStructureScore blends continuous index trend strength (MA20 deviation + 60-day range position)
+// with market-wide sector/breadth participation to avoid binary 0/100 jumps from 3-index threshold counts.
+func computeStructureScore(indices []IndexFact, inds []IndustryFact, b Breadth) float64 {
+	var idxSum float64
+	var idxCnt int
+	for _, ix := range indices {
+		var parts, wSum float64
+		if ix.VsMA20 != nil {
+			maScore := clamp(50+*ix.VsMA20*8, 0, 100)
+			parts += maScore * 0.6
+			wSum += 0.6
+		}
+		if ix.Pos60 != nil {
+			parts += clamp(*ix.Pos60, 0, 100) * 0.4
+			wSum += 0.4
+		}
+		if wSum > 0 {
+			idxSum += parts / wSum
+			idxCnt++
+		}
+	}
+	hasIdx := idxCnt > 0
+	idxScore := 50.0
+	if hasIdx {
+		idxScore = idxSum / float64(idxCnt)
+	}
+
+	hasInner := false
+	innerScore := 50.0
+	if len(inds) > 0 {
+		upInds := 0
+		for _, ind := range inds {
+			if ind.WeightedChange > 0 || (ind.WeightedChange == 0 && ind.AvgChange > 0) {
+				upInds++
+			}
+		}
+		indRatio := float64(upInds) / float64(len(inds)) * 100
+		if b.Total > 0 {
+			innerScore = 0.6*indRatio + 0.4*clamp(b.AdvanceRatio, 0, 100)
+		} else {
+			innerScore = indRatio
+		}
+		hasInner = true
+	} else if b.Total > 0 {
+		innerScore = clamp(b.AdvanceRatio, 0, 100)
+		hasInner = true
+	}
+
+	switch {
+	case hasIdx && hasInner:
+		return r2(clamp(0.5*idxScore+0.5*innerScore, 0, 100))
+	case hasIdx:
+		return r2(clamp(idxScore, 0, 100))
+	case hasInner:
+		return r2(clamp(innerScore, 0, 100))
+	default:
+		return 50.0
+	}
 }
 
 func applyHeatHistory(ctx context.Context, db *sql.DB, market, tradeDate string, s *Summary) {
@@ -610,8 +707,8 @@ func mean(v []float64) float64 {
 }
 
 // dbTurnoverAvg5 estimates the market's daily turnover from close*volume of
-// the last 5 well-covered DB dates before tradeDate.
-func dbTurnoverAvg5(stats map[string]symStats, rows []*Row, tradeDate string, unit float64) (float64, float64, bool) {
+// the last 5 well-covered DB dates before tradeDate, returning (avg5, prevDayTotal, prevDayDate, ok).
+func dbTurnoverAvg5(stats map[string]symStats, rows []*Row, tradeDate string, unit float64) (float64, float64, string, bool) {
 	sum, cnt := map[string]float64{}, map[string]int{}
 	for _, r := range rows {
 		st, ok := stats[r.Symbol]
@@ -649,7 +746,7 @@ func dbTurnoverAvg5(stats map[string]symStats, rows []*Row, tradeDate string, un
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(dates)))
 	if len(dates) < 3 {
-		return 0, 0, false
+		return 0, 0, "", false
 	}
 	if len(dates) > 5 {
 		dates = dates[:5]
@@ -658,5 +755,5 @@ func dbTurnoverAvg5(stats map[string]symStats, rows []*Row, tradeDate string, un
 	for _, d := range dates {
 		t += sum[d]
 	}
-	return t / float64(len(dates)), sum[dates[0]], true
+	return t / float64(len(dates)), sum[dates[0]], dates[0], true
 }

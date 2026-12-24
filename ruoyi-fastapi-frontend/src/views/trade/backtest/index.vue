@@ -30,8 +30,13 @@
                 <el-option label="静态基准权重" value="static" />
               </el-select>
             </el-form-item>
+            <el-form-item label="只读预览">
+              <el-tooltip content="开启后仅计算并预览回测指标，不写入历史回测记录" placement="top">
+                <el-switch v-model="form.dryRun" />
+              </el-tooltip>
+            </el-form-item>
             <el-form-item>
-              <el-button type="primary" :loading="running" @click="run">运行回测</el-button>
+              <el-button type="primary" :loading="running" @click="run">{{ form.dryRun ? '预览回测' : '运行回测' }}</el-button>
               <el-button @click="refreshList">刷新历史</el-button>
             </el-form-item>
           </el-form>
@@ -45,19 +50,74 @@
           class="mb16"
           :title="current.inSampleWarning"
         />
-        <el-row :gutter="16">
-          <el-col :span="14">
+        <el-alert
+          v-if="current.sampleWarning"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="mb16"
+          :title="current.sampleWarning"
+        />
+
+        <el-row :gutter="12" class="mb16" v-if="hasSingleResult">
+          <el-col :xs="12" :sm="8" :md="4">
+            <el-card shadow="never">
+              <div class="kpi-label">累计收益</div>
+              <div class="kpi-val mono">{{ fmtNum(current.returnPct) }}%</div>
+              <div class="kpi-sub">年化 {{ fmtOptional(current.annualReturnPct, '%') }}</div>
+            </el-card>
+          </el-col>
+          <el-col :xs="12" :sm="8" :md="4">
+            <el-card shadow="never">
+              <div class="kpi-label">最大回撤</div>
+              <div class="kpi-val mono">{{ fmtNum(current.maxDrawdown) }}%</div>
+              <div class="kpi-sub">期末净值 {{ fmtOptional(current.finalEquity) }}</div>
+            </el-card>
+          </el-col>
+          <el-col :xs="12" :sm="8" :md="4">
+            <el-card shadow="never">
+              <div class="kpi-label">胜率</div>
+              <div class="kpi-val mono">{{ fmtOptional(current.winRate, '%') }}</div>
+              <div class="kpi-sub">完整回合 {{ current.roundTrips ?? '--' }}</div>
+            </el-card>
+          </el-col>
+          <el-col :xs="12" :sm="8" :md="4">
+            <el-card shadow="never">
+              <div class="kpi-label">Sharpe 夏普</div>
+              <div class="kpi-val mono">{{ fmtOptional(current.sharpe ?? current.metrics?.sharpe) }}</div>
+              <div class="kpi-sub">Sortino {{ fmtOptional(current.sortino ?? current.metrics?.sortino) }} · Calmar {{ fmtOptional(current.calmar ?? current.metrics?.calmar) }}</div>
+            </el-card>
+          </el-col>
+          <el-col :xs="12" :sm="8" :md="4">
+            <el-card shadow="never">
+              <div class="kpi-label">成交笔数 / 换手</div>
+              <div class="kpi-val mono">{{ current.trades ?? 0 }} 笔</div>
+              <div class="kpi-sub">换手 {{ fmtOptional(current.turnover ?? current.metrics?.turnover, 'x') }}</div>
+            </el-card>
+          </el-col>
+          <el-col :xs="12" :sm="8" :md="4">
+            <el-card shadow="never">
+              <div class="kpi-label">策略与权重</div>
+              <div class="kpi-val mono">{{ current.days || form.days }} 日</div>
+              <div class="kpi-sub">{{ current.strategy || form.strategyProfile }}</div>
+            </el-card>
+          </el-col>
+        </el-row>
+
+        <el-row :gutter="16" class="mb16">
+          <el-col :xs="24" :md="14">
             <el-card shadow="never">
               <template #header>
                 <span>净值曲线 {{ current.symbol || '' }}</span>
+                <el-tag v-if="current.dryRun" class="ml8" type="warning" size="small" effect="plain">只读预览（未落库）</el-tag>
                 <el-tag v-if="current.returnPct != null" class="ml8" :type="Number(current.returnPct) >= 0 ? 'success' : 'danger'" size="small">
-                  收益 {{ current.returnPct }}% / 回撤 {{ current.maxDrawdown }}%
+                  收益 {{ fmtNum(current.returnPct) }}% / 回撤 {{ fmtNum(current.maxDrawdown) }}%
                 </el-tag>
               </template>
               <div ref="chartRef" style="height: 320px" />
             </el-card>
           </el-col>
-          <el-col :span="10">
+          <el-col :xs="24" :md="10">
             <el-card shadow="never">
               <template #header>回测历史</template>
               <el-table :data="list" size="small" @row-click="show">
@@ -66,13 +126,57 @@
                   <template #default="{ row }">{{ row.runType === 'portfolio' ? '组合' : '单股' }}</template>
                 </el-table-column>
                 <el-table-column prop="days" label="天数" width="60" />
-                <el-table-column prop="returnPct" label="收益%" width="78" />
-                <el-table-column prop="maxDrawdown" label="回撤%" width="78" />
-                <el-table-column prop="createTime" label="时间" width="140" />
+                <el-table-column label="收益%" width="78">
+                  <template #default="{ row }">{{ fmtNum(row.returnPct) }}</template>
+                </el-table-column>
+                <el-table-column label="胜率%" width="72">
+                  <template #default="{ row }">{{ fmtOptional(row.winRate) }}</template>
+                </el-table-column>
+                <el-table-column label="时间" width="145">
+                  <template #default="{ row }">{{ fmtTime(row.createTime) }}</template>
+                </el-table-column>
               </el-table>
             </el-card>
           </el-col>
         </el-row>
+
+        <el-card shadow="never" v-if="hasSingleResult">
+          <template #header>
+            <span>单股回测交易明细 ({{ singleTradeRows.length }})</span>
+          </template>
+          <el-table v-if="singleTradeRows.length" :data="singleTradeRows" size="small" border max-height="320">
+            <el-table-column label="日期" width="115">
+              <template #default="{ row }">{{ row.date || row.tradeDate || row.time || '--' }}</template>
+            </el-table-column>
+            <el-table-column label="方向" width="80" align="center">
+              <template #default="{ row }">
+                <el-tag size="small" :type="isBuyTrade(row) ? 'danger' : 'success'" effect="plain">{{ tradeSideLabel(row) }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="成交价" width="95" align="right">
+              <template #default="{ row }">{{ fmtOptional(row.price ?? row.execPrice) }}</template>
+            </el-table-column>
+            <el-table-column label="数量" width="90" align="right">
+              <template #default="{ row }">{{ row.shares ?? row.quantity ?? row.qty ?? '--' }}</template>
+            </el-table-column>
+            <el-table-column label="净额/费用" width="115" align="right">
+              <template #default="{ row }">{{ fmtOptional(row.fee ?? row.cost ?? row.amount) }}</template>
+            </el-table-column>
+            <el-table-column label="单笔盈亏%" width="105" align="right">
+              <template #default="{ row }">{{ fmtOptional(row.pnlPct ?? row.returnPct, '%') }}</template>
+            </el-table-column>
+            <el-table-column label="说明" min-width="180" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.reason || row.signal || row.note || '--' }}</template>
+            </el-table-column>
+          </el-table>
+          <el-empty
+            v-else
+            :image-size="48"
+            :description="Number(current.trades || 0) > 0
+              ? `本次回测共成交 ${current.trades} 笔（当前历史记录未保存逐笔明细，可重新运行查看明细）`
+              : '本次回测区间内无触发交易'"
+          />
+        </el-card>
       </el-tab-pane>
 
       <el-tab-pane label="多标的组合回测" name="portfolio">
@@ -103,8 +207,13 @@
             <el-form-item label="Risk Parity">
               <el-switch v-model="portForm.useRiskParity" />
             </el-form-item>
+            <el-form-item label="只读预览">
+              <el-tooltip content="开启后仅计算并预览结果，不写入历史回测记录" placement="top">
+                <el-switch v-model="portForm.dryRun" />
+              </el-tooltip>
+            </el-form-item>
             <el-form-item>
-              <el-button type="primary" :loading="portRunning" @click="runPortfolio">运行组合回测</el-button>
+              <el-button type="primary" :loading="portRunning" @click="runPortfolio">{{ portForm.dryRun ? '预览组合回测' : '运行组合回测' }}</el-button>
               <el-button size="small" @click="applyPreset('US')">美股示例</el-button>
               <el-button size="small" @click="applyPreset('HK')">港股示例</el-button>
               <el-button size="small" @click="applyPreset('CN')">A股示例</el-button>
@@ -242,7 +351,7 @@
 </template>
 
 <script setup name="Backtest">
-import { ref, onMounted, onBeforeUnmount, getCurrentInstance, nextTick } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, getCurrentInstance, nextTick } from 'vue'
 import echarts from '@/utils/echarts'
 import {
   runBacktest,
@@ -253,11 +362,12 @@ import {
   listStrategyProfiles
 } from '@/api/trade'
 import { applyChartTheme } from '@/utils/echartsTheme'
+import { formatBeijingTime } from '@/utils/beijingTime'
 
 const { proxy } = getCurrentInstance()
 const activeTab = ref('single')
 
-const form = ref({ symbol: 'AAPL', market: 'US', days: 120, strategyProfile: 'balanced', weightMode: 'active' })
+const form = ref({ symbol: 'AAPL', market: 'US', days: 120, strategyProfile: 'balanced', weightMode: 'active', dryRun: false })
 const running = ref(false)
 const list = ref([])
 const current = ref({})
@@ -271,7 +381,8 @@ const portForm = ref({
   rebalanceDays: 5,
   slippageBps: 5,
   useRegime: true,
-  useRiskParity: true
+  useRiskParity: true,
+  dryRun: false
 })
 const portRunning = ref(false)
 const portRes = ref({})
@@ -282,9 +393,43 @@ const slipDays = ref(30)
 const slipLoading = ref(false)
 const slipData = ref({ totalCount: 0, avgBps: 0, medianBps: 0, p95Bps: 0, byMarket: [], bySymbol: [], items: [] })
 
+const hasSingleResult = computed(() => Boolean(current.value && (current.value.symbol || current.value.returnPct != null || (current.value.equity || []).length)))
+
+const singleTradeRows = computed(() => {
+  const c = current.value || {}
+  const candidates = [c.tradeDetails, c.tradeLogs, c.tradesList, c.executions, c.metrics?.tradeDetails, c.metrics?.tradeLogs, c.metrics?.trades]
+  for (const arr of candidates) {
+    if (Array.isArray(arr)) return arr
+  }
+  return []
+})
+
 function fmtNum(v) {
   const n = Number(v)
   return Number.isFinite(n) ? n.toFixed(2) : '0.00'
+}
+
+function fmtOptional(v, suffix = '') {
+  if (v == null || v === '') return '--'
+  const n = Number(v)
+  return Number.isFinite(n) ? `${n.toFixed(2)}${suffix}` : '--'
+}
+
+function fmtTime(raw) {
+  if (!raw) return '--'
+  return formatBeijingTime(raw) || String(raw)
+}
+
+function isBuyTrade(row) {
+  const s = String(row?.side || row?.action || row?.type || '').toUpperCase()
+  return s === 'BUY' || s === 'LONG' || s === 'OPEN'
+}
+
+function tradeSideLabel(row) {
+  const s = String(row?.side || row?.action || row?.type || '').toUpperCase()
+  if (s === 'BUY' || s === 'LONG' || s === 'OPEN') return '买入'
+  if (s === 'SELL' || s === 'SHORT' || s === 'CLOSE') return '卖出'
+  return row?.side || row?.action || '--'
 }
 
 async function refreshList() {
@@ -295,11 +440,14 @@ async function refreshList() {
 async function run() {
   running.value = true
   try {
-    const res = await runBacktest(form.value)
-    current.value = res.data || {}
+    const res = await runBacktest({ ...form.value, dryRun: Boolean(form.value.dryRun) })
+    current.value = { ...(res.data || {}), dryRun: Boolean(res.data?.dryRun ?? form.value.dryRun) }
     if (current.value.ok === false) proxy.$modal.msgWarning(current.value.message || '回测未运行')
-    else proxy.$modal.msgSuccess(res.msg)
-    await refreshList()
+    else proxy.$modal.msgSuccess(res.msg || (form.value.dryRun ? '回测预览完成（未写入历史）' : '回测完成'))
+    if (!form.value.dryRun) {
+      await refreshList()
+    }
+    await nextTick()
     render()
   } finally {
     running.value = false
@@ -368,17 +516,20 @@ async function runPortfolio() {
       rebalanceDays: portForm.value.rebalanceDays,
       slippageBps: portForm.value.slippageBps,
       useRegime: portForm.value.useRegime,
-      useRiskParity: portForm.value.useRiskParity
+      useRiskParity: portForm.value.useRiskParity,
+      dryRun: Boolean(portForm.value.dryRun)
     }
     const res = await runPortfolioBacktest(payload)
-    portRes.value = res.data || {}
+    portRes.value = { ...(res.data || {}), dryRun: Boolean(res.data?.dryRun ?? portForm.value.dryRun) }
     if (portRes.value.ok === false) {
       proxy.$modal.msgWarning(portRes.value.message || '组合回测失败')
     } else {
-      proxy.$modal.msgSuccess(res.msg || '组合回测完成')
+      proxy.$modal.msgSuccess(res.msg || (portForm.value.dryRun ? '组合回测预览完成（未写入历史）' : '组合回测完成'))
       await nextTick()
       renderPortfolio()
-      await refreshList()
+      if (!portForm.value.dryRun) {
+        await refreshList()
+      }
     }
   } finally {
     portRunning.value = false
@@ -438,7 +589,8 @@ onMounted(async () => {
   try {
     const pf = await listStrategyProfiles()
     const active = (pf.data || []).find((p) => p.active)
-    if (active?.code) form.value.strategyProfile = active.code
+    const activeCode = active?.profileCode || active?.code
+    if (activeCode) form.value.strategyProfile = activeCode
   } catch {
     // fallback default balanced profile
   }

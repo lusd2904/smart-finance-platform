@@ -98,13 +98,13 @@ function go(path) {
 }
 
 .meta-time {
-  color: #94a3b8;
+  color: var(--text-muted, #94a3b8);
   font-size: 12px;
 }
 
 .analysis-summary {
   line-height: 1.7;
-  color: #334155;
+  color: var(--text-secondary, #606266);
   margin-bottom: 14px;
   white-space: pre-wrap;
 }
@@ -146,7 +146,7 @@ function go(path) {
 
 .score-name {
   font-size: 12px;
-  color: #64748b;
+  color: var(--text-muted, #94a3b8);
 }
 
 .score-val {
@@ -157,7 +157,7 @@ function go(path) {
 
 .score-dir {
   font-size: 12px;
-  color: #64748b;
+  color: var(--text-secondary, #606266);
 }
 
 .risk-block {

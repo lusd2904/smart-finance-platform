@@ -308,7 +308,7 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 		applyHistory(r, stats[u.Symbol], tradeDate, progress, market)
 		rows = append(rows, r)
 	}
-	scoreRows(rows)
+	scoreRowsForMarket(market, rows)
 
 	snapTime := now.In(bjLoc)
 	if err := saveRows(ctx, db, market, tradeDate, snapTime, mc.Currency, rows); err != nil {
@@ -542,9 +542,13 @@ func pctRank(vals []float64) []float64 {
 	return out
 }
 
-// scoreRows: 热度分 0-100 = 35% 成交额分位 + 20% 换手率分位 + 20% |涨跌幅|分位 + 25% 量比分位.
+// scoreRows: 热度分 0-100 = 35% 成交额分位 + 20% 换手率分位(缩尾<=100%) + 20% |涨跌幅|分位 + 25% 量比分位.
 // 缺失维度（如 TurnoverRate/VolumeRatio 为 nil）不以 0 参与排序，按其余可用维度权重重归一化，并采用平均秩消除同分字母序偏置。
 func scoreRows(rows []*Row) {
+	scoreRowsForMarket("", rows)
+}
+
+func scoreRowsForMarket(market string, rows []*Row) {
 	n := len(rows)
 	if n == 0 {
 		return
@@ -564,7 +568,15 @@ func scoreRows(rows []*Row) {
 			if r.TurnoverRate == nil || math.IsNaN(*r.TurnoverRate) || math.IsInf(*r.TurnoverRate, 0) {
 				return 0, false
 			}
-			return *r.TurnoverRate, true
+			// Winsorize extreme turnover outliers (e.g. micro-cap 9753% float glitches).
+			tr := *r.TurnoverRate
+			if tr > 100 {
+				tr = 100
+			}
+			if tr < 0 {
+				tr = 0
+			}
+			return tr, true
 		}},
 		{weight: 20, get: func(r *Row) (float64, bool) {
 			return math.Abs(r.ChangePct), true
@@ -604,7 +616,12 @@ func scoreRows(rows []*Row) {
 			r.Heat = 0
 			continue
 		}
-		r.Heat = math.Round((wSum[i]/wAvail[i])*1000) / 10
+		score := math.Round((wSum[i]/wAvail[i])*1000) / 10
+		// Dampen US micro-cap penny stocks (< $1 or abnormal turnover spikes) so they cannot pollute top heat boards.
+		if isMicroPennyNoise(market, r) {
+			score = math.Min(math.Round(score*3.5)/10, 35.0)
+		}
+		r.Heat = score
 	}
 }
 

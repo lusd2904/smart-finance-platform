@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/timeutil"
 )
 
 // ExecutionSlippageRow describes one executed order's price vs intent & daily VWAP proxy.
@@ -164,7 +166,7 @@ LIMIT 300`, userID, days)
 		r.cid = extractCIDFromError(errTxt)
 		if ct.Valid {
 			r.dt = ct.Time.UTC().Format("2006-01-02")
-			r.ct = ct.Time.UTC().Format("2006-01-02 15:04:05")
+			r.ct = timeutil.FormatBeijing(ct.Time)
 		}
 		decs = append(decs, r)
 		symKeySet[r.mkt+":"+r.sym] = [2]string{r.mkt, r.sym}

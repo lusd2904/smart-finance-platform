@@ -276,20 +276,20 @@
                 </span>
               </div>
             </template>
-            <el-alert v-if="detail.debate.hallucinationWarnings && detail.debate.hallucinationWarnings.length"
+            <el-alert v-if="detailHallucinationWarnings.length"
                       type="warning" :closable="false" class="mb8"
-                      :title="detail.debate.hallucinationWarnings.slice(0, 2).join('；')" />
+                      :title="detailHallucinationWarnings.join('；')" />
             <div class="debate-grid">
-              <div class="debate-box bull" v-if="detail.debate.bull"><b>看多 (Bull)：</b>{{ detail.debate.bull.thesis }}</div>
-              <div class="debate-box bear" v-if="detail.debate.bear"><b>看空质疑 (Bear)：</b>{{ detail.debate.bear.thesis }}</div>
-              <div class="debate-box risk" v-if="detail.debate.risk"><b>风控裁决 (Risk)：</b>{{ detail.debate.risk.thesis }}</div>
+              <div class="debate-box bull" v-if="detail.debate.bull"><b>看多 (Bull)：</b>{{ cleanCitationText(detail.debate.bull.thesis) }}</div>
+              <div class="debate-box bear" v-if="detail.debate.bear"><b>看空质疑 (Bear)：</b>{{ cleanCitationText(detail.debate.bear.thesis) }}</div>
+              <div class="debate-box risk" v-if="detail.debate.risk"><b>风控裁决 (Risk)：</b>{{ cleanCitationText(detail.debate.risk.thesis) }}</div>
             </div>
           </el-card>
 
           <el-tabs v-model="reportTab" class="mt12" v-if="detail.reports && detail.reports.length">
             <el-tab-pane v-for="(rp, i) in detail.reports" :key="rp.reportType" :name="String(i)" :label="reportLabel(rp.reportType)">
               <div class="report-src muted">来源：{{ rp.sourceDoc }}</div>
-              <div class="markdown-body"><MarkdownRender :content="rp.contentMd || ''" :is-dark="isDark" /></div>
+              <div class="markdown-body"><MarkdownRender :content="rp.contentMd || ''" :is-dark="isDark" :custom-markdown-it="disableMathMarkdownIt" /></div>
             </el-tab-pane>
           </el-tabs>
           <el-empty v-else description="暂无文字报告" />
@@ -315,7 +315,7 @@
     </el-drawer>
 
     <el-dialog v-model="overviewVisible" title="研究总览" width="70%" top="5vh">
-      <div class="markdown-body overview"><MarkdownRender :content="overviewMd || ''" :is-dark="isDark" /></div>
+      <div class="markdown-body overview"><MarkdownRender :content="overviewMd || ''" :is-dark="isDark" :custom-markdown-it="disableMathMarkdownIt" /></div>
     </el-dialog>
   </div>
 </template>
@@ -373,6 +373,31 @@ const filingDiffLoadedMap = ref({})
 const filingDiffErrorMap = ref({})
 const listReq = useLatestRequest()
 const sectorReq = useLatestRequest()
+const batchesReq = useLatestRequest()
+const detailReq = useLatestRequest()
+let indexSwitchSeq = 0
+
+// 禁用 markstream-vue 的 $ 行内/块级公式，避免美股研报货币符号（如 $580 / $14.2B）被误解析为 KaTeX 乱码或破坏表格
+function disableMathMarkdownIt(md) {
+  if (md?.inline?.ruler?.disable) {
+    try { md.inline.ruler.disable(['math']) } catch { /* ignore */ }
+  }
+  if (md?.block?.ruler?.disable) {
+    try { md.block.ruler.disable(['explicit_math_block', 'math_block']) } catch { /* ignore */ }
+  }
+  return md
+}
+
+function cleanCitationText(text) {
+  if (!text) return ''
+  return String(text).replace(/\s*\[src\d+\]/gi, '').replace(/\s{2,}/g, ' ').trim()
+}
+
+const detailHallucinationWarnings = computed(() => {
+  const raw = detail.value?.debate?.hallucinationWarnings
+  if (!Array.isArray(raw) || !raw.length) return []
+  return [...new Set(raw.map(cleanCitationText).filter(Boolean))].slice(0, 2)
+})
 
 const pieRef = ref(null)
 const barRef = ref(null)
@@ -424,10 +449,13 @@ function sign(v) {
 
 // 研究数据按批次静态，不做任何定时刷新；每个区域各自 loading，出错也一定会复位
 async function loadBatches() {
+  const { isLatest } = batchesReq.next()
   try {
     const res = await listResearchBatches({ indexCode: indexCode.value })
+    if (!isLatest()) return
     batches.value = (res.data && res.data.items) || []
-  } catch {
+  } catch (err) {
+    if (!isLatest() || isCanceledError(err)) return
     batches.value = []
   }
 }
@@ -472,10 +500,28 @@ async function reloadAll() {
   await Promise.allSettled([loadSectors(), loadList()])
 }
 async function onIndexChange() {
+  const mySwitch = ++indexSwitchSeq
+  listReq.cancel()
+  sectorReq.cancel()
+  batchesReq.cancel()
+  detailReq.cancel()
+  // 切换市场时立即清空上一市场数据与详情状态，避免新币种单位套在旧标的行上
   batchId.value = null
+  batches.value = []
+  batch.value = null
+  overviewMd.value = ''
+  overviewVisible.value = false
+  rows.value = []
+  total.value = 0
+  sectorStat.value = { sectors: [], ratings: [], total: 0 }
+  detailVisible.value = false
+  detail.value = null
+  detailLoading.value = false
   query.sector = ''
   query.rating = ''
+  query.pageNum = 1
   await loadBatches()
+  if (mySwitch !== indexSwitchSeq) return
   await reloadAll()
 }
 async function loadEarningsCalendar() {
@@ -551,19 +597,23 @@ function onSort({ prop, order }) {
 }
 
 async function openDetail(row) {
+  const { isLatest } = detailReq.next()
   detailVisible.value = true
   detailLoading.value = true
   detail.value = null
   reportTab.value = '0'
   try {
     const res = await getResearchDetail(row.symbol, { batchId: row.batchId, market: rowMarket(row) })
+    if (!isLatest()) return
     detail.value = res.data
     await nextTick()
+    if (!isLatest()) return
     renderRadar()
-  } catch {
+  } catch (err) {
+    if (!isLatest() || isCanceledError(err)) return
     /* 详情加载失败：抽屉内停止转圈 */
   } finally {
-    detailLoading.value = false
+    if (isLatest()) detailLoading.value = false
   }
 }
 function goKline(row) {
@@ -650,8 +700,11 @@ onMounted(async () => {
   if (route.query.symbol) openDetail({ symbol: String(route.query.symbol).toUpperCase(), batchId: batch.value && batch.value.batchId })
 })
 onBeforeUnmount(() => {
+  indexSwitchSeq += 1
   listReq.cancel()
   sectorReq.cancel()
+  batchesReq.cancel()
+  detailReq.cancel()
   window.removeEventListener('resize', onResize)
   ;[pieChart, barChart, radarChart].forEach(c => c && !c.isDisposed?.() && c.dispose())
   pieChart = null

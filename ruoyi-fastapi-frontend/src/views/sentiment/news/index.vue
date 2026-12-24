@@ -80,8 +80,8 @@
     <!-- 手机：卡片列表 -->
     <div v-if="isPhone" v-loading="loading" class="m-card-list news-cards">
       <div v-for="row in newsList" :key="row.newsId" class="m-card news-card" @click="openContent(row)">
-        <div class="news-card-title">{{ row.title }}</div>
-        <div class="news-card-preview" v-if="row.content && row.content !== row.title">{{ contentPreview(row.content) }}</div>
+        <div class="news-card-title">{{ cleanText(row.title) }}</div>
+        <div class="news-card-preview" v-if="hasDistinctContent(row.content, row.title)">{{ contentPreview(row.content) }}</div>
         <div class="news-card-meta">
           <span class="src">{{ sourceLabel(row.source) }}</span>
           <span class="time">{{ formatBeijingTime(row.pubTime) || formatBeijingTime(row.createTime) }}</span>
@@ -102,13 +102,14 @@
       <el-table-column label="标题" align="left" prop="title" :show-overflow-tooltip="true" min-width="280">
         <template #default="scope">
           <el-link type="primary" :underline="false" @click="openContent(scope.row)">
-            {{ scope.row.title }}
+            {{ cleanText(scope.row.title) }}
           </el-link>
         </template>
       </el-table-column>
       <el-table-column label="正文摘要" align="left" prop="content" :show-overflow-tooltip="true" min-width="220">
         <template #default="scope">
-          <span class="content-preview">{{ contentPreview(scope.row.content || scope.row.title) }}</span>
+          <span v-if="hasDistinctContent(scope.row.content, scope.row.title)" class="content-preview">{{ contentPreview(scope.row.content) }}</span>
+          <span v-else class="content-muted">--</span>
         </template>
       </el-table-column>
       <el-table-column label="发布时间" align="center" prop="pubTime" width="170">
@@ -164,12 +165,12 @@
           </el-tag>
           <span class="meta-time">{{ formatBeijingTime(currentNews.pubTime) || formatBeijingTime(currentNews.createTime) || '--' }}</span>
         </div>
-        <h3 class="drawer-title">{{ currentNews.title }}</h3>
+        <h3 class="drawer-title">{{ cleanText(currentNews.title) }}</h3>
         <div class="drawer-body">
           <template v-if="displayContent">
             <p v-for="(para, idx) in contentParagraphs" :key="idx" class="para">{{ para }}</p>
           </template>
-          <el-empty v-else description="暂无正文内容" :image-size="80" />
+          <div v-else class="drawer-empty-hint">该资讯为标题快讯，正文与标题一致，无额外补充内容。</div>
         </div>
         <div class="drawer-footer" v-if="currentNews.newsId">
           <span class="footer-id">编号 #{{ currentNews.newsId }}</span>
@@ -207,10 +208,46 @@ const queryParams = ref({
   analyzed: undefined
 });
 
+function cleanText(text) {
+  return String(text || '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, '\'')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+function normalizeCompareText(text) {
+  return cleanText(text)
+    .replace(/[\s\u3000\p{P}\p{S}]+/gu, '')
+    .toLowerCase();
+}
+
+function hasDistinctContent(content, title) {
+  const c = normalizeCompareText(content);
+  if (!c) return false;
+  const t = normalizeCompareText(title);
+  if (!t) return true;
+  if (c === t) return false;
+  if (t.includes(c)) return false;
+  if (c.includes(t) && c.length - t.length <= 15) return false;
+  const minLen = Math.min(c.length, t.length);
+  const maxLen = Math.max(c.length, t.length);
+  if (minLen >= 8 && minLen / maxLen >= 0.85) {
+    let samePrefix = 0;
+    while (samePrefix < minLen && c[samePrefix] === t[samePrefix]) samePrefix++;
+    if (samePrefix / maxLen >= 0.8) return false;
+  }
+  return true;
+}
+
 const displayContent = computed(() => {
-  const c = (currentNews.value.content || '').trim();
-  const t = (currentNews.value.title || '').trim();
-  return c || t;
+  const c = cleanText(currentNews.value.content);
+  const t = cleanText(currentNews.value.title);
+  return hasDistinctContent(c, t) ? c : '';
 });
 
 const contentParagraphs = computed(() => {
@@ -240,7 +277,7 @@ function sourceLabel(source) {
 }
 
 function contentPreview(text) {
-  const s = (text || '').replace(/\s+/g, ' ').trim();
+  const s = cleanText(text).replace(/\s+/g, ' ').trim();
   if (!s) return '--';
   return s.length > 80 ? s.slice(0, 80) + '…' : s;
 }
@@ -369,6 +406,15 @@ getList();
 .content-preview {
   color: #606266;
   font-size: 13px;
+}
+.content-muted {
+  color: var(--text-muted, #909399);
+  font-size: 12px;
+}
+.drawer-empty-hint {
+  color: var(--text-muted, #909399);
+  font-size: 13px;
+  padding: 8px 0;
 }
 .news-drawer .meta-row {
   display: flex;

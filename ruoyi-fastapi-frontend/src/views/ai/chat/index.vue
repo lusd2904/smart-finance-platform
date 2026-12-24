@@ -339,11 +339,31 @@ async function sendRequest(text, images) {
             const meta = data.meta || {}
             const toolName = meta.name || data.content || ''
             const round = meta.round || 1
-            const idx = msg.toolCalls.findIndex((t) => t.name === toolName && t.round === round)
+            const status = meta.status || 'running'
+            const toolCallId = meta.toolCallId || meta.tool_call_id || meta.id || ''
+            const toolIndex = meta.index !== undefined && meta.index !== null ? meta.index : undefined
+            let idx = -1
+            if (toolCallId) {
+              idx = msg.toolCalls.findIndex((t) => t.toolCallId && t.toolCallId === toolCallId)
+            } else if (toolIndex !== undefined) {
+              idx = msg.toolCalls.findIndex((t) => t.round === round && t.index === toolIndex)
+            } else if (status !== 'running') {
+              idx = msg.toolCalls.findIndex((t) => t.name === toolName && t.round === round && t.status === 'running')
+              if (idx < 0) {
+                for (let i = msg.toolCalls.length - 1; i >= 0; i -= 1) {
+                  if (msg.toolCalls[i].name === toolName && msg.toolCalls[i].round === round) {
+                    idx = i
+                    break
+                  }
+                }
+              }
+            }
             const entry = {
+              toolCallId: toolCallId || (idx >= 0 ? msg.toolCalls[idx].toolCallId : `${round}-${toolIndex ?? msg.toolCalls.length}-${toolName}`),
+              index: toolIndex !== undefined ? toolIndex : (idx >= 0 ? msg.toolCalls[idx].index : msg.toolCalls.length),
               name: toolName,
               round,
-              status: meta.status || 'running',
+              status,
               ok: meta.ok !== false
             }
             if (idx >= 0) msg.toolCalls[idx] = entry

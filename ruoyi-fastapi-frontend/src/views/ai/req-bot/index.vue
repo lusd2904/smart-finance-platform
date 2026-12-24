@@ -62,6 +62,7 @@
 
 <script setup name="AiReqBotIndex">
 import { listReqBots, saveReqBots } from '@/api/ai/req'
+import { listModelAll } from '@/api/ai/model'
 
 const { proxy } = getCurrentInstance()
 const loading = ref(false)
@@ -69,6 +70,13 @@ const saving = ref(false)
 const bots = ref([])
 const models = ref([])
 let seq = 1
+
+function toBool(val) {
+  if (typeof val === 'boolean') return val
+  if (typeof val === 'number') return val !== 0
+  const s = String(val ?? '').trim().toLowerCase()
+  return s === '1' || s === 'true' || s === 'yes'
+}
 
 const deciderKey = computed(() => {
   const hit = bots.value.find(b => b.isDecider && b.enabled)
@@ -99,16 +107,22 @@ function setDecider(row) {
 async function load() {
   loading.value = true
   try {
-    const res = await listReqBots()
-    const data = res.data || {}
-    models.value = data.models || []
-    bots.value = (data.bots || []).map(b => ({
+    const [res, fallbackModelsRes] = await Promise.all([
+      listReqBots(),
+      listModelAll({ scope: 'chat' }).catch(() => null)
+    ])
+    const raw = res?.data
+    const rawBots = Array.isArray(raw) ? raw : (Array.isArray(raw?.bots) ? raw.bots : [])
+    const embeddedModels = !Array.isArray(raw) && Array.isArray(raw?.models) ? raw.models : []
+    const fallbackModels = Array.isArray(fallbackModelsRes?.data) ? fallbackModelsRes.data : []
+    models.value = embeddedModels.length ? embeddedModels : fallbackModels
+    bots.value = rawBots.map(b => ({
       _key: 'bot-' + (b.botId || seq++),
-      botId: b.botId,
+      botId: b.botId || null,
       modelId: b.modelId,
-      displayName: b.displayName,
-      enabled: !!b.enabled,
-      isDecider: !!b.isDecider
+      displayName: b.displayName || b.nickName || b.userName || '',
+      enabled: toBool(b.enabled),
+      isDecider: toBool(b.isDecider)
     }))
   } finally {
     loading.value = false
@@ -117,6 +131,10 @@ async function load() {
 
 function handleSave() {
   const enabled = bots.value.filter(b => b.enabled)
+  if (enabled.some(b => !b.modelId)) {
+    proxy.$modal.msgError('请为已勾选的机器人选择模型')
+    return
+  }
   const deciders = enabled.filter(b => b.isDecider)
   if (enabled.length && deciders.length !== 1) {
     proxy.$modal.msgError('必须在已勾选成员中指定唯一确定者')
@@ -125,10 +143,11 @@ function handleSave() {
   saving.value = true
   saveReqBots({
     bots: bots.value.map((b, index) => ({
+      botId: b.botId || undefined,
       modelId: b.modelId,
-      displayName: b.displayName,
-      enabled: b.enabled,
-      isDecider: b.isDecider,
+      displayName: String(b.displayName || '').trim(),
+      enabled: Boolean(b.enabled),
+      isDecider: Boolean(b.isDecider),
       sortOrder: index
     }))
   })
@@ -136,6 +155,7 @@ function handleSave() {
       proxy.$modal.msgSuccess('已保存，下一轮讨论生效')
       load()
     })
+    .catch(() => {})
     .finally(() => {
       saving.value = false
     })

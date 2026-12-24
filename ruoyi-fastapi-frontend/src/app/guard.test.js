@@ -76,6 +76,25 @@ describe('readShellForce / persistShellForce', () => {
     assert.equal(readShellForce({ m: '1' }, jar), 1)
     assert.equal(readShellForce({}, jar), 0)
   })
+
+  it('adds Secure attribute to sfp_m cookie under HTTPS', () => {
+    const prevDoc = globalThis.document
+    const prevLoc = globalThis.location
+    let written = ''
+    globalThis.document = {
+      get cookie() { return written },
+      set cookie(v) { written = v }
+    }
+    globalThis.location = { protocol: 'https:', pathname: '/app' }
+    try {
+      persistShellForce(1)
+      assert.match(written, /sfp_m=1/)
+      assert.match(written, /;\s*Secure\b/)
+    } finally {
+      globalThis.document = prevDoc
+      globalThis.location = prevLoc
+    }
+  })
 })
 
 describe('shellForceRedirect', () => {

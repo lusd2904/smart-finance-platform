@@ -422,6 +422,15 @@ func (s *Trade) SubmitOrder(ctx context.Context, userID int, in SubmitInput) (ma
 			"reason":     conflict,
 		}, nil
 	}
+	if vmsg := tradeexec.ValidateOrderInputWithMarket(in.Symbol, in.Market, in.Side, in.Quantity, in.OrderType, in.Price, in.HasPrice); vmsg != "" {
+		return map[string]interface{}{
+			"configured": true,
+			"ok":         false,
+			"blocked":    true,
+			"message":    vmsg,
+			"reason":     vmsg,
+		}, nil
+	}
 	if s.Redis == nil {
 		return map[string]interface{}{
 			"configured": false,
@@ -772,7 +781,18 @@ func (s *Trade) AutoStatus(ctx context.Context, userID int) (map[string]interfac
 		return nil, err
 	}
 	configured := creds.Configured()
+	gh, gerr := s.ReadGlobalHalt(ctx)
 	halt := s.ReadHalt(ctx, userID)
+	haltReason := ""
+	haltScope := ""
+	if halt.Halted {
+		haltReason = halt.Reason
+		if gerr != nil || gh.Halted {
+			haltScope = "global"
+		} else {
+			haltScope = "user"
+		}
+	}
 	submitAllowed, submitReason := tradeexec.ResolveSubmitPermission(true, configured, settings.AutoTradeEnabled)
 	if block := tradeexec.HaltBlockReason(halt); block != "" {
 		submitAllowed = false
@@ -824,6 +844,9 @@ func (s *Trade) AutoStatus(ctx context.Context, userID int) (map[string]interfac
 		"autoTradeEnabled":  settings.AutoTradeEnabled,
 		"submitAllowed":     submitAllowed,
 		"submitBlockReason": submitReason,
+		"halted":            halt.Halted,
+		"haltReason":        haltReason,
+		"haltScope":         haltScope,
 		"guardrails": map[string]interface{}{
 			"todayOrdersCount":       todayOrders,
 			"maxDailyOrders":         tradeexec.DefaultMaxDailyOrders, // T14
@@ -833,8 +856,10 @@ func (s *Trade) AutoStatus(ctx context.Context, userID int) (map[string]interfac
 			"maxSymbolPositionPct":   settings.MaxSymbolPositionPct,
 			"maxPerSymbolNotional":   maxSymbol,
 			"halted":                 halt.Halted,
+			"haltReason":             haltReason,
+			"haltScope":              haltScope,
 			"isOrderLimitReached":    todayOrders >= tradeexec.DefaultMaxDailyOrders,
-			"isAmountLimitReached":   todayNotional >= maxDaily,
+			"isAmountLimitReached":   maxDaily > 0 && todayNotional >= maxDaily,
 		},
 		"config": map[string]interface{}{
 			"autoTradeEnabled":     settings.AutoTradeEnabled,

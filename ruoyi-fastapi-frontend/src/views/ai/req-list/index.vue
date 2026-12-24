@@ -79,7 +79,8 @@ async function load() {
   loading.value = true
   try {
     const res = await listReqItems(status.value || undefined)
-    items.value = (res.data && res.data.items) || []
+    const raw = res?.data
+    items.value = Array.isArray(raw) ? raw : (Array.isArray(raw?.items) ? raw.items : [])
   } finally {
     loading.value = false
   }
@@ -92,7 +93,10 @@ async function changeStatus(row, val) {
 }
 
 function copyExport() {
-  const text = 'curl -s -H "Authorization: Bearer <登录token>" http://127.0.0.1:19099/ai/req/items/export'
+  const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : ''
+  const apiBase = String(import.meta.env.VITE_APP_BASE_API || '/docker-api').replace(/\/+$/, '')
+  const qs = status.value ? `?status=${encodeURIComponent(status.value)}` : ''
+  const text = `curl -s -H "Authorization: Bearer <登录token>" "${origin}${apiBase}/ai/req/items/export${qs}"`
   navigator.clipboard.writeText(text).then(() => proxy.$modal.msgSuccess('已复制')).catch(() => {
     proxy.$modal.msg(text)
   })

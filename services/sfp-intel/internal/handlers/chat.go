@@ -210,7 +210,7 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 	if userCfg.Temperature != nil {
 		temperature = *userCfg.Temperature
 	}
-	reasoning := model.SupportReasoning == "Y"
+	reasoning := strings.EqualFold(strings.TrimSpace(model.SupportReasoning), "Y") || strings.TrimSpace(model.SupportReasoning) == "1"
 	if req.IsReasoning != nil {
 		reasoning = reasoning && *req.IsReasoning
 	}
@@ -279,7 +279,10 @@ func (s *Server) ChatSend(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
+	var writeMu sync.Mutex
 	writeEvent := func(ev llm.StreamEvent) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
 		raw, err := json.Marshal(ev)
 		if err != nil {
 			return err
@@ -1394,10 +1397,31 @@ func extractMentionedSymbolsWithStore(st *store.Store, text string) []mentionedS
 	return out
 }
 
+var reMarketShareClass = regexp.MustCompile(`(?i)(^|[^a-z0-9])[abh]\s*股`)
+
+func scrubMarketShareClass(text string) string {
+	return reMarketShareClass.ReplaceAllString(text, "${1} ")
+}
+
+func isPureASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 func aliasOccurs(text, alias string) bool {
+	alias = strings.TrimSpace(alias)
 	if alias == "" {
 		return false
 	}
+	// 过滤长度 <2 的纯 ASCII 别名（防止单字母美股代码 A/C/F/V 等误匹配普通文本与“A股/B股/H股”）。
+	if isPureASCII(alias) && len(alias) < 2 {
+		return false
+	}
+	text = scrubMarketShareClass(text)
 	asciiWord := true
 	for _, r := range alias {
 		if (r < 'a' || r > 'z') && (r < '0' || r > '9') {

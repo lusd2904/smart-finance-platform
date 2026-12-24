@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -259,7 +260,7 @@ func (s *Service) fetchGoogleNews(ctx context.Context, market string, now time.T
 		if i >= 5 {
 			break
 		}
-		headline := truncate(item.Title, 190)
+		headline := truncate(cleanBriefingText(item.Title), 190)
 		if headline == "" {
 			continue
 		}
@@ -267,7 +268,7 @@ func (s *Service) fetchGoogleNews(ctx context.Context, market string, now time.T
 		if dup {
 			continue
 		}
-		summary := truncate(htmlTagRe.ReplaceAllString(item.Description, ""), 800)
+		summary := truncate(cleanBriefingText(item.Description), 800)
 		link := strings.TrimSpace(item.Link)
 		var linkPtr *string
 		if link != "" {
@@ -394,6 +395,19 @@ LIMIT 1`, market, headline, since).Scan(&id)
 		return false, err
 	}
 	return id > 0, nil
+}
+
+func cleanBriefingText(raw string) string {
+	s := htmlTagRe.ReplaceAllString(raw, " ")
+	for i := 0; i < 2; i++ {
+		unescaped := html.UnescapeString(s)
+		if unescaped == s {
+			break
+		}
+		s = unescaped
+	}
+	s = strings.NewReplacer("\u00a0", " ", "\u200b", "", "\ufeff", "").Replace(s)
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func matchesMarketKeyword(text string, keywords []string) bool {

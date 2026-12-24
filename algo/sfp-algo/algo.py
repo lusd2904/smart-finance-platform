@@ -2843,10 +2843,11 @@ def corr(c):
     )
 
     corr_cols = table_columns(c, "algo_sentiment_price_corr")
-    has_ext_cols = {"spearman_same", "spearman_next", "t_stat_same", "t_stat_next"}.issubset(corr_cols)
-    lag_cols=[x for x in ("lead_lag_json","lead_asymmetry","granger_f") if x in corr_cols]
+    ext_cols = [x for x in ("spearman_same", "spearman_next", "t_stat_same", "t_stat_next") if x in corr_cols]
+    lag_cols = [x for x in ("lead_lag_json", "lead_asymmetry", "granger_f") if x in corr_cols]
 
     now = NOW()
+    names = ["market", "window_days", "n", "corr_same", "corr_next", "hit_next"] + ext_cols + lag_cols + ["update_time"]
     rows = []
     summaries = []
     for mkt, col_idx in (("US", 1), ("HK", 2), ("CN", 3)):
@@ -2887,44 +2888,32 @@ def corr(c):
             hit = (round(100.0 * sum((a > 0) == (y > 0) for a, y in directional) / len(directional), 1)
                    if len(directional) >= MIN_CORR_N else None)
 
-            if has_ext_cols:
-                base_row=(mkt, win, len(xs), p_same, p_next, hit, sp_same, sp_next, t_same, t_next, now)
-            else:
-                base_row=(mkt, win, len(xs), p_same, p_next, hit, now)
+            ext_values = {
+                "spearman_same": sp_same,
+                "spearman_next": sp_next,
+                "t_stat_same": t_same,
+                "t_stat_next": t_next,
+            }
+            row_vals = [mkt, win, len(xs), p_same, p_next, hit]
+            row_vals.extend(ext_values[col] for col in ext_cols)
             if lag_cols:
-                lag_sent={d:s[d] for d in bd if d in s and d in b and d>=cutoff}
-                lag_ret={d:b[d] for d in bd if d in b and d>=cutoff}
-                spectrum, asym=lead_lag_spectrum(lag_sent,lag_ret,min_n=20)
-                aligned=sorted(set(lag_sent)&set(lag_ret))
-                gr=granger_ar2([lag_sent[d] for d in aligned],[lag_ret[d] for d in aligned],min_n=20)
-                extras={"lead_lag_json":json.dumps(spectrum,separators=(",",":")),"lead_asymmetry":asym,"granger_f":gr}
-                base_row += tuple(extras[x] for x in lag_cols)
-            rows.append(base_row)
+                lag_sent = {d: s[d] for d in bd if d in s and d in b and d >= cutoff}
+                lag_ret = {d: b[d] for d in bd if d in b and d >= cutoff}
+                spectrum, asym = lead_lag_spectrum(lag_sent, lag_ret, min_n=20)
+                aligned = sorted(set(lag_sent) & set(lag_ret))
+                gr = granger_ar2([lag_sent[d] for d in aligned], [lag_ret[d] for d in aligned], min_n=20)
+                extras = {"lead_lag_json": json.dumps(spectrum, separators=(",", ":")), "lead_asymmetry": asym, "granger_f": gr}
+                row_vals.extend(extras[x] for x in lag_cols)
+            row_vals.append(now)
+            rows.append(tuple(row_vals))
             summaries.append(f"{mkt}{win}d n={len(xs)} same={p_same} next={p_next} sp_next={sp_next} t={t_next} hit={hit}")
 
-    if lag_cols:
-        names=["market","window_days","n","corr_same","corr_next","hit_next"]
-        vals=["%s"]*6
-        if has_ext_cols:
-            names += ["spearman_same","spearman_next","t_stat_same","t_stat_next"]; vals += ["%s"]*4
-        names += lag_cols + ["update_time"]; vals += ["%s"]*(len(lag_cols)+1)
-        ex(c,f"REPLACE INTO algo_sentiment_price_corr ({','.join(names)}) VALUES ({','.join(vals)})",rows)
-    elif has_ext_cols:
-        ex(
-            c,
-            "REPLACE INTO algo_sentiment_price_corr "
-            "(market,window_days,n,corr_same,corr_next,hit_next,spearman_same,spearman_next,t_stat_same,t_stat_next,update_time) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-            rows,
-        )
-    else:
-        ex(
-            c,
-            "REPLACE INTO algo_sentiment_price_corr "
-            "(market,window_days,n,corr_same,corr_next,hit_next,update_time) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s)",
-            rows,
-        )
+    placeholders = ",".join(["%s"] * len(names))
+    ex(
+        c,
+        f"REPLACE INTO algo_sentiment_price_corr ({','.join(names)}) VALUES ({placeholders})",
+        rows,
+    )
     return "corr " + "; ".join(summaries)
 
 
@@ -3478,6 +3467,7 @@ def event_cal(c, min_samples=MIN_EVENT_CAL_SAMPLES):
         f"AND event_time>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL 180 DAY){revoked_filter} ORDER BY event_time ASC",
     )
     if not impacts:
+        _purge_stale_legacy_event_calibration(c, cols, today)
         return "event_cal skipped: no directional impacts (refused overwrite)"
 
     ind_by_sym = {}
@@ -3518,6 +3508,7 @@ def event_cal(c, min_samples=MIN_EVENT_CAL_SAMPLES):
             mkt_min_td[mkt_n] = ev_local_date
 
     if not parsed_impacts:
+        _purge_stale_legacy_event_calibration(c, cols, today)
         return "event_cal skipped: insufficient directional samples (refused overwrite)"
 
     bar_map = {}
@@ -3611,6 +3602,7 @@ def event_cal(c, min_samples=MIN_EVENT_CAL_SAMPLES):
         )
 
     if not rows:
+        _purge_stale_legacy_event_calibration(c, cols, today)
         print(
             time.strftime("%F %T"),
             "event_cal",
@@ -3619,6 +3611,8 @@ def event_cal(c, min_samples=MIN_EVENT_CAL_SAMPLES):
             flush=True,
         )
         return f"event_cal skipped: insufficient directional samples (refused_groups={refused_groups})"
+
+    _purge_stale_legacy_event_calibration(c, cols, today)
 
     all_cols = (
         "market", "event_type", "as_of", "sample_count",
@@ -3639,6 +3633,20 @@ def event_cal(c, min_samples=MIN_EVENT_CAL_SAMPLES):
         payload,
     )
     return f"event_cal rows={len(payload)} refused_groups={refused_groups}"
+
+
+def _purge_stale_legacy_event_calibration(c, cols, today):
+    """清除历史陈旧且非 directional PIT 产出的 1D==5D 脏校准行，避免样本不足时永久留存。"""
+    if not {"as_of", "avg_excess_1d", "avg_excess_5d"}.issubset(cols):
+        return 0
+    where = "as_of < %s AND ABS(COALESCE(avg_excess_1d, 0) - COALESCE(avg_excess_5d, 0)) < 1e-9"
+    if "detail_json" in cols:
+        where += " AND (detail_json IS NULL OR detail_json NOT LIKE '%%event_cal_directional_pit%%')"
+    try:
+        with c.cursor() as cur:
+            return int(cur.execute(f"DELETE FROM sentiment_event_calibration WHERE {where}", (today,)) or 0)
+    except Exception:
+        return 0
 
 
 # E6b: 进程内累计的任务失败次数（task -> count）

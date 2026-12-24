@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/timeutil"
 )
 
@@ -184,4 +185,82 @@ func TestLatestOpenListQuotesSignalColumn(t *testing.T) {
 	if !strings.Contains(queries[1], "`signal`") {
 		t.Fatalf("quant_daily_list_item query must backtick signal: %s", queries[1])
 	}
+}
+
+func TestFeishuWebhookDecryptPlaintextAndEncrypted(t *testing.T) {
+	t.Cleanup(func() { SetCredentialKeys("", "") })
+	const credKey = "test-feishu-cred-key-2026"
+	const plainHook = "https://open.feishu.cn/open-apis/bot/v2/hook/abc12345"
+
+	SetCredentialKeys(credKey, "")
+	enc, err := crypto.EncryptCredentialStrict(plainHook, credKey, "")
+	if err != nil {
+		t.Fatalf("EncryptCredentialStrict failed: %v", err)
+	}
+
+	gotEnc, ok := decryptFeishuWebhook(enc)
+	if !ok || gotEnc != plainHook {
+		t.Fatalf("expected encrypted webhook to decrypt cleanly, ok=%v got=%q", ok, gotEnc)
+	}
+
+	gotPlain, ok := decryptFeishuWebhook(plainHook)
+	if !ok || gotPlain != plainHook {
+		t.Fatalf("expected legacy plaintext webhook compatibility, ok=%v got=%q", ok, gotPlain)
+	}
+
+	// Wrong key must fail closed on ciphertext.
+	SetCredentialKeys("wrong-key", "")
+	if gotBad, okBad := decryptFeishuWebhook(enc); okBad || gotBad != "" {
+		t.Fatalf("wrong key must fail closed, ok=%v got=%q", okBad, gotBad)
+	}
+	// Unrecognized enc:v1: ciphertext must also fail closed.
+	if gotBad, okBad := decryptFeishuWebhook("enc:v1:not-decrypted"); okBad || gotBad != "" {
+		t.Fatalf("undecryptable enc:v1: must fail closed, ok=%v got=%q", okBad, gotBad)
+	}
+
+	// listActiveFeishuSubscribers decrypts personal & group webhooks transparently.
+	SetCredentialKeys(credKey, "")
+	var queries []string
+	subDB := sql.OpenDB(feishuSubConnector{
+		queries: &queries,
+		rows: [][]driver.Value{
+			{int64(1), int64(42), "1", "1", enc, plainHook},
+			{int64(2), int64(43), "1", "0", "v1:corrupted-token", ""},
+		},
+	})
+	defer subDB.Close()
+
+	list, byUser, err := listActiveFeishuSubscribers(context.Background(), subDB)
+	if err != nil {
+		t.Fatalf("listActiveFeishuSubscribers err: %v", err)
+	}
+	if len(list) != 1 || byUser[42].personalWebhook.String != plainHook || byUser[42].groupWebhook.String != plainHook {
+		t.Fatalf("expected decrypted subscriber 42 and skipped corrupted 43, got list=%+v", list)
+	}
+}
+
+type feishuSubConnector struct {
+	queries *[]string
+	rows    [][]driver.Value
+}
+
+func (c feishuSubConnector) Connect(context.Context) (driver.Conn, error) {
+	return feishuSubConn(c), nil
+}
+func (c feishuSubConnector) Driver() driver.Driver { return nil }
+
+type feishuSubConn struct {
+	queries *[]string
+	rows    [][]driver.Value
+}
+
+func (c feishuSubConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unsupported") }
+func (c feishuSubConn) Close() error                        { return nil }
+func (c feishuSubConn) Begin() (driver.Tx, error)           { return nil, errors.New("unsupported") }
+func (c feishuSubConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+	*c.queries = append(*c.queries, q)
+	return &feishuSQLRows{
+		cols: []string{"sub_id", "user_id", "personal_enabled", "group_enabled", "personal_webhook", "group_webhook"},
+		rows: c.rows,
+	}, nil
 }

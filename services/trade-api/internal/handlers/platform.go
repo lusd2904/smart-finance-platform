@@ -102,7 +102,8 @@ func (s *Server) BacktestRun(w http.ResponseWriter, r *http.Request) {
 		profile = s.Platform.ResolveProfile(r.Context(), uid, "")
 	}
 	weightMode := strOr(body["weightMode"], "active")
-	data, err := s.Platform.RunBacktestWithMode(r.Context(), uid, strOr(body["symbol"], "AAPL"), strOr(body["market"], "US"), days, profile, weightMode)
+	dryRun := truthy(body["dryRun"]) || truthy(body["dry_run"]) || truthy(r.URL.Query().Get("dryRun"))
+	data, err := s.Platform.RunBacktestWithOptions(r.Context(), uid, strOr(body["symbol"], "AAPL"), strOr(body["market"], "US"), days, profile, weightMode, dryRun)
 	if err != nil {
 		writeSafeErr(w, err)
 		return
@@ -612,6 +613,9 @@ func (s *Server) PortfolioBacktestRun(w http.ResponseWriter, r *http.Request) {
 			response.Error(w, "组合回测参数格式无效")
 			return
 		}
+	}
+	if !req.DryRun && truthy(r.URL.Query().Get("dryRun")) {
+		req.DryRun = true
 	}
 	data, err := s.Platform.RunPortfolioBacktest(r.Context(), uid, req)
 	if err != nil {

@@ -8,13 +8,26 @@
       <el-button :loading="loading" @click="reloadAll">刷新</el-button>
     </div>
 
+    <el-alert
+      v-if="isHalted"
+      type="error"
+      effect="dark"
+      show-icon
+      :closable="false"
+      class="mb16"
+      :title="`紧急停机生效中${haltScopeText}：已拦截本平台全部新委托（手工 / 自动 / 次日清单），撤单仍可用${haltReasonText}`"
+    />
+
     <el-card shadow="never" class="account-card mb16" v-loading="tradeLoading">
       <template #header>
         <div class="hdr">
           <span>本账户自动交易</span>
-          <el-tag :type="tradeStatus.configured ? 'success' : 'warning'" effect="plain">
-            {{ tradeStatus.configured ? '长桥 Key 已配置' : '未配置长桥 Key' }}
-          </el-tag>
+          <div class="hdr-tags">
+            <el-tag v-if="isHalted" type="danger" effect="dark">已紧急停机</el-tag>
+            <el-tag :type="tradeStatus.configured ? 'success' : 'warning'" effect="plain">
+              {{ tradeStatus.configured ? '长桥 Key 已配置' : '未配置长桥 Key' }}
+            </el-tag>
+          </div>
         </div>
       </template>
       <el-alert
@@ -24,22 +37,23 @@
         :closable="false"
         :title="tradeStatus.configured
           ? '打开后，本账户的定时扫描与止损会向长桥真实下单，不会只写预警。'
-          : '未配置长桥账户 Key，无法打开自动交易。请先到「量化交易 / 长桥配置」填写凭据。'"
+          : '未配置长桥账户 Key，无法打开自动交易。请先到「交易 / 账户与风控 / 长桥配置」填写凭据。'"
       />
       <el-form label-width="140px">
         <el-form-item label="自动交易">
           <el-switch
             :model-value="!!tradeStatus.autoTradeEnabled"
-            :disabled="savingSwitch || !tradeStatus.configured || !!tradeStatus.halted"
+            :disabled="savingSwitch || !tradeStatus.configured || isHalted"
             :loading="savingSwitch"
             active-text="开"
             inactive-text="关"
             @change="onToggleAutoTrade"
           />
+          <div v-if="isHalted" class="halt-hint">紧急停机期间自动交易开关已锁定禁用，解除停机后可重新操作。</div>
         </el-form-item>
         <el-form-item label="紧急停机">
           <el-switch
-            :model-value="!!tradeStatus.halted"
+            :model-value="isHalted"
             :disabled="savingHalt"
             :loading="savingHalt"
             active-text="停机"
@@ -157,17 +171,41 @@ async function loadProfiles() {
   }
 }
 
+const isHalted = computed(() => Boolean(tradeStatus.value?.halted ?? tradeStatus.value?.guardrails?.halted))
+const haltReasonText = computed(() => {
+  const r = String(tradeStatus.value?.haltReason ?? tradeStatus.value?.guardrails?.haltReason ?? '').trim()
+  return r ? `（原因：${r}）` : ''
+})
+const haltScopeText = computed(() => {
+  const s = String(tradeStatus.value?.haltScope ?? tradeStatus.value?.guardrails?.haltScope ?? '').trim()
+  return s ? ` [${s}]` : ''
+})
+
+function normalizeTradeStatus(raw) {
+  const data = raw && typeof raw === 'object' ? raw : {}
+  const guardrails = data.guardrails && typeof data.guardrails === 'object' ? data.guardrails : {}
+  const halted = Boolean(data.halted ?? guardrails.halted ?? false)
+  const haltReason = data.haltReason ?? guardrails.haltReason ?? data.reason ?? ''
+  const haltScope = data.haltScope ?? guardrails.haltScope ?? ''
+  return {
+    ...data,
+    halted,
+    haltReason,
+    haltScope
+  }
+}
+
 async function loadTrade() {
   tradeLoading.value = true
   try {
     const res = await getAutoTradeStatus()
-    tradeStatus.value = res.data || {}
+    tradeStatus.value = normalizeTradeStatus(res.data)
     const ratio = Number(tradeStatus.value.guardrails?.dailyBuyRatio || 0.2)
     buyRatioPct.value = Math.round(ratio * 100)
     const symbolPct = Number(tradeStatus.value.guardrails?.maxSymbolPositionPct || 0.1)
     symbolCapPct.value = Math.round(symbolPct * 100)
   } catch {
-    tradeStatus.value = { configured: false, autoTradeEnabled: false }
+    tradeStatus.value = { configured: false, autoTradeEnabled: false, halted: false, haltReason: '', haltScope: '' }
   } finally {
     tradeLoading.value = false
   }
@@ -211,7 +249,13 @@ async function onToggleHalt(val) {
   savingHalt.value = true
   try {
     const res = await setTradeHalt({ halted: Boolean(val), reason: val ? '策略配置页手动停机' : '' })
-    tradeStatus.value = { ...tradeStatus.value, halted: Boolean(res.data?.halted), haltReason: res.data?.reason || '' }
+    const d = res.data || {}
+    tradeStatus.value = normalizeTradeStatus({
+      ...tradeStatus.value,
+      halted: Boolean(d.halted ?? val),
+      haltReason: d.haltReason ?? d.reason ?? (val ? '策略配置页手动停机' : ''),
+      haltScope: d.haltScope ?? tradeStatus.value.haltScope ?? ''
+    })
     proxy.$modal.msgSuccess(res.msg || (val ? '已紧急停机' : '已解除停机'))
   } catch (err) {
     proxy.$modal.msgWarning(err.message || '停机开关保存失败')
@@ -222,6 +266,10 @@ async function onToggleHalt(val) {
 }
 
 async function onToggleAutoTrade(val) {
+  if (isHalted.value) {
+    proxy.$modal.msgWarning('当前处于紧急停机状态，请先解除停机再操作自动交易开关')
+    return
+  }
   if (val && !tradeStatus.value.configured) {
     proxy.$modal.msgWarning('未配置长桥账户 Key，无法打开自动交易')
     return
@@ -240,7 +288,7 @@ async function onToggleAutoTrade(val) {
   savingSwitch.value = true
   try {
     const res = await saveAutoTradeSettings(settingsPayload(val))
-    tradeStatus.value = res.data || tradeStatus.value
+    tradeStatus.value = normalizeTradeStatus(res.data || tradeStatus.value)
     proxy.$modal.msgSuccess(res.msg || '已保存本账户自动交易设置')
   } catch (err) {
     proxy.$modal.msgWarning(err.message || '未配置长桥账户 Key，无法打开自动交易')
@@ -254,7 +302,7 @@ async function onRatioChange() {
   if (!tradeStatus.value.autoTradeEnabled && !tradeStatus.value.configured) return
   try {
     const res = await saveAutoTradeSettings(settingsPayload(!!tradeStatus.value.autoTradeEnabled))
-    tradeStatus.value = res.data || tradeStatus.value
+    tradeStatus.value = normalizeTradeStatus(res.data || tradeStatus.value)
   } catch (err) {
     proxy.$modal.msgWarning(err.message || '仓位比例保存失败')
   }
@@ -285,7 +333,9 @@ onMounted(reloadAll)
 .page-hero h2 { margin: 0 0 4px; color: var(--text-emphasis); }
 .page-hero p { margin: 0; color: var(--text-muted); font-size: 13px; }
 .hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.hdr-tags { display: inline-flex; align-items: center; gap: 6px; }
 .hdr-title { display: inline-flex; align-items: center; gap: 8px; }
+.halt-hint { margin-top: 6px; font-size: 12px; color: var(--el-color-danger); }
 .mb12 { margin-bottom: 12px; }
 .mb16 { margin-bottom: 16px; }
 .muted { font-size: 12px; color: var(--text-muted); }

@@ -3,17 +3,50 @@
  * 纯函数实现，供 PC / H5 共享并直接通过 Node 单测验证。
  */
 
+const KNOWN_MARKETS = new Set(['CN', 'HK', 'US'])
+const TICKER_SYMBOL_RE = /^[A-Z0-9][A-Z0-9.\-_]{0,14}$/
+
 /**
- * 规范化市场代码为 CN / HK / US（未知保持大写原串）。
+ * 规范化市场代码为 CN / HK / US（未知保持大写原串，非法占位符 `--` 返回空串）。
  * @param {*} market
  * @returns {string}
  */
 export function normalizeMarket(market) {
   const m = String(market ?? '').trim().toUpperCase()
-  if (!m) return ''
+  if (!m || m === '--' || m === 'UNKNOWN' || m === 'MACRO') return ''
   if (m === 'A' || m === 'SH' || m === 'SZ' || m === 'SS' || m === 'CSI') return 'CN'
   if (m === 'HKEX') return 'HK'
   return m
+}
+
+/**
+ * 拆分形如 `CN:001267` / `HK:00700` / `US:AAPL` 的复合标的串，
+ * 返回 `{ market, symbol }`。若无有效标的则返回 `{ market: '', symbol: '' }`。
+ *
+ * @param {*} rawSymbol
+ * @param {*} [fallbackMarket='']
+ * @returns {{ market: string, symbol: string }}
+ */
+export function parseMarketSymbol(rawSymbol, fallbackMarket = '') {
+  const raw = String(rawSymbol ?? '').trim()
+  if (!raw || raw === '--') return { market: '', symbol: '' }
+  let market = normalizeMarket(fallbackMarket)
+  let sym = raw
+  const colonIdx = raw.indexOf(':')
+  if (colonIdx > 0) {
+    const prefix = normalizeMarket(raw.slice(0, colonIdx))
+    const rest = raw.slice(colonIdx + 1).trim()
+    if (KNOWN_MARKETS.has(prefix) && rest) {
+      market = prefix
+      sym = rest
+    } else if (!prefix) {
+      // 例如 MACRO:FED 等非股票前缀，直接视为非个股标的
+      return { market: '', symbol: '' }
+    }
+  }
+  const cleanSym = sym.trim().toUpperCase()
+  if (!cleanSym || cleanSym === '--') return { market: '', symbol: '' }
+  return { market, symbol: cleanSym }
 }
 
 /**
@@ -25,18 +58,40 @@ export function normalizeMarket(market) {
  */
 export function symbolKey(marketOrRow, symbol) {
   if (marketOrRow && typeof marketOrRow === 'object') {
-    const m = normalizeMarket(marketOrRow.market)
-    const s = String(marketOrRow.symbol ?? '').trim().toUpperCase()
-    return `${m}:${s}`
+    const parsed = parseMarketSymbol(marketOrRow.symbol, marketOrRow.market)
+    return `${parsed.market}:${parsed.symbol}`
   }
-  const m = normalizeMarket(marketOrRow)
-  const s = String(symbol ?? '').trim().toUpperCase()
-  return `${m}:${s}`
+  const parsed = parseMarketSymbol(symbol, marketOrRow)
+  return `${parsed.market}:${parsed.symbol}`
+}
+
+function parseAnchorStock(anchor, fallbackMarket) {
+  if (typeof anchor === 'string') {
+    const raw = anchor.trim()
+    if (!raw || raw === '--') return null
+    const hasMarketPrefix = raw.includes(':')
+    const parsed = parseMarketSymbol(raw, fallbackMarket)
+    if (!parsed.symbol || !TICKER_SYMBOL_RE.test(parsed.symbol)) return null
+    if (!hasMarketPrefix && !KNOWN_MARKETS.has(parsed.market)) return null
+    return parsed.market ? parsed : null
+  }
+  if (anchor && typeof anchor === 'object') {
+    const rawSym = anchor.symbol ?? anchor.ticker ?? ''
+    if (!rawSym) return null
+    const parsed = parseMarketSymbol(rawSym, anchor.market || fallbackMarket)
+    if (!parsed.symbol || !TICKER_SYMBOL_RE.test(parsed.symbol)) return null
+    return {
+      market: parsed.market || normalizeMarket(fallbackMarket) || 'US',
+      symbol: parsed.symbol
+    }
+  }
+  return null
 }
 
 /**
  * 将 48h 语义事件簇按 `entityImpacts` 展开为逐标的影响行。
- * 若单条记录已扁平包含 `symbol` 且不含 `entityImpacts`，则原样保留。
+ * 若单条记录不含 `entityImpacts`，回退至 `symbol`/`primarySymbol` 或带有效 `MARKET:SYMBOL` 的 `entityAnchors`。
+ * 自动拆分 `MARKET:SYMBOL` 并过滤无有效标的的纯宏观事件。
  *
  * @param {Array} clusters
  * @param {{ onlyHighRisk?: boolean }} [options]
@@ -60,12 +115,12 @@ export function expandEventClusterImpacts(clusters, options = {}) {
         if (!imp || typeof imp !== 'object') continue
         const isHighRisk = Boolean(imp.highRisk ?? imp.high_risk ?? cluster.hasHighRisk ?? cluster.has_high_risk)
         if (onlyHighRisk && !isHighRisk) continue
-        const sym = String(imp.symbol ?? '').trim()
-        if (!sym) continue
+        const parsed = parseMarketSymbol(imp.symbol, imp.market || cluster.market)
+        if (!parsed.symbol) continue
         out.push({
           ...cluster,
-          symbol: sym,
-          market: normalizeMarket(imp.market || cluster.market) || 'US',
+          symbol: parsed.symbol,
+          market: parsed.market || 'US',
           impactSentiment: imp.sentiment ?? cluster.sentiment,
           impactRole: imp.role || '',
           impactSalience: imp.salience ?? null,
@@ -76,30 +131,34 @@ export function expandEventClusterImpacts(clusters, options = {}) {
       continue
     }
 
-    const fallbackSymbol = String(cluster.symbol ?? cluster.primarySymbol ?? '').trim()
     const isHighRisk = Boolean(cluster.hasHighRisk ?? cluster.has_high_risk ?? cluster.highRisk)
     if (onlyHighRisk && !isHighRisk) continue
-    if (fallbackSymbol) {
+
+    const fallbackRaw = cluster.symbol ?? cluster.primarySymbol ?? ''
+    const fallbackParsed = parseMarketSymbol(fallbackRaw, cluster.market)
+    if (fallbackParsed.symbol) {
       out.push({
         ...cluster,
-        symbol: fallbackSymbol,
-        market: normalizeMarket(cluster.market) || 'US',
+        symbol: fallbackParsed.symbol,
+        market: fallbackParsed.market || 'US',
         highRisk: isHighRisk,
         confidence: cluster.confidence ?? cluster.absaConfidence ?? null
       })
-    } else {
-      const anchors = Array.isArray(cluster.entityAnchors) ? cluster.entityAnchors : []
-      const firstAnchor = anchors[0]
-      const anchorSymbol = typeof firstAnchor === 'string'
-        ? firstAnchor
-        : (firstAnchor?.symbol || firstAnchor?.label || firstAnchor?.name || '')
-      const anchorMarket = typeof firstAnchor === 'object' && firstAnchor
-        ? normalizeMarket(firstAnchor.market || cluster.market)
-        : normalizeMarket(cluster.market)
+      continue
+    }
+
+    const anchors = Array.isArray(cluster.entityAnchors) ? cluster.entityAnchors : []
+    const seenAnchors = new Set()
+    for (const anchor of anchors) {
+      const parsed = parseAnchorStock(anchor, cluster.market)
+      if (!parsed || !parsed.symbol || !parsed.market) continue
+      const dedupKey = `${parsed.market}:${parsed.symbol}`
+      if (seenAnchors.has(dedupKey)) continue
+      seenAnchors.add(dedupKey)
       out.push({
         ...cluster,
-        symbol: anchorSymbol || '--',
-        market: anchorMarket || '--',
+        symbol: parsed.symbol,
+        market: parsed.market,
         highRisk: isHighRisk,
         confidence: cluster.confidence ?? cluster.absaConfidence ?? null
       })

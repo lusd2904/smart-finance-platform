@@ -611,6 +611,67 @@ class TestMLWave2WP2G(unittest.TestCase):
         self.assertEqual(res_split["exit_date"], "2026-01-03")
         self.assertAlmostEqual(res_split["gross_return_pct"], 0.0, places=6)
 
+    def test_corr_column_order_aligned_with_ext_and_lag_cols(self):
+        fixed_now = dt.datetime(2026, 12, 24, 10, 0, 0)
+
+        def handler(sql, args, many):
+            if "FROM sentiment_analysis" in sql:
+                return []
+            if "FROM market_heat_daily" in sql:
+                return []
+            if "SHOW COLUMNS FROM `algo_sentiment_price_corr`" in sql:
+                return [
+                    ("market",), ("window_days",), ("n",), ("corr_same",), ("corr_next",),
+                    ("hit_next",), ("spearman_same",), ("spearman_next",), ("t_stat_same",), ("t_stat_next",),
+                    ("lead_lag_json",), ("lead_asymmetry",), ("granger_f",), ("update_time",),
+                ]
+            return []
+
+        c = MockConn(handler)
+        with mock.patch.object(algo, "NOW", return_value=fixed_now):
+            algo.corr(c)
+
+        self.assertEqual(len(c.executed_many), 1)
+        sql, rows = c.executed_many[0]
+        self.assertIn("spearman_same,spearman_next,t_stat_same,t_stat_next,lead_lag_json,lead_asymmetry,granger_f,update_time", sql)
+        self.assertEqual(len(rows), 6)
+        # update_time must be in the final slot (index 13) matching SQL column order, not before lag_cols
+        self.assertEqual(len(rows[0]), 14)
+        self.assertEqual(rows[0][13], fixed_now)
+        self.assertIsInstance(rows[0][10], str)
+
+    def test_event_cal_purges_stale_equal_1d_5d_rows_when_samples_insufficient(self):
+        fixed_now = dt.datetime(2026, 12, 25, 1, 0, 0)
+        cal_cols = [
+            ("market",), ("event_type",), ("as_of",), ("sample_count",),
+            ("avg_excess_1d",), ("avg_excess_5d",), ("avg_excess_10d",), ("t_stat_5d",),
+            ("recommended_weight",), ("recommended_half_life_hours",), ("calibrated",), ("detail_json",), ("update_time",),
+        ]
+        impact_cols = [("market",), ("symbol",), ("event_type",), ("event_time",), ("sentiment",), ("role",), ("revoked",)]
+        ind_cols = [("market",), ("symbol",), ("industry",)]
+        price_cols = [("market",), ("symbol",), ("trade_date",), ("open_price",), ("close_price",), ("source",)]
+
+        def handler(sql, args, many):
+            if sql == "SHOW COLUMNS FROM `sentiment_event_calibration`":
+                return cal_cols
+            if sql == "SHOW COLUMNS FROM `sentiment_entity_impact`":
+                return impact_cols
+            if sql == "SHOW COLUMNS FROM `market_symbol_industry`":
+                return ind_cols
+            if sql == "SHOW COLUMNS FROM `market_price_history_daily`":
+                return price_cols
+            return []
+
+        c = MockConn(handler)
+        with mock.patch.object(algo, "NOW", return_value=fixed_now):
+            msg = algo.event_cal(c)
+        self.assertIn("refused overwrite", msg)
+        self.assertEqual(c.executed_many, [])
+        delete_sqls = [sql for sql, _ in c.executed if sql.startswith("DELETE FROM sentiment_event_calibration")]
+        self.assertEqual(len(delete_sqls), 1)
+        self.assertIn("avg_excess_1d", delete_sqls[0])
+        self.assertIn("event_cal_directional_pit", delete_sqls[0])
+
 
 if __name__ == "__main__":
     unittest.main()

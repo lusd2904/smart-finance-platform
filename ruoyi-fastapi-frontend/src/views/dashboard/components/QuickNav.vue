@@ -20,9 +20,9 @@ const navItems = [
   { title: '智能选股', path: '/market/recommendations', icon: 'Select' },
   { title: '推荐排行', path: '/market/ranking', icon: 'Histogram' },
   { title: '深度研究', path: '/market/research', icon: 'Reading' },
-  { title: '因子分析', path: '/quant/factor', icon: 'DataAnalysis' },
+  { title: '因子分析', path: '/trade/research/factor', icon: 'DataAnalysis' },
   { title: '财经简报', path: '/market/finance-news', icon: 'Notebook' },
-  { title: '量化策略', path: '/quant/strategy', icon: 'Cpu' },
+  { title: '量化策略', path: '/trade/strategy/strategy', icon: 'Cpu' },
   { title: '自选清单', path: '/market/watchlist', icon: 'Star' },
   { title: '市场分析', path: '/market/review', icon: 'Notebook' },
   { title: '自动分析', path: '/analysis/jobs', icon: 'Clock' }

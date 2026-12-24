@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/auth"
@@ -33,10 +34,57 @@ func (s *Server) UserList(w http.ResponseWriter, r *http.Request) {
 	response.Page(w, rows, q.PageNum, q.PageSize, total, hasNext)
 }
 
+func parseStrictPositiveID(raw string) (int64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+func parseStrictPositiveIDList(raw string) ([]int64, bool) {
+	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return nil, false
+	}
+	parts := strings.Split(trimmed, ",")
+	ids := make([]int64, 0, len(parts))
+	for _, p := range parts {
+		id, ok := parseStrictPositiveID(p)
+		if !ok {
+			return nil, false
+		}
+		ids = append(ids, id)
+	}
+	return ids, len(ids) > 0
+}
+
 func (s *Server) UserGet(w http.ResponseWriter, r *http.Request) {
-	id := pathInt64(r.URL.Path, "/system/user/", "")
-	if id <= 0 {
+	path := r.URL.Path
+	var rawID string
+	if path != "/system/user" && path != "/system/user/" && strings.HasPrefix(path, "/system/user/") {
+		rawID = strings.Trim(strings.TrimPrefix(path, "/system/user/"), "/")
+	}
+	if rawID == "" {
+		// RuoYi 新增用户弹窗会请求 GET /system/user/（无路径 ID）拉取可选角色/岗位。
+		if s.DB != nil {
+			if roles, err := s.DB.ListAllRoles(r.Context()); err == nil {
+				response.SuccessModel(w, "操作成功", map[string]interface{}{
+					"roles": roles, "posts": []interface{}{},
+				})
+				return
+			}
+		}
 		response.Success(w, map[string]interface{}{})
+		return
+	}
+	id, ok := parseStrictPositiveID(rawID)
+	if !ok {
+		response.BadRequest(w, "无效的用户ID")
 		return
 	}
 	if !s.guardTargetUsers(w, r, []int64{id}, nil) {
@@ -133,7 +181,11 @@ func (s *Server) UserEdit(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) UserDelete(w http.ResponseWriter, r *http.Request) {
 	raw := strings.TrimPrefix(r.URL.Path, "/system/user/")
-	ids := parseIDList(raw)
+	ids, ok := parseStrictPositiveIDList(raw)
+	if !ok {
+		response.BadRequest(w, "无效的用户ID")
+		return
+	}
 	for _, id := range ids {
 		if id == 1 {
 			response.Warn(w, "不允许操作超级管理员用户")
@@ -215,7 +267,12 @@ func (s *Server) UserDeptTree(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) UserAuthRoleGet(w http.ResponseWriter, r *http.Request) {
-	userID := pathInt64(r.URL.Path, "/system/user/authRole/", "")
+	raw := strings.Trim(strings.TrimPrefix(r.URL.Path, "/system/user/authRole/"), "/")
+	userID, ok := parseStrictPositiveID(raw)
+	if !ok {
+		response.BadRequest(w, "无效的用户ID")
+		return
+	}
 	if !s.guardTargetUsers(w, r, []int64{userID}, nil) {
 		return
 	}

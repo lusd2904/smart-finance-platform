@@ -11,11 +11,11 @@
         <el-form :inline="true" class="mb16 ai-form">
           <el-form-item label="标的">
             <el-select v-model="symbol" filterable class="sym-sel" style="width: 160px" @change="onSymbol">
-              <el-option v-for="i in instruments" :key="i.symbol" :label="i.symbol + ' ' + i.name" :value="i.symbol" />
+              <el-option v-for="i in instruments" :key="i.symbol + '|' + (i.market || '')" :label="i.symbol + ' ' + i.name" :value="i.symbol" />
             </el-select>
           </el-form-item>
           <el-form-item label="市场">
-            <el-select v-model="market" style="width: 100px">
+            <el-select v-model="market" style="width: 100px" @change="onMarketChange">
               <el-option label="US" value="US" />
               <el-option label="HK" value="HK" />
               <el-option label="CN" value="CN" />
@@ -33,16 +33,22 @@
             <el-card shadow="never" v-loading="loading">
               <template #header>报价快照</template>
               <el-descriptions :column="1" border size="small">
-                <el-descriptions-item label="标的">{{ symbol }}</el-descriptions-item>
+                <el-descriptions-item label="标的">{{ symbol }} ({{ market }})</el-descriptions-item>
                 <el-descriptions-item label="最新价">{{ snap.price ?? '--' }}</el-descriptions-item>
                 <el-descriptions-item label="K线条数">{{ snap.klineCount ?? '--' }}</el-descriptions-item>
                 <el-descriptions-item label="模型">{{ result.modelName || snap.modelName || '--' }}</el-descriptions-item>
+                <el-descriptions-item label="研判时间">{{ displayAnalysisTime || '--' }}</el-descriptions-item>
               </el-descriptions>
             </el-card>
           </el-col>
           <el-col :md="14" :xs="24">
             <el-card shadow="never" v-loading="loading">
-              <template #header>研判结论</template>
+              <template #header>
+                <div class="card-head">
+                  <span>研判结论</span>
+                  <span v-if="displayAnalysisTime" class="muted">研判时间 {{ displayAnalysisTime }}</span>
+                </div>
+              </template>
               <el-space wrap class="mb8">
                 <el-tag v-if="result.recommendation || result.finalDecision">{{ result.recommendation || result.finalDecision }}</el-tag>
                 <el-tag v-if="result.stance || result.trend" type="info" effect="plain">{{ result.stance || result.trend }}</el-tag>
@@ -116,8 +122,11 @@
 
 <script setup name="MarketAiWorkbench">
 import { listInstrument, aiAnalyze, getLatestAi, getKline, pollMarketJob } from '@/api/market'
+import { formatBeijingTime } from '@/utils/beijingTime'
 import { useIsPhone } from '@/composables/useIsPhone'
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
 const isPhone = useIsPhone()
+const symbolReq = useLatestRequest()
 import { runAiBatch, listAiBatches, listAiBatchItems } from '@/api/trade'
 import { analyzeOneshot, chatConsultant } from '@/api/ai/chat'
 
@@ -140,13 +149,53 @@ const consultantLoading = ref(false)
 const consultantQuestion = ref('分析一下我当前的持仓风险与调仓建议')
 const consultantReply = ref('')
 
+const displayAnalysisTime = computed(() => {
+  const raw = result.value?.analysisTime || result.value?.createTime || result.value?.updateTime || ''
+  if (!raw) return ''
+  return formatBeijingTime(raw) || String(raw)
+})
+
 async function loadInst() {
   const res = await listInstrument()
   instruments.value = res.data || []
 }
+async function loadSymbolData() {
+  const { isLatest } = symbolReq.next()
+  loading.value = true
+  try {
+    const [klineRes, latestRes] = await Promise.allSettled([
+      getKline({ symbol: symbol.value, market: market.value, start: '-' + days.value + 'd', stop: 'now()' }),
+      getLatestAi(symbol.value, { market: market.value })
+    ])
+    if (!isLatest()) return
+    if (klineRes.status === 'fulfilled') {
+      const kl = (klineRes.value?.data && klineRes.value.data.klines) || []
+      snap.value = { klineCount: kl.length, price: kl.length ? kl[kl.length - 1].close : null }
+    } else if (!isCanceledError(klineRes.reason)) {
+      snap.value = {}
+    }
+    if (latestRes.status === 'fulfilled') {
+      const d = latestRes.value?.data || {}
+      if (!d.summary && d.summaryText) d.summary = d.summaryText
+      result.value = d
+    } else if (!isCanceledError(latestRes.reason)) {
+      result.value = {}
+    }
+  } finally {
+    if (isLatest()) loading.value = false
+  }
+}
 async function onSymbol() {
   const m = instruments.value.find(i => i.symbol === symbol.value)
-  if (m) market.value = m.market || market.value
+  if (m && m.market) market.value = m.market
+  snap.value = {}
+  result.value = {}
+  await loadSymbolData()
+}
+async function onMarketChange() {
+  snap.value = {}
+  result.value = {}
+  await loadSymbolData()
 }
 async function loadSnap() {
   const res = await getKline({ symbol: symbol.value, market: market.value, start: '-' + days.value + 'd', stop: 'now()' })
@@ -234,13 +283,15 @@ async function runConsultant() {
   }
 }
 async function loadLatest() {
+  const { isLatest } = symbolReq.next()
   loading.value = true
   try {
     const res = await getLatestAi(symbol.value, { market: market.value })
+    if (!isLatest()) return
     result.value = res.data || {}
     if (!result.value.summary && result.value.summaryText) result.value.summary = result.value.summaryText
   } finally {
-    loading.value = false
+    if (isLatest()) loading.value = false
   }
 }
 async function loadBatches() {
@@ -285,10 +336,14 @@ async function showBatch(row) {
 }
 onMounted(async () => {
   await loadInst()
-  await onSymbol()
-  await loadSnap()
-  await loadLatest()
-  await loadBatches()
+  if (!route.query.market) {
+    const m = instruments.value.find(i => i.symbol === symbol.value)
+    if (m && m.market) market.value = m.market
+  }
+  await Promise.allSettled([loadSymbolData(), loadBatches()])
+})
+onBeforeUnmount(() => {
+  symbolReq.cancel()
 })
 </script>
 
@@ -302,6 +357,7 @@ onMounted(async () => {
 .sum { line-height: 1.7; color: var(--text-secondary); white-space: pre-wrap; }
 .sub { margin-top: 10px; font-size: 13px; color: var(--text-muted); }
 .muted { color: var(--text-muted); font-size: 12px; }
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 @include m.phone {
   .page-hero h2 { font-size: var(--m-fs-xl); }

@@ -121,16 +121,29 @@ func (s *Server) WatchlistOverview(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "自选总览查询失败")
 		return
 	}
+	pairs := make([][2]string, 0, len(enabled))
+	for _, row := range enabled {
+		sym := strings.ToUpper(jsonString(row["symbol"]))
+		mkt := strings.ToUpper(jsonString(row["market"]))
+		if sym != "" && mkt != "" {
+			pairs = append(pairs, [2]string{sym, mkt})
+		}
+	}
 	latestBatch, _ := s.DB.LatestWatchlistAnalysisBatch(r.Context(), userID)
-	rows := []map[string]interface{}{}
+	quotesBatch := s.DB.LatestMarketQuotesBatch(r.Context(), pairs)
+
+	rows := make([]map[string]interface{}, 0, len(enabled))
 	stanceCount := map[string]int{"偏多": 0, "偏空": 0, "中性": 0}
+	groupSeen := map[string]bool{}
+	groupsList := []string{}
 	var lastTime interface{}
 	for _, row := range enabled {
 		symbol := strings.ToUpper(jsonString(row["symbol"]))
 		market := strings.ToUpper(jsonString(row["market"]))
+		key := symbol + "|" + market
 		var analysis map[string]interface{}
 		if latestBatch != nil {
-			analysis = latestBatch[symbol+"|"+market]
+			analysis = latestBatch[key]
 		}
 		if analysis != nil {
 			if st, ok := analysis["stance"].(string); ok {
@@ -140,11 +153,38 @@ func (s *Server) WatchlistOverview(w http.ResponseWriter, r *http.Request) {
 				lastTime = analysis["analysisTime"]
 			}
 		}
+		rowGroups := parseWatchlistGroups(row["groups"])
+		for _, g := range rowGroups {
+			if !groupSeen[g] {
+				groupSeen[g] = true
+				groupsList = append(groupsList, g)
+			}
+		}
+		var lastPrice interface{}
+		var changePct interface{}
+		quoteSource := "mysql"
+		if q, ok := quotesBatch[key]; ok && q.Last > 0 {
+			lastPrice = q.Last
+			if q.HasChange {
+				changePct = q.ChangePct
+			}
+			if q.Source != "" {
+				quoteSource = q.Source
+			}
+		}
+		if lastPrice == nil && analysis != nil && analysis["price"] != nil {
+			lastPrice = analysis["price"]
+		}
+		if changePct == nil && analysis != nil && analysis["changePercent"] != nil {
+			changePct = analysis["changePercent"]
+		}
+
 		item := map[string]interface{}{
 			"id": row["id"], "userId": row["userId"], "symbol": symbol, "market": market,
-			"name": row["name"], "note": row["note"], "enabled": row["enabled"],
+			"name": row["name"], "note": row["note"], "groups": rowGroups, "enabled": row["enabled"],
 			"sortOrder": row["sortOrder"], "createTime": row["createTime"],
-			"analysis": analysis, "quoteSource": "mysql",
+			"last": lastPrice, "price": lastPrice, "changePct": changePct, "changePercent": changePct,
+			"analysis": analysis, "quoteSource": quoteSource,
 		}
 		if analysis != nil {
 			item["recommendation"] = analysis["recommendation"]
@@ -156,11 +196,32 @@ func (s *Server) WatchlistOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		rows = append(rows, item)
 	}
+	sort.Strings(groupsList)
 	Success(w, map[string]interface{}{
 		"count": len(rows), "bullish": stanceCount["偏多"], "bearish": stanceCount["偏空"],
 		"neutral": stanceCount["中性"], "lastAnalysisTime": lastTime, "quoteSource": "mysql",
-		"aiAvailable": true, "aiModel": nil, "aiHint": nil, "groups": []interface{}{}, "items": rows,
+		"aiAvailable": true, "aiModel": nil, "aiHint": nil, "groups": groupsList, "items": rows,
 	})
+}
+
+func parseWatchlistGroups(raw interface{}) []string {
+	s := jsonString(raw)
+	if s == "" {
+		return []string{}
+	}
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == '，' || r == ';' || r == '；'
+	})
+	seen := map[string]bool{}
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func (s *Server) WatchlistList(w http.ResponseWriter, r *http.Request) {

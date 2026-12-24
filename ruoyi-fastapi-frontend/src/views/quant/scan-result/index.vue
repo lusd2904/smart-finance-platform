@@ -84,7 +84,7 @@ function onChange(val) {
   const [s, m] = String(val).split('|')
   symbol.value = s
   market.value = m || 'US'
-  router.replace({ path: '/quant/scan-result', query: { symbol: s, market: m || 'US' } })
+  router.replace({ path: route.path, query: { symbol: s, market: m || 'US' } })
   load()
 }
 function openDetail() {

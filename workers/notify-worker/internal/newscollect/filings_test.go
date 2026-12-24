@@ -265,3 +265,34 @@ func TestCollectFilingsViaRewriteServer(t *testing.T) {
 		t.Fatalf("expected >= 3 collected filing items, got %d (%+v)", len(items), items)
 	}
 }
+
+func TestParseSECEdgarISO88591FeedAndFiledDateFallback(t *testing.T) {
+	// Production SEC EDGAR browse-edgar Atom feeds declare ISO-8859-1 encoding
+	// and -05:00 timezone offsets; verify xml.Decoder decodes them without failing.
+	secISOXML := `<?xml version="1.0" encoding="ISO-8859-1" ?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>8-K - IONIS PHARMACEUTICALS INC (0001045810) (Filer)</title>
+    <link rel="alternate" type="text/html" href="https://www.sec.gov/Archives/edgar/data/1045810/0001-index.htm"/>
+    <summary type="html">&lt;b&gt;Filed:&lt;/b&gt; 2026-12-23 &lt;br&gt;Item 1.01: Entry into a Material Definitive Agreement</summary>
+    <updated>2026-12-23T17:27:01-05:00</updated>
+    <id>urn:tag:sec.gov,2008:accession-number=0001</id>
+  </entry>
+  <entry>
+    <title>8-K - NO UPDATED CORP (0000320193) (Filer)</title>
+    <link rel="alternate" type="text/html" href="https://www.sec.gov/Archives/edgar/data/320193/0002-index.htm"/>
+    <summary type="html">&lt;b&gt;Filed:&lt;/b&gt; 2026-12-23 Item 2.02 Results</summary>
+    <id>urn:tag:sec.gov,2008:accession-number=0002</id>
+  </entry>
+</feed>`
+	items := parseSECEdgarAtom([]byte(secISOXML), "8-K")
+	if len(items) != 2 {
+		t.Fatalf("expected 2 parsed ISO-8859-1 SEC items, got %d (%+v)", len(items), items)
+	}
+	if items[0].PubTime.IsZero() {
+		t.Fatalf("expected non-zero PubTime for -05:00 timestamp: %+v", items[0])
+	}
+	if items[1].PubTime.IsZero() {
+		t.Fatalf("expected Filed: YYYY-MM-DD fallback PubTime when <updated> is empty: %+v", items[1])
+	}
+}

@@ -93,10 +93,11 @@
 </template>
 
 <script setup name="AppResearch">
-import { listResearch, listResearchBatches, getResearchSectors } from '@/api/market/research'
+import { listResearch, getResearchSectors } from '@/api/market/research'
 import PullRefresh from '@/app/components/PullRefresh.vue'
 import EmptyState from '@/app/components/EmptyState.vue'
 import Skeleton from '@/app/components/Skeleton.vue'
+import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
 
 const RATING_ORDER = ['建议买入', '逢低关注', '持有观望', '不建议买入']
 
@@ -111,11 +112,13 @@ const ratings = ref([])
 const rows = ref([])
 const total = ref(0)
 const query = reactive({ keyword: '', rating: '', sortBy: 'rankNo', order: 'asc', pageNum: 1, pageSize: 20 })
-const loading = ref(false)
+const loading = ref(true)
 const loadingMore = ref(false)
 const refreshing = ref(false)
 const error = ref('')
 const currencyLabel = computed(() => indexCode.value === 'HK_CORE' ? 'HKD' : indexCode.value === 'CN_CORE' ? 'CNY' : 'USD')
+const sectorsReq = useLatestRequest()
+const listReq = useLatestRequest()
 
 
 const ratingChips = computed(() => {
@@ -163,9 +166,13 @@ async function switchIndex(next) {
   indexCode.value = next
   router.replace({ path: '/app/research', query: { ...route.query, indexCode: next } })
   batchId.value = null
+  batch.value = null
+  ratings.value = []
+  rows.value = []
+  total.value = 0
+  error.value = ''
   query.rating = ''
   query.keyword = ''
-  await loadBatches()
   await reloadAll()
 }
 
@@ -174,21 +181,11 @@ function search() {
   loadList()
 }
 
-async function loadBatches() {
-  try {
-    const res = await listResearchBatches({ indexCode: indexCode.value })
-    const items = (res.data && res.data.items) || []
-    if (items.length && !batchId.value) {
-      /* keep latest by default; batch meta comes from sectors */
-    }
-  } catch {
-    /* ignore */
-  }
-}
-
 async function loadSectors() {
+  const { isLatest } = sectorsReq.next()
   try {
     const res = await getResearchSectors({ ...baseParams(), withOverview: 1 })
+    if (!isLatest()) return
     const d = res.data || {}
     ratings.value = d.ratings || []
     batch.value = d.batch || null
@@ -199,23 +196,28 @@ async function loadSectors() {
 }
 
 async function loadList(append = false) {
+  const { isLatest } = listReq.next()
   if (append) loadingMore.value = true
   else loading.value = true
   if (!append) error.value = ''
   try {
     const res = await listResearch({ ...baseParams(), ...query })
+    if (!isLatest()) return
     const list = res.rows || []
     total.value = res.total || 0
     rows.value = append ? rows.value.concat(list) : list
   } catch (e) {
+    if (!isLatest() || isCanceledError(e)) return
     if (!append) {
       error.value = (e && e.message) || '加载失败，请重试'
       rows.value = []
     }
   } finally {
-    loading.value = false
-    loadingMore.value = false
-    refreshing.value = false
+    if (isLatest()) {
+      loading.value = false
+      loadingMore.value = false
+      refreshing.value = false
+    }
   }
 }
 
@@ -227,6 +229,7 @@ async function loadMore() {
 
 async function reloadAll() {
   query.pageNum = 1
+  loading.value = true
   await Promise.allSettled([loadSectors(), loadList(false)])
 }
 
@@ -254,15 +257,22 @@ watch(() => route.path, async (p) => {
 })
 
 onMounted(async () => {
-  await loadBatches()
   await reloadAll()
+})
+onBeforeUnmount(() => {
+  sectorsReq.cancel()
+  listReq.cancel()
 })
 watch(() => route.query.indexCode || route.query.index, (value) => {
   const next = String(value || '').toUpperCase()
   if (INDEX_CODES.includes(next) && next !== indexCode.value) {
     indexCode.value = next
     batchId.value = null
-    loadBatches().then(reloadAll)
+    batch.value = null
+    ratings.value = []
+    rows.value = []
+    total.value = 0
+    reloadAll()
   }
 })
 watch(() => route.meta?.tab, (tab) => {

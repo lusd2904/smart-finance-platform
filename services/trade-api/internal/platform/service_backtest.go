@@ -44,6 +44,10 @@ func weightsDifferFromStatic(active, static map[string]float64) bool {
 }
 
 func (s *Service) RunBacktestWithMode(ctx context.Context, userID int, symbol, market string, days int, profile, weightMode string) (*BacktestRunResult, error) {
+	return s.RunBacktestWithOptions(ctx, userID, symbol, market, days, profile, weightMode, false)
+}
+
+func (s *Service) RunBacktestWithOptions(ctx context.Context, userID int, symbol, market string, days int, profile, weightMode string, dryRun bool) (*BacktestRunResult, error) {
 	weightMode = normalizeBacktestWeightMode(weightMode)
 	if userID <= 0 {
 		return &BacktestRunResult{OK: false, Message: "无法识别当前用户", Symbol: symbol}, nil
@@ -114,7 +118,7 @@ func (s *Service) RunBacktestWithMode(ctx context.Context, userID int, symbol, m
 	evalCfg := quantfactor.MergeEvalConfig(profile, market, modelWeights, customCfg)
 	signals := backtest.FactorSignalsForMarket(klines, profile, market, nil, evalCfg)
 	opts := backtest.SimOptions{
-		RiskFreeRate:       0.02,
+		RiskFreeRate:       backtest.DefaultRiskFreeRate,
 		ShortSampleMinDays: 60,
 		WarmupBars:         backtest.Lookback,
 	}
@@ -131,31 +135,53 @@ func (s *Service) RunBacktestWithMode(ctx context.Context, userID int, symbol, m
 	}
 	sim := backtest.SimulateLongOnlyWithOptions(klines, signals, 100000, backtest.DefaultFee, backtest.DefaultSlip, opts)
 	strategyName := "factor-8family:" + profile
-	equityJSON, _ := json.Marshal(trimEquity(sim.Equity, 60))
-	id, err := s.Repo.AddBacktestRun(ctx, userID, map[string]interface{}{
-		"symbol": symbol, "market": market, "days": days, "strategy": strategyName,
-		"trades": sim.Trades, "return_pct": sim.ReturnPct, "final_equity": sim.FinalEquity,
-		"max_drawdown": sim.MaxDrawdown, "win_rate": sim.WinRate, "equity_curve_json": string(equityJSON),
-		"message": fmt.Sprintf("回测完成（%s）", strategyName),
-	})
-	if err != nil {
-		return nil, err
+	var id int64
+	if !dryRun && s.Repo != nil && s.Repo.DB != nil {
+		equityJSON, _ := json.Marshal(trimEquity(sim.Equity, 60))
+		metricsJSON, _ := json.Marshal(map[string]interface{}{
+			"roundTrips":      sim.RoundTrips,
+			"annualReturnPct": sim.AnnualReturnPct,
+			"sharpe":          sim.Sharpe,
+			"sortino":         sim.Sortino,
+			"calmar":          sim.Calmar,
+			"turnover":        sim.Turnover,
+			"cvar95":          sim.CVaR95,
+			"weightMode":      weightMode,
+			"weightSource":    weightSource,
+		})
+		var err error
+		id, err = s.Repo.AddBacktestRun(ctx, userID, map[string]interface{}{
+			"symbol": symbol, "market": market, "days": days, "strategy": strategyName,
+			"trades": sim.Trades, "return_pct": sim.ReturnPct, "final_equity": sim.FinalEquity,
+			"max_drawdown": sim.MaxDrawdown, "win_rate": sim.WinRate, "equity_curve_json": string(equityJSON),
+			"metrics_json": string(metricsJSON),
+			"message":      fmt.Sprintf("回测完成（%s）", strategyName),
+		})
+		if err != nil {
+			return nil, err
+		}
+		_ = s.Repo.AddNotification(ctx, userID, fmt.Sprintf("回测完成 %s", symbol),
+			fmt.Sprintf("%s · 收益 %.2f%% · 最大回撤 %.2f%% · 交易 %d 次", strategyName, sim.ReturnPct, sim.MaxDrawdown, sim.Trades),
+			"success", "backtest")
 	}
-	_ = s.Repo.AddNotification(ctx, userID, fmt.Sprintf("回测完成 %s", symbol),
-		fmt.Sprintf("%s · 收益 %.2f%% · 最大回撤 %.2f%% · 交易 %d 次", strategyName, sim.ReturnPct, sim.MaxDrawdown, sim.Trades),
-		"success", "backtest")
+	msg := fmt.Sprintf("回测完成（%s）", strategyName)
+	if dryRun {
+		msg = fmt.Sprintf("只读预览完成（%s）", strategyName)
+	}
 	return &BacktestRunResult{
 		ID: id, Symbol: symbol, Market: market, Days: days,
 		Trades: sim.Trades, RoundTrips: sim.RoundTrips,
 		ReturnPct: sim.ReturnPct, AnnualReturnPct: sim.AnnualReturnPct,
 		FinalEquity: sim.FinalEquity, MaxDrawdown: sim.MaxDrawdown, WinRate: sim.WinRate,
 		Sharpe: sim.Sharpe, Sortino: sim.Sortino, Calmar: sim.Calmar, Turnover: sim.Turnover,
+		CVaR95:          sim.CVaR95,
+		DryRun:          dryRun,
 		SampleWarning:   sim.SampleWarning,
 		WeightMode:      weightMode,
 		WeightSource:    weightSource,
 		InSampleWarning: inSampleWarning,
 		Equity:          sim.Equity,
-		Message:         fmt.Sprintf("回测完成（%s）", strategyName), OK: true,
+		Message:         msg, OK: true,
 	}, nil
 }
 
@@ -346,6 +372,7 @@ func computeMetricsResult(rets []float64) PortfolioMetrics {
 	if n < minReturns {
 		return PortfolioMetrics{Days: n}
 	}
+	rfDaily := backtest.DefaultRiskFreeRate / float64(tradingDays)
 	mean := 0.0
 	for _, r := range rets {
 		mean += r
@@ -355,8 +382,9 @@ func computeMetricsResult(rets []float64) PortfolioMetrics {
 	downVar := 0.0
 	for _, r := range rets {
 		variance += (r - mean) * (r - mean)
-		if r < 0 {
-			downVar += r * r
+		if r < rfDaily {
+			ex := r - rfDaily
+			downVar += ex * ex
 		}
 	}
 	if n > 1 {
@@ -365,36 +393,18 @@ func computeMetricsResult(rets []float64) PortfolioMetrics {
 	sigma := math.Sqrt(variance)
 	downVar /= float64(n)
 	downSigma := math.Sqrt(downVar)
-	ordered := append([]float64{}, rets...)
-	sort.Float64s(ordered)
-	idx := int(float64(n) * 0.05)
-	if idx >= n {
-		idx = n - 1
-	}
-	if idx < 0 {
-		idx = 0
-	}
-	var95 := ordered[idx]
-	tail := ordered[:idx+1]
-	cvar := var95
-	if len(tail) > 0 {
-		sum := 0.0
-		for _, v := range tail {
-			sum += v
-		}
-		cvar = sum / float64(len(tail))
-	}
+	var95, cvar := backtest.HistoricalVaRCVaR95(rets)
 	total := 1.0
 	for _, r := range rets {
 		total *= 1 + r
 	}
 	var sharpePtr, sortinoPtr *float64
 	if sigma > 0 {
-		v := math.Round(mean/sigma*math.Sqrt(float64(tradingDays))*10000) / 10000
+		v := math.Round((mean-rfDaily)/sigma*math.Sqrt(float64(tradingDays))*10000) / 10000
 		sharpePtr = &v
 	}
 	if downSigma > 0 {
-		v := math.Round(mean/downSigma*math.Sqrt(float64(tradingDays))*10000) / 10000
+		v := math.Round((mean-rfDaily)/downSigma*math.Sqrt(float64(tradingDays))*10000) / 10000
 		sortinoPtr = &v
 	}
 	mdd := math.Round(maxDrawdown(rets)*10000) / 10000

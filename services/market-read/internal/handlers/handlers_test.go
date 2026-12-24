@@ -184,3 +184,70 @@ func TestBoardAllMarketsRequiresCompleteShardsBeforeMerge(t *testing.T) {
 		t.Fatalf("expected fallback to legacy-complete when shards are incomplete, got %v", body.Data["source"])
 	}
 }
+
+func TestBoardQuotesExcludeWarrantsAndPagination(t *testing.T) {
+	store := &fakeBoardStore{
+		data: map[string]map[string]interface{}{
+			cache.BoardQuotesKeyPrefix + "US": {
+				"quotes": []interface{}{
+					map[string]interface{}{"symbol": "AAPL", "market": "US", "name": "Apple Inc", "price": 220.5},
+					map[string]interface{}{"symbol": "BNCWW", "market": "US", "name": "BNC Warrant", "price": 0.02},
+					map[string]interface{}{"symbol": "GGROW", "market": "US", "name": "GGRO Tech", "price": 0.15},
+					map[string]interface{}{"symbol": "MSFT", "market": "US", "name": "Microsoft", "price": 430.0},
+					map[string]interface{}{"symbol": "NVDA", "market": "US", "name": "NVIDIA", "price": 140.0},
+				},
+				"source": "sharded-us",
+			},
+		},
+	}
+	srv := &Server{BoardStore: store}
+
+	// excludeWarrants=1 filters low-price US warrants without polluting base cache.
+	rec := httptest.NewRecorder()
+	srv.BoardQuotes(rec, httptest.NewRequest(http.MethodGet, "/market/board/quotes?market=US&lite=1&excludeWarrants=1", nil))
+	var body struct {
+		Data struct {
+			Count int                      `json:"count"`
+			Rows  []map[string]interface{} `json:"rows"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(body.Data.Rows) != 3 || body.Data.Count != 3 {
+		t.Fatalf("expected 3 non-warrant rows, got count=%d len=%d rows=%v", body.Data.Count, len(body.Data.Rows), body.Data.Rows)
+	}
+
+	// Pagination slices cached payload without mutating it.
+	rec2 := httptest.NewRecorder()
+	srv.BoardQuotes(rec2, httptest.NewRequest(http.MethodGet, "/market/board/quotes?market=US&lite=1&excludeWarrants=1&pageNum=2&pageSize=2", nil))
+	var paged struct {
+		Data struct {
+			Total    int                      `json:"total"`
+			PageNum  int                      `json:"pageNum"`
+			PageSize int                      `json:"pageSize"`
+			Rows     []map[string]interface{} `json:"rows"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &paged); err != nil {
+		t.Fatalf("unmarshal paged: %v", err)
+	}
+	if paged.Data.Total != 3 || paged.Data.PageNum != 2 || paged.Data.PageSize != 2 || len(paged.Data.Rows) != 1 {
+		t.Fatalf("unexpected paged result: %+v", paged.Data)
+	}
+
+	// Unfiltered request still sees all 5 rows.
+	rec3 := httptest.NewRecorder()
+	srv.BoardQuotes(rec3, httptest.NewRequest(http.MethodGet, "/market/board/quotes?market=US&lite=1", nil))
+	var full struct {
+		Data struct {
+			Rows []map[string]interface{} `json:"rows"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec3.Body.Bytes(), &full); err != nil {
+		t.Fatalf("unmarshal full: %v", err)
+	}
+	if len(full.Data.Rows) != 5 {
+		t.Fatalf("expected 5 rows without excludeWarrants, got %d", len(full.Data.Rows))
+	}
+}

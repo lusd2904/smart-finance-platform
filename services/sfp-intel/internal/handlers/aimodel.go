@@ -188,6 +188,12 @@ func (s *Server) AiModelEdit(w http.ResponseWriter, r *http.Request) {
 		response.Forbidden(w, "无权修改该AI模型配置")
 		return
 	}
+	if rawBase, ok := body["baseUrl"].(string); ok {
+		trimmed := strings.TrimSpace(rawBase)
+		if store.IsMaskedInternalBaseURL(trimmed) || (trimmed != "" && strings.EqualFold(trimmed, store.MaskInternalBaseURL(existing.BaseURL))) {
+			body["baseUrl"] = existing.BaseURL
+		}
+	}
 	body["updateBy"] = user.UserName
 	if err := s.Store.UpdateAiModel(r.Context(), body, user.UserName); err != nil {
 		response.Error(w, httpx.PublicErrorMsg("sfp-intel", err))

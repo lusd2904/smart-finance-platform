@@ -137,6 +137,57 @@ FROM ai_models WHERE model_id = ?`, modelID)
 	return scanAiModelRow(row)
 }
 
+// MaskInternalBaseURL masks CGNAT/internal 100.x.x.x IP addresses (and port) in model base URLs
+// for safe API display without leaking internal network topology.
+func MaskInternalBaseURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return trimmed
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return trimmed
+	}
+	host := strings.TrimSpace(u.Hostname())
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return trimmed
+	}
+	ip4 := ip.To4()
+	if ip4 == nil || ip4[0] != 100 {
+		return trimmed
+	}
+	maskedHost := "100.*.*.*"
+	if u.Port() != "" {
+		maskedHost += ":****"
+	}
+	var b strings.Builder
+	b.WriteString(u.Scheme)
+	b.WriteString("://")
+	b.WriteString(maskedHost)
+	b.WriteString(u.EscapedPath())
+	if u.RawQuery != "" {
+		b.WriteByte('?')
+		b.WriteString(u.RawQuery)
+	}
+	if u.Fragment != "" {
+		b.WriteByte('#')
+		b.WriteString(u.Fragment)
+	}
+	return b.String()
+}
+
+// IsMaskedInternalBaseURL reports whether raw is a masked 100.x.x.x placeholder returned by MaskInternalBaseURL.
+func IsMaskedInternalBaseURL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "://100.*.*.*") ||
+		strings.Contains(lower, "://100.***.***.***") ||
+		strings.Contains(lower, "://100.x.x.x")
+}
+
 // ValidateModelBaseURL 校验模型接口 Base URL 安全性：
 // 必须为 http/https、不得携带 userinfo，并阻断云元数据网段（169.254.0.0/16 / metadata.google.internal / ::），
 // 同时允许内网 Docker / 本地 Ollama/vLLM 实例（参见 .env.dockersentiment.example）。
@@ -144,6 +195,9 @@ func ValidateModelBaseURL(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil
+	}
+	if IsMaskedInternalBaseURL(trimmed) {
+		return fmt.Errorf("模型 Base URL 格式无效")
 	}
 	u, err := url.ParseRequestURI(trimmed)
 	if err != nil || u.Host == "" {
@@ -157,7 +211,7 @@ func ValidateModelBaseURL(raw string) error {
 		return fmt.Errorf("模型 Base URL 不允许包含用户名或密码")
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if host == "" || host == "metadata.google.internal" || host == "metadata.goog" {
+	if host == "" || strings.Contains(host, "*") || host == "metadata.google.internal" || host == "metadata.goog" {
 		return fmt.Errorf("禁止使用受限元数据地址作为 Base URL")
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -212,6 +266,9 @@ func (s *Store) UpdateAiModel(ctx context.Context, m map[string]interface{}, ope
 		return fmt.Errorf("AI模型不存在")
 	}
 	baseURL := strings.TrimSpace(strField(m, "baseUrl", existing.BaseURL))
+	if IsMaskedInternalBaseURL(baseURL) || (baseURL != "" && strings.EqualFold(baseURL, MaskInternalBaseURL(existing.BaseURL))) {
+		baseURL = strings.TrimSpace(existing.BaseURL)
+	}
 	if err := ValidateModelBaseURL(baseURL); err != nil {
 		return err
 	}
@@ -333,10 +390,14 @@ func scanAiModelRows(rows *sql.Rows) (*AiModelDetail, error) {
 }
 
 func FormatAiModel(d AiModelDetail, maskKey bool) map[string]interface{} {
+	baseURL := d.BaseURL
+	if maskKey {
+		baseURL = MaskInternalBaseURL(d.BaseURL)
+	}
 	out := map[string]interface{}{
 		"modelId": d.ModelID, "modelCode": d.ModelCode, "modelName": d.ModelName,
 		"provider": d.Provider, "modelSort": d.ModelSort, "scope": d.Scope,
-		"baseUrl": d.BaseURL, "modelType": d.ModelType, "maxTokens": d.MaxTokens,
+		"baseUrl": baseURL, "modelType": d.ModelType, "maxTokens": d.MaxTokens,
 		"temperature": d.Temperature, "supportReasoning": d.SupportReasoning,
 		"supportImages": d.SupportImages, "status": d.Status, "remark": d.Remark,
 	}

@@ -3,7 +3,7 @@
     <div v-if="toolCalls && toolCalls.length" class="tool-call-strip">
       <el-tag
         v-for="(tc, idx) in toolCalls"
-        :key="idx"
+        :key="tc.toolCallId || `${tc.round || 1}-${tc.index ?? idx}-${tc.name || idx}`"
         size="small"
         :type="tc.status === 'running' ? 'warning' : (tc.ok === false ? 'danger' : 'success')"
         effect="plain"

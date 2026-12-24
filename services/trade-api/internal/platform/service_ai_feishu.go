@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	sharedcrypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
 )
 
@@ -134,76 +136,184 @@ func (s *Service) SubmitAiBatch(ctx context.Context, userID int, symbols []strin
 	}, nil
 }
 
+// MaskFeishuWebhook masks a plaintext Feishu webhook URL as "https://<host>/.../****<last4>".
+func MaskFeishuWebhook(plain string) string {
+	trimmed := strings.TrimSpace(plain)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err == nil && u.Scheme != "" && u.Host != "" {
+		token := strings.TrimRight(u.Path, "/")
+		if idx := strings.LastIndex(token, "/"); idx >= 0 {
+			token = token[idx+1:]
+		}
+		rs := []rune(token)
+		if len(rs) > 4 {
+			return fmt.Sprintf("%s://%s/.../****%s", strings.ToLower(u.Scheme), strings.ToLower(u.Host), string(rs[len(rs)-4:]))
+		}
+		return fmt.Sprintf("%s://%s/.../****", strings.ToLower(u.Scheme), strings.ToLower(u.Host))
+	}
+	rs := []rune(trimmed)
+	if len(rs) <= 4 {
+		return "****"
+	}
+	return "****" + string(rs[len(rs)-4:])
+}
+
+func sanitizeFeishuError(raw string, webhooks ...string) string {
+	msg := strings.TrimSpace(raw)
+	for _, wh := range webhooks {
+		w := strings.TrimSpace(wh)
+		if w == "" {
+			continue
+		}
+		msg = strings.ReplaceAll(msg, w, "[REDACTED]")
+		if u, err := url.Parse(w); err == nil {
+			tok := strings.TrimRight(u.Path, "/")
+			if idx := strings.LastIndex(tok, "/"); idx >= 0 {
+				tok = tok[idx+1:]
+			}
+			if len(tok) >= 6 {
+				msg = strings.ReplaceAll(msg, tok, "[REDACTED]")
+			}
+		}
+	}
+	return truncateRunesPlatform(msg, 480)
+}
+
+func (s *Service) feishuClient() *http.Client {
+	if s != nil && s.FeishuHTTPClient != nil {
+		return s.FeishuHTTPClient
+	}
+	return feishuHTTPClient
+}
+
+func (s *Service) decryptFeishuWebhook(stored string) string {
+	trimmed := strings.TrimSpace(stored)
+	if trimmed == "" {
+		return ""
+	}
+	return strings.TrimSpace(sharedcrypto.DecryptCredential(trimmed, s.CredentialKey, s.JWTSecret))
+}
+
 func (s *Service) GetFeishuConfig(ctx context.Context, userID int) (*FeishuConfigView, error) {
+	if userID <= 0 {
+		return nil, httpx.NewPublicError("无法识别当前用户")
+	}
 	row, err := s.Repo.GetFeishuSub(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	if row == nil {
-		return &FeishuConfigView{
-			PersonalEnabled: false, GroupEnabled: false,
-			PersonalWebhook: "", GroupWebhook: "",
-			PushTime: "18:30", Timezone: "Asia/Shanghai",
-		}, nil
+	return s.serializeFeishu(row), nil
+}
+
+func (s *Service) resolveFeishuWebhookForSave(body map[string]interface{}, key string, existingVal sql.NullString) (string, error) {
+	rawVal, provided := body[key]
+	if !provided {
+		return strings.TrimSpace(nullStrVal(existingVal)), nil
 	}
-	return serializeFeishu(row), nil
+	trimmed := strings.TrimSpace(str(rawVal))
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.Contains(trimmed, "****") {
+		return strings.TrimSpace(nullStrVal(existingVal)), nil
+	}
+	if err := ValidateFeishuWebhook(trimmed); err != nil {
+		return "", httpx.NewPublicError(err.Error())
+	}
+	enc, err := sharedcrypto.EncryptCredentialStrictForEnv(trimmed, s.CredentialKey, s.JWTSecret, s.AppEnv)
+	if err != nil {
+		return "", fmt.Errorf("加密飞书 Webhook 失败: %w", err)
+	}
+	return enc, nil
 }
 
 func (s *Service) SaveFeishuConfig(ctx context.Context, userID int, body map[string]interface{}) (*FeishuConfigView, error) {
-	// FIX 2026-11-22 (R9): 规范化为 HH:MM:SS，"HH:MM" 不再因 pushTime[:8] 越界 panic。
-	pushTime, err := normalizePushTime(strOr(body["pushTime"], "18:30"))
+	if userID <= 0 {
+		return nil, httpx.NewPublicError("无法识别当前用户")
+	}
+	existing, err := s.Repo.GetFeishuSub(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	// FIX 2026-11-22 (S4): Webhook 白名单校验，防 SSRF。
-	personalWH := strings.TrimSpace(str(body["personalWebhook"]))
-	groupWH := strings.TrimSpace(str(body["groupWebhook"]))
-	if err := ValidateFeishuWebhook(personalWH); err != nil {
+
+	defPushTime := "18:30"
+	defTZ := "Asia/Shanghai"
+	defPersonalEnabled := "0"
+	defGroupEnabled := "0"
+	var existingPersonalWH, existingGroupWH sql.NullString
+	if existing != nil {
+		if strings.TrimSpace(existing.PushTime) != "" {
+			defPushTime = existing.PushTime
+		}
+		if strings.TrimSpace(existing.Timezone) != "" {
+			defTZ = existing.Timezone
+		}
+		defPersonalEnabled = existing.PersonalEnabled
+		defGroupEnabled = existing.GroupEnabled
+		existingPersonalWH = existing.PersonalWebhook
+		existingGroupWH = existing.GroupWebhook
+	}
+
+	// FIX 2026-11-22 (R9): 规范化为 HH:MM:SS，"HH:MM" 不再因 pushTime[:8] 越界 panic。
+	pushTime, err := normalizePushTime(strOr(body["pushTime"], defPushTime))
+	if err != nil {
+		return nil, httpx.NewPublicError(err.Error())
+	}
+	// FIX 2026-11-22 (S4) & P1-B1: Webhook 白名单校验 + 掩码保留 + 加密落库。
+	personalWH, err := s.resolveFeishuWebhookForSave(body, "personalWebhook", existingPersonalWH)
+	if err != nil {
 		return nil, err
 	}
-	if err := ValidateFeishuWebhook(groupWH); err != nil {
+	groupWH, err := s.resolveFeishuWebhookForSave(body, "groupWebhook", existingGroupWH)
+	if err != nil {
 		return nil, err
 	}
-	tz := strOr(body["timezone"], "Asia/Shanghai")
+	tz := strOr(body["timezone"], defTZ)
 	if _, err := time.LoadLocation(tz); err != nil {
-		return nil, fmt.Errorf("时区无效")
+		return nil, httpx.NewPublicError("时区无效")
 	}
 	row, err := s.Repo.UpsertFeishuSub(ctx, userID,
-		flag(body["personalEnabled"]), flag(body["groupEnabled"]),
+		boolFlagWithFallback(body, "personalEnabled", defPersonalEnabled),
+		boolFlagWithFallback(body, "groupEnabled", defGroupEnabled),
 		personalWH, groupWH,
 		pushTime, tz)
 	if err != nil {
 		return nil, err
 	}
-	return serializeFeishu(row), nil
+	return s.serializeFeishu(row), nil
 }
 
 func (s *Service) TestFeishu(ctx context.Context, userID int, channel string) (*FeishuTestResult, error) {
+	if userID <= 0 {
+		return nil, httpx.NewPublicError("无法识别当前用户")
+	}
 	row, err := s.Repo.GetFeishuSub(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
 	if row == nil {
-		return nil, fmt.Errorf("请先保存订阅配置")
+		return nil, httpx.NewPublicError("请先保存订阅配置")
 	}
-	webhook := ""
+	stored := ""
 	if channel == "personal" {
-		if row.PersonalWebhook.Valid {
-			webhook = row.PersonalWebhook.String
-		}
-	} else if row.GroupWebhook.Valid {
-		webhook = row.GroupWebhook.String
+		stored = nullStrVal(row.PersonalWebhook)
+	} else {
+		stored = nullStrVal(row.GroupWebhook)
 	}
+	webhook := s.decryptFeishuWebhook(stored)
 	if webhook == "" {
-		return nil, fmt.Errorf("该渠道未配置 Webhook")
+		return nil, httpx.NewPublicError("该渠道未配置 Webhook")
 	}
 	if err := ValidateFeishuWebhook(webhook); err != nil {
-		return nil, err
+		return nil, httpx.NewPublicError(err.Error())
 	}
 	payload := buildFeishuTestCard()
-	ok, msg := postFeishu(ctx, webhook, payload)
+	ok, msg := s.postFeishu(ctx, webhook, payload)
 	if !ok {
-		return nil, fmt.Errorf("%s", msg)
+		return nil, httpx.NewPublicError(sanitizeFeishuError(msg, webhook))
 	}
 	return &FeishuTestResult{OK: true, Message: "测试卡片已发送"}, nil
 }
@@ -215,14 +325,25 @@ func nullStrVal(v sql.NullString) string {
 	return ""
 }
 
-func serializeFeishu(row *FeishuSub) *FeishuConfigView {
+func (s *Service) serializeFeishu(row *FeishuSub) *FeishuConfigView {
+	if row == nil {
+		return &FeishuConfigView{
+			PersonalEnabled: false, GroupEnabled: false,
+			PersonalWebhook: "", GroupWebhook: "",
+			PersonalWebhookConfigured: false, GroupWebhookConfigured: false,
+			PushTime: "18:30", Timezone: "Asia/Shanghai",
+		}
+	}
+	plainPersonal := s.decryptFeishuWebhook(nullStrVal(row.PersonalWebhook))
+	plainGroup := s.decryptFeishuWebhook(nullStrVal(row.GroupWebhook))
 	return &FeishuConfigView{
 		SubID: row.SubID, UserID: row.UserID,
 		PersonalEnabled: row.PersonalEnabled == "1", GroupEnabled: row.GroupEnabled == "1",
-		PersonalWebhook: nullStrVal(row.PersonalWebhook), GroupWebhook: nullStrVal(row.GroupWebhook),
+		PersonalWebhook: MaskFeishuWebhook(plainPersonal), GroupWebhook: MaskFeishuWebhook(plainGroup),
+		PersonalWebhookConfigured: plainPersonal != "", GroupWebhookConfigured: plainGroup != "",
 		PushTime: row.PushTime, Timezone: row.Timezone,
 		LastPersonalKey: nullStrVal(row.LastPersonalKey), LastGroupKey: nullStrVal(row.LastGroupKey),
-		LastError: nullStrVal(row.LastError),
+		LastError: sanitizeFeishuError(nullStrVal(row.LastError), plainPersonal, plainGroup),
 	}
 }
 
@@ -246,8 +367,8 @@ func buildFeishuTestCard() map[string]interface{} {
 	}
 }
 
-// postFeishu 使用带超时、禁重定向、拒绝内网的专用客户端（S4/R5c），不回显底层错误与响应体。
-func postFeishu(ctx context.Context, webhook string, payload map[string]interface{}) (bool, string) {
+// postFeishu 使用带超时、禁重定向、拒绝内网的专用客户端（S4/R5c），不回显完整 Webhook 与敏感响应体。
+func (s *Service) postFeishu(ctx context.Context, webhook string, payload map[string]interface{}) (bool, string) {
 	if err := ValidateFeishuWebhook(webhook); err != nil || strings.TrimSpace(webhook) == "" {
 		return false, "Webhook 地址不合法"
 	}
@@ -257,18 +378,25 @@ func postFeishu(ctx context.Context, webhook string, payload map[string]interfac
 		return false, "Webhook 地址不合法"
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := feishuHTTPClient.Do(req)
+	resp, err := s.feishuClient().Do(req)
 	if err != nil {
 		return false, "推送失败：无法连接飞书服务"
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var data map[string]interface{}
 	_ = json.Unmarshal(readLimited(resp.Body, 64<<10), &data)
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return false, fmt.Sprintf("推送失败：飞书服务返回重定向(HTTP %d)", resp.StatusCode)
+	}
 	if resp.StatusCode >= 400 {
-		return false, fmt.Sprintf("HTTP %d", resp.StatusCode)
+		return false, fmt.Sprintf("飞书返回错误(HTTP %d)", resp.StatusCode)
 	}
 	if code, ok := data["code"].(float64); ok && int(code) != 0 {
-		return false, str(data["msg"])
+		m := strings.TrimSpace(str(data["msg"]))
+		if m == "" {
+			m = fmt.Sprintf("code=%d", int(code))
+		}
+		return false, sanitizeFeishuError("飞书推送被拒绝: "+m, webhook)
 	}
 	return true, "ok"
 }

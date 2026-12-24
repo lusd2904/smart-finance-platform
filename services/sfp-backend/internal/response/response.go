@@ -66,6 +66,14 @@ func Forbidden(w http.ResponseWriter, msg string) {
 	write(w, envelope{Code: 403, Msg: msg, Success: false, Time: timeutil.NowBeijingRFC()})
 }
 
+func BadRequest(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(envelope{
+		Code: 400, Msg: msg, Success: false, Time: timeutil.NowBeijingRFC(),
+	})
+}
+
 func Error(w http.ResponseWriter, msg string) {
 	write(w, envelope{Code: 500, Msg: msg, Success: false, Time: timeutil.NowBeijingRFC()})
 }

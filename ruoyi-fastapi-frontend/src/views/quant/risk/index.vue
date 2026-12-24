@@ -7,8 +7,8 @@
       </div>
       <div>
         <el-button type="primary" :loading="loading" icon="Refresh" @click="loadData">刷新</el-button>
-        <el-button @click="$router.push('/trade/risk')">完整风控</el-button>
-        <el-button @click="$router.push('/quant/strategy')">策略中心</el-button>
+        <el-button @click="$router.push('/trade/account/risk')">完整风控</el-button>
+        <el-button @click="$router.push('/trade/strategy/strategy')">策略中心</el-button>
       </div>
     </div>
 
@@ -20,6 +20,14 @@
         </div>
       </el-col>
     </el-row>
+    <el-alert
+      v-if="hasMlAlert"
+      type="error"
+      show-icon
+      :closable="false"
+      :title="`ML 模型漂移告警：最近趋势中检测到 ${mlDriftStats.severe} 条严重漂移/概念漂移、${mlDriftStats.gateFailed} 条门控失败，请复核模型参数与特征稳定性。`"
+      class="mb16"
+    />
     <el-alert
       v-if="riskDataUnavailable"
       type="warning"
@@ -122,15 +130,31 @@
           <el-table v-if="mlTrendRows.length" :data="mlTrendRows" size="small">
             <el-table-column prop="asOf" label="日期" width="110" />
             <el-table-column prop="market" label="市场" width="70" />
-            <el-table-column prop="psiMax" label="PSI" width="85" />
-            <el-table-column prop="rankIcMean" label="RankIC" width="90" />
-            <el-table-column label="概念漂移" width="100">
-              <template #default="{ row }">{{ row.conceptDrift ? '是' : '否' }}</template>
+            <el-table-column label="PSI" width="85" align="right">
+              <template #default="{ row }">{{ fmtNum(row.psiMax, 3) }}</template>
             </el-table-column>
-            <el-table-column label="门控" width="90">
-              <template #default="{ row }">{{ row.gatePassed === true ? '通过' : row.gatePassed === false ? '失败' : '未知' }}</template>
+            <el-table-column label="RankIC" width="90" align="right">
+              <template #default="{ row }">{{ fmtNum(row.rankIcMean, 4) }}</template>
             </el-table-column>
-            <el-table-column prop="status" label="漂移状态" min-width="100" />
+            <el-table-column label="概念漂移" width="90" align="center">
+              <template #default="{ row }">
+                <el-tag v-if="toBool(row.conceptDrift) === true" size="small" type="danger" effect="plain">是</el-tag>
+                <span v-else-if="toBool(row.conceptDrift) === false">否</span>
+                <span v-else>--</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="门控" width="85" align="center">
+              <template #default="{ row }">
+                <el-tag v-if="toBool(row.gatePassed) === true" size="small" type="success" effect="plain">通过</el-tag>
+                <el-tag v-else-if="toBool(row.gatePassed) === false" size="small" type="danger" effect="plain">失败</el-tag>
+                <span v-else>未知</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="漂移状态" min-width="100">
+              <template #default="{ row }">
+                <el-tag size="small" :type="driftStatusTone(row)" effect="plain">{{ driftStatusLabel(row) }}</el-tag>
+              </template>
+            </el-table-column>
           </el-table>
           <el-empty v-else :description="mlTrendError ? `ML 漂移趋势加载失败：${mlTrendError}` : '暂无模型漂移趋势'" :image-size="50">
             <el-button v-if="mlTrendError" size="small" type="primary" plain @click="loadData">重新加载</el-button>
@@ -172,17 +196,36 @@
           <span>最近策略信号</span>
           <div class="header-right">
             <el-button v-if="signalsError" link type="primary" size="small" @click="loadData">重试</el-button>
-            <el-button link type="primary" @click="$router.push('/quant/scan-result')">扫描结果</el-button>
+            <el-button link type="primary" @click="$router.push('/trade/research/scan-result')">扫描结果</el-button>
           </div>
         </div>
       </template>
       <el-table v-if="signals.length" :data="signals" stripe>
-        <el-table-column prop="runId" label="运行ID" width="120" />
-        <el-table-column prop="cycleId" label="周期" width="110" />
-        <el-table-column prop="strategyProfile" label="策略配置" width="150" />
-        <el-table-column prop="symbolsCount" label="标的数" width="90" />
-        <el-table-column prop="signalCount" label="信号数" width="90" />
-        <el-table-column prop="createTime" label="运行时间" width="170" />
+        <el-table-column :label="isPerSymbolSignals ? '编号' : '运行ID'" width="100">
+          <template #default="{ row }">{{ row.runId ?? row.id ?? '--' }}</template>
+        </el-table-column>
+        <el-table-column :label="isPerSymbolSignals ? '标的' : '周期'" min-width="120">
+          <template #default="{ row }">{{ row.cycleId || row.symbol || '--' }}</template>
+        </el-table-column>
+        <el-table-column label="策略配置" width="130">
+          <template #default="{ row }">{{ profileLabel(row.strategyProfile || row.profile) }}</template>
+        </el-table-column>
+        <el-table-column :label="isPerSymbolSignals ? '信号' : '标的数'" width="100" align="center">
+          <template #default="{ row }">
+            <template v-if="row.symbolsCount != null">{{ row.symbolsCount }}</template>
+            <el-tag v-else-if="row.signal" size="small" :type="signalTagType(row.signal)" effect="plain">{{ signalLabel(row.signal) }}</el-tag>
+            <span v-else>--</span>
+          </template>
+        </el-table-column>
+        <el-table-column :label="isPerSymbolSignals ? '评分' : '信号数'" width="100" align="right">
+          <template #default="{ row }">{{ row.signalCount != null ? row.signalCount : (row.score != null ? fmtNum(row.score) : '--') }}</template>
+        </el-table-column>
+        <el-table-column v-if="isPerSymbolSignals" label="说明" min-width="180" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.reason || '--' }}</template>
+        </el-table-column>
+        <el-table-column label="运行时间" width="170">
+          <template #default="{ row }">{{ row.createTime || '--' }}</template>
+        </el-table-column>
       </el-table>
       <el-empty v-else-if="!loading" :description="signalsError ? `策略信号加载失败：${signalsError}` : '暂无信号，请先运行策略扫描'">
         <el-button v-if="signalsError" size="small" type="primary" plain @click="loadData">重新加载</el-button>
@@ -218,7 +261,93 @@ const signalsError = ref('')
 
 const latestReq = useLatestRequest()
 
-const riskDataUnavailable = computed(() => Boolean(eventsError.value || governanceError.value))
+function toBool(v) {
+  if (typeof v === 'boolean') return v
+  if (typeof v === 'number') return v !== 0
+  if (v == null || v === '') return null
+  const s = String(v).trim().toLowerCase()
+  if (s === '1' || s === 'true' || s === 'yes') return true
+  if (s === '0' || s === 'false' || s === 'no') return false
+  return null
+}
+
+function driftStatusLabel(row) {
+  const raw = String(row?.status || '').trim()
+  if (raw) {
+    const map = {
+      ok: '正常',
+      normal: '正常',
+      healthy: '正常',
+      warn: '轻度漂移',
+      warning: '轻度漂移',
+      drift: '严重漂移',
+      severe: '严重漂移',
+      severe_drift: '严重漂移',
+      critical: '严重漂移',
+      failed: '门控失败',
+      gate_failed: '门控失败'
+    }
+    return map[raw.toLowerCase()] || raw
+  }
+  const psi = Number(row?.psiMax)
+  const drift = toBool(row?.conceptDrift)
+  const gate = toBool(row?.gatePassed)
+  if ((Number.isFinite(psi) && psi >= 0.25) || drift === true) return '严重漂移'
+  if (gate === false) return '门控失败'
+  if (Number.isFinite(psi) && psi >= 0.1) return '轻度漂移'
+  return '正常'
+}
+
+function driftStatusTone(row) {
+  const lbl = driftStatusLabel(row)
+  if (/严重|失败|危|fail|severe|critical|drift/i.test(lbl)) return 'danger'
+  if (/轻度|警|warn/i.test(lbl)) return 'warning'
+  return 'success'
+}
+
+function profileLabel(code) {
+  const map = { conservative: '保守型', balanced: '均衡型', aggressive: '激进型' }
+  return map[String(code || '').toLowerCase()] || code || '--'
+}
+
+function signalLabel(sig) {
+  const s = String(sig || '').toUpperCase()
+  if (s === 'BUY' || s === 'STRONG_BUY') return '买入'
+  if (s === 'SELL' || s === 'STRONG_SELL') return '卖出'
+  if (s === 'HOLD' || s === 'NEUTRAL') return '观望'
+  return sig || '--'
+}
+
+function signalTagType(sig) {
+  const s = String(sig || '').toUpperCase()
+  if (s.includes('BUY')) return 'danger'
+  if (s.includes('SELL')) return 'success'
+  return 'info'
+}
+
+const isPerSymbolSignals = computed(() =>
+  signals.value.some((r) => r && (r.symbol != null || r.profile != null || (r.id != null && r.runId == null)))
+)
+
+const mlDriftStats = computed(() => {
+  let severe = 0
+  let gateFailed = 0
+  for (const row of mlTrendRows.value) {
+    const psi = Number(row?.psiMax)
+    const drift = toBool(row?.conceptDrift)
+    const gate = toBool(row?.gatePassed)
+    const st = String(row?.status || '')
+    if (gate === false) gateFailed += 1
+    if ((Number.isFinite(psi) && psi >= 0.25) || drift === true || /severe|critical|drift/i.test(st)) {
+      severe += 1
+    }
+  }
+  return { severe, gateFailed }
+})
+
+const hasMlAlert = computed(() => mlDriftStats.value.severe > 0 || mlDriftStats.value.gateFailed > 0)
+
+const riskDataUnavailable = computed(() => Boolean(eventsError.value || governanceError.value || mlTrendError.value))
 const hasGovernanceRecords = computed(() =>
   Boolean((governance.value.rollout || []).length || (governance.value.sentimentEvaluations || []).length || (governance.value.universe || []).length)
 )
@@ -226,27 +355,45 @@ const governanceDegraded = computed(() =>
   Boolean(
     governance.value.degraded ||
     governance.value.ab?.degraded ||
-    governance.value.rollout?.some(row => row.gatePassed === false) ||
+    governance.value.rollout?.some(row => toBool(row.gatePassed) === false) ||
     /degrad|fallback|降级/i.test(String(governance.value.status || governance.value.state || ''))
   )
 )
 
 const cards = computed(() => {
+  let driftCardVal = '监控中'
+  let driftCardTone = 't-green'
+  if (governanceError.value && mlTrendError.value) {
+    driftCardVal = '未知'
+    driftCardTone = 't-red'
+  } else if (mlDriftStats.value.severe > 0) {
+    driftCardVal = '严重漂移'
+    driftCardTone = 't-red'
+  } else if (mlDriftStats.value.gateFailed > 0) {
+    driftCardVal = '门控失败'
+    driftCardTone = 't-red'
+  } else if (governanceDegraded.value) {
+    driftCardVal = '需关注'
+    driftCardTone = 't-red'
+  } else if (governanceError.value || mlTrendError.value) {
+    driftCardVal = '部分异常'
+    driftCardTone = 't-red'
+  }
   return [
     { label: '组合 CVaR95', value: governanceError.value ? '未知' : fmtRisk(governance.value.cvar95 ?? governance.value.portfolio?.cvar95), tone: 't-blue' },
     { label: 'Regime', value: governanceError.value ? '未知' : (governance.value.regime || governance.value.portfolio?.regime || '--'), tone: 't-purple' },
     { label: '24h 高危熔断', value: eventsError.value ? '未知' : circuitRows.value.length, tone: 't-red' },
-    { label: '模型漂移状态', value: governanceError.value ? '未知' : governanceDegraded.value ? '需关注' : '监控中', tone: governanceDegraded.value ? 't-red' : 't-green' }
+    { label: '模型漂移状态', value: driftCardVal, tone: driftCardTone }
   ]
 })
 
 function fmtRisk(v) {
   return fmtRatioAsPct(v, 2)
 }
-function fmtNum(v) {
+function fmtNum(v, digits = 2) {
   if (v == null || v === '') return '--'
   const n = Number(v)
-  return Number.isFinite(n) ? n.toFixed(2) : '--'
+  return Number.isFinite(n) ? n.toFixed(digits) : '--'
 }
 function rowsOf(res) {
   const d = res?.data
@@ -280,7 +427,9 @@ async function loadData() {
     macroError.value = errText(macroResult)
     falsificationError.value = errText(falsificationResult)
 
-    signals.value = histResult.status === 'fulfilled' ? (histResult.value?.rows || []) : []
+    signals.value = histResult.status === 'fulfilled'
+      ? (histResult.value?.rows || histResult.value?.data?.rows || (Array.isArray(histResult.value?.data) ? histResult.value.data : []))
+      : []
     circuitRows.value = eventsResult.status === 'fulfilled'
       ? expandEventClusterImpacts(rowsOf(eventsResult.value), { onlyHighRisk: true })
       : []

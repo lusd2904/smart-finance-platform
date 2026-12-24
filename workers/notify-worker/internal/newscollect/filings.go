@@ -1,23 +1,82 @@
 package newscollect
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	secUserAgent = "SmartFinancePlatform/1.0 (research@smartfinance.local)"
+	secUserAgent = "SmartFinancePlatform/1.0 (contact@sfp.luapi.top)"
 	filingLimit  = 30
 )
+
+func effectiveSECUserAgent() string {
+	if custom := strings.TrimSpace(os.Getenv("SEC_USER_AGENT")); custom != "" {
+		return custom
+	}
+	return secUserAgent
+}
+
+// latin1UTF8Reader translates ISO-8859-1 / Latin-1 single-byte streams into UTF-8
+// so encoding/xml can decode SEC EDGAR Atom feeds declaring encoding="ISO-8859-1".
+type latin1UTF8Reader struct {
+	r   io.Reader
+	buf []byte
+}
+
+func (l *latin1UTF8Reader) Read(p []byte) (int, error) {
+	if len(l.buf) > 0 {
+		n := copy(p, l.buf)
+		l.buf = l.buf[n:]
+		return n, nil
+	}
+	raw := make([]byte, max(1, len(p)/2))
+	n, err := l.r.Read(raw)
+	if n > 0 {
+		out := make([]byte, 0, n*2)
+		for _, b := range raw[:n] {
+			out = utf8.AppendRune(out, rune(b))
+		}
+		copied := copy(p, out)
+		if copied < len(out) {
+			l.buf = append(l.buf[:0], out[copied:]...)
+		}
+		return copied, err
+	}
+	return 0, err
+}
+
+func secXMLCharsetReader(charset string, input io.Reader) (io.Reader, error) {
+	switch strings.ToLower(strings.TrimSpace(charset)) {
+	case "iso-8859-1", "iso8859-1", "latin1", "latin-1", "windows-1252", "cp1252":
+		return &latin1UTF8Reader{r: input}, nil
+	case "us-ascii", "ascii", "utf-8", "utf8", "":
+		return input, nil
+	default:
+		return &latin1UTF8Reader{r: input}, nil
+	}
+}
+
+func newSECXMLDecoder(body []byte) *xml.Decoder {
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	dec.CharsetReader = secXMLCharsetReader
+	dec.Strict = false
+	return dec
+}
 
 var (
 	secCIKMu     sync.Mutex
@@ -42,9 +101,10 @@ var form4TransactionRE = regexp.MustCompile(`(?is)<transactioncode>\s*([A-Z])\s*
 var secHrefRE = regexp.MustCompile(`(?i)href=["']([^"']+)["']`)
 var secClassificationRE = regexp.MustCompile(`\[(?:Form4:[^\]]+|8-K[^\]]+)\]`)
 var transactionTextRE = regexp.MustCompile(`(?i)(?:transactioncode|transaction code|\bcode)\s*[:=]?\s*[<\w/]*\s*([PSMFA])\b`)
+var secFiledDateRE = regexp.MustCompile(`(?i)\bfiled\s*:\s*(\d{4}-\d{2}-\d{2})\b`)
 
 func loadCIKTickersHTTP(ctx context.Context, c *Client) (map[string]string, error) {
-	body, err := c.getWithUA(ctx, "https://www.sec.gov/files/company_tickers.json", "https://www.sec.gov/", secUserAgent)
+	body, err := c.getWithUA(ctx, "https://www.sec.gov/files/company_tickers.json", "https://www.sec.gov/", effectiveSECUserAgent())
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +179,7 @@ func (c *Client) fetchSECEdgar(ctx context.Context) ([]Item, error) {
 			lastErr = err
 			continue
 		}
-		req.Header.Set("User-Agent", secUserAgent)
+		req.Header.Set("User-Agent", effectiveSECUserAgent())
 		req.Header.Set("Accept", "application/atom+xml,application/xml,text/xml")
 		body, err := c.do(req)
 		if err != nil {
@@ -141,7 +201,8 @@ func parseSECEdgarAtom(body []byte, formType string) []Item {
 
 func parseSECEdgarAtomWithMap(body []byte, formType string, tickers map[string]string) []Item {
 	var feed secAtomFeed
-	if err := xml.Unmarshal(body, &feed); err != nil {
+	if err := newSECXMLDecoder(body).Decode(&feed); err != nil {
+		slog.Warn("sec_edgar atom xml decode failed", "form", formType, "err", err)
 		return nil
 	}
 	label := formType
@@ -157,6 +218,12 @@ func parseSECEdgarAtomWithMap(body []byte, formType string, tickers map[string]s
 		content := StripHTML(e.Summary)
 		if content == "" {
 			content = ttl
+		}
+		pubTime := ParseTime(e.Updated)
+		if pubTime.IsZero() {
+			if fm := secFiledDateRE.FindStringSubmatch(content); len(fm) == 2 {
+				pubTime = ParseTime(fm[1])
+			}
 		}
 		ticker := ""
 		if m := cikRE.FindStringSubmatch(ttl); len(m) == 2 {
@@ -183,7 +250,7 @@ func parseSECEdgarAtomWithMap(body []byte, formType string, tickers map[string]s
 			Title:    title,
 			Content:  Truncate(content, contentMax),
 			URL:      strings.TrimSpace(e.Link.Href),
-			PubTime:  ParseTime(e.Updated),
+			PubTime:  pubTime,
 			UniqHash: MakeHash("sec_edgar", idKey),
 		})
 	}
@@ -267,7 +334,7 @@ func classifyForm4XML(body []byte) string {
 }
 
 func form4StructuredMarker(body []byte) string {
-	decoder := xml.NewDecoder(strings.NewReader(string(body)))
+	decoder := newSECXMLDecoder(body)
 	var owner, title, code, sharesRaw, priceRaw string
 	stack := make([]string, 0, 16)
 	for {
@@ -357,7 +424,8 @@ func enrichSECItems(ctx context.Context, c *Client, items []Item) []Item {
 			continue
 		}
 		idxCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		body, err := c.getWithUA(idxCtx, items[i].URL, "https://www.sec.gov/", secUserAgent)
+		ua := effectiveSECUserAgent()
+		body, err := c.getWithUA(idxCtx, items[i].URL, "https://www.sec.gov/", ua)
 		count++
 		if err != nil || len(body) == 0 {
 			cancel()
@@ -366,7 +434,7 @@ func enrichSECItems(ctx context.Context, c *Client, items []Item) []Item {
 		if strings.Contains(items[i].Title, "[SEC Form 4") {
 			detail := secDetailURL(items[i].URL, body, true)
 			if detail != items[i].URL {
-				if detailBody, detailErr := c.getWithUA(idxCtx, detail, items[i].URL, secUserAgent); detailErr == nil && len(detailBody) > 0 {
+				if detailBody, detailErr := c.getWithUA(idxCtx, detail, items[i].URL, ua); detailErr == nil && len(detailBody) > 0 {
 					body = detailBody
 					items[i].URL = detail
 				}
@@ -376,7 +444,7 @@ func enrichSECItems(ctx context.Context, c *Client, items []Item) []Item {
 		} else {
 			detail := secDetailURL(items[i].URL, body, false)
 			if detail != items[i].URL {
-				if detailBody, detailErr := c.getWithUA(idxCtx, detail, items[i].URL, secUserAgent); detailErr == nil && len(detailBody) > 0 {
+				if detailBody, detailErr := c.getWithUA(idxCtx, detail, items[i].URL, ua); detailErr == nil && len(detailBody) > 0 {
 					body = detailBody
 					items[i].URL = detail
 				}

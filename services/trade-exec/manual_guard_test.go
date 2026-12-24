@@ -118,7 +118,7 @@ func TestEvaluateManualOrderRejectsMarketSuffixConflict(t *testing.T) {
 		{Symbol: "AAPL.US", Side: "buy", Quantity: 1, Price: 100, Market: "", Settings: UserSettings{DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.1}, Fx: fx},
 		{Symbol: "AAPL.US", Side: "buy", Quantity: 1, Price: 100, Market: "US", Settings: UserSettings{DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.1}, Fx: fx},
 		{Symbol: "BRK.B", Side: "buy", Quantity: 1, Price: 100, Market: "US", Settings: UserSettings{DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.1}, Fx: fx},
-		{Symbol: "600519.SH", Side: "buy", Quantity: 1, Price: 100, Market: "CN", Settings: UserSettings{DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.1}, Fx: fx},
+		{Symbol: "600519.SH", Side: "buy", Quantity: 100, Price: 100, Market: "CN", Settings: UserSettings{DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.2}, Fx: fx},
 	}
 	for _, in := range okCases {
 		res := EvaluateManualOrder(acc, nil, nil, in, 100)
@@ -181,5 +181,60 @@ func TestEvaluateManualOrderEnforcesDailyOrderCountLimit(t *testing.T) {
 	}, 100)
 	if mergedBlock.OK || !mergedBlock.Blocked {
 		t.Fatalf("expected merged TodayExposure order count to block manual buy, got %+v", mergedBlock)
+	}
+}
+
+func TestEvaluateManualOrderCNBoardLotAndFractionalValidation(t *testing.T) {
+	fx := FxRates{USDHKD: 7.8, USDCNY: 7.2}
+	acc := Account{
+		Configured: true,
+		Balances:   []Balance{{Currency: "USD", NetAssets: 100000, AvailableCash: 100000}},
+	}
+
+	// Fractional quantity and negative price must be blocked.
+	if res := EvaluateManualOrder(acc, nil, nil, ManualEvalInput{
+		Symbol: "AAPL", Side: "buy", Quantity: 1.5, Price: 100, Market: "US",
+		Settings: UserSettings{DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.1}, Fx: fx,
+	}, 100); res.OK {
+		t.Fatalf("fractional quantity must be rejected, got %+v", res)
+	}
+	if res := EvaluateManualOrder(acc, nil, nil, ManualEvalInput{
+		Symbol: "AAPL", Side: "buy", Quantity: 10, Price: -10.5, Market: "US",
+		Settings: UserSettings{DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.1}, Fx: fx,
+	}, 100); res.OK {
+		t.Fatalf("negative price must be rejected, got %+v", res)
+	}
+
+	// CN BUY: 150 shares rejected, 100 shares allowed.
+	if res := EvaluateManualOrder(acc, nil, nil, ManualEvalInput{
+		Symbol: "000700", Side: "buy", Quantity: 150, Price: 20, Market: "CN",
+		Settings: UserSettings{DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.1}, Fx: fx,
+	}, 20); res.OK || !res.Blocked {
+		t.Fatalf("CN buy 150 shares must be rejected, got %+v", res)
+	}
+	if res := EvaluateManualOrder(acc, nil, nil, ManualEvalInput{
+		Symbol: "000700", Side: "buy", Quantity: 100, Price: 20, Market: "CN",
+		Settings: UserSettings{DailyBuyRatio: 0.2, MaxSymbolPositionPct: 0.1}, Fx: fx,
+	}, 20); !res.OK {
+		t.Fatalf("CN buy 100 shares should pass, got %+v", res)
+	}
+
+	// CN SELL: partial odd-lot (150 of 300) rejected; full odd-lot liquidation (150 of 150) allowed; board-lot sell (200 of 300) allowed.
+	pos300 := []Position{{Symbol: "000700.SZ", Quantity: 300, AvailableQuantity: 300, Currency: "CNY"}}
+	if res := EvaluateManualOrder(acc, pos300, nil, ManualEvalInput{
+		Symbol: "000700", Side: "sell", Quantity: 150, Price: 20, Market: "CN", Fx: fx,
+	}, 20); res.OK || !res.Blocked {
+		t.Fatalf("CN partial odd-lot sell 150/300 must be rejected, got %+v", res)
+	}
+	if res := EvaluateManualOrder(acc, pos300, nil, ManualEvalInput{
+		Symbol: "000700", Side: "sell", Quantity: 200, Price: 20, Market: "CN", Fx: fx,
+	}, 20); !res.OK {
+		t.Fatalf("CN board-lot sell 200/300 should pass, got %+v", res)
+	}
+	pos150 := []Position{{Symbol: "000700.SZ", Quantity: 150, AvailableQuantity: 150, Currency: "CNY"}}
+	if res := EvaluateManualOrder(acc, pos150, nil, ManualEvalInput{
+		Symbol: "000700", Side: "sell", Quantity: 150, Price: 20, Market: "CN", Fx: fx,
+	}, 20); !res.OK {
+		t.Fatalf("CN full odd-lot liquidation 150/150 should pass, got %+v", res)
 	}
 }

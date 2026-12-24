@@ -27,10 +27,14 @@
       </div>
       <div v-if="sum" class="rk-sum">
         <span><b class="mono">{{ sum.count }}</b> 只标的<span v-if="sum.totalPicks && sum.totalPicks > sum.count" class="rk-muted">（共 {{ sum.totalPicks }} 次推荐）</span></span>
-        <span>平均收益 <b class="mono" :class="cls(sum.avgReturn)">{{ pct(sum.avgReturn) }}</b></span>
+        <el-tooltip content="毛收益：以推荐日（T0）收盘价为入场基准，未扣手续费与滑点" placement="top">
+          <span>平均毛收益(T0收) <b class="mono" :class="cls(sum.avgReturn)">{{ pct(sum.avgReturn) }}</b></span>
+        </el-tooltip>
         <span>胜率 <b class="mono">{{ Math.round(sum.winRate || 0) }}%</b></span>
-        <span>平均超额 <b class="mono" :class="cls(sum.avgExcess)">{{ pct(sum.avgExcess) }}</b></span>
-        <span>平均净收益 <b class="mono" :class="cls(sum.avgNetReturn)">{{ pct(sum.avgNetReturn) }}</b></span>
+        <span>平均毛超额 <b class="mono" :class="cls(sum.avgExcess)">{{ pct(sum.avgExcess) }}</b></span>
+        <el-tooltip content="净收益：以次一交易日（T+1）开盘执行价为入场基准并扣除手续费与滑点，仅计入具备可成交开盘价的样本" placement="top">
+          <span>平均净收益(T+1开扣费) <b class="mono" :class="cls(sum.avgNetReturn)">{{ pct(sum.avgNetReturn) }}</b></span>
+        </el-tooltip>
         <span>净胜率 <b class="mono">{{ sum.netWinRate == null ? '--' : Math.round(sum.netWinRate) + '%' }}</b></span>
         <span>平均净超额 <b class="mono" :class="cls(sum.avgNetExcess)">{{ pct(sum.avgNetExcess) }}</b></span>
         <span>跑赢指数 <b class="mono">{{ Math.round(sum.excessWinRate || 0) }}%</b></span>
@@ -60,21 +64,36 @@
         <el-table-column prop="lastClose" label="最新收盘" width="130" align="right" sortable :sort-method="byNum('lastClose')">
           <template #default="{ row }"><span class="mono">{{ fmt(row.lastClose) }}</span><div class="rk-d">{{ row.lastDate || '' }}</div></template>
         </el-table-column>
-        <el-table-column prop="returnPct" label="涨跌幅" width="110" align="right" sortable :sort-method="byNum('returnPct')">
+        <el-table-column prop="returnPct" width="126" align="right" sortable :sort-method="byNum('returnPct')">
+          <template #header>
+            <el-tooltip content="以推荐日（T0）收盘价计算的毛涨跌幅，未扣交易费用" placement="top">
+              <span>毛涨跌幅(T0收)</span>
+            </el-tooltip>
+          </template>
           <template #default="{ row }"><b class="mono" :class="cls(row.returnPct)">{{ pct(row.returnPct) }}</b></template>
         </el-table-column>
-        <el-table-column prop="netReturnPct" label="净收益" width="100" align="right" sortable :sort-method="byNum('netReturnPct')"><template #default="{ row }"><span class="mono" :class="cls(row.netReturnPct)">{{ pct(row.netReturnPct) }}</span></template></el-table-column>
+        <el-table-column prop="netReturnPct" width="136" align="right" sortable :sort-method="byNum('netReturnPct')">
+          <template #header>
+            <el-tooltip content="以次一交易日（T+1）开盘执行价入场并扣除交易成本与滑点后的净收益" placement="top">
+              <span>净收益(T+1开扣费)</span>
+            </el-tooltip>
+          </template>
+          <template #default="{ row }"><span class="mono" :class="cls(row.netReturnPct)">{{ pct(row.netReturnPct) }}</span></template>
+        </el-table-column>
         <el-table-column prop="netExcessPct" label="净超额" width="100" align="right" sortable :sort-method="byNum('netExcessPct')"><template #default="{ row }"><span class="mono" :class="cls(row.netExcessPct)">{{ pct(row.netExcessPct) }}</span></template></el-table-column>
-        <el-table-column prop="execEntryPrice" label="执行入场价" width="115" align="right"><template #default="{ row }"><span class="mono">{{ fmt(row.execEntryPrice) }}</span></template></el-table-column>
+        <el-table-column prop="execEntryPrice" label="执行入场价(T+1)" width="128" align="right"><template #default="{ row }"><span class="mono">{{ fmt(row.execEntryPrice) }}</span></template></el-table-column>
         <el-table-column prop="days" label="持有天数" width="100" align="right" sortable :sort-method="byNum('days')" />
-        <el-table-column prop="excessPct" label="超额(对指数)" width="125" align="right" sortable :sort-method="byNum('excessPct')">
+        <el-table-column prop="excessPct" label="毛超额(对指数)" width="130" align="right" sortable :sort-method="byNum('excessPct')">
           <template #default="{ row }"><span class="mono" :class="cls(row.excessPct)">{{ pct(row.excessPct) }}</span></template>
         </el-table-column>
         <el-table-column label="备注" min-width="90">
           <template #default="{ row }"><el-tag v-if="row.flag" size="small" type="warning" effect="plain">{{ row.flag }}</el-tag><span v-else class="rk-muted">{{ row.recommendation || '' }}</span></template>
         </el-table-column>
       </el-table>
-      <div v-if="note" class="rk-muted rk-note">{{ note }}</div>
+      <div class="rk-muted rk-note">
+        口径注脚：毛收益/毛涨跌幅以推荐日（T0）收盘价为基准、未扣费用；净收益/净超额以次一交易日（T+1）开盘执行价为入场基准并扣除手续费与滑点（仅统计具备次日开盘价的样本）。因入场基准价与有效样本分母不同，平均净收益可能高于或低于平均毛收益。
+        <span v-if="note"> · {{ note }}</span>
+      </div>
     </el-card>
     <el-drawer v-model="historyOpen" :title="historyRow ? (historyRow.name || historyRow.symbol) + ' 推荐轨迹' : '推荐轨迹'" size="min(680px, 92vw)">
       <el-button type="primary" plain class="rk-drawer-link" @click="openQuote(historyRow)">查看个股行情</el-button>

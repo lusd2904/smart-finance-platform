@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	sharedcrypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
 	"github.com/lusd2904/smart-finance-platform/services/sfpshared/httpx"
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/timeutil"
 )
 
 const (
@@ -678,7 +679,7 @@ func (s *Service) TestBark(ctx context.Context, userID int) (*BarkTestResult, er
 		UserID:    userID,
 		Market:    "TEST",
 		Slot:      "test",
-		TradeDate: time.Now().UTC().Format("2006-01-02"),
+		TradeDate: timeutil.FormatDate(time.Now()),
 		DedupKey:  fmt.Sprintf("test:%d:%s", userID, strings.ReplaceAll(uuid.NewString(), "-", "")),
 		Title:     title,
 		Subtitle:  subtitle,

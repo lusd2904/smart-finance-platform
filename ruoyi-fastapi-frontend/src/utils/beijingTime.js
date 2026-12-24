@@ -39,25 +39,32 @@ function parseToDate(input) {
   const raw = String(input).trim()
   if (!raw) return null
 
-  const hasZone = /[zZ]$/.test(raw) || /[+-]\d{2}:?\d{2}$/.test(raw)
+  // 兼容带时区标记的 ISO / RFC3339 / RFC3339Nano / 空格分隔带偏移或 UTC/GMT 后缀串
+  const hasZone = /[zZ]$/.test(raw) || /[+-]\d{2}:?\d{2}$/.test(raw) || /\s+(?:UTC|GMT)$/i.test(raw)
   if (hasZone) {
-    const date = new Date(raw)
+    let normalized = raw
+      .replace(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+/, '$1-$2-$3T')
+      .replace(/\s+(?:UTC|GMT)$/i, 'Z')
+      .replace(/(\.\d{3})\d+(?=(?:[zZ]|[+-]\d{2}:?\d{2})$)/, '$1')
+      .replace(/([+-]\d{2})(\d{2})$/, '$1:$2')
+    const date = new Date(normalized)
     return Number.isNaN(date.getTime()) ? null : date
   }
 
+  // 无时区的朴素时间（如后端已转换的北京时间 YYYY-MM-DD HH:mm:ss 或 YYYY-MM-DD）：
+  // 严格按北京墙上时钟解释，绝不重复 +8h
   const matched = raw.match(
-    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\.\d+)?$/
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\.\d+)?)?$/
   )
   if (matched) {
-    const [, year, month, day, hour, minute, second] = matched
-    // 朴素时间按北京墙上时钟解释：先当成 UTC 再减 8 小时，格式化回上海即原数字
+    const [, year, month, day, hour = '0', minute = '0', second = '0'] = matched
     const date = new Date(Date.UTC(
       Number(year),
       Number(month) - 1,
       Number(day),
       Number(hour) - 8,
       Number(minute),
-      Number(second || 0)
+      Number(second)
     ))
     return Number.isNaN(date.getTime()) ? null : date
   }

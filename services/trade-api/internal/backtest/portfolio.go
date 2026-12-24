@@ -19,6 +19,10 @@ type PortfolioAssetInput struct {
 	Bars     []Kline
 }
 
+// PortfolioWarmupDays is the leading indicator warmup window excluded from portfolio
+// equity curve and performance metrics.
+const PortfolioWarmupDays = 20
+
 // PortfolioRequest configures multi-asset portfolio backtest simulation.
 type PortfolioRequest struct {
 	Days           int     `json:"days"`
@@ -26,6 +30,7 @@ type PortfolioRequest struct {
 	RebalanceDays  int     `json:"rebalanceDays"`
 	InitialCapital float64 `json:"initialCapital"`
 	SlippageBps    float64 `json:"slippageBps"`
+	RiskFreeRate   float64 `json:"riskFreeRate,omitempty"`
 	UseRegime      bool    `json:"useRegime"`
 	UseRiskParity  bool    `json:"useRiskParity"`
 }
@@ -75,9 +80,10 @@ type PortfolioSimResult struct {
 	Sortino            float64                    `json:"sortino"`
 	Calmar             float64                    `json:"calmar"`
 	Alpha              float64                    `json:"alpha"`
-	Beta               float64                    `json:"beta"`
+	Beta               *float64                   `json:"beta"`
 	InformationRatio   float64                    `json:"informationRatio"`
 	AnnualTurnover     float64                    `json:"annualTurnover"`
+	CVaR95             float64                    `json:"cvar95,omitempty"`
 	TotalCostUSD       float64                    `json:"totalCostUsd"`
 	AvgSlippageBps     float64                    `json:"avgSlippageBps"`
 	SkippedLimitDays   int                        `json:"skippedLimitDays"`
@@ -107,6 +113,9 @@ func normalizePortfolioReq(req PortfolioRequest) PortfolioRequest {
 		req.SlippageBps = 0
 	} else if req.SlippageBps > 200 {
 		req.SlippageBps = 200
+	}
+	if req.RiskFreeRate <= 0 {
+		req.RiskFreeRate = DefaultRiskFreeRate
 	}
 	return req
 }
@@ -217,8 +226,9 @@ func runPortfolioOnce(assets []PortfolioAssetInput, benchmark []Kline, req Portf
 	}
 	sort.Strings(dates)
 
-	if len(dates) > req.Days {
-		dates = dates[len(dates)-req.Days:]
+	warmup := PortfolioWarmupDays
+	if len(dates) > req.Days+warmup {
+		dates = dates[len(dates)-(req.Days+warmup):]
 	}
 	benchMap := make(map[string]Kline, len(benchmark))
 	for _, b := range benchmark {
@@ -262,11 +272,9 @@ func runPortfolioOnce(assets []PortfolioAssetInput, benchmark []Kline, req Portf
 	}
 
 	benchHist := make([]float64, 0, len(dates)+70)
-	benchStartVal := 0.0
 	for _, b := range benchmark {
 		if b.Date != "" && b.Date < startDate && b.Close > 0 {
 			benchHist = append(benchHist, b.Close)
-			benchStartVal = b.Close
 		}
 	}
 
@@ -283,11 +291,19 @@ func runPortfolioOnce(assets []PortfolioAssetInput, benchmark []Kline, req Portf
 	skippedLimit := 0
 	skippedSuspend := 0
 
-	equityCurve := make([]PortfolioEquityPoint, 0, len(dates))
-	portRets := make([]float64, 0, len(dates))
-	benchRets := make([]float64, 0, len(dates))
+	evalCap := len(dates) - warmup
+	if evalCap < 0 {
+		evalCap = 0
+	}
+	equityCurve := make([]PortfolioEquityPoint, 0, evalCap)
+	portRets := make([]float64, 0, evalCap)
+	benchRets := make([]float64, 0, evalCap)
+	benchValid := make([]bool, 0, evalCap)
+	equitySum := 0.0
 	prevEquity := req.InitialCapital
-	prevBench := benchStartVal
+	prevBench := 0.0
+	benchStartVal := 0.0
+	hasBenchData := false
 
 	for t, d := range dates {
 		// 1) T+1 Open 执行昨天收盘后生成的新目标权重
@@ -436,7 +452,40 @@ func runPortfolioOnce(assets []PortfolioAssetInput, benchmark []Kline, req Portf
 			}
 		}
 
+		benchToday := false
+		if bb, ok := benchMap[d]; ok && bb.Close > 0 {
+			benchToday = true
+			benchHist = append(benchHist, bb.Close)
+			if len(benchHist) > 120 {
+				benchHist = benchHist[len(benchHist)-120:]
+			}
+		}
+		curBench := prevBench
+		if len(benchHist) > 0 {
+			curBench = benchHist[len(benchHist)-1]
+		}
+
+		// 前 20 日预热期仅积累因子/波动率历史，不计入收益曲线、回撤和绩效指标。
+		if t < warmup {
+			prevBench = curBench
+			continue
+		}
+
 		equity := cash + posVal
+		if t == warmup {
+			peakEquity = equity
+			maxDD = 0.0
+			if curBench > 0 {
+				benchStartVal = curBench
+			}
+		}
+		if benchToday {
+			hasBenchData = true
+			if benchStartVal <= 0 && curBench > 0 {
+				benchStartVal = curBench
+			}
+		}
+
 		if equity > peakEquity {
 			peakEquity = equity
 		}
@@ -448,34 +497,24 @@ func runPortfolioOnce(assets []PortfolioAssetInput, benchmark []Kline, req Portf
 			maxDD = dd
 		}
 
-		if bb, ok := benchMap[d]; ok && bb.Close > 0 {
-			benchHist = append(benchHist, bb.Close)
-			if len(benchHist) > 120 {
-				benchHist = benchHist[len(benchHist)-120:]
-			}
-			if benchStartVal <= 0 {
-				benchStartVal = bb.Close
-			}
-		}
-		curBench := prevBench
-		if len(benchHist) > 0 {
-			curBench = benchHist[len(benchHist)-1]
-		}
 		benchEquity := req.InitialCapital
 		if benchStartVal > 0 && curBench > 0 {
 			benchEquity = req.InitialCapital * (curBench / benchStartVal)
 		}
 
-		if t > 0 && prevEquity > 0 {
+		if t > warmup && prevEquity > 0 {
 			portRets = append(portRets, equity/prevEquity-1.0)
-			if prevBench > 0 && curBench > 0 {
+			if benchToday && prevBench > 0 && curBench > 0 {
 				benchRets = append(benchRets, curBench/prevBench-1.0)
+				benchValid = append(benchValid, true)
 			} else {
 				benchRets = append(benchRets, 0)
+				benchValid = append(benchValid, false)
 			}
 		}
 		prevEquity = equity
 		prevBench = curBench
+		equitySum += equity
 
 		// 3) 市场 Regime 识别（默认全市场均价序列兜底）与换仓日生成 T+1 目标权重
 		regimeLabel := string(factor.RegimeLowVolTrend)
@@ -508,8 +547,7 @@ func runPortfolioOnce(assets []PortfolioAssetInput, benchmark []Kline, req Portf
 		})
 
 		// 每个调仓周期或首日准备下一交易日权重
-		warmup := 20
-		if t >= warmup && ((t-warmup)%req.RebalanceDays == 0) {
+		if (t-warmup)%req.RebalanceDays == 0 {
 			nextW := computeTargetPortfolioWeights(assets, histCloses, histRets, expMult, req.UseRiskParity)
 			if len(nextW) > 0 {
 				pendingWeights = nextW
@@ -518,27 +556,39 @@ func runPortfolioOnce(assets []PortfolioAssetInput, benchmark []Kline, req Portf
 		}
 	}
 
-	finalEq := equityCurve[len(equityCurve)-1].Equity
-	retPct := round4((finalEq/req.InitialCapital - 1.0) * 100)
-	nDays := len(dates)
-	annRet := 0.0
-	if nDays > 1 && finalEq > 0 {
-		annRet = round4((math.Pow(finalEq/req.InitialCapital, 252.0/float64(nDays)) - 1.0) * 100)
-	}
-	benchRet := 0.0
-	if len(equityCurve) > 0 && req.InitialCapital > 0 {
-		benchRet = round4((equityCurve[len(equityCurve)-1].Benchmark/req.InitialCapital - 1.0) * 100)
+	if len(equityCurve) == 0 {
+		return PortfolioSimResult{OK: false, Message: "剔除预热期后可用交易日不足"}
 	}
 
-	sharpe, sortino, alpha, beta, infoRatio := computePortfolioStats(portRets, benchRets)
+	nDays := len(equityCurve)
+	startEq := equityCurve[0].Equity
+	if startEq <= 0 {
+		startEq = req.InitialCapital
+	}
+	finalEq := equityCurve[nDays-1].Equity
+	retPct := round4((finalEq/startEq - 1.0) * 100)
+	annRet := 0.0
+	if nDays > 1 && finalEq > 0 {
+		annRet = round4((math.Pow(finalEq/startEq, 252.0/float64(nDays)) - 1.0) * 100)
+	}
+	benchRet := 0.0
+	if hasBenchData && req.InitialCapital > 0 {
+		benchRet = round4((equityCurve[nDays-1].Benchmark/req.InitialCapital - 1.0) * 100)
+	}
+
+	sharpe, sortino, alpha, beta, infoRatio := computePortfolioStats(portRets, benchRets, benchValid, req.RiskFreeRate)
+	_, cvar95 := HistoricalVaRCVaR95(portRets)
 	mddPct := round4(math.Abs(maxDD) * 100)
 	calmar := 0.0
 	if mddPct > 0.01 {
 		calmar = round4(annRet / mddPct)
 	}
 	annTurnover := 0.0
-	if nDays > 0 && req.InitialCapital > 0 {
-		annTurnover = round4((totalNotional / req.InitialCapital) * (252.0 / float64(nDays)))
+	if nDays > 0 && equitySum > 0 {
+		avgEquity := equitySum / float64(nDays)
+		if avgEquity > 0 {
+			annTurnover = round4((totalNotional / avgEquity) * (252.0 / float64(nDays)))
+		}
 	}
 	avgSlip := 0.0
 	if totalNotional > 0 {
@@ -585,6 +635,7 @@ func runPortfolioOnce(assets []PortfolioAssetInput, benchmark []Kline, req Portf
 		Beta:               beta,
 		InformationRatio:   infoRatio,
 		AnnualTurnover:     annTurnover,
+		CVaR95:             round4(cvar95),
 		TotalCostUSD:       round2(totalCost),
 		AvgSlippageBps:     avgSlip,
 		SkippedLimitDays:   skippedLimit,
@@ -696,64 +747,83 @@ func computeTargetPortfolioWeights(assets []PortfolioAssetInput, histCloses [][]
 	return out
 }
 
-func computePortfolioStats(portRets, benchRets []float64) (sharpe, sortino, alpha, beta, ir float64) {
+func computePortfolioStats(portRets, benchRets []float64, benchValid []bool, riskFreeAnnual float64) (sharpe, sortino, alpha float64, beta *float64, ir float64) {
 	n := len(portRets)
 	if n < 5 {
-		return 0, 0, 0, 1, 0
+		return 0, 0, 0, nil, 0
 	}
-	meanP, meanB := 0.0, 0.0
+	if riskFreeAnnual <= 0 {
+		riskFreeAnnual = DefaultRiskFreeRate
+	}
+	rfDaily := riskFreeAnnual / 252.0
+
+	meanP := 0.0
 	for i := 0; i < n; i++ {
 		meanP += portRets[i]
-		if i < len(benchRets) {
-			meanB += benchRets[i]
-		}
 	}
 	meanP /= float64(n)
-	meanB /= float64(n)
 
-	var sumSqP, sumSqDown, sumSqB, covPB, sumSqEx, sumEx float64
+	var sumSqP, sumSqDown float64
 	for i := 0; i < n; i++ {
 		dp := portRets[i] - meanP
 		sumSqP += dp * dp
-		if portRets[i] < 0 {
-			sumSqDown += portRets[i] * portRets[i]
+		if portRets[i] < rfDaily {
+			ex := portRets[i] - rfDaily
+			sumSqDown += ex * ex
 		}
-		br := 0.0
-		if i < len(benchRets) {
-			br = benchRets[i]
-		}
-		db := br - meanB
-		sumSqB += db * db
-		covPB += dp * db
-		ex := portRets[i] - br
-		sumEx += ex
-		sumSqEx += ex * ex
 	}
 
 	volP := math.Sqrt(sumSqP / float64(n-1))
 	if volP > 1e-12 {
-		sharpe = round4((meanP / volP) * math.Sqrt(252.0))
+		sharpe = round4(((meanP - rfDaily) / volP) * math.Sqrt(252.0))
 	}
 	downDev := math.Sqrt(sumSqDown / float64(n))
 	if downDev > 1e-12 {
-		sortino = round4((meanP / downDev) * math.Sqrt(252.0))
+		sortino = round4(((meanP - rfDaily) / downDev) * math.Sqrt(252.0))
 	}
-	beta = 1.0
-	if sumSqB > 1e-12 {
-		beta = round4(covPB / sumSqB)
-	}
-	alpha = round4(((meanP - beta*meanB) * 252.0) * 100) // annualized Alpha %
-	meanEx := sumEx / float64(n)
-	varEx := 0.0
-	for i := 0; i < n; i++ {
-		br := 0.0
-		if i < len(benchRets) {
-			br = benchRets[i]
+
+	// Only compute Beta / Alpha / IR when valid benchmark returns exist.
+	alignedP := make([]float64, 0, n)
+	alignedB := make([]float64, 0, n)
+	for i := 0; i < n && i < len(benchRets); i++ {
+		if len(benchValid) == 0 || (i < len(benchValid) && benchValid[i]) {
+			alignedP = append(alignedP, portRets[i])
+			alignedB = append(alignedB, benchRets[i])
 		}
-		d := (portRets[i] - br) - meanEx
+	}
+	nb := len(alignedB)
+	if nb < 5 {
+		return sharpe, sortino, 0, nil, 0
+	}
+	meanAP, meanAB := 0.0, 0.0
+	for i := 0; i < nb; i++ {
+		meanAP += alignedP[i]
+		meanAB += alignedB[i]
+	}
+	meanAP /= float64(nb)
+	meanAB /= float64(nb)
+
+	var sumSqB, covPB, sumEx float64
+	for i := 0; i < nb; i++ {
+		dp := alignedP[i] - meanAP
+		db := alignedB[i] - meanAB
+		sumSqB += db * db
+		covPB += dp * db
+		sumEx += alignedP[i] - alignedB[i]
+	}
+	if sumSqB <= 1e-12 {
+		return sharpe, sortino, 0, nil, 0
+	}
+	bVal := round4(covPB / sumSqB)
+	beta = &bVal
+	alpha = round4((((meanAP - rfDaily) - bVal*(meanAB-rfDaily)) * 252.0) * 100)
+	meanEx := sumEx / float64(nb)
+	varEx := 0.0
+	for i := 0; i < nb; i++ {
+		d := (alignedP[i] - alignedB[i]) - meanEx
 		varEx += d * d
 	}
-	te := math.Sqrt(varEx / float64(n-1))
+	te := math.Sqrt(varEx / float64(nb-1))
 	if te > 1e-12 {
 		ir = round4((meanEx / te) * math.Sqrt(252.0))
 	}

@@ -77,6 +77,12 @@ const loading = ref(false)
 const chartRef = ref(null)
 let chart = null
 let ro = null
+let reqSeq = 0
+let loadedKey = ''
+let loadedBaseKey = ''
+let loadedSnapTime = ''
+let inflightKey = ''
+let inflightPromise = null
 
 function savePref() {
   try { localStorage.setItem(PREF_KEY, JSON.stringify({ unit: unit.value, sizeBy: sizeBy.value, showSector: showSector.value, showSub: showSub.value, view: view.value })) } catch (_e) { /* ignore */ }
@@ -130,20 +136,63 @@ const curNode = computed(() => {
   return (sec.subs || []).find(b => b.name === path.value[1]) || null
 })
 
-async function load() {
-  loading.value = true
-  try {
-    const res = await getHeatSnapshotTreemap({ market: props.market, tradeDate: props.tradeDate || undefined })
-    data.value = res.data || null
-  } catch (_e) {
-    data.value = null
-  } finally {
-    loading.value = false
+function currentBaseKey() {
+  return `${props.market}|${props.tradeDate || ''}`
+}
+
+async function load(force = false) {
+  const baseKey = currentBaseKey()
+  const snapKey = String(props.refreshKey || '')
+  const fullKey = `${baseKey}|${snapKey}`
+
+  if (!force) {
+    if (inflightPromise && inflightKey === baseKey) {
+      return inflightPromise
+    }
+    if (loadedKey && loadedKey === fullKey) {
+      return
+    }
+    if (loadedBaseKey === baseKey && snapKey && loadedSnapTime && loadedSnapTime === snapKey) {
+      loadedKey = fullKey
+      return
+    }
+    if (loadedBaseKey === baseKey && !snapKey && data.value) {
+      return
+    }
   }
-  // 下钻路径在新数据中不存在时回到顶层
-  if (path.value.length && !curNode.value) path.value = []
-  await nextTick()
-  render()
+
+  const seq = ++reqSeq
+  loading.value = true
+  inflightKey = baseKey
+  const task = (async () => {
+    try {
+      const res = await getHeatSnapshotTreemap({ market: props.market, tradeDate: props.tradeDate || undefined })
+      if (seq !== reqSeq) return
+      data.value = res.data || null
+      loadedBaseKey = baseKey
+      loadedSnapTime = String(data.value?.snapTime || snapKey)
+      loadedKey = `${baseKey}|${loadedSnapTime || snapKey}`
+    } catch (_e) {
+      if (seq !== reqSeq) return
+      data.value = null
+      loadedKey = ''
+      loadedBaseKey = ''
+      loadedSnapTime = ''
+    } finally {
+      if (inflightPromise === task) {
+        inflightPromise = null
+        inflightKey = ''
+      }
+      if (seq === reqSeq) loading.value = false
+    }
+    if (seq !== reqSeq) return
+    // 下钻路径在新数据中不存在时回到顶层
+    if (path.value.length && !curNode.value) path.value = []
+    await nextTick()
+    render()
+  })()
+  inflightPromise = task
+  return task
 }
 
 function stockLeaf(st, sec, sub) {
@@ -449,23 +498,24 @@ function setView(v) {
 watch(() => props.unit, () => { onUnitChange() })
 watch(() => [props.market, props.tradeDate, props.refreshKey], (n, o) => {
   if (n[0] !== o[0]) path.value = []
-  // 首次拿到快照时间（meta 加载完成）不重复拉取
-  if (n[0] === o[0] && n[1] === o[1] && !o[2] && data.value && data.value.snapTime) return
-  load()
+  load(false)
 })
 onMounted(() => {
-  load()
+  load(false)
   if (window.ResizeObserver && chartRef.value) {
     ro = new ResizeObserver(() => chart && chart.resize())
     ro.observe(chartRef.value)
   }
 })
 onBeforeUnmount(() => {
+  reqSeq += 1
+  inflightPromise = null
+  inflightKey = ''
   ro && ro.disconnect()
   chart && chart.dispose()
   chart = null
 })
-defineExpose({ reload: load })
+defineExpose({ reload: () => load(true) })
 </script>
 
 <style scoped lang="scss">

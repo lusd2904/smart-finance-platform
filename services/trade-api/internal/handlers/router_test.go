@@ -172,6 +172,25 @@ func TestSubmitOrderHandlerRejectsSymbolMarketConflict(t *testing.T) {
 	if strings.Contains(fmt.Sprint(body2["msg"]), "冲突") {
 		t.Fatalf("suffixed symbol without explicit market must not be rejected as conflict: %+v", body2)
 	}
+
+	// Reject negative limit price, fractional quantity, and non-board-lot CN buy at handler boundary.
+	for _, payload := range []string{
+		`{"symbol":"AAPL","market":"US","side":"BUY","quantity":10,"orderType":"LO","price":-10.5}`,
+		`{"symbol":"AAPL","market":"US","side":"BUY","quantity":1.5,"orderType":"LO","price":100}`,
+		`{"symbol":"000700","market":"CN","side":"BUY","quantity":150,"orderType":"LO","price":10}`,
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/trade/order", strings.NewReader(payload))
+		r = r.WithContext(auth.WithUser(r.Context(), &auth.User{UserID: 12}))
+		w := httptest.NewRecorder()
+		srv.SubmitOrder(w, r)
+		var resp map[string]interface{}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if int(resp["code"].(float64)) == 200 {
+			t.Fatalf("invalid order %s must be rejected by SubmitOrder handler, got %+v", payload, resp)
+		}
+	}
 }
 
 func TestAutoRunRejectsMoreThan50Symbols(t *testing.T) {

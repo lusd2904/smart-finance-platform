@@ -3,6 +3,7 @@ import { ElMessage } from 'element-plus'
 import { hasSession } from '@/utils/auth'
 import { isHttp, isPathMatch } from '@/utils/validate'
 import { isRelogin } from '@/utils/request'
+import { getRouters } from '@/api/menu'
 import modal from '@/plugins/modal'
 import useUserStore from '@/store/modules/user'
 import useSettingsStore from '@/store/modules/settings'
@@ -24,35 +25,85 @@ const isWhiteList = (path) => {
   return whiteList.some(pattern => isPathMatch(pattern, path))
 }
 
+let pcRoutesLoaded = false
+
+function registerAccessRoutes(accessRoutes) {
+  ;(accessRoutes || []).forEach(route => {
+    if (!isHttp(route.path)) {
+      router.addRoute(route)
+    }
+  })
+}
+
 async function ensureSession(to, onFailPath) {
-  if (useUserStore().roles.length !== 0) return true
+  const userStore = useUserStore()
+  const permissionStore = usePermissionStore()
+  const mobile = isMobilePath(to.path)
+
+  if (userStore.roles.length === 0) {
+    pcRoutesLoaded = false
+  }
+
+  // /app/* 移动端页面仅使用 constantRoutes，绝不阻塞等待 PC 端 getRouters()
+  if (mobile) {
+    if (userStore.roles.length !== 0) return true
+    isRelogin.show = true
+    try {
+      await userStore.getInfo()
+      isRelogin.show = false
+      return true
+    } catch (err) {
+      isRelogin.show = false
+      pcRoutesLoaded = false
+      try {
+        await userStore.logOut()
+      } catch {
+        // 忽略登出清理阶段的二次异常，确保路由跳转不中断
+      }
+      ElMessage.error(err?.message || (typeof err === 'string' && err) || '登录状态已失效，请重新登录')
+      if (to.path !== '/app/login') {
+        return { path: onFailPath, query: { redirect: to.fullPath } }
+      }
+      return { path: onFailPath }
+    }
+  }
+
+  const needUserInfo = userStore.roles.length === 0
+  const needPcRoutes = !pcRoutesLoaded && permissionStore.addRoutes.length === 0
+  if (!needUserInfo && !needPcRoutes) return true
+
   isRelogin.show = true
   try {
-    await useUserStore().getInfo()
-    isRelogin.show = false
-    try {
-      const accessRoutes = await usePermissionStore().generateRoutes()
-      accessRoutes.forEach(route => {
-        if (!isHttp(route.path)) {
-          router.addRoute(route)
-        }
-      })
-    } catch (menuErr) {
-      // /app constant routes are already registered; a menu fetch failure must not block the phone shell.
-      if (!isMobilePath(to.path)) throw menuErr
+    if (needUserInfo && needPcRoutes) {
+      // PC 端冷启动并行拉取 getInfo() 与 getRouters()，缩短首屏瀑布耗时；
+      // 待两者均就绪后再调用 generateRoutes，保证 filterDynamicRoutes 读取到完整权限。
+      const [, routersRes] = await Promise.all([userStore.getInfo(), getRouters()])
+      isRelogin.show = false
+      const accessRoutes = await permissionStore.generateRoutes(undefined, routersRes)
+      registerAccessRoutes(accessRoutes)
+      pcRoutesLoaded = true
+      return { ...to, replace: true }
     }
-    return { ...to, replace: true }
+    if (needUserInfo) {
+      await userStore.getInfo()
+    }
+    isRelogin.show = false
+    if (needPcRoutes) {
+      const accessRoutes = await permissionStore.generateRoutes()
+      registerAccessRoutes(accessRoutes)
+      pcRoutesLoaded = true
+      return { ...to, replace: true }
+    }
+    return true
   } catch (err) {
     isRelogin.show = false
+    pcRoutesLoaded = false
     try {
-      await useUserStore().logOut()
+      await userStore.logOut()
     } catch {
       // 忽略登出清理阶段的二次异常，确保路由跳转不中断
     }
     ElMessage.error(err?.message || (typeof err === 'string' && err) || '登录状态已失效，请重新登录')
-    if (isMobilePath(to.path) && to.path !== '/app/login') {
-      return { path: onFailPath, query: { redirect: to.fullPath } }
-    }
     return { path: onFailPath }
   }
 }

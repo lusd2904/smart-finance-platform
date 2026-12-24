@@ -7,7 +7,7 @@
       </div>
       <div class="acts">
         <el-button type="warning" :loading="scanning" @click="scan" v-hasPermi="['trade:risk:edit']">执行扫描</el-button>
-        <el-button @click="$router.push('/trade/risk')">完整风控</el-button>
+        <el-button @click="$router.push('/trade/account/risk')">完整风控</el-button>
         <el-button :loading="loading" @click="load">刷新</el-button>
       </div>
     </div>

@@ -64,38 +64,33 @@ func Parse(expr string, loc *time.Location) (*Schedule, error) {
 	if len(parts) != minFields && len(parts) != maxFields {
 		return nil, fmt.Errorf("wrong number of cron fields: got %d, want 6 or 7", len(parts))
 	}
-	for _, p := range parts {
-		if strings.ContainsAny(p, "LW#") {
-			return nil, fmt.Errorf("unsupported Quartz token in %q (L/W/# not implemented)", expr)
-		}
-	}
-	sec, err := parseField(parts[0], 0, 59, nil)
+	sec, err := parseField(parts[0], 0, 59, nil, false)
 	if err != nil {
 		return nil, fmt.Errorf("second: %w", err)
 	}
-	min, err := parseField(parts[1], 0, 59, nil)
+	min, err := parseField(parts[1], 0, 59, nil, false)
 	if err != nil {
 		return nil, fmt.Errorf("minute: %w", err)
 	}
-	hour, err := parseField(parts[2], 0, 23, nil)
+	hour, err := parseField(parts[2], 0, 23, nil, false)
 	if err != nil {
 		return nil, fmt.Errorf("hour: %w", err)
 	}
-	dom, domSet, err := parseDayField(parts[3], 1, 31, nil)
+	dom, domSet, err := parseDayField(parts[3], 1, 31, nil, false)
 	if err != nil {
 		return nil, fmt.Errorf("day-of-month: %w", err)
 	}
-	month, err := parseField(parts[4], 1, 12, monthNames)
+	month, err := parseField(parts[4], 1, 12, monthNames, false)
 	if err != nil {
 		return nil, fmt.Errorf("month: %w", err)
 	}
-	dow, dowSet, err := parseDayField(parts[5], 0, 7, dowNames)
+	dow, dowSet, err := parseDayField(parts[5], 0, 7, dowNames, true)
 	if err != nil {
 		return nil, fmt.Errorf("day-of-week: %w", err)
 	}
 	year := field{any: true}
 	if len(parts) == maxFields {
-		year, err = parseField(parts[6], 1970, 2099, nil)
+		year, err = parseField(parts[6], 1970, 2099, nil, false)
 		if err != nil {
 			return nil, fmt.Errorf("year: %w", err)
 		}
@@ -131,21 +126,24 @@ func parseFieldValue(raw string, names map[string]int) (int, error) {
 			return v, nil
 		}
 	}
+	if strings.ContainsAny(s, "LW#") {
+		return 0, fmt.Errorf("unsupported Quartz token %q (L/W/# not implemented)", raw)
+	}
 	return strconv.Atoi(s)
 }
 
-func parseDayField(raw string, minV, maxV int, names map[string]int) (field, bool, error) {
-	if raw == "?" {
+func parseDayField(raw string, minV, maxV int, names map[string]int, wrap bool) (field, bool, error) {
+	if strings.TrimSpace(raw) == "?" {
 		return field{any: true}, false, nil
 	}
-	f, err := parseField(raw, minV, maxV, names)
+	f, err := parseField(raw, minV, maxV, names, wrap)
 	if err != nil {
 		return field{}, false, err
 	}
 	return f, !f.any, nil
 }
 
-func parseField(raw string, minV, maxV int, names map[string]int) (field, error) {
+func parseField(raw string, minV, maxV int, names map[string]int, wrap bool) (field, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return field{}, fmt.Errorf("empty field")
@@ -159,7 +157,7 @@ func parseField(raw string, minV, maxV int, names map[string]int) (field, error)
 		if part == "" {
 			return field{}, fmt.Errorf("empty list item")
 		}
-		if err := addPart(out.values, part, minV, maxV, names); err != nil {
+		if err := addPart(out.values, part, minV, maxV, names, wrap); err != nil {
 			return field{}, err
 		}
 	}
@@ -169,7 +167,7 @@ func parseField(raw string, minV, maxV int, names map[string]int) (field, error)
 	return out, nil
 }
 
-func addPart(dst map[int]struct{}, part string, minV, maxV int, names map[string]int) error {
+func addPart(dst map[int]struct{}, part string, minV, maxV int, names map[string]int, wrap bool) error {
 	step := 1
 	rangePart := part
 	if i := strings.IndexByte(part, '/'); i >= 0 {
@@ -191,12 +189,21 @@ func addPart(dst map[int]struct{}, part string, minV, maxV int, names map[string
 			a, err1 := parseFieldValue(rangePart[:j], names)
 			b, err2 := parseFieldValue(rangePart[j+1:], names)
 			if err1 != nil || err2 != nil {
+				if err1 != nil && strings.Contains(err1.Error(), "unsupported Quartz token") {
+					return err1
+				}
+				if err2 != nil && strings.Contains(err2.Error(), "unsupported Quartz token") {
+					return err2
+				}
 				return fmt.Errorf("invalid range %q", rangePart)
 			}
 			start, end = a, b
 		} else {
 			n, err := parseFieldValue(rangePart, names)
 			if err != nil {
+				if strings.Contains(err.Error(), "unsupported Quartz token") {
+					return err
+				}
 				return fmt.Errorf("invalid value %q", rangePart)
 			}
 			if strings.Contains(part, "/") {
@@ -205,6 +212,28 @@ func addPart(dst map[int]struct{}, part string, minV, maxV int, names map[string
 				start, end = n, n
 			}
 		}
+	}
+	if wrap && start > end && start >= minV && start <= maxV && end >= minV && end <= maxV {
+		// Circular Quartz day-of-week range (e.g. SAT-SUN / 7-1 or FRI-MON / 6-2).
+		sVal := start
+		if sVal == 0 {
+			sVal = 1
+		}
+		eVal := end
+		if eVal == 0 {
+			eVal = 1
+		}
+		var ring []int
+		for v := sVal; v <= 7; v++ {
+			ring = append(ring, v)
+		}
+		for v := 1; v <= eVal; v++ {
+			ring = append(ring, v)
+		}
+		for i := 0; i < len(ring); i += step {
+			dst[ring[i]] = struct{}{}
+		}
+		return nil
 	}
 	if start < minV || end > maxV || start > end {
 		return fmt.Errorf("value out of range %d-%d in %q", minV, maxV, part)

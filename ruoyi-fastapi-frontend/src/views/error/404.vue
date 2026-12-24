@@ -15,10 +15,10 @@
           {{ message }}
         </div>
         <div class="bullshit__info">
-          对不起，您正在寻找的页面不存在。尝试检查URL的错误，然后按浏览器上的刷新按钮或尝试在我们的应用程序中找到其他内容。
+          对不起，您正在寻找的页面不存在。请检查访问地址是否正确，或返回首页继续浏览。
         </div>
-        <router-link to="/index" class="bullshit__return-home">
-          返回首页
+        <router-link :to="homePath" class="bullshit__return-home">
+          {{ isMobileEnv ? '返回移动首页' : '返回首页' }}
         </router-link>
       </div>
     </div>
@@ -26,37 +26,67 @@
 </template>
 
 <script setup>
-let message = computed(() => {
-  return '找不到网页！'
+import { isMobilePath, readShellForce } from '@/app/guard'
+
+const route = useRoute()
+
+const message = computed(() => '找不到网页！')
+
+const isMobileEnv = computed(() => {
+  if (isMobilePath(route.path)) return true
+  if (readShellForce(route.query) === 1) return true
+  if (typeof window !== 'undefined' && window.innerWidth < 768) return true
+  return false
 })
+
+const homePath = computed(() => (isMobileEnv.value ? '/app' : '/index'))
 </script>
 
 <style lang="scss" scoped>
-.wscn-http404-container{
-  transform: translate(-50%,-50%);
-  position: absolute;
-  top: 40%;
-  left: 50%;
+.wscn-http404-container {
+  min-height: 100vh;
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  background: var(--page-bg, var(--el-bg-color-page, #ffffff));
+  color: var(--text-emphasis, var(--el-text-color-primary, #222222));
+  overflow-x: hidden;
 }
+
 .wscn-http404 {
   position: relative;
-  width: 1200px;
-  padding: 0 50px;
-  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 32px;
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  box-sizing: border-box;
+
   .pic-404 {
     position: relative;
-    float: left;
-    width: 600px;
+    flex: 1 1 300px;
+    max-width: 520px;
+    width: 100%;
     overflow: hidden;
+
     &__parent {
+      display: block;
       width: 100%;
+      height: auto;
     }
+
     &__child {
       position: absolute;
       &.left {
-        width: 80px;
-        top: 17px;
-        left: 220px;
+        width: 13%;
+        top: 6%;
+        left: 36%;
         opacity: 0;
         animation-name: cloudLeft;
         animation-duration: 2s;
@@ -65,9 +95,9 @@ let message = computed(() => {
         animation-delay: 1s;
       }
       &.mid {
-        width: 46px;
-        top: 10px;
-        left: 420px;
+        width: 8%;
+        top: 4%;
+        left: 68%;
         opacity: 0;
         animation-name: cloudMid;
         animation-duration: 2s;
@@ -76,9 +106,9 @@ let message = computed(() => {
         animation-delay: 1.2s;
       }
       &.right {
-        width: 62px;
-        top: 100px;
-        left: 500px;
+        width: 10%;
+        top: 32%;
+        left: 80%;
         opacity: 0;
         animation-name: cloudRight;
         animation-duration: 2s;
@@ -87,94 +117,49 @@ let message = computed(() => {
         animation-delay: 1s;
       }
       @keyframes cloudLeft {
-        0% {
-          top: 17px;
-          left: 220px;
-          opacity: 0;
-        }
-        20% {
-          top: 33px;
-          left: 188px;
-          opacity: 1;
-        }
-        80% {
-          top: 81px;
-          left: 92px;
-          opacity: 1;
-        }
-        100% {
-          top: 97px;
-          left: 60px;
-          opacity: 0;
-        }
+        0% { top: 6%; left: 36%; opacity: 0; }
+        20% { top: 12%; left: 31%; opacity: 1; }
+        80% { top: 28%; left: 16%; opacity: 1; }
+        100% { top: 34%; left: 10%; opacity: 0; }
       }
       @keyframes cloudMid {
-        0% {
-          top: 10px;
-          left: 420px;
-          opacity: 0;
-        }
-        20% {
-          top: 40px;
-          left: 360px;
-          opacity: 1;
-        }
-        70% {
-          top: 130px;
-          left: 180px;
-          opacity: 1;
-        }
-        100% {
-          top: 160px;
-          left: 120px;
-          opacity: 0;
-        }
+        0% { top: 4%; left: 68%; opacity: 0; }
+        20% { top: 14%; left: 58%; opacity: 1; }
+        70% { top: 44%; left: 30%; opacity: 1; }
+        100% { top: 54%; left: 20%; opacity: 0; }
       }
       @keyframes cloudRight {
-        0% {
-          top: 100px;
-          left: 500px;
-          opacity: 0;
-        }
-        20% {
-          top: 120px;
-          left: 460px;
-          opacity: 1;
-        }
-        80% {
-          top: 180px;
-          left: 340px;
-          opacity: 1;
-        }
-        100% {
-          top: 200px;
-          left: 300px;
-          opacity: 0;
-        }
+        0% { top: 32%; left: 80%; opacity: 0; }
+        20% { top: 38%; left: 74%; opacity: 1; }
+        80% { top: 56%; left: 56%; opacity: 1; }
+        100% { top: 64%; left: 48%; opacity: 0; }
       }
     }
   }
+
   .bullshit {
     position: relative;
-    float: left;
-    width: 300px;
-    padding: 30px 0;
-    overflow: hidden;
+    flex: 1 1 260px;
+    max-width: 360px;
+    width: 100%;
+    padding: 12px 0;
+
     &__oops {
       font-size: 32px;
       font-weight: bold;
       line-height: 40px;
-      color: #1482f0;
+      color: var(--el-color-primary, #1482f0);
       opacity: 0;
-      margin-bottom: 20px;
+      margin-bottom: 16px;
       animation-name: slideUp;
       animation-duration: 0.5s;
       animation-fill-mode: forwards;
     }
+
     &__headline {
       font-size: 20px;
-      line-height: 24px;
-      color: #222;
+      line-height: 26px;
+      color: var(--text-emphasis, var(--el-text-color-primary, #222222));
       font-weight: bold;
       opacity: 0;
       margin-bottom: 10px;
@@ -183,44 +168,60 @@ let message = computed(() => {
       animation-delay: 0.1s;
       animation-fill-mode: forwards;
     }
+
     &__info {
       font-size: 13px;
       line-height: 21px;
-      color: grey;
+      color: var(--text-secondary, var(--el-text-color-secondary, #64748b));
       opacity: 0;
-      margin-bottom: 30px;
+      margin-bottom: 24px;
       animation-name: slideUp;
       animation-duration: 0.5s;
       animation-delay: 0.2s;
       animation-fill-mode: forwards;
     }
+
     &__return-home {
-      display: block;
-      float: left;
-      width: 110px;
-      height: 36px;
-      background: #1482f0;
+      display: inline-block;
+      min-width: 120px;
+      padding: 0 20px;
+      height: 38px;
+      background: var(--el-color-primary, #1482f0);
       border-radius: 100px;
       text-align: center;
       color: #ffffff;
       opacity: 0;
       font-size: 14px;
-      line-height: 36px;
+      line-height: 38px;
+      text-decoration: none;
       cursor: pointer;
       animation-name: slideUp;
       animation-duration: 0.5s;
       animation-delay: 0.3s;
       animation-fill-mode: forwards;
     }
+
     @keyframes slideUp {
-      0% {
-        transform: translateY(60px);
-        opacity: 0;
-      }
-      100% {
-        transform: translateY(0);
-        opacity: 1;
-      }
+      0% { transform: translateY(36px); opacity: 0; }
+      100% { transform: translateY(0); opacity: 1; }
+    }
+  }
+}
+
+@media (max-width: 767.98px) {
+  .wscn-http404 {
+    flex-direction: column;
+    gap: 20px;
+    text-align: center;
+
+    .pic-404 {
+      max-width: 280px;
+      flex: 0 0 auto;
+    }
+
+    .bullshit {
+      flex: 0 0 auto;
+      padding: 0;
     }
   }
 }

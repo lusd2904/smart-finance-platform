@@ -214,10 +214,16 @@ func TestExecutionSlippageReportCalculatesImplementationShortfall(t *testing.T) 
 	if math.Abs(rep.AvgBps-50.0) > 0.1 || len(rep.ByMarket) != 2 || len(rep.BySymbol) != 2 {
 		t.Fatalf("expected avgBps=50.0 across US & HK, got %+v", rep)
 	}
+	if rep.Items[0].CreateTime != "2026-12-04 23:00:00" {
+		t.Fatalf("expected slippage CreateTime converted from 15:00 UTC to 23:00 CST, got %q", rep.Items[0].CreateTime)
+	}
 }
 
 type btModeConnector struct {
-	paramsJSON []byte
+	paramsJSON    []byte
+	execCount     int
+	insertedRun   bool
+	insertedNotif bool
 }
 
 func (c *btModeConnector) Connect(context.Context) (driver.Conn, error) {
@@ -235,7 +241,14 @@ type btModeResult struct{}
 func (btModeResult) LastInsertId() (int64, error) { return 9, nil }
 func (btModeResult) RowsAffected() (int64, error) { return 1, nil }
 
-func (c *btModeConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+func (c *btModeConn) ExecContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Result, error) {
+	c.c.execCount++
+	if strings.Contains(q, "INSERT INTO plat_backtest_run") {
+		c.c.insertedRun = true
+	}
+	if strings.Contains(q, "INSERT INTO plat_notification") {
+		c.c.insertedNotif = true
+	}
 	return btModeResult{}, nil
 }
 func (c *btModeConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
@@ -288,5 +301,55 @@ func TestRunBacktestWithModeStaticAndActive(t *testing.T) {
 	}
 	if staticRes.WeightMode != "static" || staticRes.WeightSource != "market_static" || staticRes.InSampleWarning != "" {
 		t.Fatalf("expected market_static without warning, got mode=%q source=%q warn=%q", staticRes.WeightMode, staticRes.WeightSource, staticRes.InSampleWarning)
+	}
+
+	// Verify dryRun=true skips DB inserts into plat_backtest_run and plat_notification.
+	conn.execCount = 0
+	conn.insertedRun = false
+	conn.insertedNotif = false
+	dryRes, err := svc.RunBacktestWithOptions(context.Background(), 7, "AAPL", "US", 90, "balanced", "static", true)
+	if err != nil || !dryRes.OK || !dryRes.DryRun || dryRes.ID != 0 {
+		t.Fatalf("single backtest dryRun failed: res=%+v err=%v", dryRes, err)
+	}
+	if conn.execCount != 0 || conn.insertedRun || conn.insertedNotif {
+		t.Fatalf("single backtest dryRun must not write DB, got execCount=%d run=%v notif=%v", conn.execCount, conn.insertedRun, conn.insertedNotif)
+	}
+}
+
+func TestRunPortfolioBacktestDryRunSkipsPersistence(t *testing.T) {
+	conn := &slipMockConnector{}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+
+	base := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	src := &portfolioKlineSource{
+		series: map[string][]klineread.Bar{
+			"US:AAPL": mkKRBars(75, 100, 0.003, base),
+			"US:MSFT": mkKRBars(75, 200, 0.002, base),
+		},
+	}
+	svc := &Service{
+		Repo:   &Repo{DB: db},
+		Influx: influx.NewWithSource(src),
+	}
+
+	res, err := svc.RunPortfolioBacktest(context.Background(), 7, PortfolioRunInput{
+		Symbols: []PortfolioSymbolSpec{
+			{Symbol: "AAPL", Market: "US"},
+			{Symbol: "MSFT", Market: "US"},
+		},
+		Days:           70,
+		RebalanceDays:  5,
+		InitialCapital: 100000,
+		DryRun:         true,
+	})
+	if err != nil || !res.OK || !res.DryRun || res.ID != 0 {
+		t.Fatalf("portfolio dryRun failed: res=%+v err=%v", res, err)
+	}
+	if conn.insertedRun {
+		t.Fatal("portfolio dryRun must not insert into plat_backtest_run")
+	}
+	if res.Beta != nil {
+		t.Fatalf("missing benchmark must produce nil Beta, got %v", *res.Beta)
 	}
 }

@@ -13,8 +13,10 @@ import (
 )
 
 type mrInsertConnector struct {
+	querySQL  string
 	execQuery string
 	execArgs  []driver.NamedValue
+	briefRows [][]driver.Value
 }
 
 func (c *mrInsertConnector) Connect(context.Context) (driver.Conn, error) {
@@ -27,7 +29,11 @@ type mrInsertConn struct{ c *mrInsertConnector }
 func (c *mrInsertConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unsupported") }
 func (c *mrInsertConn) Close() error                        { return nil }
 func (c *mrInsertConn) Begin() (driver.Tx, error)           { return nil, errors.New("unsupported") }
-func (c *mrInsertConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+func (c *mrInsertConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.c.querySQL = q
+	if len(c.c.briefRows) > 0 {
+		return &mrValueRows{cols: []string{"headline", "summary", "source_name"}, rows: c.c.briefRows}, nil
+	}
 	return &mrEmptyRows{}, nil
 }
 func (c *mrInsertConn) ExecContext(_ context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
@@ -41,6 +47,23 @@ type mrEmptyRows struct{}
 func (r *mrEmptyRows) Columns() []string         { return []string{"review_id"} }
 func (r *mrEmptyRows) Close() error              { return nil }
 func (r *mrEmptyRows) Next([]driver.Value) error { return io.EOF }
+
+type mrValueRows struct {
+	cols []string
+	rows [][]driver.Value
+	idx  int
+}
+
+func (r *mrValueRows) Columns() []string { return r.cols }
+func (r *mrValueRows) Close() error      { return nil }
+func (r *mrValueRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
 
 func TestUpsertMarketReviewInsertOmitsCreateTime(t *testing.T) {
 	conn := &mrInsertConnector{}
@@ -66,5 +89,26 @@ func TestUpsertMarketReviewInsertOmitsCreateTime(t *testing.T) {
 	}
 	if len(conn.execArgs) != 16 {
 		t.Fatalf("expected 16 INSERT args, got %d", len(conn.execArgs))
+	}
+}
+
+func TestLoadFinanceBriefingsUsesFinanceBriefingTable(t *testing.T) {
+	conn := &mrInsertConnector{
+		briefRows: [][]driver.Value{
+			{"港股市场脉冲", "恒生指数走强", "market-insight"},
+		},
+	}
+	db := sql.OpenDB(conn)
+	defer db.Close()
+	svc := NewServiceWithDB(db, mwcfg.Config{})
+	items := svc.loadFinanceBriefings(context.Background(), "HK", 5)
+	if len(items) != 1 || items[0]["headline"] != "港股市场脉冲" {
+		t.Fatalf("unexpected briefings: %+v", items)
+	}
+	if strings.Contains(conn.querySQL, "market_finance_briefing") {
+		t.Fatalf("must query finance_briefing, not market_finance_briefing: %s", conn.querySQL)
+	}
+	if !strings.Contains(conn.querySQL, "FROM finance_briefing") || !strings.Contains(conn.querySQL, "ORDER BY generated_at DESC") {
+		t.Fatalf("expected finance_briefing ordered by generated_at DESC: %s", conn.querySQL)
 	}
 }

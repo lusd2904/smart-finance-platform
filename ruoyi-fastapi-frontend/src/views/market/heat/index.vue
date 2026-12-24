@@ -8,6 +8,7 @@
           <template v-if="meta.snapTime">
             {{ meta.isFinal ? '收盘快照' : '盘中快照' }} {{ meta.snapTime }}（北京时间）· 交易日 {{ meta.tradeDate }}
             <el-tag size="small" :type="meta.isFinal ? 'success' : 'warning'" effect="plain">{{ meta.isFinal ? '收盘' : '盘中' }}</el-tag>
+            <el-tag v-if="marketSessionBadge" size="small" :type="marketSessionBadge.type" effect="plain">{{ marketSessionBadge.label }}</el-tag>
             <el-tag v-if="staleMin" size="small" type="danger" effect="plain">已 {{ staleMin }} 分钟未更新</el-tag>
             · {{ meta.isFinal ? '已收盘，下个交易时段继续每 5 分钟更新' : '交易时段每 5 分钟更新' }}
           </template>
@@ -129,7 +130,7 @@
             v-model:unit="tmUnit"
             :market="market"
             :trade-date="tradeDate"
-            :refresh-key="meta.snapTime || ''"
+            :refresh-key="treemapRefreshKey"
             @stock="openTreemapStock"
           />
         </el-card>
@@ -144,8 +145,13 @@
       </template>
       <el-table v-if="sectorRotationRows.length" :data="sectorRotationRows" size="small" v-loading="rotationLoading">
         <el-table-column label="板块" min-width="140"><template #default="{ row }">{{ row.sectorName || row.name || row.sector || '--' }}</template></el-table-column>
-        <el-table-column prop="rps5" label="RPS5" width="80" /><el-table-column prop="rps20" label="RPS20" width="85" /><el-table-column prop="rps60" label="RPS60" width="85" />
-        <el-table-column prop="momAccel" label="动量加速度" width="110" /><el-table-column prop="breadthDiffusion" label="扩散度" width="90" /><el-table-column prop="hhiConc" label="HHI集中度" width="105" /><el-table-column prop="mainlineScore" label="主线分" width="85" />
+        <el-table-column label="RPS5" width="84" align="right"><template #default="{ row }"><span class="mono">{{ fmtFixed(row.rps5, 1) }}</span></template></el-table-column>
+        <el-table-column label="RPS20" width="88" align="right"><template #default="{ row }"><span class="mono">{{ fmtFixed(row.rps20, 1) }}</span></template></el-table-column>
+        <el-table-column label="RPS60" width="88" align="right"><template #default="{ row }"><span class="mono">{{ fmtFixed(row.rps60, 1) }}</span></template></el-table-column>
+        <el-table-column label="动量加速度" width="110" align="right"><template #default="{ row }"><span class="mono" :class="clsOf(row.momAccel)">{{ fmtSignedFixed(row.momAccel, 2) }}</span></template></el-table-column>
+        <el-table-column label="扩散度" width="90" align="right"><template #default="{ row }"><span class="mono">{{ fmtFixed(row.breadthDiffusion, 2) }}</span></template></el-table-column>
+        <el-table-column label="HHI集中度" width="105" align="right"><template #default="{ row }"><span class="mono">{{ fmtFixed(row.hhiConc, 2) }}</span></template></el-table-column>
+        <el-table-column label="主线分" width="88" align="right"><template #default="{ row }"><b class="mono">{{ fmtFixed(row.mainlineScore, 1) }}</b></template></el-table-column>
       </el-table>
       <el-empty v-else-if="!rotationLoading" :description="rotationError ? `板块轮动加载失败：${rotationError}` : '暂无板块轮动数据'" :image-size="55">
         <el-button v-if="rotationError" size="small" type="primary" plain @click="loadSectorRotation">重新加载</el-button>
@@ -388,6 +394,64 @@ async function loadSectorRotation() {
 }
 // 盘中快照超过 15 分钟没更新 → 提示延迟（任务排队/数据源异常时让用户知道不是实时）
 const nowTick = ref(Date.now())
+const treemapRefreshKey = computed(() => {
+  const m = meta.value
+  if (!m || !m.snapTime) return ''
+  if (m.market && String(m.market).toUpperCase() !== market.value) return ''
+  return String(m.snapTime)
+})
+
+function resolveMarketSessionStatus(mkt, nowMs, rawStatus) {
+  const tzMap = { CN: 'Asia/Shanghai', HK: 'Asia/Hong_Kong', US: 'America/New_York' }
+  const timeZone = tzMap[mkt] || 'Asia/Shanghai'
+  const date = new Date(nowMs)
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(date)
+  const bag = {}
+  for (const p of parts) {
+    if (p.type !== 'literal') bag[p.type] = p.value
+  }
+  const wk = bag.weekday
+  if (wk === 'Sat' || wk === 'Sun') return { label: '休市', type: 'info' }
+  const hh = Number(bag.hour === '24' ? 0 : bag.hour)
+  const mm = Number(bag.minute || 0)
+  const cur = hh * 60 + mm
+
+  let label = '休市'
+  let type = 'info'
+  if (mkt === 'CN') {
+    if ((cur >= 570 && cur < 690) || (cur >= 780 && cur < 900)) { label = '交易中'; type = 'success' }
+    else if (cur >= 690 && cur < 780) { label = '午间休市'; type = 'info' }
+    else if (cur >= 540 && cur < 570) { label = '盘前'; type = 'warning' }
+    else { label = '休市'; type = 'info' }
+  } else if (mkt === 'HK') {
+    if ((cur >= 570 && cur < 720) || (cur >= 780 && cur < 960)) { label = '交易中'; type = 'success' }
+    else if (cur >= 720 && cur < 780) { label = '午间休市'; type = 'info' }
+    else if (cur >= 540 && cur < 570) { label = '盘前'; type = 'warning' }
+    else { label = '休市'; type = 'info' }
+  } else {
+    if (cur >= 570 && cur < 960) { label = '交易中'; type = 'success' }
+    else if (cur >= 240 && cur < 570) { label = '盘前'; type = 'warning' }
+    else if (cur >= 960 && cur < 1200) { label = '盘后'; type = 'info' }
+    else { label = '休市'; type = 'info' }
+  }
+  // 若后端显式传了 sessionStatus，凌晨非交易时段（未到真实盘前窗口）也强制展示「休市」而非「盘前」
+  if (rawStatus && rawStatus !== '盘前') {
+    return { label: rawStatus, type: rawStatus === '交易中' ? 'success' : 'info' }
+  }
+  return { label, type }
+}
+
+const marketSessionBadge = computed(() => {
+  if (tradeDate.value) return null
+  return resolveMarketSessionStatus(market.value, nowTick.value, meta.value?.sessionStatus)
+})
+
 const staleMin = computed(() => {
   const st = meta.value.snapTime
   if (!st || meta.value.isFinal || tradeDate.value) return 0
@@ -407,6 +471,11 @@ function fmtPct(v) {
 function fmtFixed(v, d = 2) {
   const n = Number(v)
   return v == null || !Number.isFinite(n) ? '—' : n.toFixed(d)
+}
+function fmtSignedFixed(v, d = 2) {
+  const n = Number(v)
+  if (v == null || !Number.isFinite(n)) return '—'
+  return `${n > 0 ? '+' : ''}${n.toFixed(d)}`
 }
 function fmtNum(v) {
   const n = Number(v)
@@ -631,6 +700,7 @@ function reloadAll() {
 }
 function onMarketChange() {
   tradeDate.value = ''
+  meta.value = {}
   query.industry = []
   query.capTier = ''
   query.flag = ''

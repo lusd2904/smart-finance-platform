@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 
@@ -362,9 +363,10 @@ WHERE market = ? AND snap_time = (
 
 func (s *Service) loadFinanceBriefings(ctx context.Context, marketName string, limit int) []map[string]interface{} {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT headline, summary, source_name FROM market_finance_briefing
-WHERE market = ? ORDER BY publish_time DESC LIMIT ?`, marketName, limit)
+SELECT headline, summary, source_name FROM finance_briefing
+WHERE market = ? ORDER BY generated_at DESC LIMIT ?`, marketName, limit)
 	if err != nil {
+		slog.Warn("market_review query finance_briefing failed", "market", marketName, "err", err)
 		return []map[string]interface{}{}
 	}
 	defer rows.Close()
@@ -372,12 +374,16 @@ WHERE market = ? ORDER BY publish_time DESC LIMIT ?`, marketName, limit)
 	for rows.Next() {
 		var headline, summary, source sql.NullString
 		if err := rows.Scan(&headline, &summary, &source); err != nil {
+			slog.Warn("market_review scan finance_briefing row failed", "market", marketName, "err", err)
 			return out
 		}
 		text := llm.TruncateRunes(summary.String, 200)
 		out = append(out, map[string]interface{}{
 			"headline": headline.String, "summary": text, "source": source.String,
 		})
+	}
+	if err := rows.Err(); err != nil {
+		slog.Warn("market_review iterate finance_briefing failed", "market", marketName, "err", err)
 	}
 	return out
 }
@@ -387,6 +393,7 @@ func (s *Service) loadMatchingSentiment(ctx context.Context, marketName string, 
 	rows, err := s.db.QueryContext(ctx, `
 SELECT title, source, content FROM sentiment_news WHERE skip_analysis = 0 ORDER BY create_time DESC LIMIT 40`)
 	if err != nil {
+		slog.Warn("market_review query sentiment_news failed", "market", marketName, "err", err)
 		return []map[string]interface{}{}
 	}
 	defer rows.Close()

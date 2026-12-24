@@ -75,8 +75,50 @@
       </div>
     </div>
 
+    <el-alert
+      v-if="brokerAuthExpired"
+      type="error"
+      show-icon
+      :closable="false"
+      class="broker-expired-banner"
+      :title="brokerAuthMessage || '长桥 Access Token 已过期（401003），券商轮询已暂停，请更新凭据后重试'"
+    >
+      <template #default>
+        <el-button link type="primary" size="small" @click="router.push('/trade/account/longbridge')">前往更新长桥凭据</el-button>
+        <el-button link type="primary" size="small" @click="retryAfterBrokerAuth">重试连接</el-button>
+      </template>
+    </el-alert>
+
+    <!-- 移动端 / 窄屏分栏切换（<992px 显示） -->
+    <div class="mobile-pane-tabs">
+      <button
+        type="button"
+        class="mobile-pane-btn"
+        :class="{ active: mobilePane === 'watchlist' }"
+        @click="switchMobilePane('watchlist')"
+      >
+        自选 ({{ filteredStocks.length }})
+      </button>
+      <button
+        type="button"
+        class="mobile-pane-btn"
+        :class="{ active: mobilePane === 'chart' }"
+        @click="switchMobilePane('chart')"
+      >
+        行情图表
+      </button>
+      <button
+        type="button"
+        class="mobile-pane-btn"
+        :class="{ active: mobilePane === 'trade' }"
+        @click="switchMobilePane('trade')"
+      >
+        下单与盘口
+      </button>
+    </div>
+
     <!-- 终端主三栏布局 -->
-    <div class="terminal-main-grid">
+    <div class="terminal-main-grid" :data-mobile-pane="mobilePane">
       <!-- ====================== 左侧：自选清单面板 ====================== -->
       <aside class="panel-card left-pane">
         <div class="panel-head">
@@ -282,6 +324,13 @@
         <!-- 专业级 ECharts 图表主画板 -->
         <div class="chart-canvas-container">
           <div ref="chartContainerRef" class="echarts-inner-dom"></div>
+          <div v-if="chartEmptyReason" class="chart-empty-overlay">
+            <div class="chart-empty-title">{{ chartEmptyReason }}</div>
+            <div class="chart-empty-actions">
+              <el-button v-if="currentPeriod !== 'daily'" size="small" type="primary" plain @click="setPeriod('daily')">切换至日K</el-button>
+              <el-button size="small" @click="reloadActiveChart">重新加载</el-button>
+            </div>
+          </div>
         </div>
 
         <!-- 底部多维投研分析抽屉 -->
@@ -600,13 +649,14 @@
             <div class="stepper-wrap">
               <el-input-number
                 v-model="tradeForm.price"
-                :precision="2"
-                :step="0.05"
+                :min="0.001"
+                :precision="3"
+                :step="0.01"
                 size="small"
                 controls-position="right"
                 style="width: 100%"
               />
-              <button class="fill-latest-btn" @click="fillOrderPrice(activeStock.price)">最新</button>
+              <button type="button" class="fill-latest-btn" @click="fillOrderPrice(activeStock.price)">最新</button>
             </div>
           </div>
 
@@ -617,6 +667,7 @@
               v-model="tradeForm.quantity"
               :min="activeLotSize"
               :step="activeLotSize"
+              :precision="0"
               size="small"
               controls-position="right"
               style="width: 100%"
@@ -625,10 +676,10 @@
 
           <!-- 快捷仓位比例胶囊 -->
           <div class="ratio-pill-row">
-            <button class="r-pill" @click="applyRatio(0.25)">25%</button>
-            <button class="r-pill" @click="applyRatio(0.50)">50%</button>
-            <button class="r-pill" @click="applyRatio(0.75)">75%</button>
-            <button class="r-pill" @click="applyRatio(1.00)">全仓</button>
+            <button type="button" class="r-pill" @click="applyRatio(0.25)">25%</button>
+            <button type="button" class="r-pill" @click="applyRatio(0.50)">50%</button>
+            <button type="button" class="r-pill" @click="applyRatio(0.75)">75%</button>
+            <button type="button" class="r-pill" @click="applyRatio(1.00)">全仓</button>
           </div>
 
           <!-- 名义金额与预估信息 -->
@@ -644,6 +695,9 @@
             <div v-if="isCrossCurrency" class="cross-currency-hint">
               跨币种下单（账户 {{ cashCurrency }} / 标的 {{ activeCurrency }}），将由后端结合实时汇率校验购买力
             </div>
+            <div v-if="orderDisabledReason" class="order-disabled-hint">
+              {{ orderDisabledReason }}
+            </div>
           </div>
 
           <!-- 极速下单按钮 -->
@@ -651,9 +705,10 @@
             class="do-order-btn"
             :class="tradeForm.side === 'BUY' ? 'btn-order-buy' : 'btn-order-sell'"
             :loading="orderSubmitting"
+            :disabled="Boolean(orderDisabledReason)"
             @click="submitBrokerOrder"
           >
-            极速{{ tradeForm.side === 'BUY' ? '买入' : '卖出' }} {{ activeStock.symbol }} ({{ tradeForm.quantity }} 股)
+            极速{{ tradeForm.side === 'BUY' ? '买入' : '卖出' }} {{ activeStock.symbol }} ({{ tradeForm.quantity || 0 }} 股)
           </el-button>
         </div>
 
@@ -710,7 +765,7 @@
 
 <script setup name="MarketTerminal">
 import { ref, computed, onMounted, onActivated, onDeactivated, onBeforeUnmount, nextTick, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElNotification, ElMessageBox } from 'element-plus'
 import {
   Search, Refresh, FullScreen, StarFilled, ArrowDown, ArrowUp,
@@ -718,6 +773,7 @@ import {
 } from '@element-plus/icons-vue'
 import echarts from '@/utils/echarts'
 import { isDarkTheme } from '@/utils/echartsTheme'
+import { isBrokerAuthExpiredError } from '@/utils/request'
 import useSettingsStore from '@/store/modules/settings'
 import { shouldShowMarketChip, getMarketSessionStatus } from './sessionHours'
 import {
@@ -780,9 +836,14 @@ import {
 
 const settingsStore = useSettingsStore()
 const route = useRoute()
+const router = useRouter()
 
 // ====================== 状态定义 ======================
 const isFullscreen = ref(false)
+const mobilePane = ref('chart')
+const brokerAuthExpired = ref(false)
+const brokerAuthMessage = ref('')
+const chartEmptyReason = ref('')
 const favoriteLoading = ref(false)
 const isInfoExpanded = ref(false) // 默认精简3行指标，点击在右栏原位展开全部26项
 const searchKeyword = ref('')
@@ -822,8 +883,8 @@ const periodOptions = PERIOD_OPTIONS
 const tradeForm = ref({
   side: 'BUY',
   type: 'LIMIT',
-  price: 0,
-  quantity: 100
+  price: null,
+  quantity: 1
 })
 
 const mockOrders = ref([])
@@ -832,6 +893,7 @@ const mockPositions = ref([])
 // ECharts 实例引用
 const chartContainerRef = ref(null)
 let chartInstance = null
+let chartResizeObserver = null
 let sessionTimer = null
 let bookTimer = null
 let unsubWatchQuotes = null
@@ -844,6 +906,8 @@ let pageActive = true
 let searchTimer = null
 let searchSeq = 0
 let watchlistInitDone = false
+let lastNewsFetchKey = ''
+let lastNewsFetchAt = 0
 
 function clearSelectTimers() {
   if (selectDepthTimer) {
@@ -874,6 +938,57 @@ const activeLotSize = computed(() => {
   const s = activeStock.value
   return parseLotSize(s?.lotSizeRaw ?? s?.lotSize, s?.market)
 })
+
+const orderDisabledReason = computed(() => {
+  if (brokerAuthExpired.value) return '长桥凭据已过期（401003），请更新凭据后再下单'
+  if (!configured.value) return '未配置长桥凭据，无法下单'
+  const sym = activeStock.value?.symbol
+  if (!sym || sym === '--') return '请先选择标的'
+  if (tradeForm.value.side === 'BUY' && !isCrossCurrency.value && !(Number(accountCash.value) > 0)) {
+    return `可用资金(${cashCurrency.value})为 0 或未就绪，暂不允许买入下单`
+  }
+  return ''
+})
+
+watch(activeLotSize, (lot) => {
+  if (!lot || lot < 1) return
+  const cur = Number(tradeForm.value.quantity)
+  if (!Number.isFinite(cur) || cur < lot || cur % lot !== 0) {
+    tradeForm.value.quantity = Math.max(lot, Math.floor((cur || lot) / lot) * lot)
+  }
+})
+
+function switchMobilePane(pane) {
+  mobilePane.value = pane
+  if (pane === 'chart') {
+    nextTick(() => {
+      renderECharts()
+      handleResize()
+    })
+  }
+}
+
+function markBrokerAuthExpired(err) {
+  if (!isBrokerAuthExpiredError(err)) return false
+  brokerAuthExpired.value = true
+  brokerAuthMessage.value = err?.message || '长桥 Access Token 已过期（401003），券商轮询已暂停'
+  configured.value = false
+  stopLiveTimers()
+  return true
+}
+
+function retryAfterBrokerAuth() {
+  brokerAuthExpired.value = false
+  brokerAuthMessage.value = ''
+  refreshLive()
+}
+
+function reloadActiveChart() {
+  const seq = ++selectSeq
+  loadLiveKline(seq).then(() => {
+    if (seq === selectSeq) renderECharts()
+  })
+}
 
 const isFavorited = computed(() => Boolean(activeStock.value?.inWatchlist))
 
@@ -975,20 +1090,35 @@ function selectStock(item) {
   const seq = ++selectSeq
   clearSelectTimers()
   activeSymbol.value = item.symbol
-  tradeForm.value.price = item.price || tradeForm.value.price
+  chartEmptyReason.value = ''
+  const nextLot = parseLotSize(item.lotSizeRaw ?? item.lotSize, item.market)
+  const nextPrice = Number(item.price)
+  tradeForm.value.price = Number.isFinite(nextPrice) && nextPrice > 0 ? Number(nextPrice.toFixed(3)) : null
+  tradeForm.value.quantity = nextLot
+  if (typeof window !== 'undefined' && window.innerWidth < 992 && mobilePane.value === 'watchlist') {
+    mobilePane.value = 'chart'
+  }
+  const willLoadDaily = currentPeriod.value === 'daily'
   loadLiveKline(seq).then(() => {
-    if (seq === selectSeq) renderECharts()
+    if (seq === selectSeq) {
+      renderECharts()
+      nextTick(() => handleResize())
+    }
   })
-  loadBrokerSnapshot(seq)
+  if (!brokerAuthExpired.value) loadBrokerSnapshot(seq)
   loadSymbolOverview(seq)
-  loadRangeStats(seq)
-  if (rightTopTab.value === 'depth' || rightTopTab.value === 'trades') {
-    loadLiveDepth(seq)
-  } else {
-    selectDepthTimer = window.setTimeout(() => {
-      selectDepthTimer = null
-      if (seq === selectSeq && pageActive) loadLiveDepth(seq)
-    }, 400)
+  if (!willLoadDaily && !item._rangeStatsLoaded && !(Number(item.high52) > 0 && Number(item.low52) > 0)) {
+    loadRangeStats(seq)
+  }
+  if (!brokerAuthExpired.value) {
+    if (rightTopTab.value === 'depth' || rightTopTab.value === 'trades') {
+      loadLiveDepth(seq)
+    } else {
+      selectDepthTimer = window.setTimeout(() => {
+        selectDepthTimer = null
+        if (seq === selectSeq && pageActive && !brokerAuthExpired.value) loadLiveDepth(seq)
+      }, 400)
+    }
   }
   selectNewsTimer = window.setTimeout(() => {
     selectNewsTimer = null
@@ -1092,8 +1222,8 @@ function handleSearchSelect(item) {
 function fillOrderPrice(p) {
   const n = Number(p)
   if (!Number.isFinite(n) || n <= 0) return
-  tradeForm.value.price = Number(n.toFixed(2))
-  ElMessage.info(`已填入委托价: ${n.toFixed(2)}`)
+  tradeForm.value.price = Number(n.toFixed(3))
+  ElMessage.info(`已填入委托价: ${n.toFixed(3)}`)
 }
 
 function applyRatio(ratio) {
@@ -1130,8 +1260,10 @@ function applyRatio(ratio) {
 }
 
 function calcNotional() {
-  const p = tradeForm.value.type === 'LIMIT' ? tradeForm.value.price : activeStock.value.price
-  return (p || 0) * (tradeForm.value.quantity || 0)
+  const p = Number(tradeForm.value.type === 'LIMIT' ? tradeForm.value.price : activeStock.value.price)
+  const q = Number(tradeForm.value.quantity)
+  if (!Number.isFinite(p) || p <= 0 || !Number.isFinite(q) || q <= 0) return 0
+  return p * q
 }
 
 function get52WeekPosition() {
@@ -1153,23 +1285,45 @@ function setPeriod(p) {
 // ====================== 快捷交易操作 ======================
 // 通过 trade-api 向长桥券商提交真实委托（非模拟）
 async function submitBrokerOrder() {
+  if (brokerAuthExpired.value) {
+    ElMessage.error('长桥凭据已过期（401003），请先更新凭据后再下单')
+    return
+  }
+  if (!configured.value) {
+    ElMessage.warning('未配置长桥凭据，无法提交委托')
+    return
+  }
   const sym = activeStock.value.symbol
   if (!sym || sym === '--') {
     ElMessage.warning('请先选择标的')
     return
   }
-  if (!(Number(tradeForm.value.quantity) > 0)) {
-    ElMessage.warning('请输入有效的委托数量')
+  const qty = Number(tradeForm.value.quantity)
+  const lot = activeLotSize.value
+  if (!Number.isFinite(qty) || qty <= 0 || !Number.isInteger(qty)) {
+    ElMessage.warning('委托数量必须为正整数股')
     return
   }
-  if (tradeForm.value.type === 'LIMIT' && !(Number(tradeForm.value.price) > 0)) {
-    ElMessage.warning('请输入有效的限价价格')
+  if (qty < lot || qty % lot !== 0) {
+    ElMessage.warning(`委托数量必须为每手（${lot} 股）的整数倍`)
+    return
+  }
+  const limitPrice = Number(tradeForm.value.price)
+  if (tradeForm.value.type === 'LIMIT' && (!Number.isFinite(limitPrice) || limitPrice <= 0)) {
+    ElMessage.warning('请输入大于 0 的有效限价价格')
     return
   }
   const notional = calcNotional()
-  if (tradeForm.value.side === 'BUY' && !isCrossCurrency.value && accountCash.value > 0 && notional > accountCash.value) {
-    ElMessage.error(`可用资金(${cashCurrency.value})不足以支付当前委托名义金额(${activeCurrency.value})！`)
-    return
+  if (tradeForm.value.side === 'BUY' && !isCrossCurrency.value) {
+    const cash = Number(accountCash.value)
+    if (!Number.isFinite(cash) || cash <= 0) {
+      ElMessage.error(`当前可用资金(${cashCurrency.value})为 0 或未就绪，禁止提交买入委托！`)
+      return
+    }
+    if (notional > cash) {
+      ElMessage.error(`可用资金(${cashCurrency.value})不足以支付当前委托名义金额(${activeCurrency.value})！`)
+      return
+    }
   }
   const isLimit = tradeForm.value.type === 'LIMIT'
   const crossNote = isCrossCurrency.value
@@ -1260,15 +1414,20 @@ function applyWatchlistItems(items) {
   const prev = activeStock.value
   stockUniverse.value = items.map((r) => mapWatchRow({ ...r, inWatchlist: true }))
   const routeSym = String(route.query.symbol || '').trim()
-  if (routeSym && !selectStockBySymbol(routeSym, route.query.market)) {
+  if (routeSym) {
     const parsed = splitBrokerSymbol(routeSym)
     const sym = parsed.symbol || routeSym
     const mkt = String(route.query.market || parsed.market || 'US').toUpperCase()
-    const injected = mapWatchRow({ symbol: sym, market: mkt, name: sym })
-    stockUniverse.value = [...stockUniverse.value, injected]
-    if (!watchlistInitDone) {
+    const alreadySelected = activeSymbol.value === sym && watchlistInitDone
+    if (!alreadySelected && !selectStockBySymbol(routeSym, route.query.market)) {
+      const injected = mapWatchRow({ symbol: sym, market: mkt, name: sym })
+      stockUniverse.value = [...stockUniverse.value, injected]
+      if (!watchlistInitDone) {
+        watchlistInitDone = true
+        selectStock(injected)
+      }
+    } else if (!alreadySelected) {
       watchlistInitDone = true
-      selectStock(injected)
     }
   } else {
     const list = filteredStocks.value
@@ -1276,11 +1435,14 @@ function applyWatchlistItems(items) {
     if (!watchlistInitDone) {
       watchlistInitDone = true
       const first = list[0]
-      if (!routeSym && first && first.symbol !== activeSymbol.value) {
+      if (first && first.symbol !== activeSymbol.value) {
         selectStock(first)
-      } else if (!routeSym && first) {
+      } else if (first) {
         activeSymbol.value = first.symbol
-        tradeForm.value.price = first.price || tradeForm.value.price
+        const nextLot = parseLotSize(first.lotSizeRaw ?? first.lotSize, first.market)
+        const nextPx = Number(first.price)
+        tradeForm.value.price = Number.isFinite(nextPx) && nextPx > 0 ? Number(nextPx.toFixed(3)) : null
+        tradeForm.value.quantity = nextLot
       }
     } else if (!inFiltered && list[0]) {
       selectStock(list[0])
@@ -1290,6 +1452,7 @@ function applyWatchlistItems(items) {
   if (cur && prev && cur.symbol === prev.symbol && Array.isArray(prev.liveBars) && prev.liveBars.length) {
     cur.liveBars = prev.liveBars
     cur.liveBarsKind = prev.liveBarsKind
+    cur._rangeStatsLoaded = prev._rangeStatsLoaded
     applyBarsToQuote(cur, prev.liveBars)
   }
   syncWatchQuotes()
@@ -1364,8 +1527,12 @@ function applyAccountPayload(accData) {
 async function loadLiveAccount() {
   try {
     const acc = await getTradeAccount()
+    brokerAuthExpired.value = false
+    brokerAuthMessage.value = ''
     applyAccountPayload(acc.data || {})
-  } catch { /* 未配长桥时保留空资金 */ }
+  } catch (err) {
+    markBrokerAuthExpired(err)
+  }
 }
 
 async function loadAutoTradeStatus() {
@@ -1412,8 +1579,11 @@ async function onToggleAutoTrade(val) {
 }
 
 async function loadLiveBook() {
+  if (brokerAuthExpired.value) return
   try {
     const acc = await getTradeAccount()
+    brokerAuthExpired.value = false
+    brokerAuthMessage.value = ''
     applyAccountPayload(acc.data || {})
     const [pos, ord] = await Promise.all([
       getTradePositions(),
@@ -1425,7 +1595,9 @@ async function loadLiveBook() {
     const orders = ord.data?.orders || ord.data || []
     const mappedOrders = mapBrokerOrders(orders)
     if (mappedOrders) mockOrders.value = mappedOrders
-  } catch { /* 未配长桥时保留空资金 */ }
+  } catch (err) {
+    markBrokerAuthExpired(err)
+  }
 }
 
 function currentStock(symbol, market) {
@@ -1443,20 +1615,37 @@ function isMinuteMarketLive(market) {
   return session.isOpen === true
 }
 
+function applyRangeStatsFromBars(s, bars) {
+  if (!s || !Array.isArray(bars) || !bars.length) return
+  const highs = bars.map((b) => Number(b.high)).filter((n) => Number.isFinite(n) && n > 0)
+  const lows = bars.map((b) => Number(b.low)).filter((n) => Number.isFinite(n) && n > 0)
+  if (highs.length) fillIfEmpty(s, 'high52', Math.max(...highs))
+  if (lows.length) fillIfEmpty(s, 'low52', Math.min(...lows))
+  if (highs.length) fillIfEmpty(s, 'historyHigh', Math.max(...highs))
+  if (lows.length) fillIfEmpty(s, 'historyLow', Math.min(...lows))
+  s._rangeStatsLoaded = true
+}
+
 async function loadLiveKline(expectedSeq = selectSeq) {
   const s0 = activeStock.value
   if (!s0?.symbol) return
   const symbol = s0.symbol
   const market = s0.market || 'US'
+  const period = currentPeriod.value === 'm5' ? '5min' : currentPeriod.value
+  const apiPeriod = period === '5d' ? 'daily' : period
+  const minute = isMinutePeriod(apiPeriod)
+  const marketLive = isMinuteMarketLive(market)
   try {
-    const period = currentPeriod.value === 'm5' ? '5min' : currentPeriod.value
-    const apiPeriod = period === '5d' ? 'daily' : period
-    const minute = isMinutePeriod(apiPeriod)
-    const marketLive = isMinuteMarketLive(market)
     const usLive = String(market || '').toUpperCase() === 'US' && marketLive
     let bars = []
     let barsKind = 'ohlc'
     if (minute && marketLive) {
+      if (brokerAuthExpired.value) {
+        if (expectedSeq === selectSeq) {
+          chartEmptyReason.value = '长桥行情凭据已过期（401003），无法获取盘中分时/5分数据，请先更新凭据或切换至日K'
+        }
+        return
+      }
       const k = await getTradeQuoteKline({
         symbol,
         market,
@@ -1471,18 +1660,22 @@ async function loadLiveKline(expectedSeq = selectSeq) {
         symbol,
         market,
         period: 'daily',
-        start: klineRangeFor('daily'),
-        stop: 'now()'
+        start: '-1y',
+        stop: 'now()',
+        limit: 270
       })
       bars = k.data?.klines || k.data?.items || k.data?.bars || (Array.isArray(k.data) ? k.data : [])
     } else {
-      const k = await getKline({
+      const startRange = apiPeriod === 'daily' && period === 'daily' ? '-1y' : klineRangeFor(period)
+      const params = {
         symbol,
         market,
         period: apiPeriod,
-        start: klineRangeFor(period),
+        start: startRange,
         stop: 'now()'
-      })
+      }
+      if (startRange === '-1y') params.limit = 270
+      const k = await getKline(params)
       bars = k.data?.klines || k.data?.items || k.data?.bars || (Array.isArray(k.data) ? k.data : [])
     }
     if (expectedSeq !== selectSeq) return
@@ -1491,15 +1684,35 @@ async function loadLiveKline(expectedSeq = selectSeq) {
       s.liveBars = bars
       s.liveBarsKind = barsKind
       if (bars.length) {
+        chartEmptyReason.value = ''
         applyBarsToQuote(s, bars)
-        if (s.price) tradeForm.value.price = Number(s.price.toFixed(2))
+        if (apiPeriod === 'daily' && period === 'daily') {
+          applyRangeStatsFromBars(s, bars)
+        }
+        if (s.price && !(Number(tradeForm.value.price) > 0)) {
+          tradeForm.value.price = Number(Number(s.price).toFixed(3))
+        }
+      } else if (minute && marketLive) {
+        chartEmptyReason.value = configured.value
+          ? '当前时段暂无盘中分时/5分 K 线数据（可能处于盘前/休市切换或暂无成交），可切换至日K查看'
+          : '未配置长桥行情凭据，暂无法加载盘中分时/5分数据，可切换至日K查看'
+      } else {
+        chartEmptyReason.value = '暂无该周期 K 线数据，请点击重新加载或切换周期'
       }
       liveMode.value = true
     }
-  } catch { /* K 线可空 */ }
+  } catch (err) {
+    if (expectedSeq !== selectSeq) return
+    if (markBrokerAuthExpired(err) && minute) {
+      chartEmptyReason.value = '长桥行情凭据已过期（401003），无法获取盘中分时/5分数据，请先更新凭据或切换至日K'
+    } else if (minute) {
+      chartEmptyReason.value = err?.message || '盘中分时/5分 K 线暂不可用，可切换至日K查看'
+    }
+  }
 }
 
 async function loadLiveDepth(expectedSeq = selectSeq) {
+  if (brokerAuthExpired.value) return
   const s0 = activeStock.value
   if (!s0?.symbol) return
   const symbol = s0.symbol
@@ -1524,7 +1737,9 @@ async function loadLiveDepth(expectedSeq = selectSeq) {
       const weibi = ((bidVol - askVol) / den) * 100
       s.weibi = `${weibi >= 0 ? '+' : ''}${weibi.toFixed(2)}%`
     }
-  } catch { /* 盘口可空 */ }
+  } catch (err) {
+    markBrokerAuthExpired(err)
+  }
 }
 
 async function loadSymbolOverview(expectedSeq = selectSeq) {
@@ -1546,11 +1761,14 @@ async function loadSymbolOverview(expectedSeq = selectSeq) {
       fillIfEmpty(s, 'aiVerdict', ai.finalDecision || ai.recommendation)
       fillIfEmpty(s, 'aiSummary', ai.summaryText || ai.summary)
     }
-    if (s.price) tradeForm.value.price = Number(s.price.toFixed(2))
+    if (s.price && !(Number(tradeForm.value.price) > 0)) {
+      tradeForm.value.price = Number(Number(s.price).toFixed(3))
+    }
   } catch { /* 概览可空 */ }
 }
 
 async function loadBrokerSnapshot(expectedSeq = selectSeq) {
+  if (brokerAuthExpired.value) return
   const s0 = activeStock.value
   if (!s0?.symbol) return
   const symbol = s0.symbol
@@ -1561,12 +1779,14 @@ async function loadBrokerSnapshot(expectedSeq = selectSeq) {
     const s = currentStock(symbol, market)
     applyBrokerSnapshot(s, res.data || res)
     stockUniverse.value = stockUniverse.value.slice()
-  } catch { /* 长桥快照可空 */ }
+  } catch (err) {
+    markBrokerAuthExpired(err)
+  }
 }
 
 async function loadRangeStats(expectedSeq = selectSeq) {
   const s0 = activeStock.value
-  if (!s0?.symbol) return
+  if (!s0?.symbol || s0._rangeStatsLoaded) return
   const symbol = s0.symbol
   const market = s0.market || 'US'
   try {
@@ -1581,20 +1801,20 @@ async function loadRangeStats(expectedSeq = selectSeq) {
     if (expectedSeq !== selectSeq) return
     const s = currentStock(symbol, market)
     const bars = k.data?.klines || k.data?.items || k.data?.bars || (Array.isArray(k.data) ? k.data : [])
-    const highs = (bars || []).map((b) => Number(b.high)).filter((n) => n > 0)
-    const lows = (bars || []).map((b) => Number(b.low)).filter((n) => n > 0)
-    if (highs.length) fillIfEmpty(s, 'high52', Math.max(...highs))
-    if (lows.length) fillIfEmpty(s, 'low52', Math.min(...lows))
-    if (highs.length) fillIfEmpty(s, 'historyHigh', Math.max(...highs))
-    if (lows.length) fillIfEmpty(s, 'historyLow', Math.min(...lows))
+    applyRangeStatsFromBars(s, bars)
   } catch { /* 52周可由长桥快照补 */ }
 }
 
-async function loadSymbolNews(expectedSeq = selectSeq) {
+async function loadSymbolNews(expectedSeq = selectSeq, force = false) {
   const s0 = activeStock.value
   if (!s0?.symbol) return
   const symbol = s0.symbol
   const market = s0.market || 'US'
+  const fetchKey = `${symbol}|${String(market).toUpperCase()}`
+  const now = Date.now()
+  if (!force && fetchKey === lastNewsFetchKey && now - lastNewsFetchAt < 5000) return
+  lastNewsFetchKey = fetchKey
+  lastNewsFetchAt = now
   try {
     const res = await getSymbolContent(symbol, {
       market,
@@ -1634,12 +1854,14 @@ function toggleFullscreen() {
 
 function refreshLive() {
   Promise.all([loadLiveIndices(), loadLiveWatchlist(), loadLiveKline()]).then(() => {
-    loadLiveBook()
-    loadLiveDepth()
+    if (!brokerAuthExpired.value) {
+      loadLiveBook()
+      loadLiveDepth()
+      loadBrokerSnapshot()
+    }
     loadSymbolOverview()
-    loadRangeStats()
-    loadBrokerSnapshot()
-    loadSymbolNews()
+    if (currentPeriod.value !== 'daily') loadRangeStats()
+    loadSymbolNews(selectSeq, true)
     renderECharts()
     ElMessage.success(liveMode.value ? '已刷新真实行情' : '暂无行情数据')
   })
@@ -1648,7 +1870,9 @@ function refreshLive() {
 // ====================== ECharts 图表渲染引擎 (双套主题自适应) ======================
 function renderECharts() {
   if (!chartContainerRef.value) return
-  if (!chartInstance) {
+  if (chartContainerRef.value.clientWidth === 0 || chartContainerRef.value.clientHeight === 0) return
+  if (!chartInstance || chartInstance.isDisposed?.() || chartInstance.getDom?.() !== chartContainerRef.value) {
+    if (chartInstance && !chartInstance.isDisposed?.()) chartInstance.dispose()
     chartInstance = echarts.init(chartContainerRef.value)
   }
 
@@ -1667,11 +1891,20 @@ function renderECharts() {
     chartInstance && chartInstance.clear()
     return
   }
+  chartEmptyReason.value = ''
   chartInstance.setOption(option, true)
+  chartInstance.resize()
 }
 
 function handleResize() {
-  chartInstance && chartInstance.resize()
+  if (!chartContainerRef.value) return
+  if (chartContainerRef.value.clientWidth > 0 && chartContainerRef.value.clientHeight > 0) {
+    if (!chartInstance && activeStock.value?.liveBars?.length) {
+      renderECharts()
+    } else if (chartInstance && !chartInstance.isDisposed?.()) {
+      chartInstance.resize()
+    }
+  }
 }
 
 function applyIndexSnapshot(data) {
@@ -1689,16 +1922,17 @@ function snapshotPollMs() {
 
 function startLiveTimers() {
   stopLiveTimers()
+  if (brokerAuthExpired.value) return
   bookTimer = setInterval(() => {
-    if (document.hidden) return
+    if (document.hidden || brokerAuthExpired.value) return
     loadLiveBook()
     loadLiveKline().then(() => renderECharts())
   }, bookPollMs())
   snapshotTimer = setInterval(() => {
-    if (!document.hidden) loadBrokerSnapshot()
+    if (!document.hidden && !brokerAuthExpired.value) loadBrokerSnapshot()
   }, snapshotPollMs())
   newsTimer = setInterval(() => {
-    if (!document.hidden && liveMode.value) loadSymbolNews()
+    if (!document.hidden && liveMode.value) loadSymbolNews(selectSeq, true)
   }, 300000)
 }
 
@@ -1765,27 +1999,23 @@ onMounted(() => {
   pageActive = true
   window.addEventListener('resize', handleResize)
   document.addEventListener('visibilitychange', handleTerminalVisibility)
+  if (typeof ResizeObserver !== 'undefined' && chartContainerRef.value) {
+    chartResizeObserver = new ResizeObserver(() => handleResize())
+    chartResizeObserver.observe(chartContainerRef.value)
+  }
   startSessionTimer()
 
   indexSocket.start()
   loadLiveAccount()
   loadAutoTradeStatus()
-  const hasRouteSym = applyRouteSymbol(route.query.symbol, route.query.market)
-  const firstKline = hasRouteSym
-    ? Promise.resolve()
-    : loadLiveKline().then(() => {
-        renderECharts()
-        afterPaint(() => loadBrokerSnapshot(), 50)
-        afterPaint(() => loadLiveDepth(), 400)
-      })
+  applyRouteSymbol(route.query.symbol, route.query.market)
   const firstWatch = loadLiveWatchlist()
 
-  Promise.allSettled([firstKline, firstWatch]).then(() => {
+  Promise.allSettled([firstWatch]).then(() => {
     if (!pageActive) return
-    startLiveTimers()
-    afterPaint(() => loadLiveBook(), 200)
-    if (!hasRouteSym) {
-      afterPaint(() => loadSymbolNews(), 800)
+    if (!brokerAuthExpired.value) {
+      startLiveTimers()
+      afterPaint(() => loadLiveBook(), 200)
     }
   })
 })
@@ -1798,8 +2028,9 @@ onActivated(() => {
   pageActive = true
   startSessionTimer()
   indexSocket.start()
-  startLiveTimers()
+  if (!brokerAuthExpired.value) startLiveTimers()
   syncWatchQuotes()
+  nextTick(() => handleResize())
 })
 
 onDeactivated(() => {
@@ -1819,9 +2050,8 @@ function handleTerminalVisibility() {
   if (document.visibilityState === 'visible') {
     startSessionTimer()
     indexSocket.start()
-    startLiveTimers()
+    if (!brokerAuthExpired.value) startLiveTimers()
     syncWatchQuotes()
-    loadLiveWatchlist()
   } else {
     stopSessionTimer()
     clearSelectTimers()
@@ -1835,13 +2065,17 @@ function handleTerminalVisibility() {
 }
 
 watch(rightTopTab, (tab) => {
-  if (tab === 'depth' || tab === 'trades') loadLiveDepth()
+  if ((tab === 'depth' || tab === 'trades') && !brokerAuthExpired.value) loadLiveDepth()
 })
 
 onBeforeUnmount(() => {
   pageActive = false
   window.removeEventListener('resize', handleResize)
   document.removeEventListener('visibilitychange', handleTerminalVisibility)
+  if (chartResizeObserver) {
+    chartResizeObserver.disconnect()
+    chartResizeObserver = null
+  }
   indexSocket.stop()
   stopLiveTimers()
   stopSessionTimer()
@@ -2356,6 +2590,7 @@ onBeforeUnmount(() => {
   }
 
   .chart-canvas-container {
+    position: relative;
     flex: 1;
     min-height: 200px;
     background: var(--surface-card, #ffffff);
@@ -2368,6 +2603,35 @@ onBeforeUnmount(() => {
       width: 100%;
       height: 100%;
       min-height: 190px;
+    }
+
+    .chart-empty-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 16px;
+      text-align: center;
+      background: var(--surface-card, #ffffff);
+      opacity: 0.96;
+      z-index: 3;
+
+      .chart-empty-title {
+        font-size: 13px;
+        color: var(--text-secondary, #606266);
+        max-width: 440px;
+        line-height: 1.5;
+      }
+
+      .chart-empty-actions {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        justify-content: center;
+      }
     }
   }
 
@@ -2879,6 +3143,7 @@ onBeforeUnmount(() => {
 
       .stepper-wrap {
         flex: 1;
+        min-width: 0;
         display: flex;
         gap: 3px;
         .fill-latest-btn {
@@ -2887,7 +3152,9 @@ onBeforeUnmount(() => {
           color: #409EFF;
           font-size: 10px;
           border-radius: 3px;
-          padding: 0 6px;
+          padding: 0 7px;
+          white-space: nowrap;
+          flex-shrink: 0;
           cursor: pointer;
         }
       }
@@ -2940,6 +3207,15 @@ onBeforeUnmount(() => {
         border-radius: 3px;
         background: rgba(245, 158, 11, 0.12);
         color: #d97706;
+        font-size: 9.5px;
+        line-height: 1.35;
+      }
+      .order-disabled-hint {
+        margin-top: 4px;
+        padding: 3px 5px;
+        border-radius: 3px;
+        background: rgba(220, 38, 38, 0.1);
+        color: var(--el-color-danger, #dc2626);
         font-size: 9.5px;
         line-height: 1.35;
       }
@@ -3049,10 +3325,139 @@ onBeforeUnmount(() => {
   animation: flashGreen 0.6s ease-out;
 }
 
+.broker-expired-banner {
+  flex-shrink: 0;
+}
+
+.mobile-pane-tabs {
+  display: none;
+  gap: 6px;
+  padding: 4px;
+  background: var(--surface-card, #ffffff);
+  border: 1px solid var(--border-soft, #eef2ff);
+  border-radius: var(--radius-md, 8px);
+  flex-shrink: 0;
+
+  .mobile-pane-btn {
+    flex: 1;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary, #606266);
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 6px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+
+    &.active {
+      background: var(--el-color-primary, #409eff);
+      color: #ffffff;
+    }
+  }
+}
+
 // 窄屏自适应
 @media (max-width: 1200px) {
   .terminal-main-grid {
-    grid-template-columns: 240px minmax(0, 1fr) 300px;
+    grid-template-columns: 230px minmax(0, 1fr) 290px;
+  }
+}
+
+@media (max-width: 991.98px) {
+  .pro-terminal-page {
+    height: auto;
+    min-height: calc(100vh - 84px);
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
+  .terminal-topbar {
+    flex-wrap: wrap;
+    .topbar-right-controls {
+      width: 100%;
+      flex-wrap: wrap;
+      .top-search-box {
+        flex: 1;
+        min-width: 160px;
+        width: auto;
+      }
+    }
+  }
+
+  .mobile-pane-tabs {
+    display: flex;
+  }
+
+  .terminal-main-grid {
+    display: flex;
+    flex-direction: column;
+    grid-template-columns: 1fr;
+    min-height: auto;
+  }
+
+  .terminal-main-grid[data-mobile-pane='chart'] .left-pane,
+  .terminal-main-grid[data-mobile-pane='chart'] .right-pane {
+    display: none;
+  }
+
+  .terminal-main-grid[data-mobile-pane='watchlist'] .center-pane,
+  .terminal-main-grid[data-mobile-pane='watchlist'] .right-pane {
+    display: none;
+  }
+
+  .terminal-main-grid[data-mobile-pane='trade'] .left-pane,
+  .terminal-main-grid[data-mobile-pane='trade'] .center-pane {
+    display: none;
+  }
+
+  .left-pane {
+    min-height: 460px;
+  }
+
+  .center-pane {
+    .chart-canvas-container {
+      height: 320px;
+      min-height: 300px;
+    }
+    .center-bottom-drawer {
+      height: auto;
+      min-height: 150px;
+    }
+  }
+
+  .right-pane {
+    height: auto;
+    overflow: visible;
+    padding-right: 0;
+  }
+}
+
+@media (max-width: 767.98px) {
+  .center-pane {
+    .ticker-board-card {
+      .ticker-top-row {
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .quote-metrics-grid {
+        grid-template-columns: repeat(3, 1fr);
+      }
+    }
+    .chart-action-bar {
+      flex-wrap: wrap;
+      gap: 6px;
+      .period-button-group {
+        flex-wrap: wrap;
+      }
+      .indicator-group-wrap {
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+    }
+    .center-bottom-drawer .tab-pane-flow .flow-cards-grid {
+      grid-template-columns: repeat(2, 1fr);
+    }
   }
 }
 </style>

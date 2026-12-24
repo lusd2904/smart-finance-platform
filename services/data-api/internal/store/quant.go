@@ -61,6 +61,54 @@ FROM quant_factor_snapshot ORDER BY create_time DESC, snapshot_id DESC LIMIT ?`,
 	return items, rows.Err()
 }
 
+// FactorSnapshotOverview aggregates persisted quant_factor_snapshot rows so
+// /quant/readmodel/overview can still populate alpha-snapshot overview cards
+// when Longbridge readmodel cache is absent.
+func (d *DB) FactorSnapshotOverview(ctx context.Context, limit int) (map[string]interface{}, error) {
+	if d == nil || d.sql == nil {
+		return nil, nil
+	}
+	items, err := d.ListFactorSnapshots(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	asOf := ""
+	alpha101Total := int64(0)
+	alpha158Total := int64(0)
+	scoreSum := 0.0
+	scoreCnt := 0
+	for _, it := range items {
+		if v, ok := it["asOf"].(string); ok && v > asOf {
+			asOf = v
+		}
+		if v, ok := it["alpha101Count"].(int64); ok {
+			alpha101Total += v
+		}
+		if v, ok := it["alpha158Count"].(int64); ok {
+			alpha158Total += v
+		}
+		if v, ok := it["total"].(float64); ok {
+			scoreSum += v
+			scoreCnt++
+		}
+	}
+	var avgScore interface{}
+	if scoreCnt > 0 {
+		avgScore = round4(scoreSum / float64(scoreCnt))
+	}
+	return map[string]interface{}{
+		"asOf":          asOf,
+		"count":         len(items),
+		"alpha101Total": alpha101Total,
+		"alpha158Total": alpha158Total,
+		"avgScore":      avgScore,
+		"items":         items,
+	}, nil
+}
+
 func (d *DB) FactorQCReport(ctx context.Context, market string) (map[string]interface{}, error) {
 	mkt := strings.ToUpper(strings.TrimSpace(market))
 	if mkt == "" {

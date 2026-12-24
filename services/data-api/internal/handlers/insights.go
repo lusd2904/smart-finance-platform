@@ -454,6 +454,45 @@ func wilson95(rate, n float64) (float64, float64) {
 	return center - margin, center + margin
 }
 
+func parseTrendBool(v interface{}) bool {
+	if v == nil {
+		return false
+	}
+	switch b := v.(type) {
+	case bool:
+		return b
+	case int:
+		return b != 0
+	case int64:
+		return b != 0
+	case uint64:
+		return b != 0
+	case float64:
+		return b != 0
+	case []byte:
+		return parseTrendBool(string(b))
+	case string:
+		switch strings.ToLower(strings.TrimSpace(b)) {
+		case "1", "true", "yes", "on":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func mlTrendRowStatus(conceptDrift, gatePassed bool, psiMax float64, hasPSI bool) string {
+	if (conceptDrift && !gatePassed) || (hasPSI && psiMax >= 0.50) {
+		return "critical"
+	}
+	if conceptDrift || !gatePassed || (hasPSI && psiMax >= 0.20) {
+		return "warning"
+	}
+	return "normal"
+}
+
 func (s *Server) AlgoMLEvalTrend(w http.ResponseWriter, r *http.Request) {
 	m := algoMarket(r.URL.Query().Get("market"))
 	limit := clampInt(intQuery(r.URL.Query().Get("limit"), 90), 1, 365)
@@ -465,16 +504,16 @@ func (s *Server) AlgoMLEvalTrend(w http.ResponseWriter, r *http.Request) {
 	}
 	args = append(args, limit)
 
-	queryNew := "SELECT market,horizon,model_name AS modelName,as_of AS asOf,rank_ic_mean AS rankIcMean,rank_ic_ir AS rankIcIr,net_top5_excess AS netTop5Excess,net_top10_excess AS netTop10Excess,psi_max AS psiMax,COALESCE(weighted_psi,psi_max) AS weightedPsi,mono_spearman AS monoSpearman,IF(COALESCE(concept_drift,0)=1 OR psi_max>=0.25,'true','false') AS conceptDrift,gate_passed AS gatePassed FROM algo_ml_model_eval" + whereClause + " ORDER BY as_of DESC,market,horizon,model_name LIMIT ?"
+	queryNew := "SELECT market,horizon,model_name AS modelName,as_of AS asOf,rank_ic_mean AS rankIcMean,rank_ic_ir AS rankIcIr,net_top5_excess AS netTop5Excess,net_top10_excess AS netTop10Excess,psi_max AS psiMax,COALESCE(weighted_psi,psi_max) AS weightedPsi,mono_spearman AS monoSpearman,IF(COALESCE(concept_drift,0)=1 OR psi_max>=0.25,1,0) AS conceptDrift,COALESCE(gate_passed,0) AS gatePassed FROM algo_ml_model_eval" + whereClause + " ORDER BY as_of DESC,market,horizon,model_name LIMIT ?"
 	rows, err := insightRowsErr(r, s, queryNew, args...)
 	degraded := false
 	if algoUnknownColumn(err) {
 		degraded = true
-		rows, err = insightRowsErr(r, s, "SELECT market,horizon,model_name AS modelName,as_of AS asOf,rank_ic_mean AS rankIcMean,rank_ic_ir AS rankIcIr,net_top5_excess AS netTop5Excess,psi_max AS psiMax,psi_max AS weightedPsi,NULL AS monoSpearman,IF(psi_max>=0.25,'true','false') AS conceptDrift,gate_passed AS gatePassed FROM algo_ml_model_eval"+whereClause+" ORDER BY as_of DESC,market,horizon,model_name LIMIT ?", args...)
+		rows, err = insightRowsErr(r, s, "SELECT market,horizon,model_name AS modelName,as_of AS asOf,rank_ic_mean AS rankIcMean,rank_ic_ir AS rankIcIr,net_top5_excess AS netTop5Excess,psi_max AS psiMax,psi_max AS weightedPsi,NULL AS monoSpearman,IF(psi_max>=0.25,1,0) AS conceptDrift,COALESCE(gate_passed,0) AS gatePassed FROM algo_ml_model_eval"+whereClause+" ORDER BY as_of DESC,market,horizon,model_name LIMIT ?", args...)
 	}
 	if algoUnknownColumn(err) {
 		degraded = true
-		rows, err = insightRowsErr(r, s, "SELECT market,horizon,model_name AS modelName,as_of AS asOf,rank_ic_mean AS rankIcMean,rank_ic_ir AS rankIcIr,NULL AS netTop5Excess,psi_max AS psiMax,psi_max AS weightedPsi,NULL AS monoSpearman,IF(psi_max>=0.25,'true','false') AS conceptDrift,gate_passed AS gatePassed FROM algo_ml_model_eval"+whereClause+" ORDER BY as_of DESC,market,horizon,model_name LIMIT ?", args...)
+		rows, err = insightRowsErr(r, s, "SELECT market,horizon,model_name AS modelName,as_of AS asOf,rank_ic_mean AS rankIcMean,rank_ic_ir AS rankIcIr,NULL AS netTop5Excess,psi_max AS psiMax,psi_max AS weightedPsi,NULL AS monoSpearman,IF(psi_max>=0.25,1,0) AS conceptDrift,COALESCE(gate_passed,0) AS gatePassed FROM algo_ml_model_eval"+whereClause+" ORDER BY as_of DESC,market,horizon,model_name LIMIT ?", args...)
 	}
 	if err != nil {
 		if algoMissingTable(err) || algoUnknownColumn(err) {
@@ -487,13 +526,36 @@ func (s *Server) AlgoMLEvalTrend(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	alerts := []map[string]interface{}{}
+	overallStatus := "normal"
 	for _, row := range rows {
 		row["evalDate"] = row["asOf"]
-		if row["conceptDrift"] == "true" || row["conceptDrift"] == true {
-			alerts = append(alerts, map[string]interface{}{"market": row["market"], "modelName": row["modelName"], "asOf": row["asOf"], "psiMax": row["psiMax"]})
+		psiMax, hasPSI := numberValue(row["psiMax"])
+		drift := parseTrendBool(row["conceptDrift"]) || (hasPSI && psiMax >= 0.25)
+		gatePassed := parseTrendBool(row["gatePassed"])
+		row["conceptDrift"] = drift
+		row["gatePassed"] = gatePassed
+		rowStatus := mlTrendRowStatus(drift, gatePassed, psiMax, hasPSI)
+		row["status"] = rowStatus
+		if rowStatus == "critical" || (rowStatus == "warning" && overallStatus == "normal") {
+			overallStatus = rowStatus
+		}
+		if drift {
+			alerts = append(alerts, map[string]interface{}{
+				"market":     row["market"],
+				"modelName":  row["modelName"],
+				"asOf":       row["asOf"],
+				"psiMax":     row["psiMax"],
+				"gatePassed": gatePassed,
+				"status":     rowStatus,
+			})
 		}
 	}
-	payload := map[string]interface{}{"items": rows, "alerts": alerts, "degraded": degraded}
+	payload := map[string]interface{}{
+		"items":    rows,
+		"alerts":   alerts,
+		"status":   overallStatus,
+		"degraded": degraded,
+	}
 	if degraded {
 		SuccessDegraded(w, payload)
 		return

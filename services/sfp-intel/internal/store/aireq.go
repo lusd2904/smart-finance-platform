@@ -4,15 +4,19 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-intel/internal/timeutil"
 )
 
+const reqBuiltinExcludedMaxUserID = 2
+
 var (
-	excludedReqUsernames = map[string]bool{"admin": true, "niangao": true}
-	reqStatusLabels      = map[string]string{
+	reMainlandMobile = regexp.MustCompile(`^1[3-9]\d{9}$`)
+	reqStatusLabels  = map[string]string{
 		"pending": "待开发", "developing": "开发中", "testing": "测试中",
 		"done": "已完成", "cancelled": "已取消",
 	}
@@ -20,6 +24,41 @@ var (
 		"pending": true, "developing": true, "testing": true, "done": true, "cancelled": true,
 	}
 )
+
+// MaskPhoneIfNeeded masks 11-digit mainland China mobile phone numbers (e.g. 176****0316).
+func MaskPhoneIfNeeded(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if reMainlandMobile.MatchString(trimmed) {
+		return trimmed[:3] + "****" + trimmed[7:]
+	}
+	return trimmed
+}
+
+func excludedReqUsersFromEnv() map[string]bool {
+	raw := strings.TrimSpace(os.Getenv("AI_REQ_EXCLUDED_USERS"))
+	if raw == "" {
+		return nil
+	}
+	out := make(map[string]bool)
+	for _, part := range strings.Split(raw, ",") {
+		if name := strings.ToLower(strings.TrimSpace(part)); name != "" {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+func isExcludedReqAccount(userID int64, userName string) bool {
+	if userID > 0 && userID <= reqBuiltinExcludedMaxUserID {
+		return true
+	}
+	if excluded := excludedReqUsersFromEnv(); len(excluded) > 0 {
+		if excluded[strings.ToLower(strings.TrimSpace(userName))] {
+			return true
+		}
+	}
+	return false
+}
 
 type ReqMessage struct {
 	MsgID      int64
@@ -44,17 +83,23 @@ type ReqItem struct {
 }
 
 type ReqBot struct {
-	BotID     int64
-	ModelID   int64
-	UserName  string
-	NickName  string
-	IsDecider string
-	Enabled   string
-	SortOrder int
+	BotID        int64
+	ModelID      int64
+	DisplayName  string
+	UserName     string
+	NickName     string
+	SystemPrompt string
+	IsDecider    string
+	Enabled      string
+	SortOrder    int
 }
 
 func (s *Store) IsReqMember(userName string) bool {
-	return !excludedReqUsernames[strings.ToLower(strings.TrimSpace(userName))]
+	return !isExcludedReqAccount(0, userName)
+}
+
+func (s *Store) IsReqMemberUser(userID int64, userName string) bool {
+	return !isExcludedReqAccount(userID, userName)
 }
 
 func (s *Store) ListReqMembers(ctx context.Context) ([]map[string]interface{}, error) {
@@ -72,16 +117,17 @@ WHERE del_flag='0' AND status='0' ORDER BY user_id`)
 		if err := rows.Scan(&userID, &userName, &nickName); err != nil {
 			return nil, err
 		}
-		name := userName.String
-		if excludedReqUsernames[strings.ToLower(name)] {
+		rawName := strings.TrimSpace(userName.String)
+		if isExcludedReqAccount(userID, rawName) {
 			continue
 		}
-		nick := nickName.String
-		if nick == "" {
-			nick = name
+		maskedUserName := MaskPhoneIfNeeded(rawName)
+		maskedNickName := MaskPhoneIfNeeded(nickName.String)
+		if maskedNickName == "" {
+			maskedNickName = maskedUserName
 		}
 		out = append(out, map[string]interface{}{
-			"userId": userID, "userName": name, "nickName": nick, "role": "user",
+			"userId": userID, "userName": maskedUserName, "nickName": maskedNickName, "role": "user",
 		})
 	}
 	return out, rows.Err()
@@ -89,7 +135,7 @@ WHERE del_flag='0' AND status='0' ORDER BY user_id`)
 
 func (s *Store) ListReqBots(ctx context.Context) ([]ReqBot, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT bot_id, model_id, display_name, display_name, is_decider, enabled, sort_order
+SELECT bot_id, model_id, display_name, is_decider, enabled, sort_order
 FROM ai_req_bot ORDER BY sort_order, bot_id`)
 	if err != nil {
 		return nil, err
@@ -98,14 +144,16 @@ FROM ai_req_bot ORDER BY sort_order, bot_id`)
 	out := make([]ReqBot, 0)
 	for rows.Next() {
 		var b ReqBot
-		var nick sql.NullString
-		if err := rows.Scan(&b.BotID, &b.ModelID, &b.UserName, &nick, &b.IsDecider, &b.Enabled, &b.SortOrder); err != nil {
+		var display sql.NullString
+		if err := rows.Scan(&b.BotID, &b.ModelID, &display, &b.IsDecider, &b.Enabled, &b.SortOrder); err != nil {
 			return nil, err
 		}
-		b.NickName = nick.String
-		if b.NickName == "" {
-			b.NickName = b.UserName
+		b.DisplayName = strings.TrimSpace(display.String)
+		if b.DisplayName == "" {
+			b.DisplayName = fmt.Sprintf("AI-%d", b.ModelID)
 		}
+		b.UserName = b.DisplayName
+		b.NickName = b.DisplayName
 		out = append(out, b)
 	}
 	return out, rows.Err()
@@ -264,9 +312,14 @@ UPDATE ai_req_item SET status=?, remark=?, update_time=? WHERE item_id=?`,
 }
 
 func FormatReqMessage(m ReqMessage) map[string]interface{} {
+	userName := MaskPhoneIfNeeded(m.UserName)
+	nickName := MaskPhoneIfNeeded(m.NickName)
+	if nickName == "" {
+		nickName = userName
+	}
 	out := map[string]interface{}{
-		"msgId": m.MsgID, "userId": m.UserID, "userName": m.UserName,
-		"nickName": m.NickName, "role": m.Role, "content": m.Content,
+		"msgId": m.MsgID, "userId": m.UserID, "userName": userName,
+		"nickName": nickName, "role": m.Role, "content": m.Content,
 	}
 	if m.CreateTime != nil {
 		out["createTime"] = timeutil.FormatBeijing(*m.CreateTime)
@@ -279,7 +332,7 @@ func FormatReqItem(item ReqItem) map[string]interface{} {
 		"id": item.ItemID, "title": item.Title, "detail": item.Detail,
 		"priority": item.Priority, "status": item.Status,
 		"statusLabel": reqStatusLabels[item.Status],
-		"createdBy":   item.CreatedByName, "remark": item.Remark,
+		"createdBy":   MaskPhoneIfNeeded(item.CreatedByName), "remark": item.Remark,
 	}
 	if item.CreateTime != nil {
 		out["createTime"] = timeutil.FormatBeijing(*item.CreateTime)
@@ -293,10 +346,40 @@ func FormatReqItem(item ReqItem) map[string]interface{} {
 func FormatReqBots(bots []ReqBot) []map[string]interface{} {
 	out := make([]map[string]interface{}, 0, len(bots))
 	for _, b := range bots {
+		name := reqBotDisplayName(b)
+		item := map[string]interface{}{
+			"botId":       b.BotID,
+			"modelId":     b.ModelID,
+			"displayName": name,
+			"userName":    name,
+			"nickName":    name,
+			"isDecider":   b.IsDecider == "1",
+			"enabled":     b.Enabled == "1",
+			"sortOrder":   b.SortOrder,
+		}
+		if sp := strings.TrimSpace(b.SystemPrompt); sp != "" {
+			item["systemPrompt"] = sp
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// FormatSafeReqBotModels projects enabled ai_models into safe display fields only
+// (never exposing apiKey or baseUrl / internal IP addresses).
+func FormatSafeReqBotModels(models []AiModelDetail) []map[string]interface{} {
+	out := make([]map[string]interface{}, 0, len(models))
+	for _, m := range models {
 		out = append(out, map[string]interface{}{
-			"botId": b.BotID, "modelId": b.ModelID, "userName": b.UserName,
-			"nickName": b.NickName, "isDecider": b.IsDecider, "enabled": b.Enabled,
-			"sortOrder": b.SortOrder,
+			"modelId":          m.ModelID,
+			"modelCode":        m.ModelCode,
+			"modelName":        m.ModelName,
+			"provider":         m.Provider,
+			"scope":            m.Scope,
+			"modelType":        m.ModelType,
+			"supportReasoning": m.SupportReasoning,
+			"supportImages":    m.SupportImages,
+			"status":           m.Status,
 		})
 	}
 	return out
@@ -308,8 +391,9 @@ func FormatReqRoom(members []map[string]interface{}, bots []ReqBot) map[string]i
 		if b.Enabled != "1" {
 			continue
 		}
+		name := reqBotDisplayName(b)
 		all = append(all, map[string]interface{}{
-			"userId": 0, "userName": b.UserName, "nickName": b.NickName,
+			"userId": 0, "displayName": name, "userName": name, "nickName": name,
 			"role": "ai", "isDecider": b.IsDecider == "1",
 		})
 	}
@@ -319,6 +403,9 @@ func FormatReqRoom(members []map[string]interface{}, bots []ReqBot) map[string]i
 }
 
 func reqBotDisplayName(b ReqBot) string {
+	if n := strings.TrimSpace(b.DisplayName); n != "" {
+		return n
+	}
 	if n := strings.TrimSpace(b.NickName); n != "" {
 		return n
 	}

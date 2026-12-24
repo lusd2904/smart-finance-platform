@@ -121,26 +121,48 @@ type JobLogRow struct {
 }
 
 func (db *DB) ListJobLogs(ctx context.Context, jobName string, pageNum, pageSize int) ([]JobLogRow, int, error) {
+	return db.ListJobLogsByNames(ctx, []string{jobName}, pageNum, pageSize)
+}
+
+func (db *DB) ListJobLogsByNames(ctx context.Context, names []string, pageNum, pageSize int) ([]JobLogRow, int, error) {
 	if pageNum <= 0 {
 		pageNum = 1
 	}
 	if pageSize <= 0 {
 		pageSize = 20
 	}
+	unique := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		n := strings.TrimSpace(name)
+		if n != "" && !seen[n] {
+			seen[n] = true
+			unique = append(unique, n)
+		}
+	}
+	if len(unique) == 0 {
+		return []JobLogRow{}, 0, nil
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(unique)), ",")
+	args := make([]interface{}, len(unique))
+	for i, n := range unique {
+		args[i] = n
+	}
 	var total int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys_job_log WHERE job_name = ?`, jobName).Scan(&total); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys_job_log WHERE job_name IN (`+placeholders+`)`, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	offset := (pageNum - 1) * pageSize
+	queryArgs := append(append([]interface{}{}, args...), pageSize, offset)
 	rows, err := db.QueryContext(ctx, `
 		SELECT create_time, status, IFNULL(job_message,''), IFNULL(exception_info,'')
-		FROM sys_job_log WHERE job_name = ? ORDER BY create_time DESC LIMIT ? OFFSET ?`,
-		jobName, pageSize, offset)
+		FROM sys_job_log WHERE job_name IN (`+placeholders+`) ORDER BY create_time DESC, job_log_id DESC LIMIT ? OFFSET ?`,
+		queryArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
-	var out []JobLogRow
+	out := make([]JobLogRow, 0)
 	for rows.Next() {
 		var row JobLogRow
 		var createTime sql.NullTime
@@ -205,12 +227,21 @@ func (db *DB) LatestJobLogsByNames(ctx context.Context, names []string) (map[str
 }
 
 func (db *DB) CountTodayJobLogs(ctx context.Context, names []string) (success int, failed int, err error) {
-	if len(names) == 0 {
+	unique := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		n := strings.TrimSpace(name)
+		if n != "" && !seen[n] {
+			seen[n] = true
+			unique = append(unique, n)
+		}
+	}
+	if len(unique) == 0 {
 		return 0, 0, nil
 	}
-	placeholders := strings.TrimRight(strings.Repeat("?,", len(names)), ",")
-	args := make([]interface{}, len(names))
-	for i, name := range names {
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(unique)), ",")
+	args := make([]interface{}, len(unique))
+	for i, name := range unique {
 		args[i] = name
 	}
 	start := timeutil.TodayBeijingStart()

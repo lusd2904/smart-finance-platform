@@ -25,6 +25,10 @@ import { appRoutes } from '@/app/routes'
   }
  */
 
+function redirectWithQuery(targetPath) {
+  return (to) => (to.query && Object.keys(to.query).length ? { path: targetPath, query: to.query } : targetPath)
+}
+
 // 公共路由
 export const constantRoutes = [
   // Independent phone App tree. Registered first so /app/* never hits the PC catch-all.
@@ -32,17 +36,68 @@ export const constantRoutes = [
   // Legacy /m/* bookmarks smoothly redirect to /app/* instead of 404.
   {
     path: '/m/login',
-    redirect: to => (to.query && Object.keys(to.query).length ? { path: '/app/login', query: to.query } : '/app/login'),
+    redirect: redirectWithQuery('/app/login'),
     hidden: true
   },
   {
     path: '/m',
-    redirect: to => (to.query && Object.keys(to.query).length ? { path: '/app', query: to.query } : '/app'),
+    redirect: redirectWithQuery('/app'),
     hidden: true
   },
   {
     path: '/m/:pathMatch(.*)*',
-    redirect: to => (to.query && Object.keys(to.query).length ? { path: '/app', query: to.query } : '/app'),
+    redirect: redirectWithQuery('/app'),
+    hidden: true
+  },
+  // Legacy /quant/* & /trade/risk bookmarks redirect to current /trade/* or /market/* paths preserving query.
+  {
+    path: '/quant/scan-result',
+    redirect: redirectWithQuery('/trade/research/scan-result'),
+    hidden: true
+  },
+  {
+    path: '/quant/factor',
+    redirect: redirectWithQuery('/trade/research/factor'),
+    hidden: true
+  },
+  {
+    path: '/quant/longbridge',
+    redirect: redirectWithQuery('/trade/account/longbridge'),
+    hidden: true
+  },
+  {
+    path: '/quant/strategy',
+    redirect: redirectWithQuery('/trade/strategy/strategy'),
+    hidden: true
+  },
+  {
+    path: '/quant/risk',
+    redirect: redirectWithQuery('/trade/strategy/risk'),
+    hidden: true
+  },
+  {
+    path: '/quant/watchlist',
+    redirect: redirectWithQuery('/market/watchlist'),
+    hidden: true
+  },
+  {
+    path: '/quant/alpha-snapshot',
+    redirect: redirectWithQuery('/trade/research/alpha-snapshot'),
+    hidden: true
+  },
+  {
+    path: '/quant/strategy-config',
+    redirect: redirectWithQuery('/trade/strategy/strategy-config'),
+    hidden: true
+  },
+  {
+    path: '/quant/daily-list',
+    redirect: redirectWithQuery('/trade/strategy/daily-list'),
+    hidden: true
+  },
+  {
+    path: '/trade/risk',
+    redirect: redirectWithQuery('/trade/account/risk'),
     hidden: true
   },
   {

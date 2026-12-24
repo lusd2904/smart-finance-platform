@@ -96,7 +96,7 @@ function openSymbol(row) {
 }
 
 function openScan(row) {
-  router.push({ path: '/quant/scan-result', query: { symbol: row.symbol, market: row.market || 'US' } });
+  router.push({ path: '/trade/research/scan-result', query: { symbol: row.symbol, market: row.market || 'US' } });
 }
 
 function symbolName(symbol, market) {

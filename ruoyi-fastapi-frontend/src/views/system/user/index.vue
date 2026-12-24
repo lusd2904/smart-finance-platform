@@ -539,7 +539,6 @@ const dateRange = ref([]);
 const deptName = ref("");
 const deptOptions = ref(undefined);
 const enabledDeptOptions = ref(undefined);
-const initPassword = ref(undefined);
 const postOptions = ref([]);
 const roleOptions = ref([]);
 /*** 用户导入参数 */
@@ -724,6 +723,7 @@ function handleResetPwd(row) {
       confirmButtonText: "确定",
       cancelButtonText: "取消",
       closeOnClickModal: false,
+      inputType: "password",
       inputValidator: (value) => {
         const msg = checkPasswordPolicy(value, row.userName);
         return msg || true;
@@ -731,7 +731,7 @@ function handleResetPwd(row) {
     })
     .then(({ value }) => {
       resetUserPwd(row.userId, value).then((_response) => {
-        proxy.$modal.msgSuccess("修改成功，新密码是：" + value);
+        proxy.$modal.msgSuccess("密码重置成功");
       });
     })
     .catch(() => {});
@@ -824,7 +824,7 @@ function handleAdd() {
     roleOptions.value = response.roles;
     open.value = true;
     title.value = "添加用户";
-    form.value.password = initPassword.value;
+    form.value.password = "";
   });
 }
 /** 修改按钮操作 */
@@ -866,8 +866,5 @@ function submitForm() {
 onMounted(() => {
   getDeptTree();
   getList();
-  proxy.getConfigKey("sys.user.initPassword").then((response) => {
-    initPassword.value = response.msg;
-  });
 });
 </script>

@@ -120,21 +120,47 @@ import { unwrapData, unwrapList, num, str } from '@/app/utils/payload'
 import { KLINE_PERIODS, pickKlineBars } from '@/app/utils/kline'
 import { coreMetrics, extraMetrics, lastBar, needsTurnoverFallback } from '@/app/utils/metrics'
 import { overviewGroups } from '@/app/utils/watchlist'
+import { inferMarket } from '@/app/utils/ticketQty'
 import { buildShapWaterfallData } from '@/utils/shapWaterfall'
 import { fmtRatioAsPct } from '@/utils/symbolKey'
 import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
 
 const route = useRoute()
 const router = useRouter()
-const code = computed(() => {
-  const raw = route.params.code || ''
+
+function parseSymbolRoute(rawParam, queryMarket) {
+  let decoded = ''
   try {
-    return decodeURIComponent(raw)
+    decoded = decodeURIComponent(String(rawParam || ''))
   } catch {
-    return String(raw)
+    decoded = String(rawParam || '')
   }
-})
-const market = computed(() => String(route.query.market || 'US').toUpperCase())
+  let sym = decoded.trim().toUpperCase()
+  let inferredMkt = ''
+  if (sym.includes(':')) {
+    const [prefix, rest] = sym.split(':', 2)
+    if (['US', 'HK', 'CN', 'SH', 'SZ'].includes(prefix) && rest) {
+      inferredMkt = (prefix === 'SH' || prefix === 'SZ') ? 'CN' : prefix
+      sym = rest.trim()
+    }
+  }
+  const suffixMatch = sym.match(/^(.+)\.(US|HK|SH|SZ|SS|BJ)$/)
+  if (suffixMatch) {
+    sym = suffixMatch[1].trim()
+    const sfx = suffixMatch[2]
+    inferredMkt = (sfx === 'SH' || sfx === 'SZ' || sfx === 'SS' || sfx === 'BJ') ? 'CN' : sfx
+  }
+  const qMkt = String(queryMarket || '').trim().toUpperCase()
+  const normQ = (qMkt === 'SH' || qMkt === 'SZ' || qMkt === 'A') ? 'CN' : qMkt
+  const mkt = (['US', 'HK', 'CN'].includes(normQ) ? normQ : '')
+    || inferredMkt
+    || inferMarket(sym, 'US')
+  return { symbol: sym, market: mkt }
+}
+
+const parsedRoute = computed(() => parseSymbolRoute(route.params.code, route.query.market))
+const code = computed(() => parsedRoute.value.symbol)
+const market = computed(() => parsedRoute.value.market)
 const periods = KLINE_PERIODS.filter((p) => p.key !== 'intraday')
 const insightTabs = [{ key: 'technical', label: '技术与AI' }, { key: 'ml', label: 'ML与SHAP' }, { key: 'sentiment', label: 'ABSA与传导' }, { key: 'phase5', label: '新信号' }, { key: 'content', label: '公告资讯' }]
 const insightTab = ref('technical')

@@ -232,8 +232,8 @@ FROM finance_briefing WHERE %s ORDER BY generated_at DESC LIMIT ?`, strings.Join
 			"summary":      nullStr(summary),
 			"sourceName":   sourceName,
 			"sourceLink":   nullStr(sourceLink),
-			"generatedAt":  fmtTime(generatedAt),
-			"expiresAt":    fmtTime(expiresAt),
+			"generatedAt":  fmtTimeBeijing(generatedAt),
+			"expiresAt":    fmtTimeBeijing(expiresAt),
 		}
 		if payloadJSON.Valid && payloadJSON.String != "" {
 			var payload map[string]interface{}
@@ -397,8 +397,15 @@ FROM market_watchlist WHERE %s ORDER BY sort_order, create_time DESC LIMIT ? OFF
 
 func (d *DB) WatchlistEnabled(ctx context.Context, userID int64) ([]map[string]interface{}, error) {
 	rows, err := d.sql.QueryContext(ctx, `
+SELECT id, user_id, symbol, market, name, note, `+"`groups`"+`, enabled, sort_order, create_time
+FROM market_watchlist WHERE user_id = ? AND enabled = '1' ORDER BY sort_order, create_time`, userID)
+	hasGroups := true
+	if IsMySQLUnknownColumn(err) {
+		hasGroups = false
+		rows, err = d.sql.QueryContext(ctx, `
 SELECT id, user_id, symbol, market, name, note, enabled, sort_order, create_time
 FROM market_watchlist WHERE user_id = ? AND enabled = '1' ORDER BY sort_order, create_time`, userID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -407,15 +414,21 @@ FROM market_watchlist WHERE user_id = ? AND enabled = '1' ORDER BY sort_order, c
 	for rows.Next() {
 		var id, uid int64
 		var symbol, market, enabled string
-		var name, note sql.NullString
+		var name, note, groups sql.NullString
 		var sortOrder int
 		var createTime sql.NullTime
-		if err := rows.Scan(&id, &uid, &symbol, &market, &name, &note, &enabled, &sortOrder, &createTime); err != nil {
-			return nil, err
+		var scanErr error
+		if hasGroups {
+			scanErr = rows.Scan(&id, &uid, &symbol, &market, &name, &note, &groups, &enabled, &sortOrder, &createTime)
+		} else {
+			scanErr = rows.Scan(&id, &uid, &symbol, &market, &name, &note, &enabled, &sortOrder, &createTime)
+		}
+		if scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, map[string]interface{}{
 			"id": id, "userId": uid, "symbol": symbol, "market": market,
-			"name": nullStr(name), "note": nullStr(note), "enabled": enabled,
+			"name": nullStr(name), "note": nullStr(note), "groups": nullStr(groups), "enabled": enabled,
 			"sortOrder": sortOrder, "createTime": fmtTime(createTime),
 		})
 	}
@@ -533,22 +546,23 @@ func (d *DB) LatestWatchlistAnalysis(ctx context.Context, userID int64, symbol, 
 	return rows[0], nil
 }
 
-// LatestWatchlistAnalysisBatch fetches the latest analysis row per (symbol, market) for a user in a single query.
+// LatestWatchlistAnalysisBatch fetches the latest analysis row per (symbol, market) for a user
+// using the covering index idx_mwa_user_sym_mkt_time (user_id, symbol, market, analysis_time, analysis_id)
+// to pick analysis_id first before joining back for large TEXT/JSON columns.
 func (d *DB) LatestWatchlistAnalysisBatch(ctx context.Context, userID int64) (map[string]map[string]interface{}, error) {
 	out := map[string]map[string]interface{}{}
 	rows, err := d.sql.QueryContext(ctx, `
-SELECT analysis_id, symbol, market, price, change_percent, stance, recommendation, confidence,
-       summary, indicator_review, news_review, sentiment_review, operation_advice, risk_warning,
-       news_json, sentiment_json, analysis_time, source, model_name
+SELECT a.analysis_id, a.symbol, a.market, a.price, a.change_percent, a.stance, a.recommendation, a.confidence,
+       a.summary, a.indicator_review, a.news_review, a.sentiment_review, a.operation_advice, a.risk_warning,
+       a.news_json, a.sentiment_json, a.analysis_time, a.source, a.model_name
 FROM (
-	SELECT analysis_id, symbol, market, price, change_percent, stance, recommendation, confidence,
-	       summary, indicator_review, news_review, sentiment_review, operation_advice, risk_warning,
-	       news_json, sentiment_json, analysis_time, source, model_name,
+	SELECT analysis_id,
 	       ROW_NUMBER() OVER (PARTITION BY symbol, market ORDER BY analysis_time DESC, analysis_id DESC) AS rn
 	FROM market_watchlist_analysis
 	WHERE user_id = ?
-) ranked
-WHERE rn = 1`, userID)
+) latest
+JOIN market_watchlist_analysis a ON a.analysis_id = latest.analysis_id
+WHERE latest.rn = 1`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -589,6 +603,163 @@ WHERE rn = 1`, userID)
 		}
 	}
 	return out, rows.Err()
+}
+
+// WatchlistQuote represents a compact latest quote snapshot for a watchlist symbol.
+type WatchlistQuote struct {
+	Last      float64
+	ChangePct float64
+	HasChange bool
+	Source    string
+}
+
+// LatestMarketQuotesBatch loads latest price and changePct for watchlist symbols,
+// preferring market_heat_snapshot and falling back to market_price_history_daily.
+func (d *DB) LatestMarketQuotesBatch(ctx context.Context, pairs [][2]string) map[string]WatchlistQuote {
+	out := make(map[string]WatchlistQuote, len(pairs))
+	if d == nil || d.sql == nil || len(pairs) == 0 {
+		return out
+	}
+	byMarket := map[string][]string{}
+	aliasToCanon := map[string]string{}
+	for _, p := range pairs {
+		sym := strings.ToUpper(strings.TrimSpace(p[0]))
+		mkt := strings.ToUpper(strings.TrimSpace(p[1]))
+		if sym == "" || mkt == "" {
+			continue
+		}
+		canonKey := sym + "|" + mkt
+		aliases := SymbolAliases(sym, mkt)
+		if len(aliases) == 0 {
+			aliases = []string{sym}
+		}
+		for _, al := range aliases {
+			aKey := strings.ToUpper(al) + "|" + mkt
+			if _, exists := aliasToCanon[aKey]; !exists {
+				aliasToCanon[aKey] = canonKey
+				byMarket[mkt] = append(byMarket[mkt], strings.ToUpper(al))
+			}
+		}
+	}
+
+	// 1. Primary: latest market_heat_snapshot per market
+	for mkt, syms := range byMarket {
+		if len(syms) == 0 {
+			continue
+		}
+		var maxDate sql.NullString
+		if err := d.sql.QueryRowContext(ctx, `SELECT DATE_FORMAT(MAX(trade_date),'%Y-%m-%d') FROM market_heat_snapshot WHERE market=?`, mkt).Scan(&maxDate); err != nil || strings.TrimSpace(maxDate.String) == "" {
+			continue
+		}
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(syms)), ",")
+		args := make([]interface{}, 0, len(syms)+2)
+		args = append(args, mkt, strings.TrimSpace(maxDate.String))
+		for _, s := range syms {
+			args = append(args, s)
+		}
+		rows, err := d.sql.QueryContext(ctx, `
+SELECT symbol, last, change_pct
+FROM market_heat_snapshot
+WHERE market=? AND trade_date=? AND symbol IN (`+ph+`) AND last IS NOT NULL AND last > 0`, args...)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var sym string
+			var last, chg sql.NullFloat64
+			if rows.Scan(&sym, &last, &chg) != nil || !last.Valid || last.Float64 <= 0 {
+				continue
+			}
+			canonKey := aliasToCanon[strings.ToUpper(strings.TrimSpace(sym))+"|"+mkt]
+			if canonKey == "" {
+				canonKey = strings.ToUpper(strings.TrimSpace(sym)) + "|" + mkt
+			}
+			q := WatchlistQuote{Last: last.Float64, Source: "heat_snapshot"}
+			if chg.Valid {
+				q.ChangePct = math.Round(chg.Float64*100) / 100
+				q.HasChange = true
+			}
+			out[canonKey] = q
+		}
+		_ = rows.Close()
+	}
+
+	// 2. Fallback: market_price_history_daily last 2 closes for any missing symbols
+	missingByMarket := map[string][]string{}
+	for _, p := range pairs {
+		sym := strings.ToUpper(strings.TrimSpace(p[0]))
+		mkt := strings.ToUpper(strings.TrimSpace(p[1]))
+		if sym == "" || mkt == "" {
+			continue
+		}
+		if _, found := out[sym+"|"+mkt]; found {
+			continue
+		}
+		for _, al := range SymbolAliases(sym, mkt) {
+			missingByMarket[mkt] = append(missingByMarket[mkt], strings.ToUpper(al))
+		}
+	}
+	for mkt, syms := range missingByMarket {
+		if len(syms) == 0 {
+			continue
+		}
+		seen := map[string]bool{}
+		uniq := make([]string, 0, len(syms))
+		for _, s := range syms {
+			if !seen[s] {
+				seen[s] = true
+				uniq = append(uniq, s)
+			}
+		}
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(uniq)), ",")
+		args := make([]interface{}, 0, len(uniq)+1)
+		args = append(args, mkt)
+		for _, s := range uniq {
+			args = append(args, s)
+		}
+		rows, err := d.sql.QueryContext(ctx, `
+SELECT symbol, close_price, rn
+FROM (
+  SELECT symbol, close_price,
+         ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
+  FROM market_price_history_daily
+  WHERE market=? AND symbol IN (`+ph+`) AND close_price > 0
+    AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 45 DAY)
+) ranked
+WHERE rn <= 2`, args...)
+		if err != nil {
+			continue
+		}
+		closes := map[string][2]float64{}
+		for rows.Next() {
+			var sym string
+			var px float64
+			var rn int
+			if rows.Scan(&sym, &px, &rn) != nil || px <= 0 || rn < 1 || rn > 2 {
+				continue
+			}
+			canonKey := aliasToCanon[strings.ToUpper(strings.TrimSpace(sym))+"|"+mkt]
+			if canonKey == "" {
+				canonKey = strings.ToUpper(strings.TrimSpace(sym)) + "|" + mkt
+			}
+			pair := closes[canonKey]
+			pair[rn-1] = px
+			closes[canonKey] = pair
+		}
+		_ = rows.Close()
+		for canonKey, pair := range closes {
+			if pair[0] <= 0 {
+				continue
+			}
+			q := WatchlistQuote{Last: pair[0], Source: "daily_kline"}
+			if pair[1] > 0 {
+				q.ChangePct = math.Round(((pair[0]/pair[1])-1)*10000) / 100
+				q.HasChange = true
+			}
+			out[canonKey] = q
+		}
+	}
+	return out
 }
 
 func (d *DB) GetInstrumentBySymbol(ctx context.Context, symbol string) (map[string]interface{}, error) {

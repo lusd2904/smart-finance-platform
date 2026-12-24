@@ -16,6 +16,8 @@ const (
 	Quantiles       = 5
 )
 
+// Periods defines the canonical factor QC evaluation horizons (1D / 5D / 10D).
+// Keep strictly aligned with frontend selectors — do not expose uncomputed 20D horizons.
 var Periods = []int{1, 5, 10}
 
 // OHLCVBar is one full daily bar used for panel construction and composite Score.Total QC.

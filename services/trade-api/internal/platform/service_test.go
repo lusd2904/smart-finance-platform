@@ -102,26 +102,37 @@ func TestComputeMetricsSharpeAndSortinoDenominators(t *testing.T) {
 	rets[19] = -0.02
 
 	m := computeMetrics(rets)
+	rfDaily := 0.02 / 252.0
 	mean := (19*0.01 - 0.02) / 20.0
 	varSum := 0.0
+	downSum := 0.0
 	for _, r := range rets {
 		d := r - mean
 		varSum += d * d
+		if r < rfDaily {
+			ex := r - rfDaily
+			downSum += ex * ex
+		}
 	}
 	wantSigma := math.Sqrt(varSum / 19.0) // n-1 denominator
-	wantSharpe := math.Round(mean/wantSigma*math.Sqrt(252)*10000) / 10000
+	wantSharpe := math.Round((mean-rfDaily)/wantSigma*math.Sqrt(252)*10000) / 10000
 
-	// Sortino downside variance must divide by total sample count n=20 (NOT len(down)=1).
-	wantDownSigma := math.Sqrt((0.02 * 0.02) / 20.0)
-	wantSortino := math.Round(mean/wantDownSigma*math.Sqrt(252)*10000) / 10000
+	// Sortino downside variance must divide by total sample count n=20 (NOT len(down)=1) with unified rf=0.02.
+	wantDownSigma := math.Sqrt(downSum / 20.0)
+	wantSortino := math.Round((mean-rfDaily)/wantDownSigma*math.Sqrt(252)*10000) / 10000
 
 	gotSharpe, _ := m["sharpe"].(float64)
 	gotSortino, _ := m["sortino"].(float64)
 	if math.Abs(gotSharpe-wantSharpe) > 1e-9 {
-		t.Fatalf("sharpe=%v, want %v (must use n-1 denominator)", gotSharpe, wantSharpe)
+		t.Fatalf("sharpe=%v, want %v (must use n-1 denominator and rf=0.02)", gotSharpe, wantSharpe)
 	}
 	if math.Abs(gotSortino-wantSortino) > 1e-9 {
-		t.Fatalf("sortino=%v, want %v (must use n=20 denominator)", gotSortino, wantSortino)
+		t.Fatalf("sortino=%v, want %v (must use n=20 denominator and rf=0.02)", gotSortino, wantSortino)
+	}
+	gotVaR, _ := m["var95"].(float64)
+	gotCVaR, _ := m["cvar95"].(float64)
+	if math.Abs(gotVaR-0.02) > 1e-9 || math.Abs(gotCVaR-0.02) > 1e-9 {
+		t.Fatalf("expected non-negative loss VaR95=0.02 CVaR95=0.02, got var=%v cvar=%v", gotVaR, gotCVaR)
 	}
 }
 

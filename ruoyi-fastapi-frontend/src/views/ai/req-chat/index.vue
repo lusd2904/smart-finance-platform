@@ -3,12 +3,12 @@
     <el-container class="shell">
       <el-aside width="240px" class="side">
         <div class="side-title">需求沟通</div>
-        <div class="side-sub">不含 admin / niangao · 机器人可在 AI 管理配置</div>
-        <div class="member" v-for="m in members" :key="m.userId + m.role">
-          <el-avatar :size="28" :class="m.role === 'ai' ? 'ai' : 'user'">{{ (m.nickName || '?').slice(0, 1) }}</el-avatar>
+        <div class="side-sub">团队成员与已配置的 AI 机器人共同参与讨论</div>
+        <div class="member" v-for="(m, idx) in members" :key="`${m.role || 'user'}-${m.userId || 0}-${m.nickName || m.userName || idx}`">
+          <el-avatar :size="28" :class="m.role === 'ai' ? 'ai' : 'user'">{{ displayMemberName(m).slice(0, 1) }}</el-avatar>
           <div>
-            <div class="m-name">{{ m.nickName }}</div>
-            <div class="m-role">{{ m.role === 'ai' ? (m.isDecider ? '确定者' : 'AI') : m.userName }}</div>
+            <div class="m-name">{{ displayMemberName(m) }}</div>
+            <div class="m-role">{{ displayMemberRole(m) }}</div>
           </div>
         </div>
       </el-aside>
@@ -66,16 +66,38 @@ function scrollBottom() {
   })
 }
 
+function maskPhoneText(val) {
+  const s = String(val || '').trim()
+  if (/^1\d{10}$/.test(s)) {
+    return `${s.slice(0, 3)}****${s.slice(-4)}`
+  }
+  return s
+}
+
+function displayMemberName(m) {
+  const name = maskPhoneText(m?.nickName) || maskPhoneText(m?.userName)
+  return name || '?'
+}
+
+function displayMemberRole(m) {
+  if (m?.role === 'ai') return m.isDecider ? '确定者' : 'AI'
+  const masked = maskPhoneText(m?.userName)
+  if (!masked || masked === displayMemberName(m)) return '成员'
+  return masked
+}
+
 async function loadRoom() {
   const res = await getReqRoom()
-  members.value = (res.data && res.data.members) || []
+  const raw = res?.data
+  members.value = Array.isArray(raw) ? raw : (Array.isArray(raw?.members) ? raw.members : [])
 }
 
 async function loadMessages(silent) {
   if (!silent) loading.value = true
   try {
     const res = await getReqMessages({ limit: 200 })
-    messages.value = (res.data && res.data.items) || []
+    const raw = res?.data
+    messages.value = Array.isArray(raw) ? raw : (Array.isArray(raw?.items) ? raw.items : [])
     scrollBottom()
   } finally {
     if (!silent) loading.value = false

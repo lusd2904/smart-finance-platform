@@ -22,15 +22,15 @@
 
     <!-- 市场扫描卡片 -->
     <el-row :gutter="16" class="mb16 scan-row" v-if="scanCards.length">
-      <el-col :xs="24" :sm="8" v-for="(card, idx) in scanCards" :key="card.market + '-' + idx">
+      <el-col :xs="24" :sm="8" v-for="card in scanCards" :key="card.market || card.id">
         <el-card shadow="hover" class="scan-card">
           <div class="scan-market">{{ marketLabel(card.market) }} · 技术扫描</div>
           <div class="scan-score">
             <span class="score-num">{{ (card.payload && card.payload.technicalScore) != null ? card.payload.technicalScore : '--' }}</span>
             <span class="score-unit">技术评分</span>
           </div>
-          <div class="scan-summary">{{ card.summary || '暂无摘要' }}</div>
-          <div class="scan-time">{{ card.generatedAt || '--' }}</div>
+          <div class="scan-summary">{{ cleanText(card.summary) || '暂无摘要' }}</div>
+          <div class="scan-time">{{ formatDisplayTime(card.generatedAt) }}</div>
         </el-card>
       </el-col>
     </el-row>
@@ -52,26 +52,26 @@
           <el-tag size="small" :type="typeTag(item.briefingType)" style="margin-left: 6px">{{ typeLabel(item.briefingType) }}</el-tag>
         </div>
         <div class="news-title">
-          <el-link type="primary" :underline="false" @click="openContent(item)">{{ item.headline }}</el-link>
+          <el-link type="primary" :underline="false" @click="openContent(item)">{{ cleanText(item.headline) }}</el-link>
         </div>
-        <div class="news-summary">{{ item.summary }}</div>
+        <div class="news-summary">{{ cleanText(item.summary) }}</div>
         <div class="news-meta">
           <span>{{ item.sourceName || 'system' }}</span>
           <span v-if="item.payload && item.payload.symbol" class="focus">关注 {{ item.payload.symbol }}</span>
-          <span>{{ item.generatedAt }}</span>
+          <span>{{ formatDisplayTime(item.generatedAt) }}（北京时间）</span>
         </div>
       </div>
     </div>
 
-    <el-drawer v-model="drawerVisible" :title="currentItem.headline || '资讯详情'" :size="isPhone ? '85%' : '520px'" :direction="isPhone ? 'btt' : 'rtl'" destroy-on-close>
+    <el-drawer v-model="drawerVisible" :title="cleanText(currentItem.headline) || '资讯详情'" :size="isPhone ? '85%' : '520px'" :direction="isPhone ? 'btt' : 'rtl'" destroy-on-close>
       <div class="news-drawer" v-if="currentItem">
         <div class="meta-row">
           <el-tag size="small" effect="plain">{{ marketLabel(currentItem.market) }}</el-tag>
           <el-tag size="small" :type="typeTag(currentItem.briefingType)" style="margin-left: 6px">{{ typeLabel(currentItem.briefingType) }}</el-tag>
-          <span class="meta-time">{{ currentItem.generatedAt || '--' }}</span>
+          <span class="meta-time">{{ formatDisplayTime(currentItem.generatedAt) }}（北京时间）</span>
         </div>
-        <h3 class="drawer-title">{{ currentItem.headline }}</h3>
-        <div class="drawer-body">{{ currentItem.summary || '暂无正文摘要' }}</div>
+        <h3 class="drawer-title">{{ cleanText(currentItem.headline) }}</h3>
+        <div class="drawer-body">{{ cleanText(currentItem.summary) || '暂无正文摘要' }}</div>
         <div class="drawer-footer">
           <span>{{ currentItem.sourceName || 'system' }}</span>
           <span v-if="currentItem.payload && currentItem.payload.symbol"> · 关注 {{ currentItem.payload.symbol }}</span>
@@ -83,6 +83,7 @@
 
 <script setup name="MarketFinanceNewsIndex">
 import { getFinanceBriefings } from '@/api/market'
+import { formatBeijingTime } from '@/utils/beijingTime'
 import { useIsPhone } from '@/composables/useIsPhone'
 import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest'
 const isPhone = useIsPhone()
@@ -117,7 +118,36 @@ const filteredList = computed(() => {
   })
 })
 
-const scanCards = computed(() => list.value.filter(i => i.briefingType === 'market-ai-scan').slice(0, 3))
+const scanCards = computed(() => {
+  const scans = list.value.filter(i => i.briefingType === 'market-ai-scan')
+  const seen = new Set()
+  const deduped = []
+  for (const item of scans) {
+    const key = String(item.market || '').trim().toUpperCase() || `id:${item.id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    deduped.push(item)
+    if (deduped.length >= 3) break
+  }
+  return deduped
+})
+
+function cleanText(text) {
+  return String(text || '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, '\'')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim()
+}
+
+function formatDisplayTime(val) {
+  if (!val) return '--'
+  return formatBeijingTime(val) || String(val)
+}
 
 function marketLabel(m) {
   return { US: '美股', CN: 'A股', HK: '港股' }[m] || m || '--'

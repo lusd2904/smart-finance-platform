@@ -407,3 +407,116 @@ func TestFinalSynthesisFlattensWhenToolChoiceNoneUnsupported(t *testing.T) {
 		t.Fatalf("expected flattened synthesis, sawFlattened=%v reply=%q", sawFlattened, reply)
 	}
 }
+
+func TestEnsureUniqueToolCallIDs(t *testing.T) {
+	calls := []ToolCall{
+		{ID: "", Function: ToolCallFunction{Name: "get_market_heat_and_anomalies"}},
+		{ID: "dup_id", Function: ToolCallFunction{Name: "get_market_heat_and_anomalies"}},
+		{ID: "dup_id", Function: ToolCallFunction{Name: "get_market_heat_and_anomalies"}},
+	}
+	got := ensureUniqueToolCallIDs(calls, 0)
+	seen := map[string]bool{}
+	for i, tc := range got {
+		if tc.ID == "" {
+			t.Fatalf("call[%d] has empty ID", i)
+		}
+		if seen[tc.ID] {
+			t.Fatalf("duplicate toolCallId generated: %q", tc.ID)
+		}
+		seen[tc.ID] = true
+	}
+}
+
+func TestStreamChatWithToolsUniqueToolCallIDsAndTrueStreamingWithReasoning(t *testing.T) {
+	var roundNum int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&roundNum, 1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			// Stream reasoning + two parallel same-name tool calls in round 1 (one without upstream ID).
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"先查三地热度。\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_cn\",\"type\":\"function\",\"function\":{\"name\":\"get_market_heat_and_anomalies\",\"arguments\":\"{\\\"market\\\":\"}}]}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"CN\\\"}\"}}]}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"type\":\"function\",\"function\":{\"name\":\"get_market_heat_and_anomalies\",\"arguments\":\"{\\\"market\\\":\\\"US\\\"}\"}}]}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":30,\"total_tokens\":130}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		// Round 2 (before maxRounds=3) streams incremental reasoning AND multiple content chunks!
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"汇总CN与US数据，\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"形成最终结论。\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"A股热度\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"稳健，\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"美股偏强。\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":60,\"total_tokens\":260}}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+	allowTestServer(t, srv)
+
+	client := NewStreamClient(5 * time.Second)
+	var events []StreamEvent
+	res, err := client.StreamChatWithTools(context.Background(), StreamRequest{
+		BaseURL:   srv.URL,
+		APIKey:    "k",
+		Model:     "deepseek-v4.1-flash",
+		Reasoning: true,
+		Messages:  []ChatMessage{{Role: "user", Content: "概括三地市场热度"}},
+		Tools:     []ToolDef{{Type: "function", Function: ToolFunctionDef{Name: "get_market_heat_and_anomalies"}}},
+	}, "run-stream-tools", func(_ context.Context, _ string, args string) (string, error) {
+		return `{"args":` + args + `}`, nil
+	}, 3, func(ev StreamEvent) error {
+		events = append(events, ev)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamChatWithTools failed: %v", err)
+	}
+	if res.Content != "A股热度稳健，美股偏强。" {
+		t.Fatalf("unexpected content: %q", res.Content)
+	}
+	if !strings.Contains(res.Reasoning, "先查三地热度。") || !strings.Contains(res.Reasoning, "汇总CN与US数据，形成最终结论。") {
+		t.Fatalf("expected reasoning preserved across rounds, got %q", res.Reasoning)
+	}
+	if res.Metrics["totalTokens"] != 390 {
+		t.Fatalf("expected aggregated totalTokens=390, got %+v", res.Metrics)
+	}
+
+	var runInfoCount, reasoningChunks, contentChunks, metricsCount int
+	runningIDs := map[string]bool{}
+	doneIDs := map[string]bool{}
+	for _, ev := range events {
+		switch ev.Type {
+		case "run_info":
+			runInfoCount++
+		case "reasoning":
+			reasoningChunks++
+		case "content":
+			contentChunks++
+		case "metrics":
+			metricsCount++
+		case "tool_call":
+			id, _ := ev.Meta["toolCallId"].(string)
+			if id == "" || ev.ToolCallID != id {
+				t.Fatalf("tool_call missing matching toolCallId: ev=%+v", ev)
+			}
+			if ev.Meta["status"] == "running" {
+				runningIDs[id] = true
+			} else if ev.Meta["status"] == "done" {
+				doneIDs[id] = true
+			}
+		}
+	}
+	if runInfoCount != 1 || metricsCount != 1 {
+		t.Fatalf("expected run_info=1 metrics=1, got %d/%d", runInfoCount, metricsCount)
+	}
+	if reasoningChunks < 3 {
+		t.Fatalf("expected incremental reasoning chunks >= 3, got %d", reasoningChunks)
+	}
+	if contentChunks != 3 {
+		t.Fatalf("expected 3 true streaming content chunks (no single-chunk buffering), got %d", contentChunks)
+	}
+	if len(runningIDs) != 2 || len(doneIDs) != 2 {
+		t.Fatalf("expected 2 distinct toolCallIds for same-name parallel calls, running=%v done=%v", runningIDs, doneIDs)
+	}
+}

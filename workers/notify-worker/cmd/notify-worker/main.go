@@ -67,6 +67,7 @@ func main() {
 	defer rdb.Close()
 
 	// Share a single *sql.DB connection pool between store and jobs services.
+	store.SetCredentialKeys(cfg.CredentialKey, cfg.JWTSecret)
 	svc := store.NewServiceWithDB(db)
 	jobsSvc := jobs.NewServiceWithDeps(db, rdb, cfg)
 

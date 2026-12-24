@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,10 +19,67 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
 	mwcfg "github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/config"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/newscollect"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/timeutil"
 )
+
+var (
+	feishuCredMu    sync.RWMutex
+	feishuCredKey   string
+	feishuJWTSecret string
+)
+
+// SetCredentialKeys configures encryption keys used to decrypt stored credentials
+// (such as encrypted Feishu webhooks) across the store package.
+func SetCredentialKeys(credKey, jwtSecret string) {
+	feishuCredMu.Lock()
+	feishuCredKey = strings.TrimSpace(credKey)
+	feishuJWTSecret = strings.TrimSpace(jwtSecret)
+	feishuCredMu.Unlock()
+}
+
+func getCredentialKeys() (string, string) {
+	feishuCredMu.RLock()
+	ck, js := feishuCredKey, feishuJWTSecret
+	feishuCredMu.RUnlock()
+	if ck == "" {
+		ck = strings.TrimSpace(os.Getenv("CREDENTIAL_ENCRYPTION_KEY"))
+	}
+	if js == "" {
+		js = strings.TrimSpace(os.Getenv("JWT_SECRET_KEY"))
+	}
+	return ck, js
+}
+
+func decryptFeishuWebhook(stored string) (string, bool) {
+	trimmed := strings.TrimSpace(stored)
+	if trimmed == "" {
+		return "", true
+	}
+	credKey, jwtSecret := getCredentialKeys()
+	plain := strings.TrimSpace(crypto.DecryptCredential(trimmed, credKey, jwtSecret))
+	if plain == "" {
+		return "", false
+	}
+	if strings.HasPrefix(plain, "enc:v1:") || strings.HasPrefix(plain, "v1:") || strings.HasPrefix(plain, "v2:") {
+		return "", false
+	}
+	return plain, true
+}
+
+func decryptFeishuNullWebhook(v sql.NullString, subID, userID int64, channel string) sql.NullString {
+	if !v.Valid || strings.TrimSpace(v.String) == "" {
+		return sql.NullString{}
+	}
+	plain, ok := decryptFeishuWebhook(v.String)
+	if !ok {
+		slog.Warn("feishu webhook decrypt failed", "sub_id", subID, "user_id", userID, "channel", channel)
+		return sql.NullString{}
+	}
+	return sql.NullString{String: plain, Valid: plain != ""}
+}
 
 const disclaimer = "本内容为量化策略摘要，不构成投资建议或荐股，过往表现不代表未来。交易有风险，决策请独立判断。"
 
@@ -45,6 +103,7 @@ func NewService(cfg mwcfg.Config) (*Service, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	SetCredentialKeys(cfg.CredentialKey, cfg.JWTSecret)
 	return &Service{db: db, ownDB: true}, nil
 }
 
@@ -95,6 +154,8 @@ FROM plat_feishu_subscription`)
 			slog.Error("feishu scan subscription row failed", "err", err)
 			continue
 		}
+		sub.personalWebhook = decryptFeishuNullWebhook(sub.personalWebhook, sub.subID, sub.userID, "personal")
+		sub.groupWebhook = decryptFeishuNullWebhook(sub.groupWebhook, sub.subID, sub.userID, "group")
 		subs = append(subs, sub)
 	}
 	if err := rows.Err(); err != nil {
@@ -437,6 +498,13 @@ WHERE (personal_enabled='1' AND IFNULL(personal_webhook,'') != '')
 	for subRows.Next() {
 		var sub feishuSubWebhook
 		if err := subRows.Scan(&sub.subID, &sub.userID, &sub.personalEnabled, &sub.groupEnabled, &sub.personalWebhook, &sub.groupWebhook); err == nil {
+			sub.personalWebhook = decryptFeishuNullWebhook(sub.personalWebhook, sub.subID, sub.userID, "personal")
+			sub.groupWebhook = decryptFeishuNullWebhook(sub.groupWebhook, sub.subID, sub.userID, "group")
+			hasPersonal := sub.personalEnabled == "1" && sub.personalWebhook.Valid && sub.personalWebhook.String != ""
+			hasGroup := sub.groupEnabled == "1" && sub.groupWebhook.Valid && sub.groupWebhook.String != ""
+			if !hasPersonal && !hasGroup {
+				continue
+			}
 			list = append(list, sub)
 			byUser[sub.userID] = sub
 		}

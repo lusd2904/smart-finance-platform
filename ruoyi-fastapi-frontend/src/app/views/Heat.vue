@@ -15,7 +15,7 @@
       <div v-if="board === 'top'" class="m-heat-sum">
         <div>
           <div class="k">热度</div>
-          <div class="v m-num">{{ heat.heatScore != null ? heat.heatScore : '--' }}</div>
+          <div class="v m-num">{{ fmtFixed1(heat.heatScore) }}</div>
         </div>
         <div>
           <div class="k">涨 / 跌</div>
@@ -32,8 +32,8 @@
       </div>
       <section v-if="board === 'top'" class="heat-snapshot">
         <div class="heat-snapshot__line">赚钱效应 <b>{{ snapshotMeta.advance ?? '--' }}</b> 涨 / <b>{{ snapshotMeta.decline ?? '--' }}</b> 跌 · 涨停 {{ snapshotMeta.limitUp ?? '--' }} · 快照 {{ snapshotMeta.snapTime || '--' }}</div>
-        <div v-if="heatDimensions.length" class="heat-dimensions"><span v-for="item in heatDimensions" :key="item.key">{{ item.label }} <b>{{ item.value ?? '--' }}</b></span></div>
-        <div class="heat-regime">热度分位 {{ heatSummary.heatPctile ?? '--' }} · Z-score {{ heatSummary.heatZscore ?? '--' }} · {{ heatSummary.heatRegime || '--' }}<span v-if="heatSummary.divergences?.length"> · 背离 {{ heatSummary.divergences.join('、') }}</span></div>
+        <div v-if="heatDimensions.length" class="heat-dimensions"><span v-for="item in heatDimensions" :key="item.key">{{ item.label }} <b>{{ fmtFixed1(item.value) }}</b></span></div>
+        <div class="heat-regime">热度分位 {{ fmtFixed1(heatSummary.heatPctile) }} · Z-score {{ fmtFixed2(heatSummary.heatZscore) }} · {{ heatSummary.heatRegime || '--' }}<span v-if="heatSummary.divergences?.length"> · 背离 {{ heatSummary.divergences.join('、') }}</span></div>
         <div class="m-chip-row heat-flags">
           <button v-for="f in heatFlags" :key="f.key" type="button" class="m-chip" :class="{ 'is-on': heatFlag === f.key }" @click="setHeatFlag(f.key)">{{ f.label }}</button>
           <button v-if="selectedSector" type="button" class="m-chip is-on" @click="clearSectorFilter">板块：{{ selectedSector }} ×</button>
@@ -50,7 +50,7 @@
             <span>{{ sectorNameOf(sector) }}</span>
             <span>
               <strong>{{ fmtPct(sector.turnWeightedChg ?? sector.changePct ?? sector.returnPct) }}</strong>
-              · 主线 {{ sector.mainlineScore ?? '--' }} · 动量 {{ sector.momAccel ?? '--' }}
+              · 主线 {{ fmtFixed1(sector.mainlineScore) }} · 动量 {{ fmtFixed1(sector.momAccel) }}
             </span>
           </button>
         </div>
@@ -200,6 +200,16 @@ const rows = computed(() => {
   if (board.value !== 'watch') return top50.value
   return filterItemsByGroup(watchItems.value, activeGroup.value)
 })
+
+function fmtFixed1(val) {
+  const n = num(val)
+  return n == null ? '--' : n.toFixed(1)
+}
+
+function fmtFixed2(val) {
+  const n = num(val)
+  return n == null ? '--' : n.toFixed(2)
+}
 
 function sectorNameOf(sector) {
   return sector?.sectorName || sector?.sector || sector?.industry || sector?.name || '--'
@@ -389,13 +399,21 @@ async function loadWatch() {
 }
 
 function normalizeWatch(row) {
+  const analysis = row?.analysis && typeof row.analysis === 'object' ? row.analysis : {}
+  const quote = row?.quote && typeof row.quote === 'object' ? row.quote : {}
+  const last = num(row.last ?? row.price ?? quote.last ?? quote.price ?? analysis.price ?? analysis.last ?? analysis.close)
+  let changePct = num(row.changePct ?? row.changeRate ?? quote.changePct ?? quote.changeRate ?? analysis.changePct ?? analysis.changeRate)
+  if (changePct == null && last != null) {
+    const prev = num(row.prevClose ?? row.preClose ?? quote.prevClose ?? analysis.prevClose)
+    if (prev && prev > 0) changePct = ((last - prev) / prev) * 100
+  }
   return {
     ...row,
-    name: row.name || row.symbolName || row.symbol,
+    name: row.name || row.symbolName || analysis.name || row.symbol,
     market: row.market || inferMarket(row.symbol, market.value),
-    last: num(row.last ?? row.price),
-    changePct: num(row.changePct ?? row.changeRate),
-    changeRate: num(row.changeRate ?? row.changePct),
+    last,
+    changePct,
+    changeRate: changePct,
     groups: itemGroups(row),
     inWatchlist: true
   }

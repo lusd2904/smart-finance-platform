@@ -21,6 +21,8 @@ type BacktestRunResult struct {
 	Sortino         float64                `json:"sortino"`
 	Calmar          float64                `json:"calmar"`
 	Turnover        float64                `json:"turnover"`
+	CVaR95          float64                `json:"cvar95,omitempty"`
+	DryRun          bool                   `json:"dryRun,omitempty"`
 	SampleWarning   string                 `json:"sampleWarning,omitempty"`
 	WeightMode      string                 `json:"weightMode,omitempty"`
 	WeightSource    string                 `json:"weightSource,omitempty"`
@@ -141,17 +143,19 @@ type EvaluateRiskResult struct {
 }
 
 type FeishuConfigView struct {
-	SubID           int    `json:"subId,omitempty"`
-	UserID          int    `json:"userId,omitempty"`
-	PersonalEnabled bool   `json:"personalEnabled"`
-	GroupEnabled    bool   `json:"groupEnabled"`
-	PersonalWebhook string `json:"personalWebhook"`
-	GroupWebhook    string `json:"groupWebhook"`
-	PushTime        string `json:"pushTime"`
-	Timezone        string `json:"timezone"`
-	LastPersonalKey string `json:"lastPersonalKey,omitempty"`
-	LastGroupKey    string `json:"lastGroupKey,omitempty"`
-	LastError       string `json:"lastError,omitempty"`
+	SubID                     int    `json:"subId,omitempty"`
+	UserID                    int    `json:"userId,omitempty"`
+	PersonalEnabled           bool   `json:"personalEnabled"`
+	GroupEnabled              bool   `json:"groupEnabled"`
+	PersonalWebhook           string `json:"personalWebhook"`
+	GroupWebhook              string `json:"groupWebhook"`
+	PersonalWebhookConfigured bool   `json:"personalWebhookConfigured"`
+	GroupWebhookConfigured    bool   `json:"groupWebhookConfigured"`
+	PushTime                  string `json:"pushTime"`
+	Timezone                  string `json:"timezone"`
+	LastPersonalKey           string `json:"lastPersonalKey,omitempty"`
+	LastGroupKey              string `json:"lastGroupKey,omitempty"`
+	LastError                 string `json:"lastError,omitempty"`
 }
 
 type FeishuTestResult struct {

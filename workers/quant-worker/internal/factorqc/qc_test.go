@@ -372,3 +372,21 @@ func TestRanksAverageTieHandling(t *testing.T) {
 		t.Fatalf("expected average tie ranks [1 2.5 2.5 4], got %v", r)
 	}
 }
+
+func TestFactorQCPeriodsAreCanonical1D5D10D(t *testing.T) {
+	want := []int{1, 5, 10}
+	if len(Periods) != len(want) {
+		t.Fatalf("Periods=%v want %v", Periods, want)
+	}
+	for i, w := range want {
+		if Periods[i] != w {
+			t.Fatalf("Periods[%d]=%d want %d (must not expose phantom 20D)", i, Periods[i], w)
+		}
+	}
+	rep := ComputeReport(trendingPanel(40, 10), "US")
+	for _, it := range rep.Items {
+		if it.Horizon == 20 {
+			t.Fatalf("ComputeReport must never emit phantom 20D horizon: %+v", it)
+		}
+	}
+}

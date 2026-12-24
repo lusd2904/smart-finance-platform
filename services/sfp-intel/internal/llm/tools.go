@@ -269,7 +269,7 @@ func (c *Client) completeChatRound(ctx context.Context, req StreamRequest) (stri
 		toolCalls = append(toolCalls, ToolCall{
 			ID:       tc.ID,
 			Type:     tc.Type,
-			Function: ToolCallFunction{Name: tc.Function.Name, Arguments: tc.Function.Arguments},
+			Function: ToolCallFunction(tc.Function),
 		})
 	}
 	var usage *usagePayload
@@ -368,6 +368,29 @@ func executeToolCalls(ctx context.Context, calls []ToolCall, exec ToolExecutor, 
 	return results, nil
 }
 
+// ensureUniqueToolCallIDs guarantees every tool call in a round has a non-empty, unique ID
+// so same-name tools executed in the same round never collide in UI state or tool-role correlation.
+func ensureUniqueToolCallIDs(calls []ToolCall, round int) []ToolCall {
+	out := make([]ToolCall, len(calls))
+	seen := make(map[string]int, len(calls))
+	for i, tc := range calls {
+		id := strings.TrimSpace(tc.ID)
+		if id == "" {
+			id = fmt.Sprintf("call_r%d_%d_%s", round+1, i, strings.TrimSpace(tc.Function.Name))
+		}
+		if count := seen[id]; count > 0 {
+			id = fmt.Sprintf("%s#%d", id, count)
+		}
+		seen[id]++
+		tc.ID = id
+		if strings.TrimSpace(tc.Type) == "" {
+			tc.Type = "function"
+		}
+		out[i] = tc
+	}
+	return out
+}
+
 // CompleteChatWithTools runs up to maxRounds (default 3) read-only tool-calling rounds,
 // gracefully falling back to plain CompleteChat if the upstream gateway rejects `tools`.
 // Token usage is accumulated across all rounds and reported via req.OnUsage in a defer
@@ -411,6 +434,7 @@ func (c *Client) CompleteChatWithTools(ctx context.Context, req StreamRequest, e
 		if len(toolCalls) == 0 {
 			return content, nil
 		}
+		toolCalls = ensureUniqueToolCallIDs(toolCalls, round)
 		msgs = append(msgs, ChatMessage{
 			Role:      "assistant",
 			Content:   content,
@@ -476,60 +500,79 @@ func (c *Client) StreamChatWithTools(ctx context.Context, req StreamRequest, run
 
 	msgs := append([]ChatMessage(nil), req.Messages...)
 	runInfoSent := false
+	var totalContent, totalReasoning strings.Builder
 	for round := 0; round < maxRounds; round++ {
 		roundReq := req
 		roundReq.Messages = msgs
-		content, toolCalls, usage, _, err := c.completeChatRound(ctx, roundReq)
-		if usage != nil {
-			acc.addUsage(usage)
-		} else if err == nil {
-			acc.addFallback(msgs, content, "", toolCalls)
+		roundRes, err := c.streamChatRound(ctx, roundReq, runID, emit, runInfoSent)
+		if roundRes != nil && roundRes.RunInfoSent {
+			runInfoSent = true
+		}
+		if roundRes != nil && roundRes.Metrics != nil {
+			acc.addMetricsMap(roundRes.Metrics)
+		} else if err == nil && roundRes != nil {
+			acc.addFallback(msgs, roundRes.Content, roundRes.Reasoning, roundRes.ToolCalls)
 		}
 		if err != nil {
-			if round == 0 && IsToolsUnsupportedError(err) {
+			if round == 0 && IsToolsUnsupportedError(err) && (roundRes == nil || !roundRes.Streamed) {
 				reportedViaFallback = true
 				return c.StreamChat(ctx, stripToolsFromRequest(req), runID, emit)
 			}
 			return nil, err
 		}
-		if !runInfoSent && emit != nil {
-			if eerr := emit(StreamEvent{Type: "run_info", RunID: runID}); eerr != nil {
-				return nil, eerr
-			}
-			runInfoSent = true
+		if roundRes == nil {
+			roundRes = &streamRoundResult{}
 		}
-		if len(toolCalls) == 0 {
-			if content != "" && emit != nil {
-				if eerr := emit(StreamEvent{Type: "content", Content: content}); eerr != nil {
-					return nil, eerr
-				}
+		if roundRes.Reasoning != "" {
+			if totalReasoning.Len() > 0 && !strings.HasSuffix(totalReasoning.String(), "\n") {
+				totalReasoning.WriteByte('\n')
+			}
+			totalReasoning.WriteString(roundRes.Reasoning)
+		}
+		if len(roundRes.ToolCalls) == 0 {
+			if roundRes.Content != "" {
+				totalContent.WriteString(roundRes.Content)
 			}
 			metricsMap := acc.toMetrics()
 			if metricsMap != nil && emit != nil {
 				_ = emit(StreamEvent{Type: "metrics", Metrics: metricsMap})
 			}
 			return &StreamResult{
-				Content: content,
-				Metrics: metricsMap,
+				Content:   totalContent.String(),
+				Reasoning: totalReasoning.String(),
+				Metrics:   metricsMap,
 			}, nil
 		}
-
+		if roundRes.Content != "" && roundRes.Streamed {
+			totalContent.WriteString(roundRes.Content)
+		}
+		toolCalls := ensureUniqueToolCallIDs(roundRes.ToolCalls, round)
 		msgs = append(msgs, ChatMessage{
 			Role:      "assistant",
-			Content:   content,
+			Content:   roundRes.Content,
 			ToolCalls: toolCalls,
 		})
 		results, runErr := executeToolCalls(ctx, toolCalls, exec, func(i int, tc ToolCall, status string, ok bool) error {
 			if emit == nil {
 				return nil
 			}
-			meta := map[string]interface{}{"name": tc.Function.Name, "status": status, "round": round + 1}
-			if status == "running" {
-				meta["arguments"] = ClipRunes(strings.TrimSpace(tc.Function.Arguments), 240)
-			} else {
+			meta := map[string]interface{}{
+				"toolCallId": tc.ID,
+				"name":       tc.Function.Name,
+				"status":     status,
+				"round":      round + 1,
+				"index":      i,
+				"arguments":  ClipRunes(strings.TrimSpace(tc.Function.Arguments), 240),
+			}
+			if status != "running" {
 				meta["ok"] = ok
 			}
-			return emit(StreamEvent{Type: "tool_call", Content: tc.Function.Name, Meta: meta})
+			return emit(StreamEvent{
+				Type:       "tool_call",
+				ToolCallID: tc.ID,
+				Content:    tc.Function.Name,
+				Meta:       meta,
+			})
 		})
 		if runErr != nil {
 			return nil, runErr
@@ -566,6 +609,17 @@ func (c *Client) StreamChatWithTools(ctx context.Context, req StreamRequest, run
 			return nil, err
 		}
 		res = &StreamResult{}
+	}
+	if totalContent.Len() > 0 {
+		totalContent.WriteString(res.Content)
+		res.Content = totalContent.String()
+	}
+	if totalReasoning.Len() > 0 {
+		if res.Reasoning != "" && !strings.HasSuffix(totalReasoning.String(), "\n") {
+			totalReasoning.WriteByte('\n')
+		}
+		totalReasoning.WriteString(res.Reasoning)
+		res.Reasoning = totalReasoning.String()
 	}
 	res.Metrics = acc.toMetrics()
 	if err == nil && res.Metrics != nil && emit != nil {

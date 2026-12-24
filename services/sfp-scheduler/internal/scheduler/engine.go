@@ -43,6 +43,8 @@ const (
 	enqueueRetryDelay  = 10 * time.Second
 )
 
+var beijingZone = time.FixedZone("CST", 8*3600)
+
 type leaderLocker interface {
 	EnsureTable(ctx context.Context) error
 	TryAcquire(ctx context.Context) (leader.Lease, error)
@@ -570,7 +572,7 @@ func (e *Engine) enqueueJob(ctx context.Context, job *scheduledJob, reason strin
 		e.logger.Error("enqueue failed", "jobId", job.row.JobID, "type", job.spec.JobType, "err", err)
 		if e.store != nil {
 			_ = e.store.InsertJobLog(ctx, job.row, job.row.CronExpression,
-				fmt.Sprintf("事件类型: Enqueue, 任务ID: %d, 任务名称: %s, 执行于%s", job.row.JobID, job.row.JobName, time.Now().In(e.loc).Format(TimeLayout)),
+				fmt.Sprintf("事件类型: Enqueue, 任务ID: %d, 任务名称: %s, 执行于%s", job.row.JobID, job.row.JobName, time.Now().In(beijingZone).Format(TimeLayout)),
 				"1", err.Error())
 		}
 		return err
@@ -592,7 +594,7 @@ func (e *Engine) enqueueJob(ctx context.Context, job *scheduledJob, reason strin
 	if e.store != nil {
 		_ = e.store.InsertJobLog(ctx, job.row, job.row.CronExpression,
 			fmt.Sprintf("事件类型: Enqueue, 任务ID: %d, 任务名称: %s, 执行于%s, queue=%s, type=%s, jobId=%s",
-				job.row.JobID, job.row.JobName, time.Now().In(e.loc).Format(TimeLayout), queued.Queue, queued.Type, queued.JobID),
+				job.row.JobID, job.row.JobName, time.Now().In(beijingZone).Format(TimeLayout), queued.Queue, queued.Type, queued.JobID),
 			"0", "")
 	}
 	return nil

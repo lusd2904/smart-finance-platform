@@ -107,6 +107,7 @@ func (e *Engine) WriteHeartbeat(ctx context.Context) error {
 		"alive":      true,
 		"role":       "scheduler",
 		"engine":     "sfp-scheduler",
+		"timezone":   e.loc.String(),
 		"workerId":   e.workerID,
 		"pid":        os.Getpid(),
 		"hostname":   hostname(),

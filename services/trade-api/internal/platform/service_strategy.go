@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/timeutil"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
@@ -137,7 +138,7 @@ func (s *Service) ListRiskEvents(ctx context.Context, userID, limit int, status 
 			"title": e.Title, "content": e.Content, "symbol": e.Symbol,
 			"handled": handledFlag(st), "reviewStatus": st, "reviewStatusLabel": statusLabel(st),
 			"handleRemark": nullableString(e.HandleRemark), "handledBy": nullableString(e.HandledBy),
-			"handleTime": formatSQLTime(e.HandleTime), "createTime": e.CreateTime.Format("2006-01-02 15:04:05"),
+			"handleTime": formatSQLTime(e.HandleTime), "createTime": timeutil.FormatBeijing(e.CreateTime),
 		})
 	}
 	return out, nil

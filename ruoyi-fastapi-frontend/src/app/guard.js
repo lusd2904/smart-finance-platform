@@ -28,6 +28,9 @@ const defaultCookieJar = {
     if (opts.sameSite) {
       line += `; SameSite=${opts.sameSite}`
     }
+    if (opts.secure || (typeof location !== 'undefined' && location.protocol === 'https:')) {
+      line += '; Secure'
+    }
     document.cookie = line
   }
 }
@@ -75,7 +78,8 @@ export function readShellForce(query, jar = defaultCookieJar) {
 
 export function persistShellForce(flag, jar = defaultCookieJar) {
   if (flag === 1 || flag === 0) {
-    jar.set(FORCE_MOBILE_COOKIE, String(flag), COOKIE_OPTS)
+    const secure = typeof location !== 'undefined' && location.protocol === 'https:'
+    jar.set(FORCE_MOBILE_COOKIE, String(flag), secure ? { ...COOKIE_OPTS, secure: true } : COOKIE_OPTS)
   }
 }
 

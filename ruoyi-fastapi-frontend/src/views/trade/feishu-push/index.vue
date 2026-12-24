@@ -1,5 +1,11 @@
 <template>
   <div class="app-container push-config-page">
+    <div class="page-hero">
+      <div>
+        <h2>消息推送</h2>
+        <p>统一管理 Bark 移动推送与飞书机器人推送渠道及推送日志</p>
+      </div>
+    </div>
     <el-tabs v-model="activeTab" type="border-card" @tab-change="onTabChange">
       <!-- Tab 1: Bark 推送 -->
       <el-tab-pane label="Bark 推送" name="bark">
@@ -137,8 +143,30 @@
         <el-card shadow="never" class="logs-card mt16">
           <template #header>
             <div class="logs-header">
-              <span>最近推送历史日志</span>
-              <el-button size="small" icon="Refresh" :loading="barkLogsLoading" @click="loadBarkLogs">刷新日志</el-button>
+              <span>最近推送历史日志 ({{ filteredBarkLogs.length }})</span>
+              <div class="logs-filters">
+                <el-select v-model="barkLogMarket" size="small" clearable placeholder="全部市场" style="width: 105px" @change="barkLogPage = 1">
+                  <el-option label="A股" value="CN" />
+                  <el-option label="港股" value="HK" />
+                  <el-option label="美股" value="US" />
+                  <el-option label="运维" value="OPS" />
+                  <el-option label="测试" value="TEST" />
+                </el-select>
+                <el-select v-model="barkLogStatus" size="small" clearable placeholder="全部状态" style="width: 105px" @change="barkLogPage = 1">
+                  <el-option label="已发送" value="sent" />
+                  <el-option label="失败" value="failed" />
+                  <el-option label="已跳过" value="skipped" />
+                </el-select>
+                <el-input
+                  v-model.trim="barkLogKeyword"
+                  size="small"
+                  clearable
+                  placeholder="搜索标题/内容"
+                  style="width: 160px"
+                  @input="barkLogPage = 1"
+                />
+                <el-button size="small" icon="Refresh" :loading="barkLogsLoading" @click="loadBarkLogs">刷新日志</el-button>
+              </div>
             </div>
           </template>
           <el-alert
@@ -153,7 +181,7 @@
               <el-button link type="primary" size="small" @click="loadBarkLogs">重试</el-button>
             </template>
           </el-alert>
-          <el-table v-if="barkLogs.length" :data="barkLogs" size="small" stripe v-loading="barkLogsLoading">
+          <el-table v-if="pagedBarkLogs.length" :data="pagedBarkLogs" size="small" stripe v-loading="barkLogsLoading">
             <el-table-column label="状态" width="96" align="center">
               <template #default="{ row }">
                 <el-tooltip v-if="row.errorMsg" :content="row.errorMsg" placement="top">
@@ -183,7 +211,18 @@
               </template>
             </el-table-column>
           </el-table>
-          <el-empty v-else-if="!barkLogsLoading && !barkLogsError" :image-size="52" description="暂无 Bark 推送记录" />
+          <div v-if="filteredBarkLogs.length > barkLogPageSize" class="logs-pager">
+            <el-pagination
+              v-model:current-page="barkLogPage"
+              v-model:page-size="barkLogPageSize"
+              :page-sizes="[10, 20, 50]"
+              :total="filteredBarkLogs.length"
+              layout="total, sizes, prev, pager, next"
+              small
+              background
+            />
+          </div>
+          <el-empty v-else-if="!pagedBarkLogs.length && !barkLogsLoading && !barkLogsError" :image-size="52" description="暂无匹配的 Bark 推送记录" />
         </el-card>
       </el-tab-pane>
 
@@ -202,13 +241,27 @@
               <el-switch v-model="form.personalEnabled" />
             </el-form-item>
             <el-form-item label="个人 Webhook">
-              <el-input v-model="form.personalWebhook" placeholder="飞书自定义机器人 Webhook" />
+              <el-input
+                v-model.trim="form.personalWebhook"
+                type="password"
+                show-password
+                autocomplete="new-password"
+                placeholder="飞书自定义机器人 Webhook（留空或保持掩码不修改现有值）"
+              />
+              <div class="field-hint">Webhook 含敏感密钥，服务端加密存储并脱敏回显；留空或保持 <code>****</code> 不覆盖原值。</div>
             </el-form-item>
             <el-form-item label="群">
               <el-switch v-model="form.groupEnabled" />
             </el-form-item>
             <el-form-item label="群 Webhook">
-              <el-input v-model="form.groupWebhook" placeholder="把机器人拉进群后填写群 Webhook" />
+              <el-input
+                v-model.trim="form.groupWebhook"
+                type="password"
+                show-password
+                autocomplete="new-password"
+                placeholder="把机器人拉进群后填写群 Webhook（留空或保持掩码不修改现有值）"
+              />
+              <div class="field-hint">Webhook 含敏感密钥，服务端加密存储并脱敏回显；留空或保持 <code>****</code> 不覆盖原值。</div>
             </el-form-item>
             <el-form-item label="推送时间">
               <el-time-select
@@ -281,6 +334,36 @@ const barkDeviceKeyConfigured = ref(false)
 const barkLogsLoading = ref(false)
 const barkLogsError = ref('')
 const barkLogs = ref([])
+const barkLogMarket = ref('')
+const barkLogStatus = ref('')
+const barkLogKeyword = ref('')
+const barkLogPage = ref(1)
+const barkLogPageSize = ref(10)
+
+const filteredBarkLogs = computed(() => {
+  const mkt = String(barkLogMarket.value || '').toUpperCase()
+  const st = String(barkLogStatus.value || '').toLowerCase()
+  const kw = String(barkLogKeyword.value || '').trim().toLowerCase()
+  return barkLogs.value.filter((row) => {
+    if (mkt && String(row.market || '').toUpperCase() !== mkt) return false
+    if (st) {
+      const rowSt = String(row.status || '').toLowerCase()
+      if (st === 'sent' && !['sent', 'ok', 'success'].includes(rowSt)) return false
+      if (st === 'failed' && !['failed', 'error'].includes(rowSt)) return false
+      if (st === 'skipped' && rowSt !== 'skipped') return false
+    }
+    if (kw) {
+      const hay = `${row.title || ''} ${row.subtitle || ''} ${row.body || ''} ${row.errorMsg || ''}`.toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
+  })
+})
+
+const pagedBarkLogs = computed(() => {
+  const start = (barkLogPage.value - 1) * barkLogPageSize.value
+  return filteredBarkLogs.value.slice(start, start + barkLogPageSize.value)
+})
 
 const barkForm = ref({
   enabled: false,
@@ -409,10 +492,11 @@ async function loadBarkLogs() {
   barkLogsLoading.value = true
   barkLogsError.value = ''
   try {
-    const res = await getBarkLogs({ limit: 30 })
+    const res = await getBarkLogs({ limit: 200 })
     const d = res?.data
     const list = Array.isArray(d) ? d : (d?.items || d?.rows || res?.rows || [])
     barkLogs.value = Array.isArray(list) ? list.map(normalizeLogRow) : []
+    barkLogPage.value = 1
   } catch (e) {
     barkLogsError.value = e?.message || '获取推送日志失败'
   } finally {
@@ -568,6 +652,9 @@ onMounted(() => {
 
 <style scoped>
 .push-config-page { max-width: 980px; }
+.page-hero { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; flex-wrap: wrap; gap: 10px; }
+.page-hero h2 { margin: 0 0 4px; color: var(--text-emphasis); }
+.page-hero p { margin: 0; color: var(--text-muted); font-size: 13px; }
 .push-form { max-width: 720px; }
 .feishu-wrap { max-width: 720px; }
 .mb16 { margin-bottom: 16px; }
@@ -578,7 +665,9 @@ onMounted(() => {
 .field-hint { margin-top: 4px; font-size: 12px; color: #909399; line-height: 1.5; }
 .switch-desc { margin-left: 10px; font-size: 12px; color: #909399; }
 .logs-card { border-radius: 8px; }
-.logs-header { display: flex; justify-content: space-between; align-items: center; font-weight: 600; }
+.logs-header { display: flex; justify-content: space-between; align-items: center; font-weight: 600; flex-wrap: wrap; gap: 8px; }
+.logs-filters { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.logs-pager { display: flex; justify-content: flex-end; margin-top: 12px; }
 .log-title { font-weight: 600; font-size: 13px; color: var(--el-text-color-primary); }
 .log-sub { font-weight: 400; color: #909399; }
 .log-body { font-size: 12px; color: var(--el-text-color-regular); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

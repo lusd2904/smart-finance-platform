@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/go-sql-driver/mysql"
 
@@ -76,9 +77,24 @@ func paginate(pageNum, pageSize, total int) Page {
 	return Page{PageNum: pageNum, PageSize: pageSize, Total: total, HasNext: hasNext}
 }
 
+var shanghaiLoc = func() *time.Location {
+	if loc, err := time.LoadLocation("Asia/Shanghai"); err == nil {
+		return loc
+	}
+	return time.FixedZone("CST", 8*3600)
+}()
+
 func fmtTime(t sql.NullTime) interface{} {
 	if t.Valid {
 		return t.Time.Format("2006-01-02 15:04:05")
+	}
+	return nil
+}
+
+// fmtTimeBeijing converts a UTC-stored MySQL DATETIME into Asia/Shanghai time.
+func fmtTimeBeijing(t sql.NullTime) interface{} {
+	if t.Valid {
+		return t.Time.In(shanghaiLoc).Format("2006-01-02 15:04:05")
 	}
 	return nil
 }

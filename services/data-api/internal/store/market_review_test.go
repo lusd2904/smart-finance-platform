@@ -146,3 +146,75 @@ func TestDailyListLatestAndScanRunDetailBacktickSignal(t *testing.T) {
 		t.Fatalf("unexpected scan run detail=%#v queries=%d", detail, len(seen))
 	}
 }
+
+func TestListFinanceBriefingsConvertsUTCToBeijingTime(t *testing.T) {
+	genUTC := time.Date(2026, 12, 24, 17, 15, 0, 0, time.UTC)
+	expUTC := time.Date(2026, 12, 24, 18, 45, 0, 0, time.UTC)
+	db := sql.OpenDB(reviewTestConnector{query: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		return &reviewTestRows{
+			cols: []string{"id", "market", "briefing_type", "headline", "summary", "source_name", "source_link", "payload_json", "generated_at", "expires_at"},
+			rows: [][]driver.Value{{int64(1), "CN", "market-news", "标题", "摘要", "Google News RSS", nil, nil, genUTC, expUTC}},
+		}, nil
+	}})
+	defer db.Close()
+
+	items, err := (&DB{sql: db}).ListFinanceBriefings(context.Background(), "CN", "", 10)
+	if err != nil {
+		t.Fatalf("ListFinanceBriefings err: %v", err)
+	}
+	if len(items) != 1 || items[0]["generatedAt"] != "2026-12-25 01:15:00" || items[0]["expiresAt"] != "2026-12-25 02:45:00" {
+		t.Fatalf("expected Beijing time (+8h), got %#v", items)
+	}
+}
+
+func TestLatestWatchlistAnalysisBatchUsesCoveringSubqueryJoin(t *testing.T) {
+	var sawQuery string
+	db := sql.OpenDB(reviewTestConnector{query: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		sawQuery = q
+		return &reviewTestRows{
+			cols: []string{
+				"analysis_id", "symbol", "market", "price", "change_percent", "stance", "recommendation", "confidence",
+				"summary", "indicator_review", "news_review", "sentiment_review", "operation_advice", "risk_warning",
+				"news_json", "sentiment_json", "analysis_time", "source", "model_name",
+			},
+			rows: [][]driver.Value{{
+				int64(99), "AAPL", "US", 225.5, 1.25, "偏多", "关注", int64(80),
+				"摘要", "指标", "资讯", "舆情", "操作", "风险",
+				"[]", "{}", time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC), "ai", "deepseek",
+			}},
+		}, nil
+	}})
+	defer db.Close()
+
+	res, err := (&DB{sql: db}).LatestWatchlistAnalysisBatch(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("LatestWatchlistAnalysisBatch err: %v", err)
+	}
+	if !strings.Contains(sawQuery, "JOIN market_watchlist_analysis a ON a.analysis_id = latest.analysis_id") {
+		t.Fatalf("expected covering subquery + PK join query, got: %s", sawQuery)
+	}
+	if res["AAPL|US"]["price"] != 225.5 {
+		t.Fatalf("unexpected batch result: %#v", res)
+	}
+}
+
+func TestFactorSnapshotOverviewAggregatesCounts(t *testing.T) {
+	db := sql.OpenDB(reviewTestConnector{query: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		return &reviewTestRows{
+			cols: []string{"symbol", "market", "as_of", "score_total", "risk_level", "trend_direction", "alpha101_count", "alpha158_count", "alpha_json", "create_time"},
+			rows: [][]driver.Value{
+				{"NVDA", "US", "2026-12-24", 82.0, "medium", "up", int64(45), int64(120), "{}", time.Date(2026, 12, 24, 22, 0, 0, 0, time.UTC)},
+				{"AAPL", "US", "2026-12-23", 74.0, "low", "up", int64(40), int64(110), "{}", time.Date(2026, 12, 23, 22, 0, 0, 0, time.UTC)},
+			},
+		}, nil
+	}})
+	defer db.Close()
+
+	ov, err := (&DB{sql: db}).FactorSnapshotOverview(context.Background(), 80)
+	if err != nil {
+		t.Fatalf("FactorSnapshotOverview err: %v", err)
+	}
+	if ov["asOf"] != "2026-12-24" || ov["count"] != 2 || ov["alpha101Total"] != int64(85) || ov["alpha158Total"] != int64(230) {
+		t.Fatalf("unexpected overview aggregate: %#v", ov)
+	}
+}

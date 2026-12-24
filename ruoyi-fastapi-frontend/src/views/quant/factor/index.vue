@@ -114,7 +114,7 @@
               <el-option label="样本不足" value="insufficient" />
             </el-select>
             <el-select v-model="qcHorizon" size="small" style="width: 92px" @change="loadQc">
-              <el-option v-for="h in [1, 5, 10, 20]" :key="h" :label="`${h}D`" :value="h" />
+              <el-option v-for="h in [1, 5, 10]" :key="h" :label="`${h}D`" :value="h" />
             </el-select>
             <el-select v-model="qcMarket" size="small" style="width: 90px" @change="loadQc">
               <el-option label="美股" value="US" />
@@ -125,16 +125,16 @@
           </div>
         </div>
       </template>
-      <div v-if="qcRows.length" class="qc-summary-bar">
-        <el-tag size="small" type="success" effect="plain">活跃 {{ qcSummary.activeCount || 0 }}</el-tag>
-        <el-tag size="small" type="warning" effect="plain">衰减 {{ qcSummary.decayedCount || 0 }}</el-tag>
-        <el-tag size="small" type="danger" effect="plain">已淘汰 {{ qcSummary.prunedCount || 0 }}</el-tag>
-        <el-tag size="small" type="info" effect="plain">样本不足 {{ qcSummary.insufficientCount || 0 }}</el-tag>
-        <span v-if="qcSummary.prunedKeys && qcSummary.prunedKeys.length" class="panel-sub">
-          已自动剔除：{{ qcSummary.prunedKeys.join('、') }}
+      <div v-if="horizonQcRows.length" class="qc-summary-bar">
+        <el-tag size="small" type="success" effect="plain">活跃 {{ horizonQcSummary.activeCount }}</el-tag>
+        <el-tag size="small" type="warning" effect="plain">衰减 {{ horizonQcSummary.decayedCount }}</el-tag>
+        <el-tag size="small" type="danger" effect="plain">已淘汰 {{ horizonQcSummary.prunedCount }}</el-tag>
+        <el-tag size="small" type="info" effect="plain">样本不足 {{ horizonQcSummary.insufficientCount }}</el-tag>
+        <span v-if="horizonQcSummary.prunedKeys.length" class="panel-sub">
+          已自动剔除：{{ horizonQcSummary.prunedKeys.join('、') }}
         </span>
       </div>
-      <div v-show="qcTrends.dates && qcTrends.dates.length" ref="qcTrendRef" class="qc-trend-chart"></div>
+      <div v-if="hasValidQcTrend" ref="qcTrendRef" class="qc-trend-chart"></div>
       <el-table :data="filteredQcRows" size="small" v-loading="qcLoading" @row-click="openQcDetail" row-class-name="qc-click-row">
         <el-table-column prop="factorLabel" label="因子" min-width="140" />
         <el-table-column label="分组" width="118" align="center">
@@ -197,9 +197,18 @@
       <div ref="qcDetailChartRef" class="qc-detail-chart"></div>
       <el-table :data="qcDetailHistory" size="small" max-height="260">
         <el-table-column prop="date" label="日期" width="120" />
-        <el-table-column prop="rankIc" :label="`RankIC(${qcHorizon}D)`" width="120" />
-        <el-table-column prop="status" label="剪枝状态" min-width="140" />
-        <el-table-column prop="weightMult" label="权重乘子" width="110" />
+        <el-table-column :label="`RankIC(${qcHorizon}D)`" width="120" align="right">
+          <template #default="{ row }">{{ formatValue(row.rankIc) }}</template>
+        </el-table-column>
+        <el-table-column label="剪枝状态" min-width="140" align="center">
+          <template #default="{ row }">
+            <el-tag v-if="row.status && row.status !== '--'" size="small" :type="qcStatusTagType(row.status)" effect="dark">{{ qcStatusLabel(row.status) }}</el-tag>
+            <span v-else>--</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="权重乘子" width="110" align="right">
+          <template #default="{ row }">{{ formatDetailWeightMult(row.weightMult) }}</template>
+        </el-table-column>
       </el-table>
     </el-dialog>
   </div>
@@ -207,6 +216,7 @@
 
 <script setup name="QuantFactor">
 import { useEChart } from '@/composables/useEChart';
+import { useLatestRequest } from '@/composables/useLatestRequest';
 import { getFactorSchema, computeFactor, listFactorSnapshots, exportFactorSnapshots, runDailyFactorScan, getReadmodelOverview, getFactorQc, getFactorQcHistory, runFactorQc } from '@/api/quant';
 import { listInstrument } from '@/api/market';
 import { getFactorQcHistoryByKey } from '@/api/market/phase4Insights';
@@ -243,6 +253,7 @@ const qcDetail = ref(null);
 const qcDetailHistory = ref([]);
 const qcDetailChartRef = ref(null);
 const { setOption: setQcDetailOption, dispose: disposeQcDetail } = useEChart(qcDetailChartRef);
+const qcReq = useLatestRequest();
 
 function famColor(idx) { return FAM_COLORS[idx % FAM_COLORS.length]; }
 
@@ -285,12 +296,51 @@ const qcFamilyFilterOptions = [
   { value: 'alpha101', label: 'Alpha101' },
   { value: 'alpha158', label: 'Alpha158' },
 ];
-const filteredQcRows = computed(() => {
+const horizonQcRows = computed(() => {
   return (qcRows.value || []).filter(row => {
+    if (qcHorizon.value && row.horizon != null && Number(row.horizon) !== Number(qcHorizon.value)) return false;
+    return true;
+  });
+});
+const horizonQcSummary = computed(() => {
+  const rows = horizonQcRows.value;
+  if (!rows.length) {
+    return {
+      activeCount: qcSummary.value.activeCount || 0,
+      decayedCount: qcSummary.value.decayedCount || 0,
+      prunedCount: qcSummary.value.prunedCount || 0,
+      insufficientCount: qcSummary.value.insufficientCount || 0,
+      prunedKeys: qcSummary.value.prunedKeys || []
+    };
+  }
+  const counts = { active: 0, decayed: 0, pruned: 0, insufficient: 0 };
+  const prunedKeys = [];
+  for (const row of rows) {
+    const st = String(row.qcStatus || 'active').toLowerCase();
+    if (st in counts) counts[st] += 1;
+    else counts.active += 1;
+    if (st === 'pruned') prunedKeys.push(row.factorLabel || row.factorKey);
+  }
+  return {
+    activeCount: counts.active,
+    decayedCount: counts.decayed,
+    prunedCount: counts.pruned,
+    insufficientCount: counts.insufficient,
+    prunedKeys: prunedKeys.filter(Boolean)
+  };
+});
+const filteredQcRows = computed(() => {
+  return horizonQcRows.value.filter(row => {
     if (qcFamilyFilter.value && row.family !== qcFamilyFilter.value) return false;
     if (qcStatusFilter.value && (row.qcStatus || 'active') !== qcStatusFilter.value) return false;
     return true;
   });
+});
+const hasValidQcTrend = computed(() => {
+  const dates = qcTrends.value?.dates || [];
+  const series = qcTrends.value?.series || [];
+  if (!dates.length || !series.length) return false;
+  return series.some(s => Array.isArray(s?.values) && s.values.some(v => v != null && v !== '' && Number.isFinite(Number(v))));
 });
 function qcFamilyLabel(f) {
   return QC_FAMILY_LABELS[f] || f || '--';
@@ -303,13 +353,15 @@ function qcFamilyTagType(f) {
   return 'info';
 }
 function qcStatusLabel(s) {
+  if (s == null || s === '' || s === '--') return '--';
   const m = { active: '活跃', decayed: '衰减', pruned: '已淘汰', insufficient: '样本不足' };
-  return m[s] || '活跃';
+  return m[String(s).trim().toLowerCase()] || s;
 }
 function qcStatusTagType(s) {
-  if (s === 'pruned') return 'danger';
-  if (s === 'decayed') return 'warning';
-  if (s === 'insufficient') return 'info';
+  const v = String(s || '').trim().toLowerCase();
+  if (v === 'pruned') return 'danger';
+  if (v === 'decayed') return 'warning';
+  if (v === 'insufficient') return 'info';
   return 'success';
 }
 function qcStatusTooltip(row) {
@@ -319,7 +371,11 @@ function qcStatusTooltip(row) {
   return parts.join(' · ') || '当前周期表现正常';
 }
 function formatWeightMult(v) {
-  if (v == null || Number.isNaN(Number(v))) return '1.00x';
+  if (v == null || v === '' || Number.isNaN(Number(v))) return '1.00x';
+  return Number(v).toFixed(2) + 'x';
+}
+function formatDetailWeightMult(v) {
+  if (v == null || v === '' || v === '--' || Number.isNaN(Number(v))) return '--';
   return Number(v).toFixed(2) + 'x';
 }
 function isSignificantFactor(row) {
@@ -375,8 +431,9 @@ const totalScore = computed(() => {
 });
 
 function formatValue(v) {
-  if (v == null) return '--';
-  if (typeof v === 'number') return Number(v.toFixed(4));
+  if (v == null || v === '' || v === '--') return '--';
+  const n = Number(v);
+  if (Number.isFinite(n)) return Number(n.toFixed(4));
   return v;
 }
 
@@ -387,11 +444,11 @@ function formatPct(v) {
   return (n * 100).toFixed(1) + '%';
 }
 
-function applyQcPayload(payload) {
+function applyQcPayload(payload, applyTrends = false) {
   const data = payload || {};
   qcRows.value = data.items || [];
   qcSummary.value = data.summary || { activeCount: 0, decayedCount: 0, prunedCount: 0, insufficientCount: 0, prunedKeys: [] };
-  if (data.trends && Array.isArray(data.trends.dates)) {
+  if (applyTrends && data.trends && Array.isArray(data.trends.dates)) {
     qcTrends.value = data.trends;
     nextTick(renderQcTrend);
   }
@@ -401,15 +458,24 @@ function applyQcPayload(payload) {
 }
 
 function renderQcTrend() {
+  if (!hasValidQcTrend.value) {
+    disposeQcTrend();
+    return;
+  }
   if (!qcTrendRef.value) return;
   const dates = qcTrends.value?.dates || [];
-  const rawSeries = qcTrends.value?.series || [];
-  if (!dates.length || !rawSeries.length) return;
+  const rawSeries = (qcTrends.value?.series || []).filter(
+    s => Array.isArray(s?.values) && s.values.some(v => v != null && v !== '' && Number.isFinite(Number(v)))
+  );
+  if (!dates.length || !rawSeries.length) {
+    disposeQcTrend();
+    return;
+  }
   const shown = rawSeries.slice(0, 8);
   setQcTrendOption({
     tooltip: { trigger: 'axis' },
-    legend: { type: 'scroll', bottom: 0, textStyle: { fontSize: 11 } },
-    grid: { left: 48, right: 20, top: 24, bottom: 38 },
+    legend: { type: 'scroll', bottom: 4, textStyle: { fontSize: 11 } },
+    grid: { left: 48, right: 20, top: 28, bottom: 56 },
     xAxis: { type: 'category', data: dates },
     yAxis: { type: 'value', name: `RankIC(${qcHorizon.value}D)`, axisLabel: { fontSize: 11 } },
     series: shown.map(s => ({
@@ -423,14 +489,21 @@ function renderQcTrend() {
 }
 
 function loadQc() {
+  const { isLatest } = qcReq.next();
   Promise.allSettled([getFactorQc(qcMarket.value), getFactorQcHistory(qcMarket.value, qcHorizon.value)]).then(([qcRes, histRes]) => {
+    if (!isLatest()) return;
     if (qcRes.status === 'fulfilled') {
-      applyQcPayload(qcRes.value.data);
+      applyQcPayload(qcRes.value.data, false);
     }
-    if (histRes.status === 'fulfilled' && histRes.value?.data?.dates?.length) {
-      qcTrends.value = histRes.value.data;
-      nextTick(renderQcTrend);
+    if (histRes.status === 'fulfilled') {
+      const h = histRes.value?.data;
+      qcTrends.value = (h && Array.isArray(h.dates)) ? h : { dates: [], series: [] };
+    } else if (qcRes.status === 'fulfilled' && Number(qcRes.value?.data?.trends?.horizon || qcHorizon.value) === Number(qcHorizon.value)) {
+      qcTrends.value = qcRes.value?.data?.trends || { dates: [], series: [] };
+    } else {
+      qcTrends.value = { dates: [], series: [] };
     }
+    nextTick(renderQcTrend);
   });
 }
 
@@ -446,10 +519,11 @@ async function openQcDetail(row) {
     const series = data.series || [];
     const target = series.find(s => s.factorKey === q.factorKey) || series[0];
     qcDetailHistory.value = (data.items || dates.map((date, i) => ({ date, rankIc: target?.values?.[i], status: target?.statuses?.[i], weightMult: target?.mults?.[i] }))).map(item => ({
-      date: item.date || item.tradeDate || item.asOf || '--', rankIc: item.rankIc ?? item.value ?? '--',
-      status: item.status ?? item.qcStatus ?? '--', weightMult: item.weightMult ?? item.mult ?? '--'
+      date: item.date || item.tradeDate || item.asOf || '--', rankIc: item.rankIc ?? item.value ?? null,
+      status: item.status ?? item.qcStatus ?? '--', weightMult: item.weightMult ?? item.mult ?? null
     }));
     const qs = row.quantiles || {};
+    await nextTick();
     setQcDetailOption({ tooltip: { trigger: 'axis' }, grid: { left: 42, right: 16, top: 20, bottom: 28 },
       xAxis: { type: 'category', data: ['Q1', 'Q2', 'Q3', 'Q4', 'Q5'] }, yAxis: { type: 'value' },
       series: [{ type: 'bar', data: ['q1','q2','q3','q4','q5'].map(k => Number(qs[k] ?? 0)),
@@ -628,6 +702,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  qcReq.cancel();
   disposeRadar();
   disposeQcTrend();
   disposeQcDetail();
@@ -668,7 +743,7 @@ onBeforeUnmount(() => {
   .qc-card { margin-top: 16px; }
   .qc-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .qc-summary-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
-  .qc-trend-chart { width: 100%; height: 220px; margin-bottom: 14px; }
+  .qc-trend-chart { width: 100%; height: 240px; margin-bottom: 14px; }
   .qc-sig { color: var(--stat-up, #dc2626); font-weight: 600; }
 }
 .qc-detail-chart { width: 100%; height: 260px; }

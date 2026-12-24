@@ -256,3 +256,86 @@ func TestMentionAliasCacheSingleflightDeduplicatesConcurrentQueries(t *testing.T
 		}
 	}
 }
+
+func TestAiModelMasks100xInternalIPAndPreservesOnEdit(t *testing.T) {
+	const realInternalURL = "http://100.64.12.34:18080/v1"
+	const maskedURL = "http://100.*.*.*:****/v1"
+	var savedBaseURL string
+
+	rowWithKey := func() []driver.Value {
+		r := aiModelRow(27, 1, 100, "admin", realInternalURL)
+		r[6] = "encrypted-api-key-value" // api_key column
+		return r
+	}
+
+	db := sql.OpenDB(&stubSQLConnector{
+		queryFn: func(_ context.Context, query string, _ []driver.NamedValue) (*stubSQLRows, error) {
+			if strings.Contains(query, "SELECT COUNT(*)") {
+				return &stubSQLRows{cols: []string{"cnt"}, rows: [][]driver.Value{{int64(1)}}}, nil
+			}
+			return &stubSQLRows{cols: aiModelCols(), rows: [][]driver.Value{rowWithKey()}}, nil
+		},
+		execFn: func(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+			if strings.Contains(query, "UPDATE ai_models") && len(args) > 6 {
+				savedBaseURL, _ = args[6].Value.(string)
+			}
+			return driver.RowsAffected(1), nil
+		},
+	})
+	defer func() { _ = db.Close() }()
+
+	srv := &Server{Store: store.NewWithDB(db, &config.Config{})}
+	admin := &auth.User{UserID: 1, UserName: "admin", Permissions: []string{"*:*:*"}}
+
+	// 1. List & Detail mask 100.x.x.x IP and port.
+	recList := httptest.NewRecorder()
+	srv.AiModelList(recList, httptest.NewRequest(http.MethodGet, "/ai/model/list", nil))
+	if strings.Contains(recList.Body.String(), "100.64.12.34") || strings.Contains(recList.Body.String(), "18080") {
+		t.Fatalf("AiModelList leaked internal IP/port: %s", recList.Body.String())
+	}
+	if !strings.Contains(recList.Body.String(), maskedURL) {
+		t.Fatalf("AiModelList expected masked URL %q, got %s", maskedURL, recList.Body.String())
+	}
+
+	recGet := httptest.NewRecorder()
+	srv.AiModelDetail(recGet, httptest.NewRequest(http.MethodGet, "/ai/model/27", nil))
+	if strings.Contains(recGet.Body.String(), "100.64.12.34") || !strings.Contains(recGet.Body.String(), maskedURL) {
+		t.Fatalf("AiModelDetail must mask 100.x.x.x URL: %s", recGet.Body.String())
+	}
+
+	// 2. Edit passing back the masked baseUrl + masked apiKey succeeds and preserves original DB baseUrl.
+	editPayload, _ := json.Marshal(map[string]interface{}{
+		"modelId":   27,
+		"modelName": "DeepSeek Updated",
+		"baseUrl":   maskedURL,
+		"apiKey":    "********************************************************",
+	})
+	reqEdit := httptest.NewRequest(http.MethodPut, "/ai/model", bytes.NewReader(editPayload))
+	reqEdit = reqEdit.WithContext(auth.WithUser(reqEdit.Context(), admin))
+	recEdit := httptest.NewRecorder()
+	srv.AiModelEdit(recEdit, reqEdit)
+	var editResp map[string]interface{}
+	_ = json.Unmarshal(recEdit.Body.Bytes(), &editResp)
+	if editResp["code"].(float64) != 200 {
+		t.Fatalf("expected 200 when editing with masked baseUrl, got %+v", editResp)
+	}
+	if savedBaseURL != realInternalURL {
+		t.Fatalf("expected original DB baseUrl %q preserved on update, got %q", realInternalURL, savedBaseURL)
+	}
+
+	// 3. Changing baseUrl to a genuinely new address without a new apiKey still fails S14 guard.
+	badPayload, _ := json.Marshal(map[string]interface{}{
+		"modelId": 27,
+		"baseUrl": "https://attacker.example.com/v1",
+		"apiKey":  "********************************************************",
+	})
+	reqBad := httptest.NewRequest(http.MethodPut, "/ai/model", bytes.NewReader(badPayload))
+	reqBad = reqBad.WithContext(auth.WithUser(reqBad.Context(), admin))
+	recBad := httptest.NewRecorder()
+	srv.AiModelEdit(recBad, reqBad)
+	var badResp map[string]interface{}
+	_ = json.Unmarshal(recBad.Body.Bytes(), &badResp)
+	if badResp["code"].(float64) == 200 {
+		t.Fatalf("changing baseUrl without re-entering apiKey must still be blocked, got %+v", badResp)
+	}
+}

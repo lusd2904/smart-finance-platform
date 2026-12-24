@@ -239,11 +239,13 @@
                 <el-table v-if="impactRows.length" :data="impactRows" size="small" v-loading="impactLoading">
                   <el-table-column label="标的" width="100">
                     <template #default="{ row }">
-                      <el-button v-if="row.symbol && row.symbol !== '--'" link type="primary" @click="goSymbol(row.symbol, row.market || 'US')">{{ row.symbol }}</el-button>
+                      <el-button v-if="row.symbol && row.symbol !== '--'" link type="primary" @click="goSymbol(row.symbol, row.market)">{{ row.symbol }}</el-button>
                       <span v-else>--</span>
                     </template>
                   </el-table-column>
-                  <el-table-column prop="market" label="市场" width="66" />
+                  <el-table-column label="市场" width="68" align="center">
+                    <template #default="{ row }">{{ corrMarketLabel(row.market) }}</template>
+                  </el-table-column>
                   <el-table-column label="事件" min-width="150" show-overflow-tooltip>
                     <template #default="{ row }">{{ row.repTitle || row.multiSourceSummary || clusterEventLabel(row.eventType) }}</template>
                   </el-table-column>
@@ -268,14 +270,14 @@
                   </div>
                 </template>
                 <el-table v-if="calibrationRows.length" :data="calibrationRows" size="small" v-loading="calibrationLoading">
-                  <el-table-column prop="market" label="市场" width="65" />
-                  <el-table-column label="事件" min-width="100"><template #default="{ row }">{{ clusterEventLabel(row.eventType) }}</template></el-table-column>
-                  <el-table-column prop="recommendedWeight" label="权重" width="70" />
-                  <el-table-column prop="recommendedHalfLifeHours" label="半衰期(h)" width="86" />
-                  <el-table-column prop="sampleCount" label="样本" width="65" />
-                  <el-table-column prop="avgExcess1d" label="CAR 1D" width="80" />
-                  <el-table-column prop="avgExcess5d" label="CAR 5D" width="80" />
-                  <el-table-column prop="avgExcess10d" label="CAR 10D" width="85" />
+                  <el-table-column label="市场" width="62" align="center"><template #default="{ row }">{{ corrMarketLabel(row.market) }}</template></el-table-column>
+                  <el-table-column label="事件" min-width="96"><template #default="{ row }">{{ clusterEventLabel(row.eventType) }}</template></el-table-column>
+                  <el-table-column label="权重" width="68" align="right"><template #default="{ row }"><span class="mono">{{ fmtFixed(row.recommendedWeight, 2) }}</span></template></el-table-column>
+                  <el-table-column label="半衰期(h)" width="82" align="right"><template #default="{ row }"><span class="mono">{{ fmtFixed(row.recommendedHalfLifeHours, 1) }}</span></template></el-table-column>
+                  <el-table-column label="样本" width="60" align="right"><template #default="{ row }"><span class="mono">{{ row.sampleCount ?? '--' }}</span></template></el-table-column>
+                  <el-table-column label="CAR 1D" width="84" align="right"><template #default="{ row }"><span class="mono">{{ fmtSignedFixed(row.avgExcess1d, 3) }}</span></template></el-table-column>
+                  <el-table-column label="CAR 5D" width="84" align="right"><template #default="{ row }"><span class="mono">{{ fmtSignedFixed(row.avgExcess5d, 3) }}</span></template></el-table-column>
+                  <el-table-column label="CAR 10D" width="88" align="right"><template #default="{ row }"><span class="mono">{{ fmtSignedFixed(row.avgExcess10d, 3) }}</span></template></el-table-column>
                 </el-table>
                 <el-empty v-else-if="!calibrationLoading" :description="calibrationError ? `事件校准加载失败：${calibrationError}` : '暂无校准记录'" :image-size="48">
                   <el-button v-if="calibrationError" size="small" type="primary" plain @click="loadInsightPanels(true)">重新加载</el-button>
@@ -291,9 +293,9 @@
                   </div>
                 </template>
                 <el-table v-if="activeGraphRows.length" :data="activeGraphRows" size="small" v-loading="graphLoading">
-                  <el-table-column label="关系" min-width="160"><template #default="{ row }">{{ candidateSymbol(row, 'src') }} → {{ candidateSymbol(row, 'dst') }}</template></el-table-column>
-                  <el-table-column label="类型" width="75"><template #default="{ row }">{{ relationTypeLabel(row.relationType || row.relation_type) }}</template></el-table-column>
-                  <el-table-column prop="weight" label="权重" width="75" />
+                  <el-table-column label="关系" min-width="150"><template #default="{ row }"><span class="mono">{{ candidateSymbol(row, 'src') }} → {{ candidateSymbol(row, 'dst') }}</span></template></el-table-column>
+                  <el-table-column label="类型" width="92" align="center"><template #default="{ row }"><el-tag size="small" effect="plain" class="rel-tag">{{ relationTypeLabel(row.relationType || row.relation_type) }}</el-tag></template></el-table-column>
+                  <el-table-column label="权重" width="72" align="right"><template #default="{ row }"><span class="mono">{{ fmtFixed(row.weight, 2) }}</span></template></el-table-column>
                   <el-table-column prop="note" label="备注" min-width="100" show-overflow-tooltip />
                 </el-table>
                 <el-empty v-else-if="!graphLoading" :description="graphError ? `产业链图谱加载失败：${graphError}` : '暂无已生效关系'" :image-size="48">
@@ -314,29 +316,31 @@
               <template #default="{ row }">{{ corrMarketLabel(row.market) }}</template>
             </el-table-column>
             <el-table-column label="窗口" width="75" align="center">
-              <template #default="{ row }">{{ row.windowDays }}D</template>
+              <template #default="{ row }">{{ row.windowDays ?? row.window_days ?? '--' }}D</template>
             </el-table-column>
-            <el-table-column prop="n" label="样本日" width="80" align="center" />
+            <el-table-column label="样本日" width="80" align="center">
+              <template #default="{ row }">{{ row.n ?? row.sampleCount ?? row.sample_count ?? '--' }}</template>
+            </el-table-column>
             <el-table-column label="当日 Pearson" width="115" align="right">
-              <template #default="{ row }">{{ fmtCorrVal(row.corrSame, row.n) }}</template>
+              <template #default="{ row }">{{ fmtCorrVal(row.corrSame ?? row.corr_same, row.n ?? row.sampleCount) }}</template>
             </el-table-column>
             <el-table-column label="当日 Spearman" width="120" align="right">
-              <template #default="{ row }">{{ fmtCorrVal(row.spearmanSame, row.n) }}</template>
+              <template #default="{ row }">{{ fmtCorrVal(row.spearmanSame ?? row.spearman_same, row.n ?? row.sampleCount) }}</template>
             </el-table-column>
             <el-table-column label="当日 t-stat" width="100" align="right">
-              <template #default="{ row }">{{ fmtStatVal(row.tStatSame) }}</template>
+              <template #default="{ row }">{{ fmtStatVal(row.tStatSame ?? row.t_stat_same) }}</template>
             </el-table-column>
             <el-table-column label="次日 Pearson" width="115" align="right">
-              <template #default="{ row }">{{ fmtCorrVal(row.corrNext, row.n) }}</template>
+              <template #default="{ row }">{{ fmtCorrVal(row.corrNext ?? row.corr_next, row.n ?? row.sampleCount) }}</template>
             </el-table-column>
             <el-table-column label="次日 Spearman" width="120" align="right">
-              <template #default="{ row }">{{ fmtCorrVal(row.spearmanNext, row.n) }}</template>
+              <template #default="{ row }">{{ fmtCorrVal(row.spearmanNext ?? row.spearman_next, row.n ?? row.sampleCount) }}</template>
             </el-table-column>
             <el-table-column label="次日 t-stat" width="100" align="right">
-              <template #default="{ row }">{{ fmtStatVal(row.tStatNext) }}</template>
+              <template #default="{ row }">{{ fmtStatVal(row.tStatNext ?? row.t_stat_next) }}</template>
             </el-table-column>
             <el-table-column label="次日方向命中率" min-width="120" align="right">
-              <template #default="{ row }">{{ row.hitNext != null ? Number(row.hitNext).toFixed(1) + '%' : '--' }}</template>
+              <template #default="{ row }">{{ fmtHitNext(row.hitNext ?? row.hit_next) }}</template>
             </el-table-column>
           </el-table>
           <el-empty v-else-if="!corrLoading" :description="corrError ? `相关性验证加载失败：${corrError}` : '暂无相关性验证数据（需积累 >= 10 个对应交易日分析样本）'" :image-size="60">
@@ -403,9 +407,21 @@
         <el-table-column label="建议权重" width="100" align="right">
           <template #default="{ row }"><el-input-number v-model="row.reviewWeight" :min="-1" :max="1" :step="0.05" :precision="3" size="small" controls-position="right" /></template>
         </el-table-column>
-        <el-table-column label="证据 / 审核备注" min-width="220">
+        <el-table-column label="证据 / 审核备注" min-width="240">
           <template #default="{ row }">
-            <div class="candidate-evidence">{{ evidenceText(row.evidence) }}</div>
+            <div class="candidate-evidence">
+              <template v-if="parseEvidenceEntries(row.evidence).length">
+                <el-tag
+                  v-for="(item, idx) in parseEvidenceEntries(row.evidence)"
+                  :key="idx"
+                  size="small"
+                  :type="item.tone || 'info'"
+                  effect="plain"
+                  class="evidence-chip"
+                >{{ item.text }}</el-tag>
+              </template>
+              <span v-else>暂无证据摘要</span>
+            </div>
             <el-input v-model="row.reviewNote" size="small" placeholder="填写审核备注" maxlength="200" />
           </template>
         </el-table-column>
@@ -428,7 +444,7 @@ import { getStats, getTrend, listAnalysis, collectNews, runAnalysis } from '@/ap
 import { getAlgoSentimentCorr, getAlgoRatingChanges, getAlgoEventClusters, getAlgoEntityGraphCandidates, reviewAlgoEntityGraphCandidate } from '@/api/market';
 import { formatBeijingTime, formatBeijingTimeShort } from '@/utils/beijingTime';
 import { sanitizeHttpUrl } from '@/utils/validate';
-import { expandEventClusterImpacts, symbolKey } from '@/utils/symbolKey';
+import { expandEventClusterImpacts, normalizeMarket, parseMarketSymbol, symbolKey } from '@/utils/symbolKey';
 import { useIsPhone } from '@/composables/useIsPhone';
 import { useLatestRequest, isCanceledError } from '@/composables/useLatestRequest';
 import { getAlgoEventCalibration, getAlgoEntityGraph } from '@/api/market/phase4Insights';
@@ -668,15 +684,24 @@ function handleAnalyze() {
 }
 
 function corrMarketLabel(mkt) {
-  return { US: '美股', HK: '港股', CN: 'A股' }[mkt] || mkt || '--';
+  const norm = normalizeMarket(mkt);
+  return { US: '美股', HK: '港股', CN: 'A股' }[norm] || (mkt && mkt !== '--' ? mkt : '--');
 }
 function fmtCorrVal(v, n) {
   if (v == null || v === '') return Number(n) >= 10 ? '不显著' : '--';
-  return Number(v).toFixed(3);
+  const num = Number(v);
+  return Number.isFinite(num) ? num.toFixed(3) : '--';
 }
 function fmtStatVal(v) {
   if (v == null || v === '') return '--';
-  return Number(v).toFixed(2);
+  const num = Number(v);
+  return Number.isFinite(num) ? num.toFixed(2) : '--';
+}
+function fmtHitNext(v) {
+  if (v == null || v === '') return '--';
+  const num = Number(v);
+  if (!Number.isFinite(num)) return '--';
+  return `${num.toFixed(1)}%`;
 }
 async function getSentimentCorrData(force = false) {
   if (tabLoaded.corr && !force) return;
@@ -684,7 +709,8 @@ async function getSentimentCorrData(force = false) {
   corrError.value = '';
   try {
     const res = await getAlgoSentimentCorr();
-    sentimentCorrRows.value = res.data || [];
+    const raw = res?.data;
+    sentimentCorrRows.value = Array.isArray(raw) ? raw : (raw?.items || raw?.rows || []);
     tabLoaded.corr = true;
   } catch (err) {
     sentimentCorrRows.value = [];
@@ -725,9 +751,20 @@ function clusterEventLabel(t) {
 }
 
 function fmtSignedNum(v) {
-  if (v == null || Number.isNaN(Number(v))) return '--';
+  if (v == null || v === '' || Number.isNaN(Number(v))) return '--';
   const n = Number(v);
   return (n > 0 ? '+' : '') + n.toFixed(2);
+}
+
+function fmtFixed(value, digits = 2) {
+  if (value == null || value === '' || !Number.isFinite(Number(value))) return '--';
+  return Number(value).toFixed(digits);
+}
+
+function fmtSignedFixed(value, digits = 3) {
+  if (value == null || value === '' || !Number.isFinite(Number(value))) return '--';
+  const n = Number(value);
+  return `${n > 0 ? '+' : ''}${n.toFixed(digits)}`;
 }
 
 function fmtMetric(value) {
@@ -740,10 +777,70 @@ function salienceLabel(value) {
   return value == null || value === '' ? '' : `显著 ${fmtMetric(value)}`;
 }
 
-function evidenceText(value) {
-  if (!value) return '暂无证据摘要';
-  if (Array.isArray(value)) return value.map(v => typeof v === 'string' ? v : (v.title || v.url || JSON.stringify(v))).join('；');
-  return typeof value === 'string' ? value : JSON.stringify(value);
+function parseEvidenceEntries(value) {
+  if (!value) return [];
+  let parsed = value;
+  if (typeof parsed === 'string') {
+    const trimmed = parsed.trim();
+    if (!trimmed) return [];
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        return [{ text: trimmed, tone: 'info' }];
+      }
+    } else {
+      return [{ text: trimmed, tone: 'info' }];
+    }
+  }
+  if (Array.isArray(parsed)) {
+    return parsed
+      .map(item => {
+        if (typeof item === 'string') return { text: item.trim(), tone: 'info' };
+        if (item && typeof item === 'object') {
+          const title = item.title || item.headline || item.summary || item.reason || item.url;
+          if (title) return { text: String(title), tone: 'info' };
+        }
+        return null;
+      })
+      .filter(entry => entry && entry.text)
+      .slice(0, 5);
+  }
+  if (parsed && typeof parsed === 'object') {
+    const entries = [];
+    const keyMap = {
+      lookback_days: v => ({ text: `回看 ${v} 天`, tone: 'info' }),
+      lookbackDays: v => ({ text: `回看 ${v} 天`, tone: 'info' }),
+      return_corr: v => (Number.isFinite(Number(v)) ? { text: `收益相关 ${Number(v).toFixed(3)}`, tone: Math.abs(Number(v)) >= 0.3 ? 'primary' : 'info' } : null),
+      returnCorr: v => (Number.isFinite(Number(v)) ? { text: `收益相关 ${Number(v).toFixed(3)}`, tone: Math.abs(Number(v)) >= 0.3 ? 'primary' : 'info' } : null),
+      paired_n: v => ({ text: `配对样本 ${v}`, tone: 'info' }),
+      pairedN: v => ({ text: `配对样本 ${v}`, tone: 'info' }),
+      two_tailed_significant: v => ({ text: v ? '双尾显著' : '未达显著', tone: v ? 'success' : 'warning' }),
+      twoTailedSignificant: v => ({ text: v ? '双尾显著' : '未达显著', tone: v ? 'success' : 'warning' }),
+      cooccurrence_count: v => ({ text: `共现 ${v} 次`, tone: 'info' }),
+      cooccurrenceCount: v => ({ text: `共现 ${v} 次`, tone: 'info' }),
+      p_value: v => (Number.isFinite(Number(v)) ? { text: `p=${Number(v).toFixed(4)}`, tone: 'info' } : null),
+      pValue: v => (Number.isFinite(Number(v)) ? { text: `p=${Number(v).toFixed(4)}`, tone: 'info' } : null),
+      t_stat: v => (Number.isFinite(Number(v)) ? { text: `t=${Number(v).toFixed(2)}`, tone: 'info' } : null),
+      tStat: v => (Number.isFinite(Number(v)) ? { text: `t=${Number(v).toFixed(2)}`, tone: 'info' } : null),
+      source: v => ({ text: `来源 ${v}`, tone: 'info' })
+    };
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v == null || v === '') continue;
+      if (keyMap[k]) {
+        const mapped = keyMap[k](v);
+        if (mapped) entries.push(mapped);
+      } else if (typeof v === 'boolean') {
+        entries.push({ text: `${k}：${v ? '是' : '否'}`, tone: 'info' });
+      } else if (typeof v === 'number') {
+        entries.push({ text: `${k}：${Number.isInteger(v) ? v : v.toFixed(3)}`, tone: 'info' });
+      } else if (typeof v === 'string') {
+        entries.push({ text: `${k}：${v}`, tone: 'info' });
+      }
+    }
+    return entries;
+  }
+  return [];
 }
 
 function entityAnchorLabel(anchor) {
@@ -759,7 +856,24 @@ function candidateSymbol(row, side) {
 }
 
 function relationTypeLabel(value) {
-  return { upstream: '上游', downstream: '下游', competitor: '竞争' }[value] || value || '--';
+  const key = String(value || '').trim().toLowerCase();
+  const map = {
+    upstream: '上游',
+    downstream: '下游',
+    competitor: '竞争对手',
+    supply_chain: '供应链',
+    supplier: '供应商',
+    customer: '客户',
+    peer: '同行',
+    partner: '合作',
+    parent: '母公司',
+    subsidiary: '子公司',
+    index: '指数联动',
+    sector: '同板块',
+    macro: '宏观关联',
+    related: '关联'
+  };
+  return map[key] || value || '--';
 }
 
 function candidateMetric(row, camelKey, snakeKey, digits) {
@@ -825,11 +939,10 @@ function buildImpactLeaderboard(clusters) {
   const seen = new Set();
   const deduped = [];
   for (const row of expanded) {
+    if (!row.symbol || row.symbol === '--' || !row.market || row.market === '--') continue;
     const k = symbolKey(row.market, row.symbol);
-    if (row.symbol && row.symbol !== '--') {
-      if (seen.has(k)) continue;
-      seen.add(k);
-    }
+    if (seen.has(k)) continue;
+    seen.add(k);
     deduped.push(row);
     if (deduped.length >= 20) break;
   }
@@ -927,8 +1040,10 @@ function onAnalyticsTabChange(tabName) {
 }
 
 function goSymbol(sym, mkt = 'US') {
-  if (!sym) return;
-  router.push({ path: '/market/symbol', query: { symbol: sym, market: mkt || 'US' } });
+  const parsed = parseMarketSymbol(sym, mkt);
+  if (!parsed.symbol) return;
+  const resolvedMarket = parsed.market || normalizeMarket(mkt) || 'US';
+  router.push({ path: '/market/symbol', query: { symbol: parsed.symbol, market: resolvedMarket } });
 }
 
 /** 刷新全部核心数据 + 当前激活的分析 Tab */
@@ -967,7 +1082,10 @@ onBeforeUnmount(() => {
 <style lang="scss" scoped>
 @use "@/assets/styles/mobile-mixins.scss" as m;
 .sentiment-dashboard {
-  .candidate-evidence { max-height: 56px; overflow: auto; margin-bottom: 5px; color: var(--el-text-color-secondary); font-size: 12px; white-space: pre-wrap; }
+  .candidate-evidence { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; color: var(--el-text-color-secondary); font-size: 12px; }
+  .evidence-chip { max-width: 100%; }
+  .rel-tag { white-space: nowrap; }
+  .mono { font-family: 'SF Mono', Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
   .mb16 {
     margin-bottom: 16px;
   }

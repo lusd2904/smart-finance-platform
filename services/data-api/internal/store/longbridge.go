@@ -3,9 +3,12 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	sharedcrypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
 	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
@@ -20,6 +23,9 @@ type LongbridgeConfig struct {
 	AppSecret            string
 	AccessToken          string
 	Region               string
+	Paper                bool
+	TokenExpiresAt       interface{}
+	TokenExpired         bool
 	AutoTradeEnabled     bool
 	DailyBuyRatio        float64
 	MaxSymbolPositionPct float64
@@ -56,18 +62,65 @@ FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(
 	if err != nil {
 		return LongbridgeConfig{}, err
 	}
+	rawToken := tradeexec.NormalizeAccessToken(tradeexec.DecryptOrRaw(token.String, credKey, jwtSecret, appEnv))
+	regionVal := defaultStr(sqlStr(region), "cn")
+	paper := tradeexec.IsPaperAccount(tradeexec.Creds{Region: regionVal, AccessToken: rawToken})
+	var tokenExpiresAt interface{}
+	tokenExpired := false
+	if exp, ok := parseLongbridgeTokenExpiry(rawToken); ok {
+		tokenExpiresAt = exp.In(shanghaiLoc).Format("2006-01-02 15:04:05")
+		tokenExpired = !exp.After(time.Now())
+	}
 	return LongbridgeConfig{
 		ID:                   id,
 		UserID:               userID,
 		AppKey:               maskSecret(tradeexec.NormalizeAppKey(sqlStr(appKey))),
 		AppSecret:            maskSecret(tradeexec.DecryptOrRaw(secret.String, credKey, jwtSecret, appEnv)),
-		AccessToken:          maskSecret(tradeexec.DecryptOrRaw(token.String, credKey, jwtSecret, appEnv)),
-		Region:               defaultStr(sqlStr(region), "cn"),
+		AccessToken:          maskSecret(rawToken),
+		Region:               regionVal,
+		Paper:                paper,
+		TokenExpiresAt:       tokenExpiresAt,
+		TokenExpired:         tokenExpired,
 		AutoTradeEnabled:     sqlStr(autoEnabled) == "1",
 		DailyBuyRatio:        nullFloatDefault(ratio, 0.20),
 		MaxSymbolPositionPct: nullFloatDefault(pct, 0.10),
 		UpdateTime:           fmtTime(updateTime),
 	}, nil
+}
+
+func parseLongbridgeTokenExpiry(rawToken string) (time.Time, bool) {
+	s := tradeexec.NormalizeAccessToken(rawToken)
+	if strings.HasPrefix(s, "m_") {
+		s = s[2:]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return time.Time{}, false
+	}
+	seg := parts[1]
+	b, err := base64.RawURLEncoding.DecodeString(seg)
+	if err != nil {
+		if pad := len(seg) % 4; pad > 0 {
+			seg += strings.Repeat("=", 4-pad)
+		}
+		b, err = base64.URLEncoding.DecodeString(seg)
+		if err != nil {
+			return time.Time{}, false
+		}
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal(b, &payload); err != nil || payload == nil {
+		return time.Time{}, false
+	}
+	switch v := payload["exp"].(type) {
+	case float64:
+		if v <= 0 {
+			return time.Time{}, false
+		}
+		return time.Unix(int64(v), 0).UTC(), true
+	default:
+		return time.Time{}, false
+	}
 }
 
 func sqlStr(v sql.NullString) string {
@@ -214,6 +267,7 @@ func (d *DB) ToConfigModel(cfg LongbridgeConfig) map[string]interface{} {
 	return map[string]interface{}{
 		"id": cfg.ID, "userId": cfg.UserID, "appKey": cfg.AppKey,
 		"appSecret": cfg.AppSecret, "accessToken": cfg.AccessToken, "region": cfg.Region,
+		"paper": cfg.Paper, "tokenExpiresAt": cfg.TokenExpiresAt, "tokenExpired": cfg.TokenExpired,
 		"autoTradeEnabled": cfg.AutoTradeEnabled, "dailyBuyRatio": cfg.DailyBuyRatio,
 		"maxSymbolPositionPct": cfg.MaxSymbolPositionPct, "updateTime": cfg.UpdateTime,
 	}

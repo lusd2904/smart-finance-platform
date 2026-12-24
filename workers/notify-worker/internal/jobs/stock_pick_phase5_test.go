@@ -77,3 +77,36 @@ func TestPickP5MacroDefenseScale(t *testing.T) {
 		t.Fatalf("expected high-impact macro defense, got %v %.2f", events, scale)
 	}
 }
+
+func TestSanitizePickRowCitationsStripsSrcTags(t *testing.T) {
+	row := map[string]interface{}{
+		"summary":     "营收增长稳健 [src1][src2]，动能偏强 [SRC3]。",
+		"riskWarning": "估值高位 [src4]",
+		"metrics": map[string]interface{}{
+			"debate": DebateResult{
+				Verdict:      "谨慎关注 [src1]",
+				JudgeSummary: "综合多空证据 [src1][src2]，控制仓位。",
+				Bull: DebateRoleOutput{
+					Thesis:    "业绩超预期 [src1]",
+					KeyPoints: []string{"毛利率提升 [src2]", "现金流稳健 [src3]"},
+				},
+				Bear: DebateRoleOutput{
+					Thesis: "短期估值偏高 [src1]",
+				},
+				Risk: DebateRoleOutput{
+					Thesis: "宏观波动风险 [src2]",
+				},
+			},
+		},
+	}
+	sanitizePickRowCitations(row)
+	if strings.Contains(stringFrom(row["summary"]), "[src") || strings.Contains(stringFrom(row["riskWarning"]), "[src") {
+		t.Fatalf("row text still contains [src] tags: %+v", row)
+	}
+	d := row["metrics"].(map[string]interface{})["debate"].(DebateResult)
+	for _, txt := range []string{d.Verdict, d.JudgeSummary, d.Bull.Thesis, d.Bull.KeyPoints[0], d.Bear.Thesis, d.Risk.Thesis} {
+		if strings.Contains(strings.ToLower(txt), "[src") {
+			t.Fatalf("debate text still contains [src] tag: %q", txt)
+		}
+	}
+}

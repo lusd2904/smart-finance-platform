@@ -1,3 +1,4 @@
+import { defineComponent, h, markRaw } from 'vue'
 import auth from '@/plugins/auth'
 import router, { constantRoutes, dynamicRoutes } from '@/router'
 import { getRouters } from '@/api/menu'
@@ -21,6 +22,26 @@ const HIDDEN_PAGE_ACTIVE_MENU = {
 
 // 匹配views里面所有的.vue文件
 const modules = import.meta.glob('./../../views/**/*.vue')
+const wrappedViewCache = new Map()
+
+function buildRoutesFromPayload(store, rawData) {
+  const sdata = JSON.parse(JSON.stringify(rawData))
+  const rdata = JSON.parse(JSON.stringify(rawData))
+  const defaultData = JSON.parse(JSON.stringify(rawData))
+  const sidebarRoutes = filterAsyncRouter(sdata)
+  const rewriteRoutes = filterAsyncRouter(rdata, false, true)
+  const defaultRoutes = filterAsyncRouter(defaultData)
+  applyHiddenPageActiveMenu(rewriteRoutes)
+  applyHiddenPageActiveMenu(sidebarRoutes)
+  applyHiddenPageActiveMenu(defaultRoutes)
+  const asyncRoutes = filterDynamicRoutes(dynamicRoutes)
+  asyncRoutes.forEach(route => { router.addRoute(route) })
+  store.setRoutes(rewriteRoutes)
+  store.setSidebarRouters(constantRoutes.concat(sidebarRoutes))
+  store.setDefaultRoutes(sidebarRoutes)
+  store.setTopbarRoutes(defaultRoutes)
+  return rewriteRoutes
+}
 
 const usePermissionStore = defineStore(
   'permission',
@@ -46,25 +67,11 @@ const usePermissionStore = defineStore(
       setSidebarRouters(routes) {
         this.sidebarRouters = routes
       },
-      generateRoutes(_roles) {
+      generateRoutes(_roles, prefetchedRes = null) {
         return new Promise((resolve, reject) => {
-          // 向后端请求路由数据
-          getRouters().then(res => {
-            const sdata = JSON.parse(JSON.stringify(res.data))
-            const rdata = JSON.parse(JSON.stringify(res.data))
-            const defaultData = JSON.parse(JSON.stringify(res.data))
-            const sidebarRoutes = filterAsyncRouter(sdata)
-            const rewriteRoutes = filterAsyncRouter(rdata, false, true)
-            const defaultRoutes = filterAsyncRouter(defaultData)
-            applyHiddenPageActiveMenu(rewriteRoutes)
-            applyHiddenPageActiveMenu(sidebarRoutes)
-            applyHiddenPageActiveMenu(defaultRoutes)
-            const asyncRoutes = filterDynamicRoutes(dynamicRoutes)
-            asyncRoutes.forEach(route => { router.addRoute(route) })
-            this.setRoutes(rewriteRoutes)
-            this.setSidebarRouters(constantRoutes.concat(sidebarRoutes))
-            this.setDefaultRoutes(sidebarRoutes)
-            this.setTopbarRoutes(defaultRoutes)
+          const source = prefetchedRes ? Promise.resolve(prefetchedRes) : getRouters()
+          source.then(res => {
+            const rewriteRoutes = buildRoutesFromPayload(this, res?.data || [])
             resolve(rewriteRoutes)
           }).catch(error => {
             reject(error)
@@ -75,7 +82,7 @@ const usePermissionStore = defineStore(
   })
 
 // 遍历后台传来的路由字符串，转换为组件对象
-function filterAsyncRouter(asyncRouterMap, _lastRouter = false, type = false) {
+export function filterAsyncRouter(asyncRouterMap, _lastRouter = false, type = false, viewLoader = loadView) {
   return asyncRouterMap.filter(route => {
     if (type && route.children) {
       route.children = filterChildren(route.children)
@@ -89,11 +96,11 @@ function filterAsyncRouter(asyncRouterMap, _lastRouter = false, type = false) {
       } else if (route.component === 'InnerLink') {
         route.component = InnerLink
       } else {
-        route.component = loadView(route.component)
+        route.component = viewLoader(route.component, route.name)
       }
     }
     if (route.children != null && route.children && route.children.length) {
-      route.children = filterAsyncRouter(route.children, route, type)
+      route.children = filterAsyncRouter(route.children, route, type, viewLoader)
     } else {
       delete route['children']
       delete route['redirect']
@@ -144,20 +151,58 @@ export function filterDynamicRoutes(routes) {
   return res
 }
 
-export const loadView = (view) => {
-  let res;
-  for (const path in modules) {
-    const dir = path.split('views/')[1].split('.vue')[0];
-    if (dir === view) {
-      res = () => modules[path]();
+/**
+ * 按 (view, routeName) 对齐视图组件名称，确保 tagsView <keep-alive :include> 与 route.name 严格匹配。
+ * - 若原组件 name 已与 routeName 一致（或未指定 routeName），直接复用原组件；
+ * - 否则生成并缓存带 name: routeName 的轻量包装组件（含共享同一 SFC 如 guide/index.vue 的多路由场景）。
+ */
+export function wrapViewComponent(resolvedModule, view, routeName, cache = wrappedViewCache) {
+  const comp = resolvedModule?.default || resolvedModule
+  if (!comp) return comp
+  const normalizedName = typeof routeName === 'string' ? routeName.trim() : ''
+  const existingName = comp.name || comp.__name || ''
+  if (!normalizedName || existingName === normalizedName) {
+    return comp
+  }
+  const cacheKey = `${view}::${normalizedName}`
+  if (cache.has(cacheKey)) {
+    return cache.get(cacheKey)
+  }
+  const wrapped = markRaw(defineComponent({
+    name: normalizedName,
+    inheritAttrs: false,
+    setup(_props, { attrs, slots }) {
+      return () => h(comp, attrs, slots)
     }
-  }
-  // 组件缺失时明确落到 404，避免空白页被误认为“白块/无内容”
-  if (!res) {
-    console.error('[loadView] 未找到视图组件:', view)
-    return () => import('@/views/error/404.vue')
-  }
-  return res
+  }))
+  cache.set(cacheKey, wrapped)
+  return wrapped
 }
+
+export function createViewLoader(moduleMap, fallbackLoader, cache = wrappedViewCache) {
+  return (view, routeName) => {
+    let rawLoader
+    for (const path in moduleMap) {
+      const idx = path.indexOf('views/')
+      if (idx < 0) continue
+      const dir = path.slice(idx + 'views/'.length).replace(/\.vue$/, '')
+      if (dir === view) {
+        rawLoader = moduleMap[path]
+        break
+      }
+    }
+    if (!rawLoader) {
+      console.error('[loadView] 未找到视图组件:', view)
+      return fallbackLoader
+    }
+    return () => Promise.resolve(rawLoader()).then((mod) => wrapViewComponent(mod, view, routeName, cache))
+  }
+}
+
+export const loadView = createViewLoader(
+  modules,
+  () => import('@/views/error/404.vue'),
+  wrappedViewCache
+)
 
 export default usePermissionStore

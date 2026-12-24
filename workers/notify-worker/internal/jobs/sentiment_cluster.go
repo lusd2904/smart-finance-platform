@@ -603,6 +603,88 @@ type queuedABSA struct {
 }
 
 func schemaMissing(err error) bool { return isMissingColumnErr(err) || isMissingTableErr(err) }
+
+// mergeABSAQueue implements dual-priority scheduling: 70% of each round's slots
+// go to fresh events (<=12h, ordered by last_seen_at DESC) so recent events are
+// never starved by old backlog, and 30% drain historical backlog. Unused slots
+// from either bucket spill over to the other up to maxTotal.
+func mergeABSAQueue(fresh, backlog []queuedABSA, maxTotal int) []queuedABSA {
+	if maxTotal <= 0 {
+		return nil
+	}
+	freshQuota := int(math.Round(float64(maxTotal) * 0.7))
+	if freshQuota < 1 {
+		freshQuota = 1
+	}
+	if freshQuota > maxTotal {
+		freshQuota = maxTotal
+	}
+	out := make([]queuedABSA, 0, maxTotal)
+	seen := make(map[int64]bool, maxTotal)
+	var freshOverflow []queuedABSA
+	for _, item := range fresh {
+		if seen[item.ID] {
+			continue
+		}
+		if len(out) < freshQuota {
+			seen[item.ID] = true
+			out = append(out, item)
+		} else {
+			freshOverflow = append(freshOverflow, item)
+		}
+	}
+	for _, item := range backlog {
+		if len(out) >= maxTotal {
+			break
+		}
+		if seen[item.ID] {
+			continue
+		}
+		seen[item.ID] = true
+		out = append(out, item)
+	}
+	for _, item := range freshOverflow {
+		if len(out) >= maxTotal {
+			break
+		}
+		if seen[item.ID] {
+			continue
+		}
+		seen[item.ID] = true
+		out = append(out, item)
+	}
+	return out
+}
+
+func (s *Service) queryABSAQueueRows(ctx context.Context, whereNew, whereLegacy, orderClause string, limit int) ([]queuedABSA, error) {
+	base := "SELECT c.cluster_id, IFNULL(c.rep_source,''), IFNULL(c.rep_title,''), IFNULL(c.rep_url,''), c.first_seen_at, c.last_seen_at, c.source_count, c.news_count, IFNULL(c.sources_json,''), "
+	tail := " FROM sentiment_event_cluster c WHERE "
+	rows, err := s.db.QueryContext(ctx, base+"IFNULL(c.absa_attempts,0), IFNULL(c.absa_input_hash,''), IFNULL(c.absa_version,0)"+tail+whereNew+orderClause, limit)
+	legacy := false
+	if schemaMissing(err) {
+		legacy = true
+		rows, err = s.db.QueryContext(ctx, base+"0, '', 0"+tail+whereLegacy+orderClause, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []queuedABSA
+	for rows.Next() {
+		q := queuedABSA{Legacy: legacy}
+		if err = rows.Scan(&q.ID, &q.Source, &q.Title, &q.URL, &q.FirstSeen, &q.LastSeen, &q.SourceCount, &q.NewsCount, &q.Sources, &q.Attempts, &q.InputHash, &q.Version); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		out = append(out, q)
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *Service) loadABSAQueue(ctx context.Context) ([]queuedABSA, int, time.Time, error) {
 	var total int
 	var oldest sql.NullTime
@@ -610,33 +692,25 @@ func (s *Service) loadABSAQueue(ctx context.Context) ([]queuedABSA, int, time.Ti
 	if err != nil && err != sql.ErrNoRows {
 		return nil, 0, time.Time{}, err
 	}
-	base := "SELECT c.cluster_id, IFNULL(c.rep_source,''), IFNULL(c.rep_title,''), IFNULL(c.rep_url,''), c.first_seen_at, c.last_seen_at, c.source_count, c.news_count, IFNULL(c.sources_json,''), "
-	tail := " FROM sentiment_event_cluster c WHERE "
-	due := "((c.absa_status IN ('pending','retry') AND (c.absa_next_retry_at IS NULL OR c.absa_next_retry_at<=UTC_TIMESTAMP())) OR (c.absa_status='processing' AND (c.absa_claimed_at IS NULL OR c.absa_claimed_at<DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE))))"
-	order := " ORDER BY (TIMESTAMPDIFF(MINUTE,c.create_time,UTC_TIMESTAMP())/60.0 + CASE WHEN LOWER(c.rep_source) IN ('sec_edgar','hkex','cninfo') THEN 6 ELSE 0 END + CASE WHEN c.event_type IN ('regulatory_probe','litigation','delisting_risk','earnings_miss') THEN 4 ELSE 0 END + LEAST(c.source_count,10)) DESC, c.create_time, c.cluster_id LIMIT ?"
-	rows, err := s.db.QueryContext(ctx, base+"IFNULL(c.absa_attempts,0), IFNULL(c.absa_input_hash,''), IFNULL(c.absa_version,0)"+tail+due+order, maxABSAClustersPerRound)
-	legacy := false
-	if schemaMissing(err) {
-		legacy = true
-		rows, err = s.db.QueryContext(ctx, base+"0, '', 0"+tail+"(c.absa_status IN ('pending','retry') OR (c.absa_status='processing' AND c.update_time<DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE)))"+order, maxABSAClustersPerRound)
-	}
+	dueNew := "((c.absa_status IN ('pending','retry') AND (c.absa_next_retry_at IS NULL OR c.absa_next_retry_at<=UTC_TIMESTAMP())) OR (c.absa_status='processing' AND (c.absa_claimed_at IS NULL OR c.absa_claimed_at<DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE))))"
+	dueLegacy := "(c.absa_status IN ('pending','retry') OR (c.absa_status='processing' AND c.update_time<DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE)))"
+
+	// 1. Fresh priority lane (70% quota): events seen in the last 12h, newest first.
+	freshCond := " AND c.last_seen_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 12 HOUR)"
+	freshOrder := " ORDER BY c.last_seen_at DESC, CASE WHEN LOWER(c.rep_source) IN ('sec_edgar','hkex','cninfo') THEN 1 ELSE 0 END DESC, c.cluster_id DESC LIMIT ?"
+	fresh, err := s.queryABSAQueueRows(ctx, dueNew+freshCond, dueLegacy+freshCond, freshOrder, maxABSAClustersPerRound)
 	if err != nil {
 		return nil, total, oldest.Time, err
 	}
-	var out []queuedABSA
-	for rows.Next() {
-		q := queuedABSA{Legacy: legacy}
-		if err = rows.Scan(&q.ID, &q.Source, &q.Title, &q.URL, &q.FirstSeen, &q.LastSeen, &q.SourceCount, &q.NewsCount, &q.Sources, &q.Attempts, &q.InputHash, &q.Version); err != nil {
-			rows.Close()
-			return nil, total, oldest.Time, err
-		}
-		out = append(out, q)
-	}
-	err = rows.Err()
-	rows.Close()
+
+	// 2. Backlog drain lane (30% quota): capped aging weight + source/event priority.
+	backlogOrder := " ORDER BY (LEAST(TIMESTAMPDIFF(MINUTE,c.create_time,UTC_TIMESTAMP())/60.0, 24.0) + CASE WHEN LOWER(c.rep_source) IN ('sec_edgar','hkex','cninfo') THEN 6 ELSE 0 END + CASE WHEN c.event_type IN ('regulatory_probe','litigation','delisting_risk','earnings_miss') THEN 4 ELSE 0 END + LEAST(c.source_count,10)) DESC, c.create_time, c.cluster_id LIMIT ?"
+	backlog, err := s.queryABSAQueueRows(ctx, dueNew, dueLegacy, backlogOrder, maxABSAClustersPerRound)
 	if err != nil {
 		return nil, total, oldest.Time, err
 	}
+
+	out := mergeABSAQueue(fresh, backlog, maxABSAClustersPerRound)
 	// Release rows before looking up content, including with a one-connection pool.
 	for i := range out {
 		err = s.db.QueryRowContext(ctx, "SELECT IFNULL(n.content,'') FROM sentiment_news n JOIN sentiment_event_cluster c ON c.rep_news_id=n.news_id WHERE c.cluster_id=?", out[i].ID).Scan(&out[i].Content)

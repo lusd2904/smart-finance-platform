@@ -78,7 +78,11 @@
       </section>
 
       <section v-for="(rp, i) in reports" :key="i" class="rr__card rr__md">
-        <MarkdownRender :content="rp.contentMd || ''" :is-dark="false" />
+        <MarkdownRender
+          :content="sanitizeResearchMd(rp.contentMd)"
+          :custom-markdown-it="disableResearchMath"
+          :is-dark="false"
+        />
       </section>
       <div v-if="!reports.length" class="rr__state">暂无报告</div>
 
@@ -140,6 +144,22 @@ const dims = [
   { k: '财务', f: 'scoreFinancial' }, { k: '成长', f: 'scoreGrowth' }, { k: '护城河', f: 'scoreMoat' },
   { k: '估值', f: 'scoreValuation' }, { k: '催化', f: 'scoreCatalyst' }, { k: '回报', f: 'scoreReturn' }
 ]
+
+function disableResearchMath(md) {
+  try { md.inline.ruler.disable(['math']) } catch { /* ignore */ }
+  try { md.block.ruler.disable(['math_block', 'explicit_math_block']) } catch { /* ignore */ }
+  return md
+}
+
+function sanitizeResearchMd(raw) {
+  const text = String(raw || '')
+  if (!text.includes('$')) return text
+  // 跳过围栏代码块与行内代码，对研报中的货币符号 $（如 $12.5B / $485.20）做转义，避免触发行内 LaTeX 解析
+  return text
+    .split(/(```[\s\S]*?```|`[^`\n]+`)/g)
+    .map((segment, idx) => (idx % 2 === 1 ? segment : segment.replace(/(?<!\\)\$(?=\s*\d)/g, '\\$')))
+    .join('')
+}
 
 function fmt(v, d = 2) {
   if (v == null || v === '' || Number.isNaN(Number(v))) return '--'

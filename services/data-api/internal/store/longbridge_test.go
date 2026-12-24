@@ -131,3 +131,44 @@ func TestCheckSentimentGuardBlocksHighRiskScoreAndDBError(t *testing.T) {
 		t.Fatalf("expected Fail-Closed on DB error, got blocked=%v reason=%q", blocked, reason)
 	}
 }
+
+func TestGetLongbridgeConfigExposesPaperAndTokenExpiryWithoutLeakingToken(t *testing.T) {
+	header, _ := json.Marshal(map[string]any{"alg": "RS256", "typ": "JWT"})
+	expiredUnix := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC).Unix()
+	payload, _ := json.Marshal(map[string]any{"exp": expiredUnix, "ac": "lb_papertrading"})
+	rawJWT := "m_" + base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload) + ".sig1234"
+	encTok, err := sharedcrypto.EncryptCredentialStrict(rawJWT, "test-cred-key", "")
+	if err != nil {
+		t.Fatalf("encrypt jwt failed: %v", err)
+	}
+	db := sql.OpenDB(streakConnector{query: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		return &streakRows{
+			count: 9,
+			rows: [][]driver.Value{{
+				int64(1), "m_appkey_9999", "plain-secret", encTok, "cn", "1", 0.25, 0.12,
+				time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC),
+			}},
+		}, nil
+	}})
+	defer db.Close()
+
+	d := &DB{sql: db}
+	cfg, err := d.GetLongbridgeConfig(context.Background(), 7, "test-cred-key", "", "dev")
+	if err != nil {
+		t.Fatalf("GetLongbridgeConfig err: %v", err)
+	}
+	model := d.ToConfigModel(cfg)
+	if model["paper"] != true {
+		t.Fatalf("expected paper=true from JWT ac=lb_papertrading, got %#v", model["paper"])
+	}
+	if model["tokenExpired"] != true {
+		t.Fatalf("expected tokenExpired=true for 2026-11-18 exp, got %#v", model["tokenExpired"])
+	}
+	if model["tokenExpiresAt"] != "2026-11-18 08:00:00" {
+		t.Fatalf("expected Beijing time 2026-11-18 08:00:00, got %#v", model["tokenExpiresAt"])
+	}
+	maskedTok, _ := model["accessToken"].(string)
+	if !strings.HasPrefix(maskedTok, "****") || strings.Contains(maskedTok, rawJWT) {
+		t.Fatalf("accessToken must remain masked, got %q", maskedTok)
+	}
+}

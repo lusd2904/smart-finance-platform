@@ -10,15 +10,34 @@ var allowedOrderTypes = map[string]struct{}{"LO": {}, "MO": {}, "ELO": {}, "AO":
 
 // ValidateOrderInput mirrors Python TradeClientMixin._validate_order_input.
 func ValidateOrderInput(symbol, side string, quantity float64, orderType string, price float64, hasPrice bool) string {
+	return ValidateOrderInputWithMarket(symbol, "", side, quantity, orderType, price, hasPrice)
+}
+
+// ValidateOrderInputWithMarket validates order input including positive-integer quantity,
+// limit price > 0, explicit symbol/market consistency, and CN A-share 100-share board-lot rules.
+func ValidateOrderInputWithMarket(symbol, market, side string, quantity float64, orderType string, price float64, hasPrice bool) string {
 	if strings.TrimSpace(symbol) == "" {
 		return "标的代码不能为空"
+	}
+	if conflict := ValidateSymbolMarketConflict(symbol, market); conflict != "" {
+		return conflict
 	}
 	norm := NormalizeSide(side)
 	if norm != "buy" && norm != "sell" {
 		return fmt.Sprintf("无效交易方向: %q（仅支持 buy/sell）", side)
 	}
 	if math.IsNaN(quantity) || math.IsInf(quantity, 0) || quantity <= 0 {
-		return "下单数量必须为大于0的有限数值"
+		return "下单数量必须为大于0的正整数"
+	}
+	if quantity < 1 || quantity > 1e9 || quantity != math.Trunc(quantity) {
+		return "下单数量必须为 1 到 10^9 之间的正整数"
+	}
+	_, resolvedMkt := ParseSymbolMarket(symbol, market)
+	if IsCNMarket(resolvedMkt, symbol) {
+		qtyInt := int64(quantity)
+		if norm == "buy" && qtyInt%100 != 0 {
+			return "A 股买入数量必须为 100 股的整数倍"
+		}
 	}
 	ot := strings.ToUpper(strings.TrimSpace(orderType))
 	if ot == "" {
@@ -28,6 +47,9 @@ func ValidateOrderInput(symbol, side string, quantity float64, orderType string,
 		return fmt.Sprintf("不支持的订单类型: %q（仅支持 LO/MO/ELO/AO）", orderType)
 	}
 	if ot == "MO" {
+		if hasPrice && (math.IsNaN(price) || math.IsInf(price, 0) || price < 0) {
+			return "市价单价格参数无效"
+		}
 		return ""
 	}
 	if !hasPrice || math.IsNaN(price) || math.IsInf(price, 0) || price <= 0 {

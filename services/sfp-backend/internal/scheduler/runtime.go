@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/timeutil"
 )
 
 const (
@@ -107,7 +110,7 @@ func JobsLiteSnapshot(ctx context.Context, rt *Runtime) map[string]interface{} {
 	} else {
 		queueDepth = rt.QueueDepth(ctx)
 	}
-	heartbeatAt := nilString(heartbeat, "ts")
+	heartbeatAt := formatHeartbeatTimestampBeijing(heartbeat, "ts")
 	return map[string]interface{}{
 		"code":    200,
 		"msg":     "操作成功",
@@ -121,9 +124,24 @@ func JobsLiteSnapshot(ctx context.Context, rt *Runtime) map[string]interface{} {
 	}
 }
 
-func nilString(m map[string]interface{}, key string) interface{} {
+func formatHeartbeatTimestampBeijing(m map[string]interface{}, key string) interface{} {
 	if m == nil {
 		return nil
 	}
-	return m[key]
+	v := m[key]
+	if v == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(fmt.Sprint(v))
+	if raw == "" || raw == "<nil>" {
+		return nil
+	}
+	tz := ""
+	if rawTZ := m["timezone"]; rawTZ != nil {
+		tz = strings.TrimSpace(fmt.Sprint(rawTZ))
+		if tz == "<nil>" {
+			tz = ""
+		}
+	}
+	return timeutil.FormatTimestampBeijing(raw, tz)
 }

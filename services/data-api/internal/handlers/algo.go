@@ -94,12 +94,40 @@ FROM algo_pick_backtest_summary WHERE (?='' OR market=?) ORDER BY version DESC, 
 
 // GET /market/algo/sentiment-corr[?market=US]
 func (s *Server) AlgoSentimentCorr(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.DB == nil || s.DB.SQL() == nil {
+		Success(w, []map[string]interface{}{})
+		return
+	}
 	m := algoMarket(r.URL.Query().Get("market"))
-	s.algoReply(w, r, `SELECT market, window_days AS windowDays, n, corr_same AS corrSame, corr_next AS corrNext,
+	extQuery := `SELECT market, window_days AS windowDays, n, corr_same AS corrSame, corr_next AS corrNext,
 hit_next AS hitNext, spearman_same AS spearmanSame, spearman_next AS spearmanNext,
 t_stat_same AS tStatSame, t_stat_next AS tStatNext,
 DATE_FORMAT(DATE_ADD(update_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS updateTime
-FROM algo_sentiment_price_corr WHERE (?='' OR market=?) ORDER BY market, window_days`, m, m)
+FROM algo_sentiment_price_corr WHERE (?='' OR market=?) ORDER BY market, window_days`
+	baseQuery := `SELECT market, window_days AS windowDays, n, corr_same AS corrSame, corr_next AS corrNext,
+hit_next AS hitNext,
+DATE_FORMAT(DATE_ADD(update_time, INTERVAL 8 HOUR),'%Y-%m-%d %H:%i') AS updateTime
+FROM algo_sentiment_price_corr WHERE (?='' OR market=?) ORDER BY market, window_days`
+	rows, err := algoRows(r, s.DB.SQL(), extQuery, m, m)
+	degraded := false
+	if algoUnknownColumn(err) {
+		degraded = true
+		rows, err = algoRows(r, s.DB.SQL(), baseQuery, m, m)
+	}
+	if err != nil {
+		if algoMissingTable(err) || algoUnknownColumn(err) {
+			SuccessDegraded(w, []map[string]interface{}{})
+			return
+		}
+		slog.Error("algo sentiment-corr query failed", "err", err)
+		algoInternalError(w, "舆情相关性查询失败")
+		return
+	}
+	if degraded {
+		SuccessDegraded(w, rows)
+		return
+	}
+	Success(w, rows)
 }
 
 // GET /market/algo/symbol-sentiment?symbol=AAPL  或  ?market=US&limit=20（按热度取前 N）

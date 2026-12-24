@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -457,5 +458,73 @@ func TestTrimHistoryMessagesByBudget(t *testing.T) {
 	}
 	if !strings.Contains(trimmed[0].Content, "[已截断]") || trimmed[1].Content != "最新回复" {
 		t.Fatalf("unexpected trimmed history order/truncation: %+v", trimmed)
+	}
+}
+
+func TestAliasOccursExcludesSingleASCIIAndShareClassPhrases(t *testing.T) {
+	// Single-letter ASCII aliases (A/C/F/B/H) must never match bare words or share-class terms.
+	for _, tc := range []struct {
+		text  string
+		alias string
+	}{
+		{"简单概括目前 a 股、港股、美股的最新市场状态", "a"},
+		{"a股今天涨幅如何", "a"},
+		{"b股和h股估值对比", "b"},
+		{"h 股今日表现", "h"},
+		{"分析 c 公司和 f 汽车", "c"},
+		{"分析 c 公司和 f 汽车", "f"},
+		{"简单概括目前 a 股走势", "a股"},
+		{"分析 h 股和 b 股", "h 股"},
+	} {
+		if aliasOccurs(tc.text, tc.alias) {
+			t.Fatalf("aliasOccurs(%q, %q) must be false", tc.text, tc.alias)
+		}
+	}
+
+	// Normal multi-char aliases and Chinese company names still match even alongside A股/H股.
+	if !aliasOccurs("a股龙头贵州茅台今天走势", "贵州茅台") {
+		t.Fatal("expected Chinese company alias alongside A股 to still match")
+	}
+	if !aliasOccurs("美股 nvidia 股价创新高", "nvidia") {
+		t.Fatal("expected nvidia alias to match")
+	}
+
+	// End-to-end with dynamic DB mention aliases containing single-letter US tickers A/C/F.
+	mentionAliasCache.mu.Lock()
+	mentionAliasCache.values = []dynamicMentionAlias{
+		{name: "A", symbol: "A", market: "US"},
+		{name: "C", symbol: "C", market: "US"},
+		{name: "F", symbol: "F", market: "US"},
+		{name: "安捷伦科技", symbol: "A", market: "US"},
+		{name: "寒武纪", symbol: "688256.SH", market: "CN"},
+	}
+	mentionAliasCache.expires = time.Now().Add(time.Minute)
+	mentionAliasCache.mu.Unlock()
+	defer func() {
+		mentionAliasCache.mu.Lock()
+		mentionAliasCache.values = nil
+		mentionAliasCache.expires = time.Time{}
+		mentionAliasCache.mu.Unlock()
+	}()
+
+	db := sql.OpenDB(&stubSQLConnector{})
+	defer func() { _ = db.Close() }()
+	st := store.NewWithDB(db, &config.Config{})
+
+	for _, query := range []string{
+		"简单概括目前 A 股、港股、美股的最新市场状态",
+		"对比 A股、B股、H股 与 A 股、H 股的近期表现",
+		"A 股今天情绪怎么样",
+	} {
+		if got := extractMentionedSymbolsWithStore(st, query); len(got) != 0 {
+			t.Fatalf("query %q must not falsely match A(US) or other single-letter tickers, got %+v", query, got)
+		}
+	}
+
+	if got := extractMentionedSymbolsWithStore(st, "A股里的寒武纪怎么样"); len(got) != 1 || got[0].Symbol != "688256.SH" {
+		t.Fatalf("expected only 寒武纪, got %+v", got)
+	}
+	if got := extractMentionedSymbolsWithStore(st, "看看 $A 和安捷伦科技的财报"); len(got) != 1 || got[0].Symbol != "A" || got[0].Market != "US" {
+		t.Fatalf("explicit $A / 安捷伦科技 should still resolve A(US), got %+v", got)
 	}
 }

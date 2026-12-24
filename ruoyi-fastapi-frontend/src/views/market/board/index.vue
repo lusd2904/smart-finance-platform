@@ -10,6 +10,7 @@
           <el-option label="A股" value="CN" />
         </el-select>
         <el-input v-model="keyword" clearable placeholder="代码/名称" class="kw-input" style="width:160px" />
+        <el-checkbox v-model="excludeWarrants" class="warrant-chk" @change="onExcludeWarrantsChange">过滤低价权证</el-checkbox>
         <el-button type="primary" :loading="loading" icon="Refresh" @click="() => loadAll(false)">刷新</el-button>
         <el-button v-if="!isPhone" type="success" icon="Monitor" @click="router.push('/trade/terminal')">专业交易终端</el-button>
       </div>
@@ -17,7 +18,10 @@
     <el-row :gutter="12" class="mb16">
       <el-col :xs="8" :sm="8" v-for="ix in indices" :key="ix.symbol">
         <div class="idx-card" @click="goKline(ix)">
-          <div class="name">{{ ix.name }} <span class="sym">{{ ix.symbol }}</span></div>
+          <div class="name">
+            <span>{{ ix.name }} <span class="sym">{{ ix.symbol }}</span></span>
+            <span v-if="ix.dateBadge" class="idx-date">{{ ix.dateBadge }}</span>
+          </div>
           <div class="price" :class="ix.up?'up':'down'">{{ ix.price ?? '--' }}</div>
           <div class="chg" :class="ix.up?'up':'down'">{{ ix.changeText || '--' }}</div>
         </div>
@@ -94,14 +98,31 @@ const indices=shallowRef([])
 const market=ref('')
 const keyword=ref('')
 const debouncedKeyword=ref('')
+const excludeWarrants=ref(true)
+const boardAsOf=ref('')
 const sortProp=ref('change')
 const sortOrder=ref('descending')
 let quoteTimer=null
 let kwTimer=null
 let unsubQuotes=null
+function isLowPriceWarrant(row){
+  if(!row||isIndexRow(row)) return false
+  const mkt=normalizeMarket(row.market)
+  const sym=String(row.symbol||'').trim().toUpperCase()
+  const name=String(row.name||'').trim()
+  const price=Number(row.last??row.price)
+  const isLowPrice=Number.isFinite(price)&&price>0&&price<1
+  if(/warrant|权证|认购证|认沽证/i.test(name)) return true
+  if(mkt==='US'){
+    if(/[.\-_](WS|WT|W)$/.test(sym)) return true
+    if(sym.length>=5&&/(WW|WS|WT)$/.test(sym)) return true
+    if(sym.length>=5&&sym.endsWith('W')&&isLowPrice) return true
+  }
+  return false
+}
 const sorted=computed(()=>{
   const kw=String(debouncedKeyword.value||'').trim().toUpperCase()
-  let arr=[...rows.value]
+  let arr=excludeWarrants.value ? rows.value.filter(r=>!isLowPriceWarrant(r)) : [...rows.value]
   if(kw) arr=arr.filter(r=>String(r.symbol||'').toUpperCase().includes(kw)||String(r.name||'').toUpperCase().includes(kw))
   const p=sortProp.value, o=sortOrder.value
   if(!p||!o) return arr
@@ -110,8 +131,9 @@ const sorted=computed(()=>{
       const cmp=String(a.symbol||'').localeCompare(String(b.symbol||''), undefined, { numeric: true, sensitivity: 'base' })
       return o==='ascending'?cmp:-cmp
     }
-    const av=a[p]==null||Number.isNaN(Number(a[p]))?-Infinity:Number(a[p])
-    const bv=b[p]==null||Number.isNaN(Number(b[p]))?-Infinity:Number(b[p])
+    const key=p==='price'?'last':p
+    const av=a[key]==null||Number.isNaN(Number(a[key]))?-Infinity:Number(a[key])
+    const bv=b[key]==null||Number.isNaN(Number(b[key]))?-Infinity:Number(b[key])
     return o==='ascending'?av-bv:bv-av
   })
   return arr
@@ -158,7 +180,21 @@ function isIndexRow(row){
   const sym=String(row&&row.symbol||'')
   return sym.startsWith('^')||sym.startsWith('.')
 }
-function formatQuote(item){
+function formatBoardPrice(price){
+  if(price==null||!Number.isFinite(price)) return null
+  const abs=Math.abs(price)
+  return abs>0&&abs<1 ? price.toFixed(4) : price.toFixed(2)
+}
+function buildDateBadge(item, fallbackAsOf){
+  const raw=String(item.tradeDate||item.date||item.asOf||item.quoteTime||fallbackAsOf||'').trim()
+  const m=raw.match(/(\d{4})[-/](\d{2})[-/](\d{2})/)
+  const mmdd=m ? `${m[2]}-${m[3]}` : ''
+  if(!mmdd) return ''
+  const src=String(item.source||'').toLowerCase()
+  if(src==='live'||src==='longbridge') return `${mmdd} 实时`
+  return `${mmdd} EOD`
+}
+function formatQuote(item, fallbackAsOf=''){
   const rawPrice=item.last!=null?item.last:item.price
   const price=rawPrice==null?null:Number(rawPrice)
   const change=item.changePct!=null?item.changePct:(item.changeRate==null?item.change:item.changeRate)
@@ -167,14 +203,19 @@ function formatQuote(item){
   return {
     ...item,
     market:normalizeMarket(item.market),
-    price:price==null||Number.isNaN(price)?null:price.toFixed(2),
+    price:formatBoardPrice(price),
     last:price==null||Number.isNaN(price)?item.last:price,
     change:hasChange?nChange:change,
     changeRate:hasChange?nChange:item.changeRate,
     changePct:hasChange?nChange:item.changePct,
     changeText:hasChange?`${nChange>=0?'+':''}${nChange.toFixed(2)}%`:(item.changeText||'--'),
-    up:hasChange?nChange>=0:(item.up==null?true:!!item.up)
+    up:hasChange?nChange>=0:(item.up==null?true:!!item.up),
+    dateBadge:isIndexRow(item)?buildDateBadge(item, fallbackAsOf):''
   }
+}
+function onExcludeWarrantsChange(){
+  page.value=1
+  loadAll(false)
 }
 function dropQuoteSub(){
   if(unsubQuotes){ unsubQuotes(); unsubQuotes=null }
@@ -214,10 +255,15 @@ function syncQuoteSub(){
 async function loadAll(silent=false){
   if(!silent) loading.value=true
   try{
-    const res=await getBoardQuotes({ market: market.value || undefined, lite: 1 })
+    const res=await getBoardQuotes({
+      market: market.value || undefined,
+      lite: 1,
+      excludeWarrants: excludeWarrants.value ? 1 : 0
+    })
     const payload=res.data||{}
-    indices.value=(payload.indices||[]).map(formatQuote)
-    rows.value=(payload.rows||payload.quotes||[]).map(formatQuote)
+    boardAsOf.value=payload.asOf||''
+    indices.value=(payload.indices||[]).map(it=>formatQuote(it, boardAsOf.value))
+    rows.value=(payload.rows||payload.quotes||[]).map(it=>formatQuote(it, boardAsOf.value))
     if(!silent) page.value=1
     syncQuoteSub()
   } finally { if(!silent) loading.value=false }
@@ -269,7 +315,9 @@ onBeforeUnmount(()=>{
 .mb16{margin-bottom:16px}
 .board-pager{margin-top:10px;justify-content:flex-end}
 .idx-card{background:var(--surface-card,#fff);border:1px solid var(--border-soft);border-radius:14px;padding:14px;margin-bottom:10px;cursor:pointer}
-.idx-card .name{font-weight:600;color:var(--text-emphasis)} .sym{font-size:12px;color:var(--text-muted);margin-left:6px}
+.idx-card .name{font-weight:600;color:var(--text-emphasis);display:flex;justify-content:space-between;align-items:baseline;gap:6px;flex-wrap:wrap} .sym{font-size:12px;color:var(--text-muted);margin-left:6px}
+.idx-date{font-size:11px;font-weight:500;color:var(--text-muted,#909399);background:var(--el-fill-color-light);padding:1px 6px;border-radius:4px;white-space:nowrap}
+.warrant-chk{margin-right:4px}
 .price{font-size:24px;font-weight:700;margin:6px 0} .up{color:var(--stat-up,#dc2626)} .down{color:var(--stat-down,#059669)}
 
 @include m.phone {

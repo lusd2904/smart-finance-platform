@@ -32,12 +32,14 @@ type PortfolioRunInput struct {
 	UseRegime      *bool                 `json:"useRegime,omitempty"`
 	UseRiskParity  *bool                 `json:"useRiskParity,omitempty"`
 	Benchmark      string                `json:"benchmark,omitempty"`
+	DryRun         bool                  `json:"dryRun,omitempty"`
 }
 
 // PortfolioRunView is the HTTP response for a completed portfolio backtest run.
 type PortfolioRunView struct {
 	backtest.PortfolioSimResult
 	ID        int64    `json:"id,omitempty"`
+	DryRun    bool     `json:"dryRun,omitempty"`
 	Symbols   []string `json:"symbols"`
 	Market    string   `json:"market"`
 	Benchmark string   `json:"benchmark"`
@@ -271,6 +273,7 @@ func (s *Service) RunPortfolioBacktest(ctx context.Context, userID int, in Portf
 		"beta":               sim.Beta,
 		"informationRatio":   sim.InformationRatio,
 		"annualTurnover":     sim.AnnualTurnover,
+		"cvar95":             sim.CVaR95,
 		"totalCostUsd":       sim.TotalCostUSD,
 		"avgSlippageBps":     sim.AvgSlippageBps,
 		"skippedLimitDays":   sim.SkippedLimitDays,
@@ -286,7 +289,7 @@ func (s *Service) RunPortfolioBacktest(ctx context.Context, userID int, in Portf
 		labelSym = labelSym[:57] + "..."
 	}
 	var runID int64
-	if s.Repo != nil && s.Repo.DB != nil {
+	if !in.DryRun && s.Repo != nil && s.Repo.DB != nil {
 		id, rerr := s.Repo.AddBacktestRun(ctx, userID, map[string]interface{}{
 			"symbol":            labelSym,
 			"market":            primaryMkt,
@@ -312,6 +315,7 @@ func (s *Service) RunPortfolioBacktest(ctx context.Context, userID int, in Portf
 	return &PortfolioRunView{
 		PortfolioSimResult: sim,
 		ID:                 runID,
+		DryRun:             in.DryRun,
 		Symbols:            symNames,
 		Market:             primaryMkt,
 		Benchmark:          benchSym,

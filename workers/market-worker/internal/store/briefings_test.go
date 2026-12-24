@@ -23,3 +23,15 @@ func TestInsertBriefingsSQLMatchesProductionSchema(t *testing.T) {
 		t.Fatalf("expected 9 placeholders, got %d", placeholderCount)
 	}
 }
+
+func TestCleanBriefingTextStripsHTMLEntitiesAndNbsp(t *testing.T) {
+	raw := `<a href="https://example.com">美股收涨&nbsp;&nbsp;标普500创高</a>&amp;nbsp;&quot;科技股&quot;&#39;领涨&#39;`
+	got := cleanBriefingText(raw)
+	if strings.Contains(got, "&nbsp;") || strings.Contains(got, "&amp;") || strings.Contains(got, "&quot;") || strings.Contains(got, "<a") {
+		t.Fatalf("HTML entities/tags not cleaned: %q", got)
+	}
+	want := `美股收涨 标普500创高 "科技股"'领涨'`
+	if got != want {
+		t.Fatalf("cleanBriefingText=%q want %q", got, want)
+	}
+}

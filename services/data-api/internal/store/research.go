@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -252,12 +254,10 @@ func (d *DB) ResearchList(ctx context.Context, q ResearchQuery) (Page, error) {
 	}
 	prevID := d.previousResearchBatch(ctx, q.BatchID)
 	query := fmt.Sprintf(`SELECT %s,
- EXISTS(SELECT 1 FROM research_company_report p WHERE p.batch_id=r.batch_id AND p.symbol=r.symbol AND p.report_type='featured') AS has_featured,
  pv.rating AS prev_rating, pv.total_score AS prev_score, pv.rank_no AS prev_rank,
- ad.name_cn AS analyst_rating_cn, im.index_members
+ ad.name_cn AS analyst_rating_cn
  FROM research_company_rating r LEFT JOIN research_company_rating pv ON pv.batch_id=? AND pv.symbol=r.symbol
  LEFT JOIN research_analyst_rating_dict ad ON ad.code=r.analyst_rating
- LEFT JOIN (SELECT symbol, GROUP_CONCAT(index_code ORDER BY index_code) AS index_members FROM research_index_member GROUP BY symbol) im ON im.symbol=r.symbol
  WHERE %s ORDER BY (r.%s IS NULL), r.%s %s, r.rank_no ASC LIMIT ? OFFSET ?`,
 		researchListCols, w, col, col, dir)
 	qargs := append([]interface{}{prevID}, args...)
@@ -265,51 +265,192 @@ func (d *DB) ResearchList(ctx context.Context, q ResearchQuery) (Page, error) {
 	if err != nil {
 		return Page{}, err
 	}
-	for _, m := range rows {
-		m["hasFeatured"] = fmt.Sprint(m["hasFeatured"]) == "1"
+	if len(rows) > 0 {
+		pageSymbols := make([]string, 0, len(rows))
+		seenSyms := make(map[string]bool, len(rows))
+		for _, m := range rows {
+			sym := strings.ToUpper(strings.TrimSpace(fmt.Sprint(m["symbol"])))
+			if sym != "" && sym != "<NIL>" && !seenSyms[sym] {
+				seenSyms[sym] = true
+				pageSymbols = append(pageSymbols, sym)
+			}
+		}
+		featuredSet := d.loadResearchFeaturedSet(ctx, q.BatchID, pageSymbols)
+		memberMap := d.loadResearchIndexMembers(ctx, pageSymbols)
+		for _, m := range rows {
+			sym := strings.ToUpper(strings.TrimSpace(fmt.Sprint(m["symbol"])))
+			m["hasFeatured"] = featuredSet[sym]
+			if members, ok := memberMap[sym]; ok {
+				m["indexMembers"] = members
+			} else {
+				m["indexMembers"] = nil
+			}
+		}
 	}
 	p := paginate(q.PageNum, q.PageSize, total)
 	p.Rows = rows
 	return p, nil
 }
 
-// ResearchSectors 行业×评级统计 + 评级总分布。
+func (d *DB) loadResearchFeaturedSet(ctx context.Context, batchID int64, symbols []string) map[string]bool {
+	out := map[string]bool{}
+	if d == nil || d.sql == nil || len(symbols) == 0 {
+		return out
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(symbols)), ",")
+	args := make([]interface{}, 0, len(symbols)+1)
+	args = append(args, batchID)
+	for _, sym := range symbols {
+		args = append(args, sym)
+	}
+	rows, err := d.sql.QueryContext(ctx,
+		`SELECT DISTINCT symbol FROM research_company_report WHERE batch_id=? AND report_type='featured' AND symbol IN (`+ph+`)`, args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sym string
+		if rows.Scan(&sym) == nil {
+			out[strings.ToUpper(strings.TrimSpace(sym))] = true
+		}
+	}
+	return out
+}
+
+func (d *DB) loadResearchIndexMembers(ctx context.Context, symbols []string) map[string]string {
+	out := map[string]string{}
+	if d == nil || d.sql == nil || len(symbols) == 0 {
+		return out
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(symbols)), ",")
+	args := make([]interface{}, len(symbols))
+	for i, sym := range symbols {
+		args[i] = sym
+	}
+	rows, err := d.sql.QueryContext(ctx,
+		`SELECT symbol, GROUP_CONCAT(index_code ORDER BY index_code) FROM research_index_member WHERE symbol IN (`+ph+`) GROUP BY symbol`, args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sym string
+		var members sql.NullString
+		if rows.Scan(&sym, &members) == nil && members.Valid {
+			out[strings.ToUpper(strings.TrimSpace(sym))] = members.String
+		}
+	}
+	return out
+}
+
+// ResearchSectors 行业×评级统计 + 评级总分布（单次扫描聚合，消除 3 次全表 GROUP BY）。
 func (d *DB) ResearchSectors(ctx context.Context, batchID int64) (map[string]interface{}, error) {
-	cells, err := d.researchQuery(ctx, `SELECT sector, rating, COUNT(*) AS cnt, ROUND(AVG(total_score),2) AS avg_score
- FROM research_company_rating WHERE batch_id=? GROUP BY sector, rating`, batchID)
+	rows, err := d.sql.QueryContext(ctx, `
+SELECT IFNULL(sector,''), IFNULL(rating,''), COUNT(*) AS cnt,
+       COALESCE(SUM(total_score), 0) AS score_sum,
+       COUNT(total_score) AS score_cnt
+FROM research_company_rating
+WHERE batch_id=?
+GROUP BY sector, rating`, batchID)
 	if err != nil {
 		return nil, err
 	}
-	sectorsRaw, err := d.researchQuery(ctx, `SELECT sector, COUNT(*) AS cnt, ROUND(AVG(total_score),2) AS avg_score
- FROM research_company_rating WHERE batch_id=? GROUP BY sector ORDER BY cnt DESC, sector`, batchID)
-	if err != nil {
-		return nil, err
+	defer rows.Close()
+
+	type agg struct {
+		cnt      int64
+		scoreSum float64
+		scoreCnt int64
+		ratings  map[string]interface{}
 	}
-	ratings, err := d.researchQuery(ctx, `SELECT rating, COUNT(*) AS cnt, ROUND(AVG(total_score),2) AS avg_score
- FROM research_company_rating WHERE batch_id=? GROUP BY rating
- ORDER BY FIELD(rating,'建议买入','逢低关注','持有观望','不建议买入')`, batchID)
-	if err != nil {
-		return nil, err
-	}
-	bySector := map[string]map[string]interface{}{}
-	for _, c := range cells {
-		s := fmt.Sprint(c["sector"])
-		if bySector[s] == nil {
-			bySector[s] = map[string]interface{}{}
-		}
-		bySector[s][fmt.Sprint(c["rating"])] = c["cnt"]
-	}
+	sectorAgg := map[string]*agg{}
+	ratingAgg := map[string]*agg{}
 	total := int64(0)
-	for _, s := range sectorsRaw {
-		name := fmt.Sprint(s["sector"])
-		s["ratings"] = bySector[name]
-		if n, ok := s["cnt"].(int64); ok {
-			total += n
+
+	for rows.Next() {
+		var sector, rating string
+		var cnt, scoreCnt int64
+		var scoreSum float64
+		if scanErr := rows.Scan(&sector, &rating, &cnt, &scoreSum, &scoreCnt); scanErr != nil {
+			return nil, scanErr
 		}
+		total += cnt
+		sa := sectorAgg[sector]
+		if sa == nil {
+			sa = &agg{ratings: map[string]interface{}{}}
+			sectorAgg[sector] = sa
+		}
+		sa.cnt += cnt
+		sa.scoreSum += scoreSum
+		sa.scoreCnt += scoreCnt
+		sa.ratings[rating] = cnt
+
+		ra := ratingAgg[rating]
+		if ra == nil {
+			ra = &agg{}
+			ratingAgg[rating] = ra
+		}
+		ra.cnt += cnt
+		ra.scoreSum += scoreSum
+		ra.scoreCnt += scoreCnt
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	avgScoreVal := func(a *agg) interface{} {
+		if a == nil || a.scoreCnt <= 0 {
+			return nil
+		}
+		return math.Round((a.scoreSum/float64(a.scoreCnt))*100) / 100
+	}
+
+	sectorsRaw := make([]map[string]interface{}, 0, len(sectorAgg))
+	for sec, a := range sectorAgg {
+		sectorsRaw = append(sectorsRaw, map[string]interface{}{
+			"sector":   sec,
+			"cnt":      a.cnt,
+			"avgScore": avgScoreVal(a),
+			"ratings":  a.ratings,
+		})
+	}
+	sort.Slice(sectorsRaw, func(i, j int) bool {
+		ci, _ := sectorsRaw[i]["cnt"].(int64)
+		cj, _ := sectorsRaw[j]["cnt"].(int64)
+		if ci != cj {
+			return ci > cj
+		}
+		return fmt.Sprint(sectorsRaw[i]["sector"]) < fmt.Sprint(sectorsRaw[j]["sector"])
+	})
+
+	ratingOrder := []string{"建议买入", "逢低关注", "持有观望", "不建议买入"}
+	orderRank := map[string]int{}
+	for idx, r := range ratingOrder {
+		orderRank[r] = idx + 1
+	}
+	ratings := make([]map[string]interface{}, 0, len(ratingAgg))
+	for rt, a := range ratingAgg {
+		ratings = append(ratings, map[string]interface{}{
+			"rating":   rt,
+			"cnt":      a.cnt,
+			"avgScore": avgScoreVal(a),
+		})
+	}
+	sort.Slice(ratings, func(i, j int) bool {
+		ri := orderRank[fmt.Sprint(ratings[i]["rating"])]
+		rj := orderRank[fmt.Sprint(ratings[j]["rating"])]
+		if ri != rj {
+			return ri < rj
+		}
+		return fmt.Sprint(ratings[i]["rating"]) < fmt.Sprint(ratings[j]["rating"])
+	})
+
 	return map[string]interface{}{
-		"ratingOrder": []string{"建议买入", "逢低关注", "持有观望", "不建议买入"},
-		"sectors":     sectorsRaw, "ratings": ratings, "total": total,
+		"ratingOrder": ratingOrder,
+		"sectors":     sectorsRaw,
+		"ratings":     ratings,
+		"total":       total,
 	}, nil
 }
 

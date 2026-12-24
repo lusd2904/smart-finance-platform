@@ -64,7 +64,41 @@ var (
 	debateP4MetricNameRe = regexp.MustCompile(`(?i)(?:MA\s*20|MA\s*60|RSI\s*14|ATR\s*14|EMA\s*20|KDJ|52\s*周|10-K|10-Q|20-F|6-K|Q\s*[1-4]|H\s*[12])\b`)
 	debateISODateRe      = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?\b`)
 	debateTickerCodeRe   = regexp.MustCompile(`(?i)\b\d{4,6}\.(?:HK|SH|SZ|BJ)\b`)
+	multiSpaceRe         = regexp.MustCompile(`[ \t]{2,}`)
 )
+
+// stripSourceCitations removes internal prompt citation tags such as [src1][src2]
+// after validation has completed, keeping user-facing text clean.
+func stripSourceCitations(s string) string {
+	if s == "" {
+		return ""
+	}
+	cleaned := srcRefStrip.ReplaceAllString(s, "")
+	cleaned = multiSpaceRe.ReplaceAllString(cleaned, " ")
+	cleaned = strings.NewReplacer(" ，", "，", " 。", "。", " ；", "；", " 、", "、", " ,", ",", " .", ".").Replace(cleaned)
+	return strings.TrimSpace(cleaned)
+}
+
+func sanitizeDebateRoleForDisplay(role DebateRoleOutput) DebateRoleOutput {
+	role.Thesis = stripSourceCitations(role.Thesis)
+	if len(role.KeyPoints) > 0 {
+		pts := make([]string, len(role.KeyPoints))
+		for i, p := range role.KeyPoints {
+			pts[i] = stripSourceCitations(p)
+		}
+		role.KeyPoints = pts
+	}
+	return role
+}
+
+func sanitizeDebateResultForDisplay(res DebateResult) DebateResult {
+	res.Bull = sanitizeDebateRoleForDisplay(res.Bull)
+	res.Bear = sanitizeDebateRoleForDisplay(res.Bear)
+	res.Risk = sanitizeDebateRoleForDisplay(res.Risk)
+	res.JudgeSummary = stripSourceCitations(res.JudgeSummary)
+	res.Verdict = stripSourceCitations(res.Verdict)
+	return res
+}
 
 func stripDebateNonMetricTokens(s string) string {
 	blank := func(match string) string { return strings.Repeat(" ", len(match)) }
@@ -540,15 +574,16 @@ func (s *Service) enrichTopPicksWithDebateAt(ctx context.Context, mkt, tradeDate
 					break
 				}
 			}
-			m["debate"] = result
+			displayResult := sanitizeDebateResultForDisplay(result)
+			m["debate"] = displayResult
 			triggers := append([]debateP4FalsificationTrigger(nil), result.Bull.FalsificationTriggers...)
 			triggers = append(triggers, result.Bear.FalsificationTriggers...)
 			triggers = append(triggers, result.Risk.FalsificationTriggers...)
 			if len(triggers) > 0 {
 				m["falsificationTriggers"] = triggers
 			}
-			row["debateVerdict"] = result.Verdict
-			m["debateVerdict"] = result.Verdict
+			row["debateVerdict"] = displayResult.Verdict
+			m["debateVerdict"] = displayResult.Verdict
 			if debateAB.Degraded {
 				m["debateDegraded"] = true
 				m["debateDegradeReason"] = debateAB.Reason

@@ -880,3 +880,35 @@ func TestClusterVersionedReanalysisRevokesOldEntityAndLogsRejects(t *testing.T) 
 		t.Fatalf("expected revoke audit record in history, got %+v", mockDB.history)
 	}
 }
+
+func TestMergeABSAQueueDualPriority70Fresh30Backlog(t *testing.T) {
+	fresh := make([]queuedABSA, 0, 12)
+	for i := 1; i <= 12; i++ {
+		fresh = append(fresh, queuedABSA{ID: int64(100 + i)})
+	}
+	backlog := make([]queuedABSA, 0, 12)
+	for i := 1; i <= 12; i++ {
+		backlog = append(backlog, queuedABSA{ID: int64(i)})
+	}
+	merged := mergeABSAQueue(fresh, backlog, 12)
+	if len(merged) != 12 {
+		t.Fatalf("expected 12 merged items, got %d", len(merged))
+	}
+	freshCount, backlogCount := 0, 0
+	for _, it := range merged {
+		if it.ID > 100 {
+			freshCount++
+		} else {
+			backlogCount++
+		}
+	}
+	if freshCount != 8 || backlogCount != 4 {
+		t.Fatalf("expected 8 fresh + 4 backlog (70/30), got fresh=%d backlog=%d", freshCount, backlogCount)
+	}
+	if allFresh := mergeABSAQueue(fresh, nil, 12); len(allFresh) != 12 {
+		t.Fatalf("expected fresh spillover to fill 12 slots, got %d", len(allFresh))
+	}
+	if fewFresh := mergeABSAQueue(fresh[:3], backlog, 12); len(fewFresh) != 12 {
+		t.Fatalf("expected backlog spillover to fill 12 slots, got %d", len(fewFresh))
+	}
+}

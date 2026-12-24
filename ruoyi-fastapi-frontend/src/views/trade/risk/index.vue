@@ -45,11 +45,18 @@
           <template #header>风控规则</template>
           <el-alert v-if="rulesLoadError" title="风控规则加载失败，请稍后重试" type="error" show-icon :closable="false" class="mb12" />
           <el-table :data="rules" v-loading="loading" size="small">
-            <el-table-column prop="ruleName" label="名称" min-width="120"/>
+            <el-table-column prop="ruleName" label="名称" min-width="120">
+              <template #default="{row}">
+                <span>{{ row.ruleName }}</span>
+                <el-tag v-if="isGlobalRule(row)" size="small" type="warning" effect="plain" class="ml6">全局</el-tag>
+              </template>
+            </el-table-column>
             <el-table-column prop="ruleType" label="类型" width="120">
               <template #default="{row}">{{ ruleTypeLabel(row.ruleType) }}</template>
             </el-table-column>
-            <el-table-column prop="threshold" label="阈值" width="80"/>
+            <el-table-column prop="threshold" label="阈值" width="90">
+              <template #default="{row}">{{ row.threshold }}{{ ruleUnit(row.ruleType) }}</template>
+            </el-table-column>
             <el-table-column prop="enabled" label="启用" width="70">
               <template #default="{row}">
                 <el-tag size="small" :type="row.enabled==='1'?'success':'info'">{{ row.enabled==='1'?'是':'否' }}</el-tag>
@@ -80,7 +87,9 @@
             </div>
           </template>
           <el-table :data="filteredEvents" v-loading="loading" size="small" max-height="480">
-            <el-table-column prop="createTime" label="时间" width="160"/>
+            <el-table-column label="时间" width="165">
+              <template #default="{row}">{{ fmtTime(row.createTime) }}</template>
+            </el-table-column>
             <el-table-column prop="reviewStatusLabel" label="状态" width="92">
               <template #default="{row}">
                 <el-tag size="small" :type="statusTone(row.reviewStatus)">{{ row.reviewStatusLabel || '待复核' }}</el-tag>
@@ -131,31 +140,36 @@
       </el-col>
     </el-row>
 
-    <el-dialog v-model="dlg" title="风控规则" width="480px">
-      <el-form label-width="80px">
-        <el-form-item label="名称"><el-input v-model="form.ruleName"/></el-form-item>
-        <el-form-item label="类型">
+    <el-dialog v-model="dlg" title="风控规则" width="500px">
+      <el-form ref="ruleFormRef" :model="form" :rules="ruleFormRules" label-width="88px">
+        <el-form-item label="名称" prop="ruleName">
+          <el-input v-model.trim="form.ruleName" maxlength="64" placeholder="请输入规则名称" />
+        </el-form-item>
+        <el-form-item label="类型" prop="ruleType">
           <el-select v-model="form.ruleType" style="width:100%">
-            <el-option label="仓位上限 position" value="position"/>
-            <el-option label="亏损熔断 loss" value="loss"/>
-            <el-option label="止损线 stop_loss" value="stop_loss"/>
-            <el-option label="行业集中度 concentration" value="concentration"/>
-            <el-option label="最大回撤 drawdown" value="drawdown"/>
-            <el-option label="因子下限 factor" value="factor"/>
-            <el-option label="负面舆情拦截 sentiment_guard" value="sentiment_guard"/>
+            <el-option label="仓位上限 position (%)" value="position"/>
+            <el-option label="亏损熔断 loss (%)" value="loss"/>
+            <el-option label="止损线 stop_loss (%)" value="stop_loss"/>
+            <el-option label="行业集中度 concentration (%)" value="concentration"/>
+            <el-option label="最大回撤 drawdown (%)" value="drawdown"/>
+            <el-option label="因子下限 factor (分)" value="factor"/>
+            <el-option label="负面舆情拦截 sentiment_guard (分)" value="sentiment_guard"/>
           </el-select>
         </el-form-item>
-        <el-form-item label="阈值">
-          <el-input-number v-model="form.threshold" :min="0" :max="100" style="width:100%"/>
+        <el-form-item :label="`阈值 (${ruleUnit(form.ruleType) || '数值'})`" prop="threshold">
+          <el-input-number v-model="form.threshold" :min="0.01" :max="100" :step="1" style="width:100%"/>
           <div v-if="form.ruleType === 'sentiment_guard'" class="muted">
             输入正数（如 50）表示近72h个股舆情分 &le; -50 时拦截买入；该规则同时作用于手工买入下单与自动交易引擎（扫股 / 每日清单 / 持仓监控）。
           </div>
           <div v-else-if="form.ruleType === 'stop_loss'" class="muted">
             输入正数（如 5 表示 -5% 止损线）；该规则将动态覆盖默认 -8% 止损线，同时作用于手工止损评估与自动持仓监控引擎。
           </div>
+          <div v-else class="muted">
+            单位：{{ ruleUnit(form.ruleType) || '数值' }}，范围 (0, 100]。
+          </div>
         </el-form-item>
         <el-form-item label="启用"><el-switch v-model="form.enabled" active-value="1" inactive-value="0"/></el-form-item>
-        <el-form-item label="备注"><el-input v-model="form.remark" type="textarea"/></el-form-item>
+        <el-form-item label="备注"><el-input v-model="form.remark" type="textarea" maxlength="255"/></el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="dlg=false">取消</el-button>
@@ -183,6 +197,7 @@
 
 <script setup name="TradeRisk">
 import { listRiskRules, saveRiskRule, deleteRiskRule, listRiskEvents, evaluateRisk, updateRiskEventStatus, getRiskTearsheet } from '@/api/trade'
+import { formatBeijingTime } from '@/utils/beijingTime'
 
 const { proxy } = getCurrentInstance()
 const loading = ref(false)
@@ -191,6 +206,7 @@ const acting = ref(false)
 const rules = ref([])
 const events = ref([])
 const dlg = ref(false)
+const ruleFormRef = ref(null)
 const form = ref({})
 const filter = ref('all')
 const actionDlg = ref(false)
@@ -201,6 +217,45 @@ const loadError = ref(false)
 const rulesLoadError = ref(false)
 const sheet = ref({})
 const sheetLoading = ref(false)
+
+const ruleFormRules = {
+  ruleName: [
+    { required: true, message: '请输入风控规则名称', trigger: 'blur' },
+    { min: 1, max: 64, message: '规则名称长度需在 1-64 字符之间', trigger: 'blur' }
+  ],
+  ruleType: [
+    { required: true, message: '请选择规则类型', trigger: 'change' }
+  ],
+  threshold: [
+    { required: true, message: '请输入阈值', trigger: 'blur' },
+    {
+      validator: (_rule, value, callback) => {
+        const n = Number(value)
+        if (!Number.isFinite(n) || n <= 0 || n > 100) {
+          return callback(new Error('阈值需为 (0, 100] 范围内的有效数值'))
+        }
+        return callback()
+      },
+      trigger: 'change'
+    }
+  ]
+}
+
+function fmtTime(raw) {
+  if (!raw) return '--'
+  return formatBeijingTime(raw) || String(raw)
+}
+
+function isGlobalRule(row) {
+  if (!row) return false
+  return Number(row.userId) === 0 || String(row.scope || '').toLowerCase() === 'global'
+}
+
+function ruleUnit(type) {
+  const t = String(type || '').toLowerCase()
+  if (['factor', 'sentiment_guard', 'sentiment', 'negative_sentiment'].includes(t)) return '分'
+  return '%'
+}
 
 function fmtSheetPct(v) {
   const n = Number(v)
@@ -333,9 +388,17 @@ async function load() {
 function openRule(row) {
   form.value = row ? { ...row } : { ruleName: '', ruleType: 'position', threshold: 20, enabled: '1', remark: '' }
   dlg.value = true
+  nextTick(() => ruleFormRef.value?.clearValidate())
 }
 
 async function save() {
+  if (ruleFormRef.value) {
+    try {
+      await ruleFormRef.value.validate()
+    } catch {
+      return
+    }
+  }
   try {
     await saveRiskRule(form.value)
   } catch {
@@ -415,6 +478,7 @@ onMounted(load)
 .metric-val.primary{color:var(--el-color-primary)}
 .hdr{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 .mb12{margin-bottom:12px}
+.ml6{margin-left:6px}
 .action-title{font-weight:600;color:var(--text-emphasis)}
 .muted{color:var(--text-muted);font-size:12px;margin-top:4px}
 </style>

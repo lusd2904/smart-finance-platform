@@ -115,7 +115,7 @@
       <el-col :xs="24" :md="12">
         <el-card v-if="entityLinkage.length" shadow="never" class="panel">
           <template #header><span class="panel-title">产业链联动</span></template>
-          <div v-for="(link, idx) in entityLinkage" :key="link.dstSymbol || link.entityId || idx" class="sym-event-row">{{ link.dstMarket || '--' }}:{{ link.dstSymbol || '--' }} · {{ link.relationType || '关联' }} <span class="muted">权重 {{ fmt(link.effectiveWeight ?? link.weight) }} · {{ link.pathHops ?? '--' }} 跳 · 同步 {{ fmt(link.syncCorr) }} · 领先滞后 {{ fmt(link.leadLagCorr) }}</span></div>
+          <div v-for="(link, idx) in entityLinkage" :key="link.dstSymbol || link.entityId || idx" class="sym-event-row">{{ link.dstMarket || '--' }}:{{ link.dstSymbol || '--' }} · {{ relationTypeLabel(link.relationType) }} <span class="muted">权重 {{ fmt(link.effectiveWeight ?? link.weight) }} · {{ link.pathHops ?? '--' }} 跳 · 同步 {{ fmt(link.syncCorr) }} · 领先滞后 {{ fmt(link.leadLagCorr) }}</span></div>
         </el-card>
       </el-col>
     </el-row>
@@ -182,18 +182,30 @@
     <el-card shadow="never" class="panel mb16">
       <template #header>
         <div class="panel-header">
-          <span class="panel-title">AI 研判</span>
+          <div class="ai-head-title">
+            <span class="panel-title">AI 研判</span>
+            <el-tag v-if="isAiStale" type="warning" effect="dark" size="small">历史研判（非最新 · {{ aiStaleDays }}天前）</el-tag>
+          </div>
           <el-button type="success" size="small" icon="MagicStick" :loading="aiLoading" @click="handleAi" v-hasPermi="['market:ai:analyze']">
             {{ latestAi ? '重新研判' : '立即研判' }}
           </el-button>
         </div>
       </template>
       <div v-if="latestAi">
+        <el-alert
+          v-if="isAiStale"
+          type="warning"
+          show-icon
+          :closable="false"
+          class="mb12"
+          :title="`当前研判生成于 ${aiAnalysisTimeDisplay}（已超过 ${aiStaleDays} 天），市场与行情可能已发生变化，建议点击「重新研判」获取最新结论。`"
+        />
         <el-space wrap>
           <el-tag :type="decisionTag(latestAi.finalDecision || latestAi.recommendation)" effect="dark">{{ latestAi.finalDecision || latestAi.recommendation || '--' }}</el-tag>
           <el-tag v-if="latestAi.stance || latestAi.trend" type="info" effect="plain">{{ latestAi.stance || latestAi.trend }}</el-tag>
+          <el-tag v-if="isAiStale" type="warning" effect="plain">历史研判（非最新）</el-tag>
           <span>置信度 {{ latestAi.finalConfidence ?? latestAi.confidence ?? '--' }}%</span>
-          <span class="muted">{{ latestAi.analysisTime || '--' }}</span>
+          <span class="muted">{{ aiAnalysisTimeDisplay || '--' }}</span>
         </el-space>
         <div class="ai-summary">{{ latestAi.summary || latestAi.summaryText || '--' }}</div>
         <el-descriptions :column="1" border size="small" style="margin-top: 12px">
@@ -300,6 +312,7 @@
 <script setup name="MarketSymbolIndex">
 import echarts from '@/utils/echarts'
 import { sanitizeHttpUrl } from '@/utils/validate'
+import { formatBeijingTime } from '@/utils/beijingTime'
 import { listInstrument, getSymbolOverview, symbolAiAnalyze, getSymbolContent, getLatestAi, pollMarketJob, getAlgoMlPredictions, getAlgoEventClusters, getAlgoEntityGraphLinkage, getAlgoMlEval } from '@/api/market'
 import ShapWaterfallChart from '@/components/ShapWaterfallChart/index.vue'
 import { getSmartMoneySignals, getMicrostructureSignals, getFilingDiff, field } from '@/api/market/phase5Signals'
@@ -365,6 +378,55 @@ const historyEnd = computed(() => {
   const items = historyItems.value
   return items.length ? items[items.length - 1].date : '--'
 })
+
+function parseAnalysisTimestamp(raw) {
+  if (!raw) return null
+  if (raw instanceof Date) return Number.isNaN(raw.getTime()) ? null : raw.getTime()
+  const s = String(raw).trim()
+  if (!s) return null
+  const hasZone = /[zZ]$/.test(s) || /[+-]\d{2}:?\d{2}$/.test(s)
+  if (hasZone) {
+    const ms = Date.parse(s)
+    return Number.isNaN(ms) ? null : ms
+  }
+  const matched = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/)
+  if (matched) {
+    const [, y, m, d, hh = '0', mm = '0', ss = '0'] = matched
+    return Date.UTC(Number(y), Number(m) - 1, Number(d), Number(hh) - 8, Number(mm), Number(ss))
+  }
+  const fallback = Date.parse(s)
+  return Number.isNaN(fallback) ? null : fallback
+}
+
+const aiAnalysisTimeDisplay = computed(() => {
+  const raw = latestAi.value?.analysisTime
+  if (!raw) return ''
+  return formatBeijingTime(raw) || String(raw)
+})
+
+const aiStaleDays = computed(() => {
+  const ts = parseAnalysisTimestamp(latestAi.value?.analysisTime)
+  if (ts == null) return 0
+  const diffMs = Date.now() - ts
+  if (diffMs <= 7 * 24 * 60 * 60 * 1000) return 0
+  return Math.floor(diffMs / (24 * 60 * 60 * 1000))
+})
+
+const isAiStale = computed(() => aiStaleDays.value > 0)
+
+function relationTypeLabel(value) {
+  const key = String(value || '').trim().toLowerCase()
+  return {
+    upstream: '上游',
+    downstream: '下游',
+    competitor: '竞争对手',
+    supply_chain: '供应链',
+    supplier: '供应商',
+    customer: '客户',
+    peer: '同行',
+    partner: '合作'
+  }[key] || value || '关联'
+}
 
 const techCells = computed(() => {
   const t = tech.value || {}
@@ -789,6 +851,17 @@ onBeforeUnmount(() => {
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .ai-head-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .mb12 {
+    margin-bottom: 12px;
   }
   .panel-title {
     font-weight: 600;

@@ -1,7 +1,7 @@
 <template>
   <div class="app-container">
     <div class="page-hero"><div><h2>券商账户</h2><p>当前平台优先接入长桥；多券商可在此扩展</p></div>
-      <el-button type="primary" @click="$router.push('/quant/longbridge')">管理长桥凭证</el-button></div>
+      <el-button type="primary" @click="$router.push('/trade/account/longbridge')">管理长桥凭证</el-button></div>
     <el-row :gutter="16">
       <el-col :md="8" :xs="24">
         <el-card shadow="never" class="broker-card">

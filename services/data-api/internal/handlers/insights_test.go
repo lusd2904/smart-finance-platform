@@ -182,6 +182,51 @@ func TestAlgoMLEvalTrendFallback(t *testing.T) {
 	if !strings.Contains(body, `"evalDate":"2026-12-20"`) || !strings.Contains(body, `"alerts":[{`) {
 		t.Fatalf("expected fallback evalDate and drift alert: %s", body)
 	}
+	if !strings.Contains(body, `"conceptDrift":true`) || !strings.Contains(body, `"gatePassed":false`) || !strings.Contains(body, `"status":"critical"`) {
+		t.Fatalf("expected boolean conceptDrift/gatePassed and critical status: %s", body)
+	}
+}
+
+func TestAlgoMLEvalTrendReturnsBooleansAndDerivedStatus(t *testing.T) {
+	db := openAlgoStubDB(t, func(query string, _ []driver.Value) algoStubResult {
+		cols := []string{"market", "horizon", "modelName", "asOf", "rankIcMean", "rankIcIr", "netTop5Excess", "netTop10Excess", "psiMax", "weightedPsi", "monoSpearman", "conceptDrift", "gatePassed"}
+		return algoStubResult{
+			cols: cols,
+			rows: [][]driver.Value{
+				{"US", int64(5), "ensemble", "2026-12-24", 0.08, 1.2, 0.9, 0.7, 0.10, 0.10, 0.9, "false", int64(1)},
+				{"HK", int64(5), "ensemble", "2026-12-24", 0.04, 0.8, 0.2, 0.1, 0.22, 0.22, 0.6, int64(0), int64(1)},
+				{"CN", int64(5), "ensemble", "2026-12-24", 0.01, 0.2, -0.5, -0.3, 1.45, 1.45, 0.2, int64(1), int64(0)},
+			},
+		}
+	})
+	srv := &Server{DB: store.NewWithSQL(db)}
+	rec := httptest.NewRecorder()
+	srv.AlgoMLEvalTrend(rec, httptest.NewRequest(http.MethodGet, "/market/algo/ml-eval/trend", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var env struct {
+		Data struct {
+			Status string                   `json:"status"`
+			Alerts []map[string]interface{} `json:"alerts"`
+			Items  []map[string]interface{} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if env.Data.Status != "critical" || len(env.Data.Alerts) != 1 || len(env.Data.Items) != 3 {
+		t.Fatalf("unexpected trend envelope: %+v", env.Data)
+	}
+	if cd, ok := env.Data.Items[0]["conceptDrift"].(bool); !ok || cd {
+		t.Fatalf("US conceptDrift must be bool false (never string 'false'), got %#v", env.Data.Items[0]["conceptDrift"])
+	}
+	if gp, ok := env.Data.Items[0]["gatePassed"].(bool); !ok || !gp {
+		t.Fatalf("US gatePassed must be bool true, got %#v", env.Data.Items[0]["gatePassed"])
+	}
+	if env.Data.Items[0]["status"] != "normal" || env.Data.Items[1]["status"] != "warning" || env.Data.Items[2]["status"] != "critical" {
+		t.Fatalf("unexpected row statuses: %v / %v / %v", env.Data.Items[0]["status"], env.Data.Items[1]["status"], env.Data.Items[2]["status"])
+	}
 }
 
 func TestNewInsightEndpointsDegradeWhenTablesAreMissing(t *testing.T) {

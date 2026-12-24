@@ -3,7 +3,7 @@
     <div class="page-hero">
       <div>
         <h2>自动分析任务</h2>
-        <p>管理员全局 Job 开关：控制调度是否跑。各账户是否真实下单在「量化交易 / 策略配置」，与 Job 启停分开。</p>
+        <p>管理员全局 Job 开关：控制调度是否运行。各账户是否真实下单请在「交易 → 策略执行 → 策略配置」中单独管理，与全局调度启停分开。</p>
       </div>
       <div class="hero-actions">
         <el-tag :type="alive ? 'success' : 'danger'" effect="dark" class="alive-tag">
@@ -25,7 +25,13 @@
 
     <el-row :gutter="16" class="mb16">
       <el-col :xs="12" :sm="8" :md="4" v-for="card in statCards" :key="card.label">
-        <div class="stat-card" :class="card.tone">
+        <el-tooltip v-if="card.tip" :content="card.tip" placement="top">
+          <div class="stat-card" :class="card.tone">
+            <div class="stat-label">{{ card.label }} <span v-if="card.sub" class="stat-sub">({{ card.sub }})</span></div>
+            <div class="stat-value">{{ card.value }}</div>
+          </div>
+        </el-tooltip>
+        <div v-else class="stat-card" :class="card.tone">
           <div class="stat-label">{{ card.label }}</div>
           <div class="stat-value">{{ card.value }}</div>
         </div>
@@ -36,7 +42,7 @@
       <template #header>
         <div class="panel-header">
           <span class="panel-title">调度实例</span>
-          <span class="panel-sub">{{ overview.heartbeatAt || '尚无心跳' }}</span>
+          <span class="panel-sub">{{ heartbeatText }}</span>
         </div>
       </template>
       <el-descriptions :column="3" border size="small">
@@ -96,7 +102,7 @@
             </div>
             <div>
               <span class="k">下次</span>
-              <span class="v">{{ job.nextRunTime || (job.status === '0' ? '等待心跳' : '已暂停') }}</span>
+              <span class="v">{{ nextRunText(job) }}</span>
             </div>
           </div>
           <div class="job-actions">
@@ -116,7 +122,9 @@
 
     <el-drawer v-model="logOpen" :title="logJob ? `${logJob.title} · 执行日志` : '执行日志'" size="42%">
       <el-table v-loading="logLoading" :data="logs" size="small" max-height="560">
-        <el-table-column prop="createTime" label="时间" width="170" />
+        <el-table-column label="时间（北京时间）" width="170">
+          <template #default="scope">{{ fmtBj(scope.row.createTime) || '--' }}</template>
+        </el-table-column>
         <el-table-column label="结果" width="80" align="center">
           <template #default="scope">
             <el-tag size="small" :type="scope.row.status === '0' ? 'success' : 'danger'">
@@ -141,6 +149,7 @@
 <script setup name="AnalysisJobsIndex">
 import { computed, getCurrentInstance, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref } from 'vue'
 import { changeAnalysisJobStatus, getAnalysisOverview, listAnalysisJobLogs, runAnalysisJob } from '@/api/analysis/scheduler'
+import { formatBeijingTime } from '@/utils/beijingTime'
 import { startAdaptivePoll } from '@/composables/useAdaptivePoll'
 import { bindJobsSocket } from '@/composables/useJobsWs'
 
@@ -172,10 +181,32 @@ const statCards = computed(() => [
   { label: '已启用', value: overview.value.enabledCount ?? 0, tone: 't-green' },
   { label: '已暂停', value: overview.value.pausedCount ?? 0, tone: 't-gray' },
   { label: '队列深度', value: overview.value.queueDepth ?? 0, tone: 't-blue' },
-  { label: '今日成功', value: overview.value.todaySuccess ?? 0, tone: 't-green' },
-  { label: '今日失败', value: overview.value.todayFailed ?? 0, tone: 't-red' },
+  {
+    label: '今日调度成功',
+    sub: '入队/运行',
+    tip: '按北京时间当日统计调度入队与执行日志次数；异步 Worker 最终结果请查看各任务「执行日志」',
+    value: overview.value.todaySuccess ?? 0,
+    tone: 't-green'
+  },
+  {
+    label: '今日调度失败',
+    sub: '入队/运行',
+    tip: '按北京时间当日统计调度入队或执行失败次数',
+    value: overview.value.todayFailed ?? 0,
+    tone: 't-red'
+  },
   { label: '未注册', value: overview.value.missingCount ?? 0, tone: 't-gray' }
 ])
+
+function fmtBj(val) {
+  if (!val) return ''
+  return formatBeijingTime(val) || String(val)
+}
+
+const heartbeatText = computed(() => {
+  const ts = fmtBj(overview.value.heartbeatAt)
+  return ts ? `${ts}（北京时间）` : '尚无心跳'
+})
 
 function categoryType(value) {
   return { market: 'warning', quant: 'success', sentiment: '', trade: 'danger' }[value] || 'info'
@@ -190,7 +221,12 @@ function runClass(status) {
 function lastRunText(job) {
   if (!job.lastRunTime) return '尚未运行'
   const flag = job.lastRunStatus === '1' ? '失败' : '成功'
-  return `${job.lastRunTime} · ${flag}`
+  return `${fmtBj(job.lastRunTime)} · ${flag}`
+}
+
+function nextRunText(job) {
+  if (job.nextRunTime) return `${fmtBj(job.nextRunTime)}（北京时间）`
+  return job.status === '0' ? '等待心跳' : '已暂停'
 }
 
 async function loadOverview() {
@@ -316,7 +352,8 @@ onBeforeUnmount(() => {
 .mb16 { margin-bottom: 16px; }
 .stat-card {
   border-radius: 14px; padding: 14px 16px; color: #fff; margin-bottom: 12px;
-  .stat-label { font-size: 12px; opacity: 0.85; }
+  .stat-label { font-size: 12px; opacity: 0.88; }
+  .stat-sub { font-size: 11px; opacity: 0.8; }
   .stat-value { font-size: 24px; font-weight: 700; margin-top: 4px; }
   &.t-blue { background: linear-gradient(135deg, #6366f1, #8b5cf6); }
   &.t-green { background: linear-gradient(135deg, #10b981, #34d399); }

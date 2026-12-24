@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/lusd2904/smart-finance-platform/services/data-api/internal/store"
 )
 
@@ -306,5 +307,37 @@ func TestAlgoEventClustersEmptyAndNilFallback(t *testing.T) {
 	nilSrv.AlgoEventClusters(recNil, httptest.NewRequest(http.MethodGet, "/market/algo/event-clusters", nil))
 	if recNil.Code != http.StatusOK || !strings.Contains(recNil.Body.String(), `"data":[]`) {
 		t.Fatalf("expected nil DB graceful fallback, got code=%d body=%s", recNil.Code, recNil.Body.String())
+	}
+}
+
+func TestAlgoSentimentCorrFallsBackToBase7ColsOnUnknownColumn(t *testing.T) {
+	calls := 0
+	db := openAlgoStubDB(t, func(query string, args []driver.Value) algoStubResult {
+		calls++
+		if strings.Contains(query, "spearman_same") {
+			return algoStubResult{err: &mysql.MySQLError{Number: 1054, Message: "Unknown column 'spearman_same' in 'field list'"}}
+		}
+		return algoStubResult{
+			cols: []string{"market", "windowDays", "n", "corrSame", "corrNext", "hitNext", "updateTime"},
+			rows: [][]driver.Value{
+				{"US", int64(30), int64(22), 0.35, 0.21, 61.5, "2026-12-24 23:00"},
+			},
+		}
+	})
+	srv := &Server{DB: store.NewWithSQL(db)}
+	rec := httptest.NewRecorder()
+	srv.AlgoSentimentCorr(rec, httptest.NewRequest(http.MethodGet, "/market/algo/sentiment-corr?market=US", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var env struct {
+		Degraded bool                     `json:"degraded"`
+		Data     []map[string]interface{} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if calls != 2 || !env.Degraded || len(env.Data) != 1 || env.Data[0]["market"] != "US" {
+		t.Fatalf("expected degraded 7-col fallback with 1 real row, calls=%d env=%+v", calls, env)
 	}
 }

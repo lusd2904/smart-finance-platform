@@ -21,6 +21,53 @@ let downloadLoadingInstance;
 // 是否显示重新登录
 export let isRelogin = { show: false };
 
+const ERROR_TOAST_THROTTLE_MS = 30 * 1000
+const errorToastHistory = new Map()
+
+function resolveErrorCode(code, message) {
+  const num = Number(code)
+  const text = String(message || '')
+  if (Number.isFinite(num) && num === 401003) return 401003
+  if (/\b401003\b/.test(text) || /token.{0,12}(expired|invalid)/i.test(text)) return 401003
+  return code
+}
+
+function shouldShowErrorToast(code, message) {
+  const normalizedCode = resolveErrorCode(code, message)
+  const key = (normalizedCode != null && normalizedCode !== '' && normalizedCode !== 500 && normalizedCode !== 601)
+    ? `code:${normalizedCode}`
+    : `code:${normalizedCode ?? 'unknown'}:${String(message || '').slice(0, 120)}`
+  const now = Date.now()
+  const prev = errorToastHistory.get(key) || 0
+  if (now - prev < ERROR_TOAST_THROTTLE_MS) {
+    return false
+  }
+  errorToastHistory.set(key, now)
+  if (errorToastHistory.size > 120) {
+    for (const [k, ts] of errorToastHistory.entries()) {
+      if (now - ts >= ERROR_TOAST_THROTTLE_MS) errorToastHistory.delete(k)
+    }
+  }
+  return true
+}
+
+function createApiError(message, code, data, status) {
+  const effectiveCode = resolveErrorCode(code, message)
+  const err = new Error(message || '请求失败')
+  if (effectiveCode != null) err.code = effectiveCode
+  if (status != null) err.status = status
+  if (data !== undefined) err.data = data
+  return err
+}
+
+export function isBrokerAuthExpiredError(err) {
+  if (!err) return false
+  const code = Number(err.code ?? err.response?.data?.code)
+  if (code === 401003) return true
+  const msg = String(err.message || err.msg || err.response?.data?.msg || '')
+  return /\b401003\b|token.{0,12}(expired|invalid)|长桥.{0,16}(过期|失效)/i.test(msg)
+}
+
 function buildSafeRedirectTarget(path, home = '') {
   const s = String(path || '')
   if (!s.startsWith('/') || s.startsWith('//') || s.includes('\\')) {
@@ -193,25 +240,26 @@ service.interceptors.response.use(async res => {
     const code = res.data.code || 200;
     // 获取错误信息
     const msg = errorCode[code] || res.data.msg || errorCode['default']
+    const effectiveCode = resolveErrorCode(code, msg)
     if (code === 401) {
       return handleUnauthorized()
     } else if (code === 500) {
-      if (!res.config?.silent) {
+      if (!res.config?.silent && shouldShowErrorToast(effectiveCode, msg)) {
         ElMessage({ message: msg, type: 'error' })
       }
-      return Promise.reject(new Error(msg))
+      return Promise.reject(createApiError(msg, effectiveCode, res.data?.data, res.status))
     } else if (code === 601) {
-      if (!res.config?.silent) {
+      if (!res.config?.silent && shouldShowErrorToast(effectiveCode, msg)) {
         ElMessage({ message: msg, type: 'warning' })
       }
-      return Promise.reject(new Error(msg))
+      return Promise.reject(createApiError(msg, effectiveCode, res.data?.data, res.status))
     } else if (code !== 200) {
-      if (!res.config?.silent) {
+      if (!res.config?.silent && shouldShowErrorToast(effectiveCode, msg)) {
         ElNotification.error({ title: msg })
       }
-      return Promise.reject('error')
+      return Promise.reject(createApiError(msg, effectiveCode, res.data?.data, res.status))
     } else {
-      return  Promise.resolve(res.data)
+      return Promise.resolve(res.data)
     }
   },
   async error => {
@@ -246,11 +294,12 @@ service.interceptors.response.use(async res => {
     }
     const responseMsg = response?.data?.msg
     if (responseMsg) {
-      if (!error.config?.silent) {
+      const effectiveCode = resolveErrorCode(responseCode ?? responseStatus, responseMsg)
+      if (!error.config?.silent && shouldShowErrorToast(effectiveCode, responseMsg)) {
         const messageType = responseStatus === 429 || responseCode === 429 ? 'warning' : 'error'
         ElMessage({ message: responseMsg, type: messageType, duration: 5 * 1000 })
       }
-      return Promise.reject(new Error(responseMsg))
+      return Promise.reject(createApiError(responseMsg, effectiveCode, response?.data?.data, responseStatus))
     }
     let { message } = error;
     if (message == "Network Error") {
@@ -260,10 +309,11 @@ service.interceptors.response.use(async res => {
     } else if (message.includes("Request failed with status code")) {
       message = "系统接口" + message.slice(-3) + "异常";
     }
-    if (!error.config?.silent) {
+    const errCode = resolveErrorCode(responseStatus ?? error.code, message)
+    if (!error.config?.silent && shouldShowErrorToast(errCode, message)) {
       ElMessage({ message: message, type: 'error', duration: 5 * 1000 })
     }
-    return Promise.reject(error)
+    return Promise.reject(createApiError(message, errCode, response?.data, responseStatus))
   }
 )
 

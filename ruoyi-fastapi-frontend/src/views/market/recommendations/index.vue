@@ -39,7 +39,7 @@
         </el-radio-group>
         <el-button @click="refreshMood" :loading="moodLoading">刷新情绪</el-button>
         <el-button type="primary" :loading="runLoading" @click="handleRun" v-hasPermi="['market:picks:run', 'market:ai:analyze']">生成选股单</el-button>
-        <el-button icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
+        <el-button icon="Refresh" :loading="loading" @click="loadAll(true)">刷新</el-button>
       </div>
     </div>
 
@@ -103,19 +103,18 @@
               </template>
             </el-alert>
             <div v-if="aiAbFiltered.length" class="ab-strip mb16">
-              <div v-for="ab in aiAbFiltered" :key="ab.market + '|' + ab.horizon" class="ab-chip" :class="{ degraded: ab.aiDegraded }">
+              <div v-for="ab in aiAbFiltered" :key="ab.market + '|' + ab.horizon" class="ab-chip" :class="{ degraded: ab.aiDegraded, negative: aiAbStatus(ab).negative && !ab.aiDegraded }">
                 <span class="ab-mkt">{{ marketLabel(ab.market) }} {{ ab.horizon }}D A/B</span>
                 <span class="mono">
                   AI覆写 {{ ab.overrideCount || 0 }}/{{ ab.samplePicks || 0 }}期 ·
                   ΔAlpha <b :class="chgClass(ab.deltaAlpha)">{{ fmtPct(ab.deltaAlpha) }}</b>
                   <template v-if="ab.tStat != null"> (t={{ Number(ab.tStat).toFixed(2) }})</template>
                 </span>
-                <el-tag v-if="ab.aiDegraded" size="small" type="danger" effect="dark">已降级为仅解释</el-tag>
-                <el-tag v-else size="small" type="success" effect="plain">增量有效</el-tag>
+                <el-tag size="small" :type="aiAbStatus(ab).type" :effect="aiAbStatus(ab).effect">{{ aiAbStatus(ab).text }}</el-tag>
               </div>
             </div>
             <el-table v-if="mlEvalFiltered.length" :data="mlEvalFiltered" size="small" border>
-              <el-table-column type="expand"><template #default="{ row }"><div class="ml-eval-expand mono"><span>净Top5/10超额：{{ fmtPct(row.netTop5Excess ?? row.netTop5ExcessPct) }} / {{ fmtPct(row.netTop10Excess ?? row.netTop10ExcessPct) }}</span><span>最大回撤：{{ fmtPct(row.maxDrawdown) }}</span><span>成交率：{{ fmtPct(row.fillRate) }}</span><span>PIT 校验：{{ row.pitVerified === true ? '通过' : row.pitVerified === false ? '失败' : '--' }}</span><span>成本敏感性：{{ fmtPct(row.sensitivity) }}</span><span>单调性 Spearman：{{ fmtNum3(row.monoSpearman) }}</span><span>Top-Bottom Spread：{{ fmtPct(row.topBottomSpread) }}</span><span>概念漂移：{{ row.conceptDrift === true ? '是' : row.conceptDrift === false ? '否' : fmtNum2(row.weightedPsi) }}</span><span>Shadow Mode：{{ (row.shadowMode ?? (row.gatePassed === false)) ? '启用（影子评估）' : '关闭' }}</span></div></template></el-table-column>
+              <el-table-column type="expand"><template #default="{ row }"><div class="ml-eval-expand mono"><span>净Top5/10超额：{{ fmtPct(row.netTop5Excess ?? row.netTop5ExcessPct) }} / {{ fmtPct(row.netTop10Excess ?? row.netTop10ExcessPct) }}</span><span>最大回撤：{{ fmtMaxDrawdown(row.maxDrawdown) }}</span><span>成交率：{{ fmtFillRate(row.fillRate) }}</span><span>PIT 校验：{{ row.pitVerified === true ? '通过' : row.pitVerified === false ? '失败' : '--' }}</span><span>成本敏感性：{{ fmtSensitivity(row.sensitivity) }}</span><span>单调性 Spearman：{{ fmtNum3(row.monoSpearman) }}</span><span>Top-Bottom Spread：{{ fmtPct(row.topBottomSpread) }}</span><span>概念漂移：{{ row.conceptDrift === true ? '是' : row.conceptDrift === false ? '否' : fmtNum2(row.weightedPsi) }}</span><span>Shadow Mode：{{ (row.shadowMode ?? (row.gatePassed === false)) ? '启用（影子评估）' : '关闭' }}</span></div></template></el-table-column>
               <el-table-column label="市场/周期" width="110">
                 <template #default="{ row }"><span class="mono">{{ marketLabel(row.market) }} · {{ row.horizon }}D</span></template>
               </el-table-column>
@@ -145,8 +144,8 @@
                 </template>
               </el-table-column>
               <el-table-column label="净Top5/10超额" width="150" align="right"><template #default="{ row }">{{ fmtPct(row.netTop5Excess ?? row.netTop5ExcessPct) }} / {{ fmtPct(row.netTop10Excess ?? row.netTop10ExcessPct) }}</template></el-table-column>
-              <el-table-column label="回撤/成交率" width="130" align="right"><template #default="{ row }">{{ fmtPct(row.maxDrawdown) }} / {{ fmtPct(row.fillRate) }}</template></el-table-column>
-              <el-table-column label="PIT / 成本" width="125" align="center"><template #default="{ row }"><el-tag size="small" :type="row.pitVerified === false ? 'danger' : row.pitVerified === true ? 'success' : 'info'">PIT {{ row.pitVerified === false ? '失败' : row.pitVerified === true ? '通过' : '--' }}</el-tag><span> {{ fmtPct(row.sensitivity) }}</span></template></el-table-column>
+              <el-table-column label="回撤/成交率" width="140" align="right"><template #default="{ row }"><span class="mono">{{ fmtMaxDrawdown(row.maxDrawdown) }} / {{ fmtFillRate(row.fillRate) }}</span></template></el-table-column>
+              <el-table-column label="PIT / 成本敏感性" min-width="220" show-overflow-tooltip><template #default="{ row }"><el-tag size="small" :type="row.pitVerified === false ? 'danger' : row.pitVerified === true ? 'success' : 'info'">PIT {{ row.pitVerified === false ? '失败' : row.pitVerified === true ? '通过' : '--' }}</el-tag><span class="mono"> {{ fmtSensitivity(row.sensitivity) }}</span></template></el-table-column>
               <el-table-column label="单调性 / 漂移" width="160" align="right"><template #default="{ row }">{{ fmtNum3(row.monoSpearman) }} / {{ fmtPct(row.topBottomSpread) }} · {{ row.conceptDrift ? '有漂移' : fmtNum2(row.weightedPsi) }}</template></el-table-column>
               <el-table-column label="影子模式" width="90" align="center"><template #default="{ row }"><el-tag v-if="row.shadowMode ?? (row.gatePassed === false)" size="small" type="warning">Shadow</el-tag><span v-else>--</span></template></el-table-column>
               <el-table-column label="门控状态" min-width="200" show-overflow-tooltip>
@@ -310,7 +309,7 @@
             <el-tag v-if="rowMlProbText(row)" size="small" type="success" effect="plain">胜率 {{ rowMlProbText(row) }}</el-tag>
             <span class="pk-score">选股分 <b class="mono">{{ row.pickScore ?? '--' }}</b></span>
           </div>
-          <p v-if="row.summary" class="pk-sum" @click="openDetail(row)">{{ row.summary }}</p>
+          <p v-if="row.summary" class="pk-sum" @click="openDetail(row)">{{ cleanCitationText(row.summary) }}</p>
           <div class="pk-acts">
             <el-button size="small" @click="goKline(row)">K线</el-button>
             <el-button size="small" @click="goDetail(row)">详情</el-button>
@@ -372,11 +371,11 @@
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="ML 区间 / 不确定度" width="190" align="center"><template #default="{ row }"><span class="mono">{{ fmtNum(mlForRow(row)?.predCiLow) }} ~ {{ fmtNum(mlForRow(row)?.predCiHigh) }}</span><el-tag v-if="mlForRow(row)?.predUncertainty != null" size="small" type="warning" effect="plain">不确定度 {{ fmtNum2(mlForRow(row).predUncertainty) }}</el-tag></template></el-table-column>
-        <el-table-column label="新信号" width="190"><template #default="{ row }"><el-tag v-if="smartMoneyFor(row)?.smartMoneyScore != null" size="small" type="success">聪明钱 {{ smartMoneyFor(row).smartMoneyScore }}</el-tag><el-tag v-if="microFor(row)?.microScore != null" size="small" type="warning">微观 {{ microFor(row).microScore }}</el-tag><el-tag v-if="(row.piotroskiFScore ?? row.fScore ?? row.metrics?.fScore) != null" size="small" type="info">F-Score {{ row.piotroskiFScore ?? row.fScore ?? row.metrics?.fScore }}</el-tag><span v-if="!hasPhase5RowSignal(row)">--</span></template></el-table-column>
+        <el-table-column label="ML 区间 / 不确定度" width="210" align="center"><template #default="{ row }"><span class="mono">{{ fmtCiRange(mlForRow(row)) }}</span><el-tag v-if="mlForRow(row)?.predUncertainty != null" size="small" type="warning" effect="plain" style="margin-left: 4px">不确定度 {{ fmtNum2(mlForRow(row).predUncertainty) }}</el-tag></template></el-table-column>
+        <el-table-column label="新信号" min-width="200"><template #default="{ row }"><div class="signal-tags"><el-tag v-if="smartMoneyFor(row)?.smartMoneyScore != null" size="small" type="success">聪明钱 {{ fmtNum1(smartMoneyFor(row).smartMoneyScore) }}</el-tag><el-tag v-if="microFor(row)?.microScore != null" size="small" type="warning">微观 {{ fmtNum1(microFor(row).microScore) }}</el-tag><el-tag v-if="rowFScore(row) != null" size="small" type="info">F-Score {{ rowFScore(row) }}</el-tag><span v-if="!hasPhase5RowSignal(row)">--</span></div></template></el-table-column>
         <el-table-column prop="summary" label="摘要" min-width="220" show-overflow-tooltip>
           <template #default="{ row }">
-            <el-button link type="primary" @click="openDetail(row)">{{ row.summary || '查看' }}</el-button>
+            <el-button link type="primary" @click="openDetail(row)">{{ cleanCitationText(row.summary) || '查看' }}</el-button>
           </template>
         </el-table-column>
         <el-table-column label="操作" width="200" align="center" fixed="right">
@@ -398,7 +397,7 @@
           show-icon
           :closable="false"
           class="mb16"
-          :title="detail.riskWarning || '触发负面舆情风控降级'"
+          :title="dedupeWarningText(detail.riskWarning) || '触发负面舆情风控降级'"
         />
         <el-alert
           v-if="detail.aiDegraded"
@@ -409,19 +408,19 @@
           :title="`AI A/B 增量Alpha为负已降级：推荐保持纯规则「${detail.ruleRecommendation || detail.recommendation}」`"
         />
         <p><b>建议</b> {{ detail.recommendation }} · {{ detail.stance }} · 置信度 {{ detail.confidence ?? '--' }}</p>
-        <p><b>综合</b> {{ detail.summary || '--' }}</p>
-        <p><b>指标</b> {{ detail.indicatorReview || '--' }}</p>
-        <p><b>舆情</b> {{ detail.sentimentReview || '--' }}</p>
-        <p><b>操作</b> {{ detail.operationAdvice || '--' }}</p>
-        <p><b>风险</b> {{ detail.riskWarning || '--' }}</p>
+        <p><b>综合</b> {{ cleanCitationText(detail.summary) || '--' }}</p>
+        <p><b>指标</b> {{ cleanCitationText(detail.indicatorReview) || '--' }}</p>
+        <p><b>舆情</b> {{ cleanCitationText(detail.sentimentReview) || '--' }}</p>
+        <p><b>操作</b> {{ cleanCitationText(detail.operationAdvice) || '--' }}</p>
+        <p><b>风险</b> {{ dedupeWarningText(detail.riskWarning) || '--' }}</p>
         <div class="drawer-ml-box mb16">
           <div class="drawer-ml-title">ML 置信区间与新信号</div>
           <div class="drawer-ml-grid mono">
-            <span>预测区间：{{ fmtNum(mlForRow(detail)?.predCiLow) }} ~ {{ fmtNum(mlForRow(detail)?.predCiHigh) }}</span>
+            <span>预测区间：{{ fmtCiRange(mlForRow(detail)) }}</span>
             <span>不确定度：{{ fmtNum2(mlForRow(detail)?.predUncertainty) }}</span>
-            <span>聪明钱：{{ smartMoneyFor(detail)?.smartMoneyScore ?? detail.smartMoneyScore ?? '--' }}</span>
-            <span>微观结构：{{ microFor(detail)?.microScore ?? detail.microScore ?? detail.microstructureScore ?? '--' }}</span>
-            <span>F-Score：{{ detail.piotroskiFScore ?? detail.fScore ?? detail.metrics?.fScore ?? '--' }}</span>
+            <span>聪明钱：{{ fmtNum1(smartMoneyFor(detail)?.smartMoneyScore ?? detail.smartMoneyScore) }}</span>
+            <span>微观结构：{{ fmtNum1(microFor(detail)?.microScore ?? detail.microScore ?? detail.microstructureScore) }}</span>
+            <span>F-Score：{{ rowFScore(detail) ?? '--' }}</span>
           </div>
         </div>
         <div v-if="detail.upcomingEarningsDate || detail.atrStopLoss != null || detail.atrTakeProfit1 != null || detail.rr20 != null" class="drawer-ml-box mb16">
@@ -450,7 +449,7 @@
             <span>融合分: <b>{{ fmtNum(detailMlMeta.ensembleScore) }}</b></span>
             <span>Ridge: {{ fmtNum(detailMlMeta.ridgeScore) }}</span>
             <span>LGBM: {{ fmtNum(detailMlMeta.lgbmScore) }}</span>
-            <span>校准胜率: <b>{{ detailMlMeta.calibratedProb != null ? (Number(detailMlMeta.calibratedProb) * 100).toFixed(1) + '%' : '--' }}</b></span>
+            <span>校准胜率: <b>{{ fmtRatioAsPct(detailMlMeta.calibratedProb, 1) }}</b></span>
             <span>预期5D超额: <b :class="chgClass(detailMlMeta.predExcessPct)">{{ fmtPct(detailMlMeta.predExcessPct) }}</b></span>
           </div>
         </div>
@@ -476,10 +475,18 @@
               {{ detail.debate.verdict || '裁决' }} · {{ detail.debate.confidence ?? '--' }}分
             </el-tag>
           </div>
+          <el-alert
+            v-if="detailHallucinationWarnings.length"
+            type="warning"
+            show-icon
+            :closable="false"
+            class="mb8"
+            :title="detailHallucinationWarnings.join('；')"
+          />
           <div style="font-size: 12px; line-height: 1.55">
-            <div v-if="detail.debate.bull"><b>看多：</b>{{ detail.debate.bull.thesis }}</div>
-            <div v-if="detail.debate.bear"><b>看空：</b>{{ detail.debate.bear.thesis }}</div>
-            <div v-if="detail.debate.risk"><b>风控：</b>{{ detail.debate.risk.thesis }}</div>
+            <div v-if="detail.debate.bull"><b>看多：</b>{{ cleanCitationText(detail.debate.bull.thesis) }}</div>
+            <div v-if="detail.debate.bear"><b>看空：</b>{{ cleanCitationText(detail.debate.bear.thesis) }}</div>
+            <div v-if="detail.debate.risk"><b>风控：</b>{{ cleanCitationText(detail.debate.risk.thesis) }}</div>
           </div>
         </div>
         <p class="drawer-src">来源 {{ detail.aiDegraded ? '规则建议 + AI解释' : (detail.source === 'ai' ? 'AI 研判' : '规则打分') }}{{ latest.modelName ? ' · ' + latest.modelName : '' }}</p>
@@ -586,17 +593,37 @@ function smartMoneyFor(row) {
 function microFor(row) {
   return microstructureMap.value[signalKey(row)] || {}
 }
-function mlForRow(row) {
-  const key = signalKey(row)
-  const cached = mlPredMap.value[key] || {}
-  const ml = row?.ml || {}
+function resolveRowMl(row) {
+  if (!row) return null
+  const key = symbolKey(row.market, row.symbol)
+  const cached = mlPredMap.value[key] || null
+  const ml = row.ml && typeof row.ml === 'object' ? row.ml : null
+  if (!ml && !cached) return null
   return {
-    ...cached,
-    ...ml,
-    predCiLow: ml.mlCiLow ?? ml.predCiLow ?? cached.predCiLow,
-    predCiHigh: ml.mlCiHigh ?? ml.predCiHigh ?? cached.predCiHigh,
-    predUncertainty: ml.mlUncertainty ?? ml.predUncertainty ?? cached.predUncertainty
+    ...(cached || {}),
+    ...(ml || {}),
+    ensembleScore: ml?.mlEnsembleScore ?? ml?.ensembleScore ?? cached?.ensembleScore ?? null,
+    ridgeScore: ml?.mlRidgeScore ?? ml?.ridgeScore ?? cached?.ridgeScore ?? null,
+    lgbmScore: ml?.mlLgbmScore ?? ml?.lgbmScore ?? cached?.lgbmScore ?? null,
+    calibratedProb: ml?.mlCalibratedProb ?? ml?.calibratedProb ?? cached?.calibratedProb ?? null,
+    predExcessPct: ml?.mlPredExcess5d ?? ml?.predExcessPct ?? cached?.predExcessPct ?? null,
+    psiStatus: ml?.mlPsiStatus ?? ml?.psiStatus ?? cached?.psiStatus ?? '',
+    predCiLow: ml?.mlCiLow ?? ml?.predCiLow ?? cached?.predCiLow ?? null,
+    predCiHigh: ml?.mlCiHigh ?? ml?.predCiHigh ?? cached?.predCiHigh ?? null,
+    predUncertainty: ml?.mlUncertainty ?? ml?.predUncertainty ?? cached?.predUncertainty ?? null,
+    shap: ml?.shap ?? cached?.shap ?? null
   }
+}
+function mlForRow(row) {
+  return resolveRowMl(row) || {}
+}
+function rowFScore(row) {
+  if (!row) return null
+  if (row.metrics?.hasQualityMetrics === false) return null
+  const raw = row.piotroskiFScore ?? row.fScore ?? row.metrics?.piotroskiFScore ?? row.metrics?.fScore
+  if (raw == null || raw === '') return null
+  const n = Number(raw)
+  return Number.isFinite(n) ? n : null
 }
 function hasPhase5RowSignal(row) {
   return Boolean(
@@ -604,9 +631,7 @@ function hasPhase5RowSignal(row) {
     microFor(row)?.microScore != null ||
     row.smartMoneyScore != null ||
     row.microScore != null ||
-    row.piotroskiFScore != null ||
-    row.fScore != null ||
-    row.metrics?.fScore != null
+    rowFScore(row) != null
   )
 }
 const portfolioSummary = computed(() => latest.value?.portfolio || latest.value?.runs?.find((run) => run?.portfolio)?.portfolio || null)
@@ -651,6 +676,19 @@ const tableTitle = computed(() => {
   return `${parts.join('｜')} · 共 ${n} 只`
 })
 
+function normalizeMoodSessionStatus(m, sess) {
+  const raw = sess?.status || (sess?.open ? '交易中' : '休市')
+  if (raw !== '盘前') return raw
+  const local = String(sess?.localTime || '')
+  const matched = local.match(/(\d{1,2}):(\d{2})/)
+  if (!matched) return raw
+  const mins = Number(matched[1]) * 60 + Number(matched[2])
+  // A股/港股 09:00 前、美股 04:00 ET 前均为凌晨非交易时段，展示「休市」而非「盘前」
+  if ((m === 'CN' || m === 'HK') && mins < 540) return '休市'
+  if (m === 'US' && mins < 240) return '休市'
+  return raw
+}
+
 const marketCards = computed(() => {
   const sessions = mood.value.sessions || {}
   const sent = mood.value.sentiment || {}
@@ -670,12 +708,52 @@ const marketCards = computed(() => {
       label: marketLabel(m),
       open: !!sess.open,
       sentCls: dirClass(dirMap[m]),
-      statusText: sess.status || (sess.open ? '交易中' : '休市'),
+      statusText: normalizeMoodSessionStatus(m, sess),
       localTime: sess.localTime,
       sentText: score === undefined || score === null ? '--' : `${dirMap[m] || ''} ${Number(score).toFixed(0)}`.trim(),
       indexText
     }
   })
+})
+
+function cleanCitationText(text) {
+  if (!text) return ''
+  return String(text)
+    .replace(/\s*\[src\d+\]/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
+function dedupeWarningText(text) {
+  if (!text) return ''
+  const parts = String(text)
+    .split(/[；;\n]+/)
+    .map(part => cleanCitationText(part))
+    .filter(Boolean)
+  const seen = new Set()
+  const unique = []
+  for (const part of parts) {
+    if (seen.has(part)) continue
+    seen.add(part)
+    unique.push(part)
+  }
+  return unique.join('；')
+}
+
+const detailHallucinationWarnings = computed(() => {
+  const raw = detail.value?.debate?.hallucinationWarnings
+  if (!Array.isArray(raw) || !raw.length) return []
+  const riskText = dedupeWarningText(detail.value?.riskWarning)
+  const seen = new Set()
+  const out = []
+  for (const item of raw) {
+    const clean = cleanCitationText(item)
+    if (!clean || seen.has(clean)) continue
+    if (riskText && riskText.includes(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+  }
+  return out.slice(0, 3)
 })
 
 // A 股习惯：利多/偏多 红（up），利空/偏空 绿（down）
@@ -694,11 +772,70 @@ function fmtNum(v) {
   const n = Number(v)
   return Number.isFinite(n) ? n.toFixed(2) : '--'
 }
+function fmtNum1(v) {
+  if (v == null || v === '') return '--'
+  const n = Number(v)
+  return Number.isFinite(n) ? n.toFixed(1) : '--'
+}
 function fmtPct(v) {
   if (v == null || v === '') return '--'
   const n = Number(v)
   if (!Number.isFinite(n)) return '--'
   return `${n > 0 ? '+' : ''}${n.toFixed(2)}%`
+}
+function fmtMaxDrawdown(v) {
+  if (v == null || v === '' || typeof v === 'boolean') return '--'
+  const n = Number(v)
+  if (!Number.isFinite(n)) return '--'
+  return fmtRatioAsPct(Math.abs(n), 2)
+}
+function fmtFillRate(v) {
+  return fmtRatioAsPct(v, 1)
+}
+function fmtSensitivity(v) {
+  if (v == null || v === '') return '--'
+  let obj = v
+  if (typeof obj === 'string') {
+    const trimmed = obj.trim()
+    if (!trimmed) return '--'
+    const asNum = Number(trimmed)
+    if (Number.isFinite(asNum)) return fmtPct(asNum)
+    try { obj = JSON.parse(trimmed) } catch { return trimmed }
+  }
+  if (typeof obj === 'number') return fmtPct(obj)
+  if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+    const preferred = ['0.75x', '1.00x', '1.0x', '1.25x']
+    const keys = [
+      ...preferred.filter(k => Object.prototype.hasOwnProperty.call(obj, k)),
+      ...Object.keys(obj).filter(k => !preferred.includes(k))
+    ]
+    const parts = []
+    for (const k of keys) {
+      const val = Number(obj[k])
+      if (Number.isFinite(val)) parts.push(`${k} ${fmtPct(val)}`)
+    }
+    return parts.length ? parts.join(' / ') : '--'
+  }
+  return '--'
+}
+function fmtCiRange(ml) {
+  const low = ml?.predCiLow
+  const high = ml?.predCiHigh
+  if (low == null && high == null) return '--'
+  return `${fmtPct(low)} ~ ${fmtPct(high)}`
+}
+function aiAbStatus(ab) {
+  if (ab?.aiDegraded) {
+    return { type: 'danger', effect: 'dark', text: '已降级为仅解释', negative: true }
+  }
+  const d = Number(ab?.deltaAlpha)
+  if (ab?.deltaAlpha != null && Number.isFinite(d) && d < 0) {
+    return { type: 'danger', effect: 'plain', text: '增量负向', negative: true }
+  }
+  if (ab?.deltaAlpha == null || !Number.isFinite(d) || d === 0) {
+    return { type: 'info', effect: 'plain', text: '增量中性', negative: false }
+  }
+  return { type: 'success', effect: 'plain', text: '增量有效', negative: false }
 }
 function fmtRiskPct(v) {
   return fmtRatioAsPct(v, 1)
@@ -852,13 +989,21 @@ function onMarketChange() {
   loadDebateAB()
   loadPhase5Signals()
   if (loadedTabs.perf || insightTab.value === 'perf') loadPerformanceAndAttribution(true)
-  if (loadedTabs.ml || insightTab.value === 'ml') loadMlAndAb(true)
+  // ML 监控接口为全市场聚合数据，切市场在前端过滤，避免重复触发 3-4s 慢接口
+  if (insightTab.value === 'ml') {
+    if (!loadedTabs.ml) loadMlAndAb(false)
+    else nextTick(renderMlTrend)
+  }
 }
 
-async function loadAll() {
+async function loadAll(force = false) {
   await loadDates()
   await Promise.allSettled([loadMood(), loadLatest(), loadDebateAB(), loadPhase5Signals()])
-  onInsightTabChange(insightTab.value)
+  if (force && insightTab.value === 'ml') {
+    loadMlAndAb(true)
+  } else {
+    onInsightTabChange(insightTab.value)
+  }
 }
 
 async function refreshMood() {
@@ -986,39 +1131,34 @@ const shapChartRef = ref(null)
 const mlTrendRef = ref(null)
 let mlTrendChart = null
 const mlEvalRows = ref([])
-const mlTrendRows = ref([])
+const mlTrendRaw = ref([])
 const performanceRows = ref([])
 const attributionRows = ref([])
 const aiAbRows = ref([])
 const debateABRows = ref([])
 const mlPredMap = ref({})
+let mlInflightPromise = null
 
 const mlEvalFiltered = computed(() => {
   const m = market.value
   return mlEvalRows.value.filter((r) => !m || r.market === m)
 })
+const mlTrendRows = computed(() => {
+  const m = market.value
+  return mlTrendRaw.value
+    .filter((row) => {
+      const model = row.modelName || row.model
+      return (!m || row.market === m) &&
+        (Number(row.horizon || row.days || 5) === 5) &&
+        (!model || model === 'ensemble')
+    })
+    .sort((a, b) => String(a.asOf || a.tradeDate || '').localeCompare(String(b.asOf || b.tradeDate || '')))
+})
 const aiAbFiltered = computed(() => {
   const m = market.value
   return aiAbRows.value.filter((r) => !m || r.market === m)
 })
-const detailMlMeta = computed(() => {
-  const d = detail.value
-  if (!d) return null
-  const key = symbolKey(d.market, d.symbol)
-  const pred = mlPredMap.value[key]
-  if (pred) return pred
-  if (d.ml && typeof d.ml === 'object') {
-    return {
-      ensembleScore: d.ml.mlEnsembleScore,
-      ridgeScore: d.ml.mlRidgeScore,
-      lgbmScore: d.ml.mlLgbmScore,
-      calibratedProb: d.ml.mlCalibratedProb,
-      predExcessPct: d.ml.mlPredExcess5d,
-      psiStatus: d.ml.mlPsiStatus
-    }
-  }
-  return null
-})
+const detailMlMeta = computed(() => resolveRowMl(detail.value))
 const detailShap = computed(() => detailMlMeta.value?.shap || null)
 const detailAttribution = computed(() => {
   const raw = detail.value?.attribution
@@ -1037,14 +1177,18 @@ const detailAttribution = computed(() => {
 })
 
 function rowMlProbText(row) {
-  if (!row) return ''
-  const key = symbolKey(row.market, row.symbol)
-  const p = row.ml?.mlCalibratedProb ?? mlPredMap.value[key]?.calibratedProb
+  const meta = resolveRowMl(row)
+  const p = meta?.calibratedProb
   const n = Number(p)
-  return Number.isFinite(n) && n > 0 ? `${(n * 100).toFixed(0)}%` : ''
+  return Number.isFinite(n) && n > 0 ? fmtRatioAsPct(n, 1) : ''
 }
 function mlModelText(name) {
-  return { ensemble: '融合(Ridge+LGBM)', lgbm_ranker: 'LightGBM Ranker', ridge: '时间衰减 Ridge' }[name] || name || '--'
+  return {
+    ensemble: '融合(Ridge+LGBM)',
+    lgbm_ranker: 'LightGBM Ranker',
+    lgbm_regressor: 'LightGBM 回归',
+    ridge: '时间衰减 Ridge'
+  }[name] || name || '--'
 }
 function psiTagType(st) {
   if (st === 'drift') return 'danger'
@@ -1067,43 +1211,42 @@ function fmtNum3(v) {
 
 async function loadMlAndAb(force = false) {
   if (loadedTabs.ml && !force) return
+  if (mlInflightPromise && !force) return mlInflightPromise
   const { isLatest } = mlReq.next()
   mlLoading.value = true
   mlError.value = ''
-  try {
-    const [evalRes, abRes, predRes, trendRes] = await Promise.all([
-      getAlgoMlEval(),
-      getAlgoAiAb(),
-      getAlgoMlPredictions({ horizon: 5, limit: 100 }),
-      getAlgoMlEvalTrend().catch(() => ({ data: [] }))
-    ])
-    if (!isLatest()) return
-    mlEvalRows.value = Array.isArray(evalRes?.data) ? evalRes.data : evalRes?.data?.items || []
-    aiAbRows.value = Array.isArray(abRes?.data) ? abRes.data : []
-    const trendItems = Array.isArray(trendRes?.data?.items) ? trendRes.data.items : Array.isArray(trendRes?.data) ? trendRes.data : []
-    mlTrendRows.value = trendItems
-      .filter((row) => {
-        const model = row.modelName || row.model
-        return (!market.value || row.market === market.value) &&
-          (Number(row.horizon || row.days || 5) === 5) &&
-          (!model || model === 'ensemble')
-      })
-      .sort((a, b) => String(a.asOf || a.tradeDate || '').localeCompare(String(b.asOf || b.tradeDate || '')))
-    nextTick(renderMlTrend)
-    const map = {}
-    for (const p of (Array.isArray(predRes?.data) ? predRes.data : [])) {
-      if (p?.symbol) {
-        map[symbolKey(p.market, p.symbol)] = p
+  const task = (async () => {
+    try {
+      const [evalRes, abRes, predRes, trendRes] = await Promise.all([
+        getAlgoMlEval(),
+        getAlgoAiAb(),
+        getAlgoMlPredictions({ horizon: 5, limit: 100 }),
+        getAlgoMlEvalTrend().catch(() => ({ data: [] }))
+      ])
+      if (!isLatest()) return
+      mlEvalRows.value = Array.isArray(evalRes?.data) ? evalRes.data : evalRes?.data?.items || []
+      aiAbRows.value = Array.isArray(abRes?.data) ? abRes.data : []
+      const trendItems = Array.isArray(trendRes?.data?.items) ? trendRes.data.items : Array.isArray(trendRes?.data) ? trendRes.data : []
+      mlTrendRaw.value = trendItems
+      nextTick(renderMlTrend)
+      const map = {}
+      for (const p of (Array.isArray(predRes?.data) ? predRes.data : [])) {
+        if (p?.symbol) {
+          map[symbolKey(p.market, p.symbol)] = p
+        }
       }
+      mlPredMap.value = map
+      loadedTabs.ml = true
+    } catch (err) {
+      if (!isLatest() || isCanceledError(err)) return
+      mlError.value = err?.message || '接口请求失败'
+    } finally {
+      if (mlInflightPromise === task) mlInflightPromise = null
+      if (isLatest()) mlLoading.value = false
     }
-    mlPredMap.value = map
-    loadedTabs.ml = true
-  } catch (err) {
-    if (!isLatest() || isCanceledError(err)) return
-    mlError.value = err?.message || '接口请求失败'
-  } finally {
-    if (isLatest()) mlLoading.value = false
-  }
+  })()
+  mlInflightPromise = task
+  return task
 }
 async function loadDebateAB() {
   const { isLatest } = debateReq.next()
@@ -1164,12 +1307,28 @@ async function loadPerformanceAndAttribution(force = false) {
   perfLoading.value = false
 }
 function renderMlTrend() {
-  if (!mlTrendRef.value || !mlTrendRows.value.length) return
-  if (!mlTrendChart || mlTrendChart.isDisposed?.() || mlTrendChart.getDom?.() !== mlTrendRef.value) mlTrendChart = echarts.init(mlTrendRef.value)
+  if (!mlTrendRows.value.length) {
+    if (mlTrendChart && !mlTrendChart.isDisposed?.()) {
+      mlTrendChart.dispose()
+      mlTrendChart = null
+    }
+    return
+  }
+  if (!mlTrendRef.value || mlTrendRef.value.clientWidth <= 0 || mlTrendRef.value.clientHeight <= 0) return
+  if (!mlTrendChart || mlTrendChart.isDisposed?.() || mlTrendChart.getDom?.() !== mlTrendRef.value) {
+    if (mlTrendChart && !mlTrendChart.isDisposed?.()) mlTrendChart.dispose()
+    mlTrendChart = echarts.init(mlTrendRef.value)
+  } else {
+    mlTrendChart.resize()
+  }
   const rows = mlTrendRows.value
   const dates = rows.map(row => row.asOf || row.tradeDate || row.evalDate || row.date || '')
   mlTrendChart.setOption({ tooltip: { trigger: 'axis' }, legend: { data: ['净Top5超额', '净Top10超额'] }, grid: { left: 55, right: 20, top: 30, bottom: 30 }, xAxis: { type: 'category', data: dates }, yAxis: { type: 'value', axisLabel: { formatter: '{value}%' } }, series: [{ name: '净Top5超额', type: 'line', smooth: true, data: rows.map(row => row.netTop5ExcessPct ?? row.netTop5Excess ?? null) }, { name: '净Top10超额', type: 'line', smooth: true, data: rows.map(row => row.netTop10ExcessPct ?? row.netTop10Excess ?? null) }] }, true)
 }
+
+watch(mlTrendRows, () => {
+  if (insightTab.value === 'ml') nextTick(renderMlTrend)
+})
 
 onMounted(() => { loadAll() })
 onBeforeUnmount(() => {
@@ -1254,8 +1413,11 @@ onBeforeUnmount(() => {
   padding: 8px 12px; border-radius: 10px; background: var(--el-fill-color-light);
   border: 1px solid var(--el-border-color-lighter); font-size: 12px;
   &.degraded { border-color: var(--el-color-danger-light-5); background: var(--el-color-danger-light-9); }
+  &.negative { border-color: var(--el-color-danger-light-7); background: var(--el-color-danger-light-9); }
   .ab-mkt { font-weight: 600; color: var(--el-text-color-primary); }
 }
+.signal-tags { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.mb8 { margin-bottom: 8px; }
 .drawer-ml-box {
   padding: 10px 12px; border-radius: 10px; background: var(--el-fill-color-light);
   border: 1px solid var(--el-border-color-lighter);

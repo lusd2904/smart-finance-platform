@@ -244,7 +244,7 @@ func (s *Server) ReadmodelOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil || snapshot == nil {
-		Success(w, map[string]interface{}{
+		fallback := map[string]interface{}{
 			"configured": false,
 			"message":    "量化读模型暂不可用，长桥服务或密钥未配置",
 			"asset": map[string]interface{}{
@@ -252,8 +252,24 @@ func (s *Server) ReadmodelOverview(w http.ResponseWriter, r *http.Request) {
 				"availableCash": nil, "currency": nil,
 			},
 			"position": map[string]interface{}{"count": 0, "positions": []interface{}{}},
-		})
+		}
+		if s.DB != nil {
+			if scan, serr := s.DB.FactorSnapshotOverview(r.Context(), 80); serr == nil && scan != nil {
+				fallback["factorScan"] = scan
+				fallback["refreshTime"] = scan["asOf"]
+				fallback["source"] = "db_snapshot"
+			}
+		}
+		Success(w, fallback)
 		return
+	}
+	if snapshot["factorScan"] == nil && s.DB != nil {
+		if scan, serr := s.DB.FactorSnapshotOverview(r.Context(), 80); serr == nil && scan != nil {
+			snapshot["factorScan"] = scan
+			if snapshot["refreshTime"] == nil || snapshot["refreshTime"] == "" {
+				snapshot["refreshTime"] = scan["asOf"]
+			}
+		}
 	}
 	Success(w, snapshot)
 }

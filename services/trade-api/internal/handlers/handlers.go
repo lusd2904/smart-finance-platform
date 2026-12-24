@@ -153,11 +153,17 @@ func (s *Server) SubmitOrder(w http.ResponseWriter, r *http.Request) {
 	if market == "" {
 		_, market = tradeexec.ParseSymbolMarket(symbol, "US")
 	}
+	side := str(body["side"])
+	orderType := strOr(body["orderType"], "LO")
+	if vmsg := tradeexec.ValidateOrderInputWithMarket(symbol, market, side, qty, orderType, price, hasPrice); vmsg != "" {
+		response.Error(w, vmsg)
+		return
+	}
 	data, err := s.Trade.SubmitManualOrder(r.Context(), userID(r), service.SubmitInput{
 		Symbol:        symbol,
-		Side:          str(body["side"]),
+		Side:          side,
 		Quantity:      qty,
-		OrderType:     strOr(body["orderType"], "LO"),
+		OrderType:     orderType,
 		Price:         price,
 		HasPrice:      hasPrice,
 		Market:        market,

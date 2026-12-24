@@ -1065,7 +1065,12 @@ func (s *Service) runStockPickMarket(ctx context.Context, spec pickSpec) (_ map[
 		if sig, ok := p5Signals[pickSymbolKey(mkt, cand.Symbol)]; ok {
 			metricsObj["sentMom"], metricsObj["sentAcc"], metricsObj["disagreement"] = sig.SentMom, sig.SentAcc, sig.Disagreement
 			metricsObj["anomalyType"], metricsObj["clv"], metricsObj["chipZ"], metricsObj["newsResonance"] = sig.AnomalyType, sig.CLV, sig.ChipZ, sig.NewsResonance
-			metricsObj["piotroskiFScore"], metricsObj["accruals"] = sig.PiotroskiFScore, sig.Accruals
+			if sig.HasQualityMetrics {
+				metricsObj["piotroskiFScore"], metricsObj["accruals"] = sig.PiotroskiFScore, sig.Accruals
+			} else {
+				metricsObj["piotroskiFScore"] = nil
+				metricsObj["accruals"] = nil
+			}
 			metricsObj["microScore"], metricsObj["openCloseDiv"], metricsObj["vwapDevPct"] = sig.MicroScore, sig.OpenCloseDiv, sig.VWAPDevPct
 			metricsObj["smartMoneyScore"], metricsObj["insiderBuyCount30d"] = sig.SmartMoneyScore, sig.InsiderBuyCount30d
 			metricsObj["filingChangeScore"], metricsObj["riskToneDelta"] = sig.FilingChangeScore, sig.RiskToneDelta
@@ -1526,6 +1531,7 @@ func (s *Service) replaceStockPickItems(ctx context.Context, pickID int64, picke
 	queryNew := "INSERT INTO market_stock_pick_item (pick_id,rank_no,symbol,name,market,price,change_pct,factor_score,pick_score,`signal`,recommendation,stance,confidence,summary,indicator_review,sentiment_review,operation_advice,risk_warning,tags_json,source,factor_json,create_time,rule_recommendation,rule_stance,ai_degraded,pre_debate_recommendation,debate_verdict,debate_downgraded) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 	queryOld := "INSERT INTO market_stock_pick_item (pick_id,rank_no,symbol,name,market,price,change_pct,factor_score,pick_score,`signal`,recommendation,stance,confidence,summary,indicator_review,sentiment_review,operation_advice,risk_warning,tags_json,source,factor_json,create_time,rule_recommendation,rule_stance,ai_degraded) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 	for _, row := range picked {
+		sanitizePickRowCitations(row)
 		tagsJSON, _ := json.Marshal(row["tags"])
 		factorJSON, _ := json.Marshal(row["metrics"])
 		aiDegradedInt := 0
@@ -1685,4 +1691,26 @@ func pickP4GrossExposure(rows []map[string]interface{}) float64 {
 		total += floatFrom(rowMetrics(row)["targetWeight"])
 	}
 	return math.Round(total*10000) / 10000
+}
+
+func sanitizePickRowCitations(row map[string]interface{}) {
+	if row == nil {
+		return
+	}
+	for _, key := range []string{"reason", "summary", "indicatorReview", "sentimentReview", "operationAdvice", "riskWarning", "debateVerdict"} {
+		if s, ok := row[key].(string); ok && s != "" {
+			row[key] = stripSourceCitations(s)
+		}
+	}
+	if metrics, ok := row["metrics"].(map[string]interface{}); ok && metrics != nil {
+		if d, ok := metrics["debate"].(DebateResult); ok {
+			metrics["debate"] = sanitizeDebateResultForDisplay(d)
+		}
+		if s, ok := metrics["debateVerdict"].(string); ok && s != "" {
+			metrics["debateVerdict"] = stripSourceCitations(s)
+		}
+		if s, ok := metrics["debateRiskNote"].(string); ok && s != "" {
+			metrics["debateRiskNote"] = stripSourceCitations(s)
+		}
+	}
 }

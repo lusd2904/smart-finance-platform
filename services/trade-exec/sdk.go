@@ -542,7 +542,7 @@ func (s *SDKBroker) SubmitOrder(ctx context.Context, creds Creds, req SubmitReq)
 		}
 	}
 	hasPrice := price > 0
-	if msg := ValidateOrderInput(req.Symbol, req.Side, req.Quantity, ot, price, hasPrice); msg != "" {
+	if msg := ValidateOrderInputWithMarket(req.Symbol, realMarket, req.Side, req.Quantity, ot, price, hasPrice); msg != "" {
 		return SubmitResult{Configured: true, OK: false, Message: msg}
 	}
 	// FIX 2026-11-22 (T7): 数量必须为不小于 1 且不超过合理上限的整数，防止浮点截断与 uint64 溢出。

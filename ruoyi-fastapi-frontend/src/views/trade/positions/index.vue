@@ -2,7 +2,20 @@
   <div class="app-container">
     <div class="page-hero"><div><h2>持仓</h2><p>长桥真实持仓（需配置凭证）</p></div>
       <el-button type="primary" :loading="loading" @click="load">刷新</el-button></div>
-    <el-alert v-if="msg" :title="msg" type="info" show-icon class="mb16"/>
+    <el-alert
+      v-if="brokerAuthExpired"
+      type="error"
+      show-icon
+      :closable="false"
+      class="mb16"
+      :title="msg || '长桥 Access Token 已过期（401003），行情推送已暂停'"
+    >
+      <template #default>
+        <el-button link type="primary" size="small" @click="$router.push('/trade/account/longbridge')">前往更新长桥凭据</el-button>
+        <el-button link type="primary" size="small" @click="load">重试</el-button>
+      </template>
+    </el-alert>
+    <el-alert v-else-if="msg" :title="msg" type="info" show-icon class="mb16"/>
     <el-table v-loading="loading" :data="list" stripe empty-text="暂无持仓">
       <el-table-column prop="symbol" label="代码" width="120"/>
       <el-table-column prop="symbolName" label="名称" min-width="140"/>
@@ -59,9 +72,10 @@
 </template>
 <script setup name="TradePositions">
 import { getTradePositionExitStates, getTradePositions } from '@/api/trade'
+import { isBrokerAuthExpiredError } from '@/utils/request'
 import { getQuotesHub } from '@/composables/useMarketQuotesWs'
 import { mergePositionExitStates, updatePositionExitDistance } from '@/utils/positionExitHelper'
-const loading=ref(false); const list=ref([]); const msg=ref('')
+const loading=ref(false); const list=ref([]); const msg=ref(''); const brokerAuthExpired=ref(false)
 let unsubQuotes=null
 function posPair(row){
   const raw=String((row&&row.symbol)||'').toUpperCase()
@@ -103,16 +117,18 @@ async function load(){
   loading.value=true
   try{
     const [res, exitRes]=await Promise.all([getTradePositions(), getTradePositionExitStates().catch(()=>({data:{items:[]}}))]); const d=res.data||{}
+    brokerAuthExpired.value=false
     list.value=mergePositionExitStates(d.positions||[], exitRes.data?.items||[]); msg.value=d.message||(d.configured===false?'未配置长桥凭证':'')
     syncQuoteSub()
   } catch(err){
     list.value=[]
+    brokerAuthExpired.value=isBrokerAuthExpiredError(err)
     msg.value=err?.message||'持仓加载失败，请检查长桥凭据后重试'
     dropQuoteSub()
   } finally { loading.value=false }
 }
 onMounted(load)
-onActivated(syncQuoteSub)
+onActivated(()=>{ if(!brokerAuthExpired.value) syncQuoteSub() })
 onDeactivated(dropQuoteSub)
 onBeforeUnmount(dropQuoteSub)
 </script>

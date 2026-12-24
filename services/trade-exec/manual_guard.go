@@ -61,6 +61,12 @@ func EvaluateManualOrder(
 	if mkt == "" {
 		mkt = "US"
 	}
+	if math.IsNaN(in.Quantity) || math.IsInf(in.Quantity, 0) || in.Quantity < 1 || in.Quantity > 1e9 || in.Quantity != math.Trunc(in.Quantity) {
+		return RejectManual("下单数量必须为 1 到 10^9 之间的正整数")
+	}
+	if math.IsNaN(in.Price) || math.IsInf(in.Price, 0) || in.Price < 0 {
+		return RejectManual("委托价格必须为非负有效数值")
+	}
 	// Fat-finger price collar: reject limit orders deviating > 15% from live reference price.
 	if lastPrice > 0 && in.Price > 0 {
 		dev := math.Abs(in.Price-lastPrice) / lastPrice
@@ -77,7 +83,13 @@ func EvaluateManualOrder(
 		if reason := SellBlockedReason(in.Quantity, avail); reason != "" {
 			return RejectManual(reason)
 		}
+		if IsCNMarket(mkt, code) && int64(in.Quantity)%100 != 0 && math.Abs(in.Quantity-avail) > 1e-6 {
+			return RejectManual("A 股卖出数量必须为 100 股的整数倍（一次性清仓全部可用碎股除外）")
+		}
 		return ManualEvalResult{OK: true, Blocked: false, Message: ""}
+	}
+	if IsCNMarket(mkt, code) && int64(in.Quantity)%100 != 0 {
+		return RejectManual("A 股买入数量必须为 100 股的整数倍")
 	}
 	// FIX 2026-11-22 (T8): 买单取不到实时参考价时无法做乌龙指校验，名义金额也会按用户报价低估，直接拒绝。
 	if lastPrice <= 0 {

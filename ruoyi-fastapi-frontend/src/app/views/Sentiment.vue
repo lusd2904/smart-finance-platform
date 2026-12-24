@@ -143,12 +143,14 @@ watch(
 }
 .sent-tab {
   min-height: 40px;
+  padding: 0 6px;
   border: 0;
   border-radius: 999px;
   background: transparent;
   color: #6b7280;
   font-size: 14px;
   font-weight: 600;
+  white-space: nowrap;
   &.active {
     background: #111827;
     color: #fff;
@@ -171,5 +173,8 @@ watch(
 .event-card .risk { flex: none; padding: 2px 7px; border-radius: 999px; background: #fee2e2; color: #b42318; }
 .event-impacts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .event-impacts button { min-height: 34px; padding: 0 9px; border: 1px solid #dbeafe; border-radius: 8px; background: #eff6ff; color: #1d4ed8; }
-@media (max-width: 420px) { .sent-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 420px) {
+  .sent-tabs { padding: 8px 8px; gap: 3px; }
+  .sent-tab { font-size: 13px; padding: 0 4px; }
+}
 </style>

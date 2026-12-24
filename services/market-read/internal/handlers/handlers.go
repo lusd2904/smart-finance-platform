@@ -302,10 +302,196 @@ func isValidBoardCategory(cat string) bool {
 	return allowedBoardCategories[strings.ToLower(strings.TrimSpace(cat))]
 }
 
-func normalizeBoardQuery(rawCategory, rawMarket, rawLite string) (category, market, lite, cacheKey string, cacheable bool) {
+func parseExcludeWarrants(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func isLowPriceWarrantRow(row map[string]interface{}) bool {
+	market := strings.ToUpper(strings.TrimSpace(fmt.Sprint(row["market"])))
+	if market != "US" {
+		return false
+	}
+	price := 0.0
+	hasPrice := false
+	for _, k := range []string{"price", "last", "close"} {
+		if v, ok := row[k]; ok && v != nil {
+			if f, ok := toFloat(v); ok {
+				price = f
+				hasPrice = true
+				break
+			}
+		}
+	}
+	if !hasPrice || price >= 1.0 {
+		return false
+	}
+	sym := strings.ToUpper(strings.TrimSpace(fmt.Sprint(row["symbol"])))
+	if idx := strings.IndexByte(sym, '.'); idx > 0 {
+		sym = sym[:idx]
+	}
+	name := strings.ToLower(strings.TrimSpace(fmt.Sprint(row["name"])))
+	if strings.Contains(name, "warrant") || strings.Contains(name, "权证") {
+		return true
+	}
+	if len(sym) >= 5 {
+		for _, suffix := range []string{"WW", "WS", "W", "R"} {
+			if strings.HasSuffix(sym, suffix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func toFloat(v interface{}) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case float32:
+		return float64(x), true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil
+	case string:
+		var f float64
+		if _, err := fmt.Sscanf(strings.TrimSpace(x), "%f", &f); err == nil {
+			return f, true
+		}
+	}
+	return 0, false
+}
+
+func filterWarrantsFromBoard(payload map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(payload))
+	for k, v := range payload {
+		out[k] = v
+	}
+	filterSlice := func(v interface{}) (interface{}, int, bool) {
+		switch list := v.(type) {
+		case []map[string]interface{}:
+			filtered := make([]map[string]interface{}, 0, len(list))
+			for _, row := range list {
+				if !isLowPriceWarrantRow(row) {
+					filtered = append(filtered, row)
+				}
+			}
+			return filtered, len(filtered), true
+		case []interface{}:
+			filtered := make([]interface{}, 0, len(list))
+			for _, item := range list {
+				if row, ok := item.(map[string]interface{}); ok && isLowPriceWarrantRow(row) {
+					continue
+				}
+				filtered = append(filtered, item)
+			}
+			return filtered, len(filtered), true
+		default:
+			return v, 0, false
+		}
+	}
+	if rows, n, ok := filterSlice(out["rows"]); ok {
+		out["rows"] = rows
+		out["count"] = n
+	}
+	if quotes, _, ok := filterSlice(out["quotes"]); ok {
+		out["quotes"] = quotes
+	}
+	return out
+}
+
+func parsePositiveInt(raw string) (int, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	var n int
+	if _, err := fmt.Sscanf(raw, "%d", &n); err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func paginateBoardRaw(raw json.RawMessage, pageNum, pageSize int) (json.RawMessage, bool) {
+	var payload map[string]interface{}
+	if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
+		return raw, false
+	}
+	paged := paginateBoardPayload(payload, pageNum, pageSize)
+	out, err := json.Marshal(paged)
+	if err != nil {
+		return raw, false
+	}
+	return json.RawMessage(out), true
+}
+
+func paginateBoardPayload(payload map[string]interface{}, pageNum, pageSize int) map[string]interface{} {
+	if pageSize <= 0 {
+		return payload
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+	if pageNum <= 0 {
+		pageNum = 1
+	}
+	out := make(map[string]interface{}, len(payload)+3)
+	for k, v := range payload {
+		out[k] = v
+	}
+	start := (pageNum - 1) * pageSize
+	sliceList := func(v interface{}) (interface{}, int, bool) {
+		switch list := v.(type) {
+		case []map[string]interface{}:
+			total := len(list)
+			if start >= total {
+				return []map[string]interface{}{}, total, true
+			}
+			end := start + pageSize
+			if end > total {
+				end = total
+			}
+			return list[start:end], total, true
+		case []interface{}:
+			total := len(list)
+			if start >= total {
+				return []interface{}{}, total, true
+			}
+			end := start + pageSize
+			if end > total {
+				end = total
+			}
+			return list[start:end], total, true
+		default:
+			return v, 0, false
+		}
+	}
+	if rows, total, ok := sliceList(out["rows"]); ok {
+		out["rows"] = rows
+		out["total"] = total
+		out["pageNum"] = pageNum
+		out["pageSize"] = pageSize
+		out["count"] = total
+	}
+	if quotes, _, ok := sliceList(out["quotes"]); ok {
+		out["quotes"] = quotes
+	}
+	return out
+}
+
+func normalizeBoardQuery(rawCategory, rawMarket, rawLite, rawExcludeWarrants string) (category, market, lite, cacheKey string, excludeWarrants, cacheable bool) {
 	category = strings.TrimSpace(rawCategory)
 	market = strings.ToUpper(strings.TrimSpace(rawMarket))
 	rawLite = strings.TrimSpace(rawLite)
+	excludeWarrants = parseExcludeWarrants(rawExcludeWarrants)
 	cacheable = true
 	if !allowedBoardMarkets[market] {
 		cacheable = false
@@ -322,8 +508,12 @@ func normalizeBoardQuery(rawCategory, rawMarket, rawLite string) (category, mark
 	if !isValidBoardCategory(category) {
 		cacheable = false
 	}
-	cacheKey = category + "|" + market + "|" + lite
-	return category, market, lite, cacheKey, cacheable
+	ew := "0"
+	if excludeWarrants {
+		ew = "1"
+	}
+	cacheKey = category + "|" + market + "|" + lite + "|" + ew
+	return category, market, lite, cacheKey, excludeWarrants, cacheable
 }
 
 func liteBoard(payload map[string]interface{}) map[string]interface{} {
@@ -358,12 +548,44 @@ func liteBoard(payload map[string]interface{}) map[string]interface{} {
 
 func (s *Server) BoardQuotes(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	category, market, lite, key, paramCacheable := normalizeBoardQuery(q.Get("category"), q.Get("market"), q.Get("lite"))
+	category, market, lite, key, excludeWarrants, paramCacheable := normalizeBoardQuery(q.Get("category"), q.Get("market"), q.Get("lite"), q.Get("excludeWarrants"))
+	pageNum, hasPageNum := parsePositiveInt(q.Get("pageNum"))
+	pageSize, hasPageSize := parsePositiveInt(q.Get("pageSize"))
+	wantPaginate := hasPageNum || hasPageSize
+	if wantPaginate {
+		if !hasPageNum {
+			pageNum = 1
+		}
+		if !hasPageSize {
+			pageSize = 50
+		}
+		if pageSize > 200 {
+			pageSize = 200
+		}
+	}
 	mem := s.boardCache()
+
+	reply := func(raw json.RawMessage, payload map[string]interface{}) bool {
+		if raw != nil {
+			if wantPaginate {
+				raw, _ = paginateBoardRaw(raw, pageNum, pageSize)
+			}
+			response.Success(w, raw)
+			return true
+		}
+		if payload != nil {
+			if wantPaginate {
+				payload = paginateBoardPayload(payload, pageNum, pageSize)
+			}
+			response.Success(w, payload)
+			return true
+		}
+		return false
+	}
 
 	if paramCacheable {
 		if raw, ok := mem.get(key); ok {
-			response.Success(w, raw)
+			reply(raw, nil)
 			return
 		}
 	}
@@ -378,6 +600,9 @@ func (s *Server) BoardQuotes(w http.ResponseWriter, r *http.Request) {
 		s.boardQuotesUncached(rec, loadCtx, category, market)
 		if rec.payload != nil && rec.cacheable {
 			payload := rec.payload
+			if excludeWarrants {
+				payload = filterWarrantsFromBoard(payload)
+			}
 			if lite == "1" {
 				payload = liteBoard(payload)
 			}
@@ -400,12 +625,7 @@ func (s *Server) BoardQuotes(w http.ResponseWriter, r *http.Request) {
 		raw, payload = load(r.Context())
 	}
 
-	if raw != nil {
-		response.Success(w, raw)
-		return
-	}
-	if payload != nil {
-		response.Success(w, payload)
+	if reply(raw, payload) {
 		return
 	}
 	response.Error(w, "看板读取失败")

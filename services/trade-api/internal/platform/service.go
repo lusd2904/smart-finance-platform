@@ -11,6 +11,7 @@ import (
 
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/influx"
 	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/queue"
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/timeutil"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 	"github.com/redis/go-redis/v9"
 )
@@ -25,15 +26,16 @@ const (
 )
 
 type Service struct {
-	Repo           *Repo
-	Influx         *influx.Client
-	Queue          *queue.Enqueuer
-	Broker         tradeexec.Broker
-	Redis          *redis.Client
-	BarkHTTPClient *http.Client
-	CredentialKey  string
-	JWTSecret      string
-	AppEnv         string
+	Repo             *Repo
+	Influx           *influx.Client
+	Queue            *queue.Enqueuer
+	Broker           tradeexec.Broker
+	Redis            *redis.Client
+	BarkHTTPClient   *http.Client
+	FeishuHTTPClient *http.Client
+	CredentialKey    string
+	JWTSecret        string
+	AppEnv           string
 }
 
 func (s *Service) ListNotifications(ctx context.Context, userID, limit int) ([]map[string]interface{}, error) {
@@ -210,14 +212,14 @@ func nullableFloat64(v sql.NullFloat64) interface{} {
 
 func formatSQLTime(v sql.NullTime) interface{} {
 	if v.Valid {
-		return v.Time.Format("2006-01-02 15:04:05")
+		return timeutil.FormatBeijing(v.Time)
 	}
 	return nil
 }
 
 func formatNullableTime(t sql.NullTime) string {
 	if t.Valid {
-		return t.Time.Format("2006-01-02 15:04:05")
+		return timeutil.FormatBeijing(t.Time)
 	}
 	return ""
 }

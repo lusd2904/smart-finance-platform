@@ -1,7 +1,9 @@
 package backtest
 
 import (
+	"encoding/json"
 	"math"
+	"strings"
 	"testing"
 	"time"
 )
@@ -69,8 +71,18 @@ func TestSimulatePortfolioSensitivityAlphaBetaAndExecutionConstraints(t *testing
 	if !res.OK {
 		t.Fatalf("SimulatePortfolio failed: %s", res.Message)
 	}
-	if res.Trades == 0 || len(res.EquityCurve) != nDays {
-		t.Fatalf("expected trades > 0 and %d curve points, got trades=%d len=%d", nDays, res.Trades, len(res.EquityCurve))
+	wantEvalDays := nDays - PortfolioWarmupDays
+	if res.Trades == 0 || len(res.EquityCurve) != wantEvalDays || res.Days != wantEvalDays {
+		t.Fatalf("expected trades > 0 and %d post-warmup curve points, got trades=%d len=%d days=%d", wantEvalDays, res.Trades, len(res.EquityCurve), res.Days)
+	}
+	if res.EquityCurve[0].Date != a1.Bars[PortfolioWarmupDays].Date {
+		t.Fatalf("expected first equity curve point after 20-day warmup (%s), got %s", a1.Bars[PortfolioWarmupDays].Date, res.EquityCurve[0].Date)
+	}
+	if res.Beta == nil {
+		t.Fatal("expected non-nil Beta when benchmark bars are provided")
+	}
+	if res.CVaR95 < 0 {
+		t.Fatalf("expected non-negative CVaR95 loss ratio, got %v", res.CVaR95)
 	}
 	if len(res.Sensitivity) != 4 {
 		t.Fatalf("expected 4 sensitivity levels (0/5/15/30 bps), got %+v", res.Sensitivity)
@@ -82,6 +94,64 @@ func TestSimulatePortfolioSensitivityAlphaBetaAndExecutionConstraints(t *testing
 	if res.SkippedSuspendDays == 0 || res.SkippedLimitDays == 0 {
 		t.Fatalf("expected both suspension and limit-up skipped days recorded, got suspend=%d limit=%d",
 			res.SkippedSuspendDays, res.SkippedLimitDays)
+	}
+}
+
+func TestSimulatePortfolioMissingBenchmarkReturnsNullBetaAndUnifiedMetrics(t *testing.T) {
+	nDays := 80
+	a1 := PortfolioAssetInput{
+		Symbol: "AAPL", Market: "US", Industry: "Tech", LotSize: 1,
+		Bars: mkPortfolioKlines(nDays, 100, 0.012, 0.015),
+	}
+	a2 := PortfolioAssetInput{
+		Symbol: "MSFT", Market: "US", Industry: "Tech", LotSize: 1,
+		Bars: mkPortfolioKlines(nDays, 200, 0.010, 0.018),
+	}
+
+	res := SimulatePortfolio(
+		[]PortfolioAssetInput{a1, a2},
+		nil, // missing benchmark bars
+		PortfolioRequest{
+			Days: 80, RebalanceDays: 5, InitialCapital: 100000, SlippageBps: 5, UseRegime: false, UseRiskParity: false,
+		},
+	)
+	if !res.OK {
+		t.Fatalf("SimulatePortfolio failed: %s", res.Message)
+	}
+	if res.Beta != nil {
+		t.Fatalf("expected Beta=nil when benchmark is missing, got %v", *res.Beta)
+	}
+	if res.Alpha != 0 || res.InformationRatio != 0 || res.BenchmarkReturnPct != 0 {
+		t.Fatalf("expected Alpha/IR/BenchmarkReturnPct=0 without benchmark, got alpha=%v ir=%v bench=%v",
+			res.Alpha, res.InformationRatio, res.BenchmarkReturnPct)
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"beta":null`) {
+		t.Fatalf("expected JSON to serialize missing beta as null, got %s", string(raw))
+	}
+	if res.CVaR95 < 0 {
+		t.Fatalf("expected non-negative CVaR95 loss ratio, got %v", res.CVaR95)
+	}
+
+	// Verify computePortfolioStats uses unified rf=0.02 identical to single-asset riskAdjustedRatiosWithRF.
+	eq := make([]float64, 0, len(res.EquityCurve))
+	eqSum := 0.0
+	for _, pt := range res.EquityCurve {
+		eq = append(eq, pt.Equity)
+		eqSum += pt.Equity
+	}
+	singleSharpe, singleSortino := riskAdjustedRatiosWithRF(eq, DefaultRiskFreeRate)
+	if math.Abs(res.Sharpe-singleSharpe) > 0.05 || math.Abs(res.Sortino-singleSortino) > 0.05 {
+		t.Fatalf("portfolio vs single-asset rf=0.02 Sharpe/Sortino mismatch: port=(%v,%v) single=(%v,%v)",
+			res.Sharpe, res.Sortino, singleSharpe, singleSortino)
+	}
+	// Verify average equity exceeds initial capital on strong uptrend and turnover uses avgEquity (finite positive).
+	avgEq := eqSum / float64(len(eq))
+	if avgEq <= 100000 || res.AnnualTurnover <= 0 {
+		t.Fatalf("expected rising avgEquity > 100000 and positive turnover, got avgEq=%.2f turnover=%.4f", avgEq, res.AnnualTurnover)
 	}
 }
 

@@ -97,8 +97,9 @@ func TestIntradayActivityScalesByPace(t *testing.T) {
 func TestDivergencesTopAndBottomAreMutuallyExclusive(t *testing.T) {
 	chgUp := 1.5
 	chg20 := 3.0
+	posHigh := 95.0
 	pace := -15.0
-	idxUp := IndexFact{ChangePct: &chgUp, Chg20: &chg20}
+	idxUp := IndexFact{ChangePct: &chgUp, Chg20: &chg20, Pos60: &posHigh}
 	weakBreadth := Breadth{Advance: 1000, Decline: 3500, ProfitEffect: 30, BigUp: 10, BigDown: 80}
 	divs := detectDivergences(idxUp, weakBreadth, TurnoverFact{Pace: &pace}, false)
 	hasTop, hasBottom, hasLowVol := false, false, false
@@ -114,6 +115,16 @@ func TestDivergencesTopAndBottomAreMutuallyExclusive(t *testing.T) {
 	}
 	if !hasTop || hasBottom || !hasLowVol {
 		t.Fatalf("top divergence must NEVER co-fire with bottom divergence; got %v", divs)
+	}
+
+	// Pos60 < 90 must NOT trigger 缩量新高 even when Chg20 > 0 and volDelta < -10.
+	posLow := 23.0
+	idxMid := IndexFact{ChangePct: &chgUp, Chg20: &chg20, Pos60: &posLow}
+	divsLowPos := detectDivergences(idxMid, Breadth{Advance: 2500, Decline: 1500, ProfitEffect: 60}, TurnoverFact{Pace: &pace}, false)
+	for _, d := range divsLowPos {
+		if d == "缩量新高" {
+			t.Fatalf("Pos60=23 must not trigger 缩量新高, got %v", divsLowPos)
+		}
 	}
 
 	chgDown := -1.5
@@ -228,5 +239,34 @@ func TestApplyHeatHistoryFiltersZeroRowsAndPruneIsBounded(t *testing.T) {
 	}
 	if deleted != 15000 || len(drv.execs) != 3 {
 		t.Fatalf("expected bounded 3 batches (15000 rows), got deleted=%d execs=%d", deleted, len(drv.execs))
+	}
+}
+
+func TestComputeStructureScoreAvoidsBinaryExtremesAndUSPennyNoiseFilter(t *testing.T) {
+	// Indices slightly below MA20 (-0.5%) with 55% advance breadth should NOT collapse to 0.
+	vsNeg := -0.5
+	posMid := 48.0
+	score := computeStructureScore(
+		[]IndexFact{{VsMA20: &vsNeg, Pos60: &posMid}, {VsMA20: &vsNeg, Pos60: &posMid}},
+		[]IndustryFact{{WeightedChange: 0.8}, {WeightedChange: -0.3}},
+		Breadth{Total: 1000, Advance: 550, AdvanceRatio: 55.0},
+	)
+	if score <= 20 || score >= 80 {
+		t.Fatalf("expected smooth intermediate structure score (not binary 0/100), got %v", score)
+	}
+
+	// US penny stock (< $1 with 9753% turnover rate) must be flagged as micro-penny noise and damped.
+	penny := &Row{Symbol: "PENNY", Last: 0.038, Turnover: 8e7, ChangePct: 120, TurnoverRate: f64p(9753.0), VolumeRatio: f64p(50)}
+	blueChip := &Row{Symbol: "NVDA", Last: 140.0, Turnover: 2e10, ChangePct: 4.5, TurnoverRate: f64p(2.5), VolumeRatio: f64p(1.8)}
+	if !isMicroPennyNoise("US", penny) {
+		t.Fatal("expected $0.038 US penny stock to be flagged as micro-penny noise")
+	}
+	if isMicroPennyNoise("US", blueChip) {
+		t.Fatal("blue chip NVDA must not be flagged as micro-penny noise")
+	}
+	rows := []*Row{penny, blueChip}
+	scoreRowsForMarket("US", rows)
+	if penny.Heat > 35.0 {
+		t.Fatalf("US penny stock heat score must be capped <= 35, got %v", penny.Heat)
 	}
 }

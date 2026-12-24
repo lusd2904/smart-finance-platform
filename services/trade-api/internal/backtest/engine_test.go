@@ -277,3 +277,23 @@ func TestBlockedSellPreservedWarmupSkippedAndBoardLimits(t *testing.T) {
 		t.Fatalf("US limit=%v, want 0", got)
 	}
 }
+
+func TestHistoricalVaRCVaR95NonNegativeLossSemantics(t *testing.T) {
+	// 20 daily returns: worst 5% (tailN=1) is -0.04, second worst is -0.02.
+	rets := make([]float64, 20)
+	for i := range rets {
+		rets[i] = 0.005
+	}
+	rets[0] = -0.04
+	rets[1] = -0.02
+	v95, cvar95 := HistoricalVaRCVaR95(rets)
+	if math.Abs(v95-0.04) > 1e-9 || math.Abs(cvar95-0.04) > 1e-9 {
+		t.Fatalf("expected positive loss VaR95=0.04 CVaR95=0.04, got var=%v cvar=%v", v95, cvar95)
+	}
+	// All positive returns -> 0 loss (never negative).
+	pos := []float64{0.01, 0.02, 0.03, 0.01, 0.02}
+	pv, pc := HistoricalVaRCVaR95(pos)
+	if pv != 0 || pc != 0 {
+		t.Fatalf("expected 0 loss on all-positive returns, got var=%v cvar=%v", pv, pc)
+	}
+}

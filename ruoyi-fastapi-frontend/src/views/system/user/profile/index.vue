@@ -27,7 +27,7 @@
                      </li>
                      <li class="list-group-item">
                         <svg-icon icon-class="tree" />所属部门
-                        <div class="pull-right" v-if="state.user.dept">{{ state.user.dept.deptName }} / {{ state.postGroup }}</div>
+                        <div class="pull-right" v-if="deptPostText">{{ deptPostText }}</div>
                      </li>
                      <li class="list-group-item">
                         <svg-icon icon-class="peoples" />所属角色
@@ -72,8 +72,14 @@ const route = useRoute()
 const selectedTab = ref("userinfo")
 const state = reactive({
   user: {},
-  roleGroup: {},
-  postGroup: {}
+  roleGroup: "",
+  postGroup: ""
+});
+
+const deptPostText = computed(() => {
+  const deptName = typeof state.user?.dept?.deptName === "string" ? state.user.dept.deptName.trim() : "";
+  const postGroup = typeof state.postGroup === "string" ? state.postGroup.trim() : "";
+  return [deptName, postGroup].filter(Boolean).join(" / ");
 });
 
 function onUserUpdated(payload) {

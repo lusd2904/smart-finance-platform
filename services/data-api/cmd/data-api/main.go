@@ -57,7 +57,7 @@ func main() {
 		Influx: influxClient,
 		DB:     db,
 		Queue:  jobqueue.New(cacheClient.Client()),
-		Flow:   flow.New(cacheClient),
+		Flow:   flow.NewWithDB(cacheClient, db.SQL()),
 	}
 	srv.Broker = tradeexec.NewSDKBrokerWithHalt(srv.BrokerHaltCheck)
 

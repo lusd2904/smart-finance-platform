@@ -16,15 +16,30 @@
           </el-tag>
         </div>
         <h2>AI 自动交易与日内风控台账</h2>
-        <p>{{ statusData.message || '本账户交易开关在「量化交易 / 策略配置」。未配置长桥 Key 时默认关闭。' }}</p>
+        <p>{{ statusData.message || '本账户交易开关在「交易 / 策略执行 / 策略配置」。未配置长桥 Key 时默认关闭。' }}</p>
       </div>
       <div class="hero-actions">
         <el-button type="primary" :icon="VideoPlay" :loading="triggering" @click="handleTriggerRun(false)" v-hasPermi="['trade:aitrade:run']">
           扫描（不下单）
         </el-button>
-        <el-button type="danger" plain :loading="triggering" @click="handleTriggerRun(true)" v-hasPermi="['trade:aitrade:run']">
-          扫描并尝试下单
-        </el-button>
+        <el-tooltip
+          :disabled="!!statusData.submitAllowed"
+          :content="statusData.submitBlockReason || '当前仅允许扫描，不满足自动委托条件'"
+          placement="bottom"
+        >
+          <span>
+            <el-button
+              type="danger"
+              plain
+              :loading="triggering"
+              :disabled="!statusData.submitAllowed"
+              @click="handleTriggerRun(true)"
+              v-hasPermi="['trade:aitrade:run']"
+            >
+              扫描并尝试下单
+            </el-button>
+          </span>
+        </el-tooltip>
         <el-button :icon="Refresh" :loading="loading" @click="loadData">刷新</el-button>
       </div>
     </div>
@@ -47,14 +62,14 @@
       </el-col>
       <el-col :xs="24" :sm="12" :md="6">
         <div class="metric-card">
-          <div class="metric-label">日内买入金额（仓位 20%）</div>
+          <div class="metric-label">日内买入金额{{ dailyBuyRatioText }}</div>
           <div class="metric-val">
             <strong>${{ (statusData.guardrails?.todayNotionalAmount || 0).toLocaleString() }}</strong>
             <span>/ ${{ (statusData.guardrails?.maxDailyNotionalAmount || 0).toLocaleString() }}</span>
           </div>
           <el-progress
-            :percentage="Math.min(100, Math.round(((statusData.guardrails?.todayNotionalAmount || 0) / (statusData.guardrails?.maxDailyNotionalAmount || 1)) * 100))"
-            :status="statusData.guardrails?.isAmountLimitReached ? 'exception' : 'success'"
+            :percentage="amountUsedPercent"
+            :status="amountLimitReached ? 'exception' : 'success'"
             :stroke-width="6"
           />
         </div>
@@ -76,7 +91,7 @@
             <strong class="text-success">{{ totalOpportunities }}</strong>
             <span>/ {{ totalOrders }} 笔</span>
           </div>
-          <div class="metric-sub">执行策略: 均衡型 (Balanced)</div>
+          <div class="metric-sub">执行策略: {{ activeProfileText }}</div>
         </div>
       </el-col>
     </el-row>
@@ -220,13 +235,45 @@ const totalOrders = computed(() => {
   return runList.value.reduce((acc, cur) => acc + (cur.submittedOrdersCount || 0), 0)
 })
 
+const dailyBuyRatioText = computed(() => {
+  const ratio = Number(statusData.value.guardrails?.dailyBuyRatio)
+  if (!Number.isFinite(ratio) || ratio <= 0) return ''
+  return `（仓位 ${Math.round(ratio * 100)}%）`
+})
+
+const amountUsedPercent = computed(() => {
+  const g = statusData.value.guardrails || {}
+  const maxDaily = Number(g.maxDailyNotionalAmount || 0)
+  const used = Number(g.todayNotionalAmount || 0)
+  if (maxDaily <= 0 || used <= 0) return 0
+  return Math.min(100, Math.round((used / maxDaily) * 100))
+})
+
+const amountLimitReached = computed(() => {
+  const g = statusData.value.guardrails || {}
+  const maxDaily = Number(g.maxDailyNotionalAmount || 0)
+  const used = Number(g.todayNotionalAmount || 0)
+  return maxDaily > 0 && used >= maxDaily && Boolean(g.isAmountLimitReached)
+})
+
+const activeProfileText = computed(() => {
+  const raw = statusData.value.activeProfile
+    || statusData.value.strategyProfile
+    || statusData.value.guardrails?.strategyProfile
+    || runList.value[0]?.strategyProfile
+    || ''
+  if (!raw) return '--'
+  const label = profileLabel(raw)
+  return label === raw ? label : `${label} (${raw})`
+})
+
 function profileLabel(profile) {
   const map = {
     conservative: '保守型',
     balanced: '均衡型',
     aggressive: '激进型'
   }
-  return map[profile] || profile || '均衡型'
+  return map[String(profile || '').toLowerCase()] || profile || '--'
 }
 
 async function loadData() {
@@ -257,12 +304,16 @@ async function loadData() {
 async function handleTriggerRun(execute = false) {
   try {
     if (execute) {
+      if (!statusData.value.submitAllowed) {
+        ElMessage.warning(statusData.value.submitBlockReason || '当前仅允许扫描，不满足自动委托条件')
+        return
+      }
       if (!statusData.value.configured) {
         ElMessage.warning('未配置长桥账户 Key，无法下单')
         return
       }
       if (!statusData.value.autoTradeEnabled) {
-        ElMessage.warning('请先在「量化交易 / 策略配置」打开本账户自动交易')
+        ElMessage.warning('请先在「交易 / 策略执行 / 策略配置」打开本账户自动交易')
         return
       }
       await ElMessageBox.confirm(

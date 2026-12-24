@@ -2,15 +2,17 @@ package backtest
 
 import (
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/lusd2904/smart-finance-platform/services/quantfactor"
 )
 
 const (
-	Lookback    = 30
-	DefaultFee  = 0.0005
-	DefaultSlip = 0.0002
+	Lookback            = 30
+	DefaultFee          = 0.0005
+	DefaultSlip         = 0.0002
+	DefaultRiskFreeRate = 0.02
 	// factorWindow：回测逐 bar 计算因子时只取最近 N 根（≥ 核心指标最长回看：MA120 / 52 周高低点 / ADX 等），
 	// 把整体复杂度从 O(N²) 降到 O(N·W)（P1）。
 	factorWindow = 260
@@ -81,6 +83,7 @@ type SimResult struct {
 	Sortino         float64       `json:"sortino"`
 	Calmar          float64       `json:"calmar"`
 	Turnover        float64       `json:"turnover"`
+	CVaR95          float64       `json:"cvar95,omitempty"`
 	SampleWarning   string        `json:"sampleWarning,omitempty"`
 	Equity          []EquityPoint `json:"equity"`
 }
@@ -270,7 +273,13 @@ func SimulateLongOnlyWithOptions(klines []Kline, signals []string, initialCapita
 		}
 	}
 
-	sharpe, sortino := riskAdjustedRatiosWithRF(equityVals, opts.RiskFreeRate)
+	rfAnnual := opts.RiskFreeRate
+	if rfAnnual <= 0 {
+		rfAnnual = DefaultRiskFreeRate
+	}
+	sharpe, sortino := riskAdjustedRatiosWithRF(equityVals, rfAnnual)
+	evalRets := dailyReturnsFromEquity(equityVals)
+	_, cvar95 := HistoricalVaRCVaR95(evalRets)
 	calmar := 0.0
 	if maxDD > 0 {
 		calmar = round4(cagr / (maxDD * 100.0))
@@ -296,9 +305,53 @@ func SimulateLongOnlyWithOptions(klines []Kline, signals []string, initialCapita
 		Sortino:         sortino,
 		Calmar:          calmar,
 		Turnover:        turnover,
+		CVaR95:          round4(cvar95),
 		SampleWarning:   sampleWarning,
 		Equity:          equityCurve,
 	}
+}
+
+func dailyReturnsFromEquity(equityVals []float64) []float64 {
+	if len(equityVals) < 2 {
+		return nil
+	}
+	rets := make([]float64, 0, len(equityVals)-1)
+	for i := 1; i < len(equityVals); i++ {
+		if equityVals[i-1] > 0 {
+			rets = append(rets, equityVals[i]/equityVals[i-1]-1.0)
+		}
+	}
+	return rets
+}
+
+// HistoricalVaRCVaR95 computes 95% daily historical VaR and CVaR (Expected Shortfall)
+// as non-negative loss ratios (e.g. 0.0325 = 3.25% expected tail loss), aligned with
+// quantfactor and watchlist risk metrics.
+func HistoricalVaRCVaR95(rets []float64) (var95, cvar95 float64) {
+	clean := make([]float64, 0, len(rets))
+	for _, r := range rets {
+		if !math.IsNaN(r) && !math.IsInf(r, 0) {
+			clean = append(clean, r)
+		}
+	}
+	if len(clean) == 0 {
+		return 0, 0
+	}
+	sort.Float64s(clean)
+	tailN := int(math.Ceil(0.05 * float64(len(clean))))
+	if tailN < 1 {
+		tailN = 1
+	}
+	if tailN > len(clean) {
+		tailN = len(clean)
+	}
+	var95 = math.Max(0, -clean[tailN-1])
+	sum := 0.0
+	for _, v := range clean[:tailN] {
+		sum += v
+	}
+	cvar95 = math.Max(0, -sum/float64(tailN))
+	return var95, cvar95
 }
 
 func riskAdjustedRatiosWithRF(equityVals []float64, riskFreeAnnual float64) (sharpe, sortino float64) {
@@ -309,12 +362,7 @@ func riskAdjustedRatiosWithRF(equityVals []float64, riskFreeAnnual float64) (sha
 	if riskFreeAnnual > 0 {
 		rfDaily = riskFreeAnnual / 252.0
 	}
-	rets := make([]float64, 0, len(equityVals)-1)
-	for i := 1; i < len(equityVals); i++ {
-		if equityVals[i-1] > 0 {
-			rets = append(rets, equityVals[i]/equityVals[i-1]-1.0)
-		}
-	}
+	rets := dailyReturnsFromEquity(equityVals)
 	m := len(rets)
 	if m < 2 {
 		return 0, 0

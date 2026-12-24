@@ -143,19 +143,19 @@ const subsystemGroups = [
     links: [
       { name: '行情交易', path: '/trade/terminal' },
       { name: '持仓与订单', path: '/trade/positions' },
-      { name: '券商账户', path: '/trade/broker' }
+      { name: '券商账户', path: '/trade/account/broker' }
     ]
   },
   {
     id: 'quant',
     name: '量化策略',
     desc: '多因子信号、档位阈值与量化回测',
-    path: '/quant/strategy',
+    path: '/trade/strategy/strategy',
     icon: TrendCharts,
     links: [
-      { name: '量化策略中心', path: '/quant/strategy' },
-      { name: 'Alpha 快照', path: '/quant/alpha-snapshot' },
-      { name: '策略配置', path: '/quant/strategy-config' },
+      { name: '量化策略中心', path: '/trade/strategy/strategy' },
+      { name: 'Alpha 快照', path: '/trade/research/alpha-snapshot' },
+      { name: '策略配置', path: '/trade/strategy/strategy-config' },
       { name: '策略回测', path: '/trade/backtest' }
     ]
   },
@@ -163,23 +163,22 @@ const subsystemGroups = [
     id: 'risk',
     name: '风控管理',
     desc: '规则、扫描与风险事件',
-    path: '/trade/risk',
+    path: '/trade/account/risk',
     icon: Warning,
     links: [
-      { name: '风控管理', path: '/trade/risk' },
-      { name: '风险复核', path: '/trade/risk-review' }
+      { name: '风控管理', path: '/trade/account/risk' },
+      { name: '风险复核', path: '/trade/account/risk-review' }
     ]
   },
   {
     id: 'platform',
     name: '平台工作台',
-    desc: '业务总览、行情快照与系统监控',
+    desc: '业务总览、行情快照与定时任务调度',
     path: '/index',
     icon: Monitor,
     links: [
       { name: '工作台首页', path: '/index' },
-      { name: '自动分析任务', path: '/analysis/jobs' },
-      { name: '系统在线用户', path: '/monitor/online' }
+      { name: '自动分析任务', path: '/analysis/jobs' }
     ]
   }
 ]
@@ -202,10 +201,10 @@ function collectMenuPaths(routes, parent = '') {
 }
 
 function menuAllows(allowed, path) {
-  if (!path || path === '/portal' || path === '/user/profile') return true
+  if (!path || path === '/portal' || path === '/index' || path === '/user/profile') return true
   if (allowed.size === 0) {
     // 无已加载菜单权限时默认拒绝受限页面，仅放行明确公开的白名单路由
-    const publicAllowList = ['/market/board', '/market/heat', '/sentiment/dashboard']
+    const publicAllowList = ['/index', '/market/board', '/market/heat', '/sentiment/dashboard']
     return publicAllowList.some((p) => path === p || path.startsWith(`${p}/`))
   }
   if (allowed.has(path)) return true

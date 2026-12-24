@@ -33,6 +33,9 @@ func TestJobsLiteSnapshotAlive(t *testing.T) {
 	if data["queueDepth"] != 3 {
 		t.Fatalf("queueDepth=%v", data["queueDepth"])
 	}
+	if data["heartbeatAt"] != "2026-01-01 08:00:00" {
+		t.Fatalf("expected UTC heartbeat converted to Beijing 2026-01-01 08:00:00, got %v", data["heartbeatAt"])
+	}
 }
 
 func TestJobsLiteSnapshotFallbackDepth(t *testing.T) {

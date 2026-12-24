@@ -584,3 +584,86 @@ func TestSubmitOrderSymbolMarketConflictAndMergedLocalExposure(t *testing.T) {
 		t.Fatalf("failed exposure check must not submit to broker")
 	}
 }
+
+func TestAutoStatusTopLevelHaltSyncAndAmountLimitReached(t *testing.T) {
+	rdb, _ := newMemRedis(t)
+	hdb := &fakeHaltDB{rows: map[string]sharedhalt.State{}}
+	rp := &fakeRepo{
+		creds:    tradeexec.Creds{UserID: 31, AppKey: "ak", AppSecret: "sk", AccessToken: "tok"},
+		settings: tradeexec.UserSettings{UserID: 31, AutoTradeEnabled: true, DailyBuyRatio: 0.20, MaxSymbolPositionPct: 0.10},
+	}
+	broker := &fakeTradeBroker{
+		// NetAssets == 0 -> maxDaily == 0 -> isAmountLimitReached MUST be false (never 0 >= 0)
+		account: tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 0, AvailableCash: 0}}},
+	}
+	svc := &Trade{Broker: broker, Repo: rp, HaltDB: hdb, Redis: rdb}
+	ctx := context.Background()
+
+	// 1. Unhalted + maxDaily == 0
+	st, err := svc.AutoStatus(ctx, 31)
+	if err != nil {
+		t.Fatalf("AutoStatus failed: %v", err)
+	}
+	gr := st["guardrails"].(map[string]interface{})
+	if st["halted"] != false || st["haltReason"] != "" || st["haltScope"] != "" {
+		t.Fatalf("expected top-level unhalted fields empty, got halted=%v reason=%v scope=%v", st["halted"], st["haltReason"], st["haltScope"])
+	}
+	if gr["halted"] != false || gr["haltReason"] != "" || gr["haltScope"] != "" {
+		t.Fatalf("expected guardrails halt fields synced, got %+v", gr)
+	}
+	if gr["isAmountLimitReached"] != false {
+		t.Fatalf("expected isAmountLimitReached=false when maxDaily==0, got %v", gr["isAmountLimitReached"])
+	}
+
+	// 2. User-level halt exposes top-level halted/haltReason/haltScope="user" synced with guardrails
+	if _, err := svc.WriteHalt(ctx, true, "策略配置页手动停机", 31, false); err != nil {
+		t.Fatal(err)
+	}
+	stUser, err := svc.AutoStatus(ctx, 31)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grUser := stUser["guardrails"].(map[string]interface{})
+	if stUser["halted"] != true || stUser["haltReason"] != "策略配置页手动停机" || stUser["haltScope"] != "user" {
+		t.Fatalf("unexpected user halt top-level fields: %+v", stUser)
+	}
+	if grUser["halted"] != true || grUser["haltReason"] != "策略配置页手动停机" || grUser["haltScope"] != "user" || stUser["submitAllowed"] != false {
+		t.Fatalf("guardrails not synced with user halt: gr=%+v submitAllowed=%v", grUser, stUser["submitAllowed"])
+	}
+
+	// 3. Global halt takes precedence with haltScope="global"
+	if _, err := svc.WriteHalt(ctx, true, "全局熔断", 1, true); err != nil {
+		t.Fatal(err)
+	}
+	stGlobal, err := svc.AutoStatus(ctx, 31)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grGlobal := stGlobal["guardrails"].(map[string]interface{})
+	if stGlobal["halted"] != true || stGlobal["haltReason"] != "全局熔断" || stGlobal["haltScope"] != "global" {
+		t.Fatalf("unexpected global halt top-level fields: %+v", stGlobal)
+	}
+	if grGlobal["halted"] != true || grGlobal["haltReason"] != "全局熔断" || grGlobal["haltScope"] != "global" {
+		t.Fatalf("guardrails not synced with global halt: %+v", grGlobal)
+	}
+
+	// 4. Positive maxDaily: below cap -> false, at/above cap -> true
+	broker.account = tradeexec.Account{Configured: true, Balances: []tradeexec.Balance{{Currency: "USD", NetAssets: 10000, AvailableCash: 10000}}}
+	// maxDaily = 10000 * 0.20 = 2000
+	broker.orders = []tradeexec.Order{{OrderID: "O1", Symbol: "AAPL.US", Side: "Buy", Status: "FilledStatus", Quantity: 10, Price: 100}} // 1000 < 2000
+	stUnder, err := svc.AutoStatus(ctx, 31)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stUnder["guardrails"].(map[string]interface{})["isAmountLimitReached"] != false {
+		t.Fatalf("expected isAmountLimitReached=false below cap, got %+v", stUnder["guardrails"])
+	}
+	broker.orders = []tradeexec.Order{{OrderID: "O2", Symbol: "AAPL.US", Side: "Buy", Status: "FilledStatus", Quantity: 20, Price: 100}} // 2000 >= 2000
+	stReached, err := svc.AutoStatus(ctx, 31)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stReached["guardrails"].(map[string]interface{})["isAmountLimitReached"] != true {
+		t.Fatalf("expected isAmountLimitReached=true at cap, got %+v", stReached["guardrails"])
+	}
+}

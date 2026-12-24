@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	sharedhalt "github.com/lusd2904/smart-finance-platform/services/sfpshared/halt"
+	"github.com/lusd2904/smart-finance-platform/services/trade-api/internal/timeutil"
 	"github.com/lusd2904/smart-finance-platform/services/trade-exec"
 )
 
@@ -913,7 +914,7 @@ func formatTime(t sql.NullTime) string {
 	if !t.Valid {
 		return ""
 	}
-	return t.Time.Format("2006-01-02 15:04:05")
+	return timeutil.FormatBeijing(t.Time)
 }
 
 func nullStr(s string) interface{} {

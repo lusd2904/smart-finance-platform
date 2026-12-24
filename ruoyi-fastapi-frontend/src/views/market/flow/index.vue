@@ -33,7 +33,7 @@
               <span class="panel-sub">面积越大净流入越大</span>
             </div>
           </template>
-          <div ref="treeRef" class="tree-chart" />
+          <div v-show="sectors.length" ref="treeRef" class="tree-chart" />
           <el-empty v-if="!sectors.length && !loading" description="暂无板块资金数据" :image-size="64" />
         </el-card>
       </el-col>
@@ -42,18 +42,23 @@
           <template #header>
             <div class="panel-header">
               <span class="panel-title">涨停池</span>
-              <span class="panel-sub">{{ board.limitUpCount || 0 }} 只</span>
+              <span class="panel-sub">{{ limitUpTotal }} 只</span>
             </div>
           </template>
-          <el-table :data="board.limitUp || []" size="small" max-height="360" @row-click="openCn">
+          <el-table v-if="limitUpList.length" :data="limitUpList" size="small" max-height="360" @row-click="openCn">
             <el-table-column prop="symbol" label="代码" width="90" :fixed="isPhone ? 'left' : false" />
             <el-table-column prop="name" label="名称" min-width="90" show-overflow-tooltip />
             <el-table-column prop="changePct" label="涨跌" width="80" align="right">
-              <template #default="{ row }"><span :class="changeClass(row.changePct)">{{ fmtPct(row.changePct) }}</span></template>
+              <template #default="{ row }"><span :class="changeClass(row.changePct ?? row.change_pct)">{{ fmtPct(row.changePct ?? row.change_pct) }}</span></template>
             </el-table-column>
-            <el-table-column prop="boards" label="连板" width="60" align="right" />
-            <el-table-column prop="industry" label="行业" min-width="80" show-overflow-tooltip />
+            <el-table-column label="连板" width="60" align="right">
+              <template #default="{ row }">{{ row.boards ?? row.limitUpDays ?? row.continuousDays ?? '--' }}</template>
+            </el-table-column>
+            <el-table-column label="行业" min-width="80" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.industry || row.sector || '--' }}</template>
+            </el-table-column>
           </el-table>
+          <el-empty v-else-if="!loading" description="暂无涨停池数据" :image-size="56" />
         </el-card>
       </el-col>
     </el-row>
@@ -67,17 +72,20 @@
               <span class="panel-sub">营业部席位</span>
             </div>
           </template>
-          <el-table :data="board.lhb || []" size="small" max-height="360" @row-click="openCn">
+          <el-table v-if="lhbList.length" :data="lhbList" size="small" max-height="360" @row-click="openCn">
             <el-table-column prop="symbol" label="代码" width="90" :fixed="isPhone ? 'left' : false" />
             <el-table-column prop="name" label="名称" min-width="90" show-overflow-tooltip />
             <el-table-column prop="changePct" label="涨跌" width="80" align="right">
-              <template #default="{ row }"><span :class="changeClass(row.changePct)">{{ fmtPct(row.changePct) }}</span></template>
+              <template #default="{ row }"><span :class="changeClass(row.changePct ?? row.change_pct)">{{ fmtPct(row.changePct ?? row.change_pct) }}</span></template>
             </el-table-column>
             <el-table-column label="净买额" width="110" align="right">
-              <template #default="{ row }">{{ fmtAmount(row.netAmt) }}</template>
+              <template #default="{ row }">{{ fmtAmount(row.netAmt ?? row.netBuy ?? row.lhbInstNetBuy) }}</template>
             </el-table-column>
-            <el-table-column prop="explain" label="说明" min-width="140" show-overflow-tooltip />
+            <el-table-column label="说明" min-width="140" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.explain || row.reason || '--' }}</template>
+            </el-table-column>
           </el-table>
+          <el-empty v-else-if="!loading" description="暂无龙虎榜数据" :image-size="56" />
         </el-card>
       </el-col>
       <el-col :xs="24" :lg="12">
@@ -85,24 +93,44 @@
           <template #header>
             <div class="panel-header">
               <span class="panel-title">宏观日历</span>
-              <span class="panel-sub">{{ calendar.date || '--' }} Nasdaq</span>
+              <span class="panel-sub">{{ calendar.date || board.tradeDate || '--' }}</span>
             </div>
           </template>
-          <el-table :data="calendar.macro || []" size="small" max-height="200">
-            <el-table-column prop="time" label="时间" width="80" :fixed="isPhone ? 'left' : false" />
-            <el-table-column prop="country" label="国家" width="90" show-overflow-tooltip />
-            <el-table-column prop="title" label="事件" min-width="140" show-overflow-tooltip />
-            <el-table-column prop="actual" label="公布" width="80" />
-            <el-table-column prop="consensus" label="预期" width="80" />
-          </el-table>
-          <div class="sub-title">美股财报</div>
-          <el-table :data="calendar.earnings || []" size="small" max-height="160" @row-click="openUs">
-            <el-table-column prop="symbol" label="代码" width="90" :fixed="isPhone ? 'left' : false" />
-            <el-table-column prop="name" label="名称" min-width="120" show-overflow-tooltip />
-            <el-table-column prop="time" label="时段" width="110" show-overflow-tooltip />
-            <el-table-column prop="epsForecast" label="EPS预期" width="90" />
-          </el-table>
-          <el-empty v-if="!(calendar.macro || []).length && !(calendar.earnings || []).length && !loading" description="暂无日历" :image-size="56" />
+          <el-empty v-if="!macroList.length && !earningsList.length && !loading" description="暂无宏观与财报日历数据" :image-size="56" />
+          <template v-else-if="macroList.length || earningsList.length">
+            <el-table v-if="macroList.length" :data="macroList" size="small" max-height="200">
+              <el-table-column label="时间" width="92" :fixed="isPhone ? 'left' : false">
+                <template #default="{ row }">{{ row.time || row.eventDate || row.date || '--' }}</template>
+              </el-table-column>
+              <el-table-column label="国家/市场" width="90" show-overflow-tooltip>
+                <template #default="{ row }">{{ row.country || row.market || '--' }}</template>
+              </el-table-column>
+              <el-table-column label="事件" min-width="140" show-overflow-tooltip>
+                <template #default="{ row }">{{ row.title || row.event || '--' }}</template>
+              </el-table-column>
+              <el-table-column label="公布" width="80">
+                <template #default="{ row }">{{ row.actual ?? '--' }}</template>
+              </el-table-column>
+              <el-table-column label="预期/级别" width="88">
+                <template #default="{ row }">{{ row.consensus ?? row.forecast ?? row.impactLevel ?? '--' }}</template>
+              </el-table-column>
+            </el-table>
+            <div v-else class="cal-empty-hint">暂无宏观事件</div>
+            <div class="sub-title">美股财报</div>
+            <el-table v-if="earningsList.length" :data="earningsList" size="small" max-height="160" @row-click="openUs">
+              <el-table-column prop="symbol" label="代码" width="90" :fixed="isPhone ? 'left' : false" />
+              <el-table-column label="名称" min-width="120" show-overflow-tooltip>
+                <template #default="{ row }">{{ row.name || row.nameCn || '--' }}</template>
+              </el-table-column>
+              <el-table-column label="时段/日期" width="110" show-overflow-tooltip>
+                <template #default="{ row }">{{ row.time || row.expectedDate || row.date || '--' }}</template>
+              </el-table-column>
+              <el-table-column label="EPS预期" width="90">
+                <template #default="{ row }">{{ row.epsForecast ?? row.fiscalPeriod ?? '--' }}</template>
+              </el-table-column>
+            </el-table>
+            <div v-else class="cal-empty-hint">暂无美股财报</div>
+          </template>
         </el-card>
       </el-col>
     </el-row>
@@ -125,18 +153,42 @@ const board = ref({ industry: [], concept: [], limitUp: [], lhb: [], calendar: {
 const treeRef = ref()
 let chart
 
-const sectors = computed(() => board.value.sectors || board.value.industry || [])
-const calendar = computed(() => board.value.calendar || {})
+const sectors = computed(() => {
+  if (Array.isArray(board.value.sectors) && board.value.sectors.length) return board.value.sectors
+  if (sectorKind.value === 'concept' && Array.isArray(board.value.concept)) return board.value.concept
+  return board.value.industry || []
+})
+const limitUpList = computed(() => (Array.isArray(board.value.limitUp) ? board.value.limitUp : []))
+const limitUpTotal = computed(() => {
+  const n = board.value.limitUpCount
+  return n != null && Number.isFinite(Number(n)) ? Number(n) : limitUpList.value.length
+})
+const lhbList = computed(() => (Array.isArray(board.value.lhb) ? board.value.lhb : []))
+const calendar = computed(() => {
+  const c = board.value.calendar
+  if (Array.isArray(c)) return { date: board.value.tradeDate || '', macro: c, earnings: [] }
+  return c && typeof c === 'object' ? c : {}
+})
+const macroList = computed(() => (Array.isArray(calendar.value.macro) ? calendar.value.macro : Array.isArray(calendar.value.events) ? calendar.value.events : []))
+const earningsList = computed(() => (Array.isArray(calendar.value.earnings) ? calendar.value.earnings : []))
 
 const statCards = computed(() => {
   const list = sectors.value
-  const net = list.reduce((s, r) => s + (Number(r.netInflow) || 0), 0)
-  const up = list.filter((r) => Number(r.changePct) > 0).length
+  const net = board.value.totalNetInflow != null && Number.isFinite(Number(board.value.totalNetInflow))
+    ? Number(board.value.totalNetInflow)
+    : list.reduce((s, r) => s + (Number(r.netInflow) || 0), 0)
+  const fallbackUp = list.filter((r) => Number(r.changePct) > 0).length
+  const up = board.value.upCount != null && Number.isFinite(Number(board.value.upCount))
+    ? Number(board.value.upCount)
+    : fallbackUp
+  const totalSec = board.value.totalSectors != null && Number.isFinite(Number(board.value.totalSectors))
+    ? Number(board.value.totalSectors)
+    : (list.length || 0)
   return [
     { label: '交易日', value: board.value.tradeDate || '--', tone: '' },
-    { label: '涨停家数', value: board.value.limitUpCount ?? (board.value.limitUp || []).length, tone: 'up' },
+    { label: '涨停家数', value: limitUpTotal.value, tone: 'up' },
     { label: '板块净流入', value: fmtAmount(net), tone: net >= 0 ? 'up' : 'down' },
-    { label: '上涨板块', value: `${up}/${list.length || 0}`, tone: '' }
+    { label: '上涨板块', value: `${up}/${totalSec}`, tone: '' }
   ]
 })
 
@@ -150,10 +202,20 @@ function openUs(row) {
 }
 
 function renderTree() {
-  if (!treeRef.value) return
-  if (!chart || chart.isDisposed?.() || chart.getDom?.() !== treeRef.value) {
+  if (!sectors.value.length) {
+    if (chart && !chart.isDisposed?.()) {
+      chart.dispose()
+      chart = null
+    }
+    return
+  }
+  const el = treeRef.value
+  if (!el || el.clientWidth <= 0 || el.clientHeight <= 0) return
+  if (!chart || chart.isDisposed?.() || chart.getDom?.() !== el) {
     if (chart && !chart.isDisposed?.()) chart.dispose()
-    chart = echarts.init(treeRef.value)
+    chart = echarts.init(el)
+  } else {
+    chart.resize()
   }
   const data = sectors.value.map((r) => ({
     name: r.name,
@@ -164,12 +226,23 @@ function renderTree() {
   }))
   chart.setOption(applyChartTheme({
     tooltip: {
+      confine: true,
       formatter: (p) => {
         const d = p.data || {}
         return `${escapeHtml(p.name)}<br/>净流入 ${escapeHtml(fmtAmount(d.netInflow))}<br/>涨跌 ${escapeHtml(fmtPct(d.changePct))}`
       }
     },
-    series: [{ type: 'treemap', roam: false, breadcrumb: { show: false }, data, nodeClick: false, width: '100%', height: '100%' }]
+    series: [{
+      type: 'treemap',
+      left: 0,
+      top: 0,
+      right: 0,
+      bottom: 0,
+      roam: false,
+      breadcrumb: { show: false },
+      data,
+      nodeClick: false
+    }]
   }), true)
 }
 
@@ -224,6 +297,7 @@ onBeforeUnmount(() => {
 .panel-sub { font-size: 12px; color: var(--text-muted); }
 .tree-chart { height: 360px; width: 100%; }
 .sub-title { margin: 12px 0 8px; font-size: 13px; font-weight: 600; color: var(--text-emphasis); }
+.cal-empty-hint { padding: 12px 0; font-size: 12px; color: var(--text-muted); text-align: center; }
 .up { color: var(--mc-up, #ef5350); font-weight: 600; }
 .down { color: var(--mc-down, #26a69a); font-weight: 600; }
 
