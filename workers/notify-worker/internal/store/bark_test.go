@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -358,6 +359,14 @@ func TestRunBarkPushDedupIsolationEncryptionAndOps(t *testing.T) {
 	// - User 20 gets: AAPL falsification alert ONLY (NOT 600519.SH high-risk, NOT ops)
 	var u10Titles, u20Titles []string
 	for _, m := range sent {
+		if m.URL != "" {
+			t.Fatalf("expected empty BarkMessage.URL, got %q in %+v", m.URL, m)
+		}
+		if raw, merr := json.Marshal(m); merr != nil {
+			t.Fatalf("marshal BarkMessage failed: %v", merr)
+		} else if strings.Contains(string(raw), `"url"`) {
+			t.Fatalf("expected BarkMessage JSON to omit url field, got %s", string(raw))
+		}
 		switch m.DeviceKey {
 		case plainKeyA:
 			u10Titles = append(u10Titles, m.Title)

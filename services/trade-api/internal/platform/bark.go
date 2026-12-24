@@ -23,7 +23,6 @@ import (
 const (
 	DefaultBarkServerURL = "https://api.day.app"
 	DefaultBarkMarkets   = "CN,HK,US"
-	barkTestJumpURL      = "https://sfp.luapi.top/app/"
 	barkDefaultLogLimit  = 30
 	barkMaxLogLimit      = 100
 )
@@ -119,7 +118,7 @@ type barkPushPayload struct {
 	Body      string `json:"body"`
 	Group     string `json:"group"`
 	Level     string `json:"level"`
-	URL       string `json:"url"`
+	URL       string `json:"url,omitempty"`
 	Sound     string `json:"sound"`
 	IsArchive int    `json:"isArchive"`
 }
@@ -664,7 +663,6 @@ func (s *Service) TestBark(ctx context.Context, userID int) (*BarkTestResult, er
 		Body:      bodyText,
 		Group:     "SFP-测试",
 		Level:     "active",
-		URL:       barkTestJumpURL,
 		Sound:     strings.TrimSpace(row.Sound),
 		IsArchive: 1,
 	}

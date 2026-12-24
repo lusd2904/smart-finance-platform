@@ -423,7 +423,7 @@ func TestBarkTestPushPayloadLoggingAndRedaction(t *testing.T) {
 	if capturedBody["device_key"] != secretKey ||
 		capturedBody["group"] != "SFP-测试" ||
 		capturedBody["level"] != "active" ||
-		capturedBody["url"] != "https://sfp.luapi.top/app/" ||
+		capturedBody["url"] != nil ||
 		capturedBody["sound"] != "alarm" ||
 		int(capturedBody["isArchive"].(float64)) != 1 ||
 		capturedBody["title"] == "" || capturedBody["subtitle"] == "" || capturedBody["body"] == "" {

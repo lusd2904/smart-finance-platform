@@ -25,7 +25,6 @@ import (
 
 const (
 	defaultBarkServerURL = "https://api.day.app"
-	barkDeepLinkBase     = "https://sfp.luapi.top/app"
 	barkMaxBodyRunes     = 900
 	barkMaxErrorRunes    = 480
 )
@@ -90,7 +89,6 @@ type barkSlotSpec struct {
 	WindowTo   time.Time
 	Group      string
 	Level      string
-	DeepLink   string
 }
 
 func barkMarketLocation(market string) *time.Location {
@@ -294,7 +292,6 @@ func resolveBarkMarketSlot(ctx context.Context, db *sql.DB, market string, now t
 		slot        string
 		winStart    time.Time
 		level       = "active"
-		deepLink    string
 		preStartMin int
 		preEndMin   int
 		clsStartMin int
@@ -328,11 +325,9 @@ func resolveBarkMarketSlot(ctx context.Context, db *sql.DB, market string, now t
 		slot = "premarket"
 		prevDay := prevMarketTradingDay(ctx, db, mkt, localNow)
 		winStart = time.Date(prevDay.Year(), prevDay.Month(), prevDay.Day(), prevCloseH, 0, 0, 0, loc)
-		deepLink = fmt.Sprintf("%s/picks?market=%s", barkDeepLinkBase, mkt)
 	case mins >= clsStartMin && mins < clsEndMin:
 		slot = "close_review"
 		winStart = time.Date(localNow.Year(), localNow.Month(), localNow.Day(), todayOpenH, todayOpenM, 0, 0, loc)
-		deepLink = fmt.Sprintf("%s/heat?market=%s", barkDeepLinkBase, mkt)
 		if mkt == "US" && quietUSClose {
 			level = "passive"
 		}
@@ -348,7 +343,6 @@ func resolveBarkMarketSlot(ctx context.Context, db *sql.DB, market string, now t
 		WindowTo:   localNow,
 		Group:      barkMarketGroup(mkt),
 		Level:      level,
-		DeepLink:   deepLink,
 	}, true
 }
 
@@ -466,7 +460,6 @@ func RunBarkPushWithOptions(ctx context.Context, db *sql.DB, rdb *redis.Client, 
 				Body:      cb.body,
 				Group:     cb.spec.Group,
 				Level:     level,
-				URL:       cb.spec.DeepLink,
 				Sound:     sub.Sound,
 			}
 			status := deliverBarkWithDedup(ctx, db, sub, mkt, cb.spec.Slot, cb.spec.TradeDate, dedupKey, msg, sender)
@@ -527,7 +520,6 @@ func RunBarkPushWithOptions(ctx context.Context, db *sql.DB, rdb *redis.Client, 
 						headline = strings.TrimSpace(it.Summary)
 					}
 					body := clipBarkRunes(fmt.Sprintf("【%s命中】%s/%s 触发高危负面事件\n事件：%s\n摘要：%s", tag, it.Symbol, it.Market, headline, strings.TrimSpace(it.Summary)), barkMaxBodyRunes)
-					deepLink := fmt.Sprintf("%s/symbol?symbol=%s&market=%s", barkDeepLinkBase, url.QueryEscape(it.Symbol), url.QueryEscape(strings.ToUpper(it.Market)))
 					msg := BarkMessage{
 						DeviceKey: sub.DeviceKey,
 						Title:     title,
@@ -535,7 +527,6 @@ func RunBarkPushWithOptions(ctx context.Context, db *sql.DB, rdb *redis.Client, 
 						Body:      body,
 						Group:     "SFP-高危预警",
 						Level:     "timeSensitive",
-						URL:       deepLink,
 						Sound:     sub.Sound,
 					}
 					switch deliverBarkWithDedup(ctx, db, sub, strings.ToUpper(it.Market), "risk_alert", tradeDateCST, dedupKey, msg, sender) {
@@ -560,7 +551,6 @@ func RunBarkPushWithOptions(ctx context.Context, db *sql.DB, rdb *redis.Client, 
 						reason = "触发止损/反证条件"
 					}
 					body := clipBarkRunes(fmt.Sprintf("【%s命中】%s/%s 选股逻辑证伪触发\n条件：%s %s %.4g（实际 %.4g）\n原因：%s", tag, f.Symbol, f.Market, f.Metric, f.Operator, f.Threshold.Float64, f.Actual.Float64, reason), barkMaxBodyRunes)
-					deepLink := fmt.Sprintf("%s/symbol?symbol=%s&market=%s", barkDeepLinkBase, url.QueryEscape(f.Symbol), url.QueryEscape(strings.ToUpper(f.Market)))
 					msg := BarkMessage{
 						DeviceKey: sub.DeviceKey,
 						Title:     title,
@@ -568,7 +558,6 @@ func RunBarkPushWithOptions(ctx context.Context, db *sql.DB, rdb *redis.Client, 
 						Body:      body,
 						Group:     "SFP-高危预警",
 						Level:     "timeSensitive",
-						URL:       deepLink,
 						Sound:     sub.Sound,
 					}
 					switch deliverBarkWithDedup(ctx, db, sub, strings.ToUpper(f.Market), "risk_alert", tradeDateCST, dedupKey, msg, sender) {
@@ -606,7 +595,6 @@ func RunBarkPushWithOptions(ctx context.Context, db *sql.DB, rdb *redis.Client, 
 					Body:      body,
 					Group:     "SFP-运维告警",
 					Level:     "timeSensitive",
-					URL:       barkDeepLinkBase + "/ops",
 					Sound:     sub.Sound,
 				}
 				switch deliverBarkWithDedup(ctx, db, sub, "OPS", "ops_alert", tradeDateCST, dedupKey, msg, sender) {
