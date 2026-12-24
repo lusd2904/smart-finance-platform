@@ -689,9 +689,10 @@ func (s *Service) enrichLHBChangesFromDaily(ctx context.Context, lhbDate string,
 			continue
 		}
 		base := baseCNSymbol(sym)
-		if td == lhbDate {
+		switch td {
+		case lhbDate:
 			curClose[base] = px
-		} else if td == pd {
+		case pd:
 			prevClose[base] = px
 		}
 	}
