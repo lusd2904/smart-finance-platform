@@ -105,6 +105,10 @@ async function load(){
     const [res, exitRes]=await Promise.all([getTradePositions(), getTradePositionExitStates().catch(()=>({data:{items:[]}}))]); const d=res.data||{}
     list.value=mergePositionExitStates(d.positions||[], exitRes.data?.items||[]); msg.value=d.message||(d.configured===false?'未配置长桥凭证':'')
     syncQuoteSub()
+  } catch(err){
+    list.value=[]
+    msg.value=err?.message||'持仓加载失败，请检查长桥凭据后重试'
+    dropQuoteSub()
   } finally { loading.value=false }
 }
 onMounted(load)

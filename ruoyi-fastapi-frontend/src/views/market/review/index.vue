@@ -132,8 +132,12 @@ function selectRow(row) {
 }
 
 async function loadLatest() {
-  const res = await getMarketReviewLatest()
-  latest.value = res.data || { items: [] }
+  try {
+    const res = await getMarketReviewLatest()
+    latest.value = res.data || { items: [] }
+  } catch {
+    latest.value = { items: [] }
+  }
 }
 
 async function loadHistory() {
@@ -147,6 +151,8 @@ async function loadHistory() {
     } else {
       current.value = history.value[0] || (latest.value.items || [])[0] || null
     }
+  } catch {
+    history.value = []
   } finally {
     loading.value = false
   }

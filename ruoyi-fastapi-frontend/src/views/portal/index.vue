@@ -39,7 +39,7 @@
         <p class="portal-subtitle">QUANTITATIVE TRADING & AI ANALYSIS COMMAND CENTER</p>
         <div class="status-row">
           <span class="pulse-dot"></span>
-          <span>NEXUS AI Core Active · Influx 时序在线 · 证券级通道</span>
+          <span>NEXUS AI Core Active · MySQL 时序在线 · 证券级通道</span>
         </div>
       </header>
 
@@ -128,7 +128,6 @@ const subsystemGroups = [
     path: '/market/heat',
     icon: Histogram,
     links: [
-      { name: '行情交易', path: '/trade/terminal' },
       { name: '市场热度', path: '/market/heat' },
       { name: '资金与日历', path: '/market/flow' },
       { name: '行情台', path: '/market/board' },
@@ -150,7 +149,7 @@ const subsystemGroups = [
   {
     id: 'quant',
     name: '量化策略',
-    desc: '多因子信号、档位阈值与 Influx 回测',
+    desc: '多因子信号、档位阈值与量化回测',
     path: '/quant/strategy',
     icon: TrendCharts,
     links: [

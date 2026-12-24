@@ -328,7 +328,7 @@ func (s *Trade) Orders(ctx context.Context, userID int, scope string) (map[strin
 		orders, err = s.Broker.TodayOrders(ctx, creds)
 	}
 	if err != nil {
-		return nil, err
+		return nil, tradeexec.ClassifyBrokerError(err)
 	}
 	return tradeexec.OrdersPayload(orders), nil
 }
@@ -343,7 +343,7 @@ func (s *Trade) OrderDetail(ctx context.Context, userID int, orderID string) (ma
 	}
 	order, scope, found, err := s.Broker.FindOrder(ctx, creds, orderID)
 	if err != nil {
-		return nil, err
+		return nil, tradeexec.ClassifyBrokerError(err)
 	}
 	if !found {
 		return map[string]interface{}{"configured": true, "ok": false, "message": "未找到该订单", "order": nil}, nil
@@ -369,7 +369,7 @@ func (s *Trade) RealtimeQuotes(ctx context.Context, userID int, symbols []string
 	}
 	quotes, err := s.Broker.RealtimeQuotes(ctx, creds, symbols, market)
 	if err != nil {
-		return nil, err
+		return nil, tradeexec.ClassifyBrokerError(err)
 	}
 	items := make([]map[string]interface{}, 0, len(quotes))
 	for _, q := range quotes {

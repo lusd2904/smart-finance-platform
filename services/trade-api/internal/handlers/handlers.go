@@ -96,7 +96,7 @@ func (s *Server) PositionExitStates(w http.ResponseWriter, r *http.Request) {
 func (s *Server) Orders(w http.ResponseWriter, r *http.Request) {
 	data, err := s.Trade.Orders(r.Context(), userID(r), r.URL.Query().Get("scope"))
 	if err != nil {
-		writeSafeErr(w, err)
+		writeTradeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -106,7 +106,7 @@ func (s *Server) OrderDetail(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/trade/order/")
 	data, err := s.Trade.OrderDetail(r.Context(), userID(r), id)
 	if err != nil {
-		writeSafeErr(w, err)
+		writeTradeErr(w, err)
 		return
 	}
 	response.Success(w, data)
@@ -175,7 +175,7 @@ func (s *Server) CancelOrder(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSuffix(path, "/cancel")
 	data, err := s.Trade.CancelOrder(r.Context(), userID(r), id)
 	if err != nil {
-		writeSafeErr(w, err)
+		writeTradeErr(w, err)
 		return
 	}
 	response.Success(w, data)

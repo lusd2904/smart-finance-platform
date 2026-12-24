@@ -448,12 +448,12 @@ WHERE review_id=?`,
 	res, err := s.db.ExecContext(ctx, `
 INSERT INTO market_daily_review (
   market, trade_date, title, stance, score, summary, index_review, news_review,
-  sentiment_review, outlook, risk_warning, source, model_name, context_json, raw_json, analysis_time, create_time
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  sentiment_review, outlook, risk_warning, source, model_name, context_json, raw_json, analysis_time
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		marketName, tradeDate, result["title"], result["stance"], result["score"], result["summary"],
 		result["index_review"], result["news_review"], result["sentiment_review"],
 		result["outlook"], result["risk_warning"], source, modelName,
-		dumpJSON(contextData, 60000), rawJSON, now, now,
+		dumpJSON(contextData, 60000), rawJSON, now,
 	)
 	if err != nil {
 		return 0, err

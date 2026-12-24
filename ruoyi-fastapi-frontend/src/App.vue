@@ -15,14 +15,21 @@
 </template>
 
 <script setup>
-import { ref, onErrorCaptured } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, watch, onErrorCaptured } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import useSettingsStore from '@/store/modules/settings'
 import { handleThemeStyle } from '@/utils/theme'
 
+const route = useRoute()
 const router = useRouter()
 const renderError = ref(false)
 const renderErrorMessage = ref('发生未知异常，请返回首页或刷新页面重试。')
+
+watch(() => route.fullPath, () => {
+  if (renderError.value) {
+    renderError.value = false
+  }
+})
 
 onErrorCaptured((err, _instance, info) => {
   const msg = String(err?.message || err || '')

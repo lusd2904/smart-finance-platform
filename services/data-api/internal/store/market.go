@@ -246,10 +246,24 @@ FROM finance_briefing WHERE %s ORDER BY generated_at DESC LIMIT ?`, strings.Join
 	return items, rows.Err()
 }
 
+func reviewMarketLabel(market string) string {
+	switch strings.ToUpper(strings.TrimSpace(market)) {
+	case "US":
+		return "美股"
+	case "HK":
+		return "港股"
+	case "CN":
+		return "A股"
+	default:
+		return market
+	}
+}
+
 func (d *DB) ListReviewLatest(ctx context.Context) ([]map[string]interface{}, error) {
 	query := `
-SELECT review_id, market, trade_date, title, summary, stance, heat_score, index_change_pct,
-       model_name, analysis_time, status, message
+SELECT review_id, market, trade_date, title, stance, score, summary,
+       index_review, news_review, sentiment_review, outlook, risk_warning,
+       source, model_name, analysis_time
 FROM market_daily_review r
 WHERE review_id IN (
   SELECT MAX(review_id) FROM market_daily_review GROUP BY market
@@ -276,8 +290,9 @@ func (d *DB) ListReviewHistory(ctx context.Context, market string, limit int) ([
 		args = append(args, strings.ToUpper(market))
 	}
 	query := fmt.Sprintf(`
-SELECT review_id, market, trade_date, title, summary, stance, heat_score, index_change_pct,
-       model_name, analysis_time, status, message
+SELECT review_id, market, trade_date, title, stance, score, summary,
+       index_review, news_review, sentiment_review, outlook, risk_warning,
+       source, model_name, analysis_time
 FROM market_daily_review WHERE %s ORDER BY trade_date DESC, review_id DESC LIMIT ?`, where)
 	args = append(args, limit)
 	rows, err := d.sql.QueryContext(ctx, query, args...)
@@ -292,27 +307,32 @@ func scanReviews(rows *sql.Rows) ([]map[string]interface{}, error) {
 	out := []map[string]interface{}{}
 	for rows.Next() {
 		var id int64
-		var market, tradeDate, title string
-		var summary, stance, modelName, status, message sql.NullString
-		var heatScore, indexChange sql.NullFloat64
+		var market, tradeDate string
+		var title, stance, summary, indexReview, newsReview, sentimentReview, outlook, riskWarning, source, modelName sql.NullString
+		var score sql.NullInt64
 		var analysisTime sql.NullTime
-		if err := rows.Scan(&id, &market, &tradeDate, &title, &summary, &stance, &heatScore, &indexChange,
-			&modelName, &analysisTime, &status, &message); err != nil {
+		if err := rows.Scan(&id, &market, &tradeDate, &title, &stance, &score, &summary,
+			&indexReview, &newsReview, &sentimentReview, &outlook, &riskWarning,
+			&source, &modelName, &analysisTime); err != nil {
 			return nil, err
 		}
 		out = append(out, map[string]interface{}{
-			"reviewId":       id,
-			"market":         market,
-			"tradeDate":      tradeDate,
-			"title":          title,
-			"summary":        nullStr(summary),
-			"stance":         nullStr(stance),
-			"heatScore":      nullFloat(heatScore),
-			"indexChangePct": nullFloat(indexChange),
-			"modelName":      nullStr(modelName),
-			"analysisTime":   fmtTime(analysisTime),
-			"status":         nullStr(status),
-			"message":        nullStr(message),
+			"reviewId":        id,
+			"market":          market,
+			"marketLabel":     reviewMarketLabel(market),
+			"tradeDate":       tradeDate,
+			"title":           nullStr(title),
+			"stance":          nullStr(stance),
+			"score":           nullInt(score),
+			"summary":         nullStr(summary),
+			"indexReview":     nullStr(indexReview),
+			"newsReview":      nullStr(newsReview),
+			"sentimentReview": nullStr(sentimentReview),
+			"outlook":         nullStr(outlook),
+			"riskWarning":     nullStr(riskWarning),
+			"source":          nullStr(source),
+			"modelName":       nullStr(modelName),
+			"analysisTime":    fmtTime(analysisTime),
 		})
 	}
 	return out, rows.Err()

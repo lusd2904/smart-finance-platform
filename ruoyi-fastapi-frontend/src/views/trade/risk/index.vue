@@ -43,6 +43,7 @@
       <el-col :md="10" :xs="24">
         <el-card shadow="never" class="mb12">
           <template #header>风控规则</template>
+          <el-alert v-if="rulesLoadError" title="风控规则加载失败，请稍后重试" type="error" show-icon :closable="false" class="mb12" />
           <el-table :data="rules" v-loading="loading" size="small">
             <el-table-column prop="ruleName" label="名称" min-width="120"/>
             <el-table-column prop="ruleType" label="类型" width="120">
@@ -197,6 +198,7 @@ const actionRow = ref({})
 const actionStatus = ref('')
 const actionRemark = ref('')
 const loadError = ref(false)
+const rulesLoadError = ref(false)
 const sheet = ref({})
 const sheetLoading = ref(false)
 
@@ -307,14 +309,22 @@ async function loadSheet() {
 async function load() {
   loading.value = true
   loadError.value = false
+  rulesLoadError.value = false
   loadSheet()
   try {
-    const [r, e] = await Promise.all([listRiskRules(), listRiskEvents(200)])
-    rules.value = r.data || []
-    events.value = e.data || []
-  } catch {
-    loadError.value = true
-    events.value = []
+    const [r, e] = await Promise.allSettled([listRiskRules(), listRiskEvents(200)])
+    if (r.status === 'fulfilled') {
+      rules.value = r.value.data || []
+    } else {
+      rulesLoadError.value = true
+      rules.value = []
+    }
+    if (e.status === 'fulfilled') {
+      events.value = e.value.data || []
+    } else {
+      loadError.value = true
+      events.value = []
+    }
   } finally {
     loading.value = false
   }

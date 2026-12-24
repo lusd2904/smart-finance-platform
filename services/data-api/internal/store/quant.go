@@ -775,9 +775,7 @@ FROM quant_strategy_run WHERE cycle_id = ? AND user_id = ? ORDER BY create_time 
 	if err != nil {
 		return nil, err
 	}
-	sigQuery := `
-SELECT symbol, signal, score, confidence, reason, factor_json
-FROM quant_strategy_signal WHERE run_id = ?`
+	sigQuery := "SELECT symbol, `signal`, score, confidence, reason, factor_json FROM quant_strategy_signal WHERE run_id = ?"
 	sigArgs := []interface{}{runID}
 	if !isAdmin {
 		sigQuery += ` AND user_id = ?`
@@ -921,9 +919,9 @@ FROM quant_daily_list WHERE user_id = ? ORDER BY trade_date DESC, list_id DESC L
 	if err != nil {
 		return nil, err
 	}
-	itemRows, err := d.sql.QueryContext(ctx, `
-SELECT item_id, symbol, market, name, signal, score, confidence, reason, selected, auto_trade, status, side
-FROM quant_daily_list_item WHERE list_id = ? ORDER BY score DESC`, listID)
+	itemRows, err := d.sql.QueryContext(ctx,
+		"SELECT item_id, symbol, market, name, `signal`, score, confidence, reason, selected, auto_trade, status, side, quantity, price, order_id, error FROM quant_daily_list_item WHERE list_id = ? ORDER BY score DESC",
+		listID)
 	if err != nil {
 		return nil, err
 	}
@@ -932,12 +930,12 @@ FROM quant_daily_list_item WHERE list_id = ? ORDER BY score DESC`, listID)
 	for itemRows.Next() {
 		var itemID int64
 		var symbolVal, marketVal, signalVal, statusVal, side string
-		var name, reason sql.NullString
-		var score sql.NullFloat64
-		var confidence sql.NullInt64
+		var name, reason, orderID, errMsg sql.NullString
+		var score, price sql.NullFloat64
+		var confidence, quantity sql.NullInt64
 		var selected, autoTrade string
 		if err := itemRows.Scan(&itemID, &symbolVal, &marketVal, &name, &signalVal, &score, &confidence,
-			&reason, &selected, &autoTrade, &statusVal, &side); err != nil {
+			&reason, &selected, &autoTrade, &statusVal, &side, &quantity, &price, &orderID, &errMsg); err != nil {
 			return nil, err
 		}
 		items = append(items, map[string]interface{}{
@@ -945,6 +943,8 @@ FROM quant_daily_list_item WHERE list_id = ? ORDER BY score DESC`, listID)
 			"signal": signalVal, "score": nullFloat(score), "confidence": nullInt(confidence),
 			"reason": nullStr(reason), "selected": selected == "1", "autoTrade": autoTrade == "1",
 			"status": statusVal, "side": side,
+			"quantity": nullInt(quantity), "price": nullFloat(price),
+			"orderId": nullStr(orderID), "error": nullStr(errMsg),
 		})
 	}
 	return map[string]interface{}{

@@ -174,8 +174,9 @@ ORDER BY trade_date DESC LIMIT 1`, userID).Scan(&listID, &tradeDate, &itemCount,
 	if err != nil {
 		return nil, nil, "", err
 	}
-	itemRows, err := s.db.QueryContext(ctx, `
-SELECT symbol, market, signal, score, reason FROM quant_daily_list_item WHERE list_id=? ORDER BY score DESC`, listID)
+	itemRows, err := s.db.QueryContext(ctx,
+		"SELECT symbol, market, `signal`, score, reason FROM quant_daily_list_item WHERE list_id=? ORDER BY score DESC",
+		listID)
 	if err != nil {
 		return nil, nil, "", err
 	}

@@ -2,6 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -119,5 +123,65 @@ func TestBuildHighRiskEventCard(t *testing.T) {
 	body := elems[1]["text"].(map[string]interface{})["content"].(string)
 	if !strings.Contains(body, "NVDA/US") || !strings.Contains(body, "[自选命中]") || !strings.Contains(body, "regulatory_probe") {
 		t.Fatalf("unexpected high risk card body: %s", body)
+	}
+}
+
+type feishuSQLConnector struct{ queries *[]string }
+
+func (c feishuSQLConnector) Connect(context.Context) (driver.Conn, error) {
+	return feishuSQLConn{queries: c.queries}, nil
+}
+func (c feishuSQLConnector) Driver() driver.Driver { return nil }
+
+type feishuSQLConn struct{ queries *[]string }
+
+func (c feishuSQLConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unsupported") }
+func (c feishuSQLConn) Close() error                        { return nil }
+func (c feishuSQLConn) Begin() (driver.Tx, error)           { return nil, errors.New("unsupported") }
+func (c feishuSQLConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+	*c.queries = append(*c.queries, q)
+	if strings.Contains(q, "FROM quant_daily_list\n") || strings.Contains(q, "FROM quant_daily_list ") {
+		return &feishuSQLRows{
+			cols: []string{"list_id", "trade_date", "item_count", "status"},
+			rows: [][]driver.Value{{int64(2), time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC), int64(1), "open"}},
+		}, nil
+	}
+	return &feishuSQLRows{
+		cols: []string{"symbol", "market", "signal", "score", "reason"},
+		rows: [][]driver.Value{{"NVDA", "US", "BUY", 70.0, "ok"}},
+	}, nil
+}
+
+type feishuSQLRows struct {
+	cols []string
+	rows [][]driver.Value
+	idx  int
+}
+
+func (r *feishuSQLRows) Columns() []string { return r.cols }
+func (r *feishuSQLRows) Close() error      { return nil }
+func (r *feishuSQLRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestLatestOpenListQuotesSignalColumn(t *testing.T) {
+	var queries []string
+	db := sql.OpenDB(feishuSQLConnector{queries: &queries})
+	defer db.Close()
+	svc := &Service{db: db}
+	_, items, _, err := svc.latestOpenList(context.Background(), 101)
+	if err != nil {
+		t.Fatalf("latestOpenList err: %v", err)
+	}
+	if len(items) != 1 || len(queries) != 2 {
+		t.Fatalf("unexpected items=%#v queries=%v", items, queries)
+	}
+	if !strings.Contains(queries[1], "`signal`") {
+		t.Fatalf("quant_daily_list_item query must backtick signal: %s", queries[1])
 	}
 }

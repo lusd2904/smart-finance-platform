@@ -189,7 +189,11 @@ func (s *Service) StartSentimentBackfillLane(ctx context.Context, logger *slog.L
 			continue
 		}
 		if len(batches) == 0 {
-			_ = ctxutil.Sleep(ctx, 3*time.Minute)
+			if b.drainABSAQueue(ctx) {
+				_ = ctxutil.Sleep(ctx, 15*time.Second)
+			} else {
+				_ = ctxutil.Sleep(ctx, 3*time.Minute)
+			}
 			continue
 		}
 		for _, bt := range batches {
@@ -204,6 +208,48 @@ func (s *Service) StartSentimentBackfillLane(ctx context.Context, logger *slog.L
 			}
 		}
 	}
+}
+
+func (b *sentimentBackfill) drainABSAQueue(ctx context.Context) bool {
+	listModels := b.s.listSentimentModels
+	if b.listModelsFn != nil {
+		listModels = b.listModelsFn
+	}
+	candidates, err := listModels(ctx)
+	if err != nil || len(candidates) == 0 {
+		return false
+	}
+	clusterCtx, clusterCancel := context.WithTimeout(ctx, 2*time.Minute)
+	cluster := b.s.ClusterAndAnalyzeEvents
+	if b.clusterFn != nil {
+		cluster = b.clusterFn
+	}
+	clusterStats, clusterErr := cluster(clusterCtx, nil, candidates)
+	clusterCancel()
+	if clusterErr != nil {
+		b.pauseUntil.Store(time.Now().Add(60 * time.Second).UnixNano())
+		b.logger.Warn("sentiment backfill ABSA drain failed", "err", clusterErr)
+		return false
+	}
+	if clusterStats.HighRiskCount > 0 && b.s != nil && b.s.db != nil {
+		alertCtx, alertCancel := context.WithTimeout(ctx, 5*time.Second)
+		if pushed, alertErr := store.PushHighRiskEventAlerts(alertCtx, b.s.db, b.s.rdb); alertErr != nil {
+			b.logger.Warn("sentiment backfill ABSA drain high-risk alert push failed", "err", alertErr)
+		} else if pushed > 0 {
+			b.logger.Info("sentiment backfill ABSA drain high-risk alerts pushed", "count", pushed)
+		}
+		alertCancel()
+	}
+	if clusterStats.RetryCount > 0 && clusterStats.ImpactsWritten == 0 {
+		b.pauseUntil.Store(time.Now().Add(60 * time.Second).UnixNano())
+		b.logger.Warn("sentiment backfill ABSA drain backing off after retries", "retryCount", clusterStats.RetryCount, "queueLen", clusterStats.QueueLength)
+		return false
+	}
+	if clusterStats.QueueLength > maxABSAClustersPerRound {
+		b.logger.Info("sentiment backfill ABSA drain progress", "queueLen", clusterStats.QueueLength, "impactsWritten", clusterStats.ImpactsWritten, "highRiskCount", clusterStats.HighRiskCount, "fallbackCount", clusterStats.FallbackCount)
+		return true
+	}
+	return false
 }
 
 func (b *sentimentBackfill) release(ids []int64) {

@@ -51,7 +51,9 @@ function orderLooksOpen(row){
 function ordersBusy(){ return (list.value||[]).some(orderLooksOpen) }
 async function load(silent=false){
   if(!silent) loading.value=true
-  try{ const res=await getTradeOrders(scope.value); list.value=(res.data&&res.data.orders)||[] } finally{ if(!silent) loading.value=false }
+  try{ const res=await getTradeOrders(scope.value); list.value=(res.data&&res.data.orders)||[] }
+  catch{ if(!silent) list.value=[] }
+  finally{ if(!silent) loading.value=false }
 }
 const poll=startAdaptivePoll({ tick:()=>load(true), isBusy:ordersBusy, busyMs:5000, idleMs:30000, hiddenStop:true })
 async function loadAndPoll(silent=false){ try{ await load(silent) } finally{ poll.start() } }
