@@ -199,10 +199,11 @@ func (s *Service) SyncEODMarket(ctx context.Context, market string, opt EODOptio
 	firstMissing := len(missing)
 	cov := s.eodCompleteness(ctx, mkt, session)
 	retried := 0
-	// Completeness check: retry the symbols still lacking the session bar once.
-	if cov.Active > 0 && cov.Ratio < eodCoverageThreshold && len(missing) > 0 && ctx.Err() == nil {
+	// Completeness check: retry missing symbols once when coverage is below
+	// threshold or when only a small batch (<=500) failed transiently.
+	if shouldRetryEODMissing(cov, len(missing)) && ctx.Err() == nil {
 		retried = len(missing)
-		slog.Warn("eod completeness below threshold, retrying missing symbols",
+		slog.Warn("eod completeness retry triggered for missing symbols",
 			"market", mkt, "session", sessionStr, "got", cov.Got, "active", cov.Active,
 			"ratio", cov.Ratio, "retry", retried)
 		missing = pass(missing)
@@ -246,6 +247,13 @@ func (s *Service) SyncEODMarket(ctx context.Context, market string, opt EODOptio
 		"completeness": cov,
 		"minute":       minute,
 	}, nil
+}
+
+func shouldRetryEODMissing(cov EODCoverage, missingCount int) bool {
+	if missingCount <= 0 {
+		return false
+	}
+	return (cov.Active > 0 && cov.Ratio < eodCoverageThreshold) || missingCount <= 500
 }
 
 func runBoundedEODPass(

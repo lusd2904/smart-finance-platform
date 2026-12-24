@@ -191,3 +191,23 @@ func TestRunBoundedEODPassRaceFreeAndDeterministic(t *testing.T) {
 		t.Fatalf("expected concurrent execution, peak=%d", peak.Load())
 	}
 }
+
+func TestShouldRetryEODMissing(t *testing.T) {
+	cases := []struct {
+		name    string
+		cov     EODCoverage
+		missing int
+		want    bool
+	}{
+		{name: "no missing", cov: EODCoverage{Active: 5000, Got: 5000, Ratio: 1.0}, missing: 0, want: false},
+		{name: "small missing above threshold", cov: EODCoverage{Active: 5196, Got: 5105, Ratio: 0.982}, missing: 91, want: true},
+		{name: "boundary 500 above threshold", cov: EODCoverage{Active: 10000, Got: 9500, Ratio: 0.95}, missing: 500, want: true},
+		{name: "large missing below threshold", cov: EODCoverage{Active: 5000, Got: 4200, Ratio: 0.84}, missing: 800, want: true},
+		{name: "large missing above threshold", cov: EODCoverage{Active: 10000, Got: 9200, Ratio: 0.92}, missing: 800, want: false},
+	}
+	for _, tc := range cases {
+		if got := shouldRetryEODMissing(tc.cov, tc.missing); got != tc.want {
+			t.Errorf("%s: got %v want %v (cov=%+v missing=%d)", tc.name, got, tc.want, tc.cov, tc.missing)
+		}
+	}
+}

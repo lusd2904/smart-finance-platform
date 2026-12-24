@@ -128,6 +128,66 @@ func TestSECMappingInjectionAndItemFallback(t *testing.T) {
 	}
 }
 
+func TestFetchSECEdgarUsesAllowedCount30(t *testing.T) {
+	var mu sync.Mutex
+	var gotQueries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/cgi-bin/browse-edgar" {
+			_, _ = w.Write([]byte("<html></html>"))
+			return
+		}
+		mu.Lock()
+		gotQueries = append(gotQueries, r.URL.RawQuery)
+		mu.Unlock()
+		if r.URL.Query().Get("count") != "30" {
+			http.Error(w, "Invalid count", http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>8-K - Test Corp (0001045810) (Filer)</title>
+    <link href="https://www.sec.gov/Archives/edgar/data/1045810/0002.htm"/>
+    <summary type="html">Item 2.02 Results</summary>
+    <id>urn:tag:sec.gov,2026:accession=0002</id>
+    <updated>2026-12-24T12:00:00Z</updated>
+  </entry>
+</feed>`))
+	}))
+	defer srv.Close()
+
+	oldLoader, oldCache, oldExpiry := secCIKLoader, secCIKCache, secCIKExpiry
+	defer func() { secCIKLoader, secCIKCache, secCIKExpiry = oldLoader, oldCache, oldExpiry }()
+	secCIKLoader = nil
+	secCIKCache = map[string]string{"0001045810": "NVDA"}
+	secCIKExpiry = time.Now().Add(time.Hour)
+
+	client := &Client{
+		HTTP: srv.Client(),
+		Rewrite: func(raw string) string {
+			u := strings.Replace(raw, "https://www.sec.gov", srv.URL, 1)
+			return u
+		},
+	}
+	items, err := client.fetchSECEdgar(context.Background())
+	if err != nil {
+		t.Fatalf("fetchSECEdgar returned error: %v", err)
+	}
+	if len(items) == 0 {
+		t.Fatal("expected parsed SEC items, got 0")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotQueries) != 2 {
+		t.Fatalf("expected 2 SEC feed requests (8-K & 4), got %d: %v", len(gotQueries), gotQueries)
+	}
+	for _, q := range gotQueries {
+		if !strings.Contains(q, "count=30") || strings.Contains(q, "count=25") {
+			t.Fatalf("expected count=30 and not count=25 in query, got %q", q)
+		}
+	}
+}
+
 func TestForm4Classification(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"Transaction Code P", "[Form4:公开市场增持]"},

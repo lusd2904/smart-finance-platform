@@ -113,7 +113,7 @@ func (c *Client) fetchSECEdgar(ctx context.Context) ([]Item, error) {
 	var lastErr error
 	for _, form := range forms {
 		canonical := "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&CIK=&type=" +
-			url.QueryEscape(form) + "&company=&dateb=&owner=include&start=0&count=25&output=atom"
+			url.QueryEscape(form) + "&company=&dateb=&owner=include&start=0&count=30&output=atom"
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url(canonical), nil)
 		if err != nil {
 			lastErr = err
