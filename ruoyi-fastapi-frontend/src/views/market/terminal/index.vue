@@ -673,7 +673,7 @@
               style="width: 100%"
             />
           </div>
-          <div v-if="lotValidationHint" class="order-disabled-hint" style="margin-top:-2px;margin-bottom:4px">
+          <div v-if="lotValidationHint" class="order-disabled-hint" style="margin-top:-2px;margin-bottom:4px;color:#f56c6c;font-size:11.5px;line-height:1.4">
             {{ lotValidationHint }}
           </div>
 

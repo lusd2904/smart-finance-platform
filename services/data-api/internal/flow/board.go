@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
@@ -490,70 +491,218 @@ WHERE market='CN' AND symbol <> 'MARKET' AND lhb_inst_net_buy IS NOT NULL AND lh
 	}
 	lhbDate := strings.TrimSpace(latestDate.String)
 	rows, err := s.DB.QueryContext(ctx, `
-SELECT sm.symbol,
-       COALESCE(
-         NULLIF(hs.name,''),
-         NULLIF(hlat.name,''),
-         NULLIF(mi.name,''),
-         sm.symbol
-       ) AS name,
-       COALESCE(
-         hs.change_pct,
-         hlat.change_pct,
-         ROUND((kp.close_cur / kp.close_prev - 1) * 100, 2),
-         0
-       ) AS change_pct,
-       sm.lhb_inst_net_buy,
-       IFNULL(sm.detail_json, '')
-FROM market_smart_money_daily sm
-LEFT JOIN market_heat_snapshot hs
-  ON hs.market='CN' AND hs.trade_date=? AND SUBSTRING_INDEX(hs.symbol,'.',1)=SUBSTRING_INDEX(sm.symbol,'.',1)
-LEFT JOIN (
-  SELECT SUBSTRING_INDEX(symbol,'.',1) AS base_sym, MAX(name) AS name, MAX(change_pct) AS change_pct
-  FROM market_heat_snapshot
-  WHERE market='CN' AND trade_date=(SELECT MAX(trade_date) FROM market_heat_snapshot WHERE market='CN')
-  GROUP BY SUBSTRING_INDEX(symbol,'.',1)
-) hlat ON hlat.base_sym = SUBSTRING_INDEX(sm.symbol,'.',1)
-LEFT JOIN market_instrument mi
-  ON mi.market='CN' AND SUBSTRING_INDEX(mi.symbol,'.',1)=SUBSTRING_INDEX(sm.symbol,'.',1)
-LEFT JOIN (
-  SELECT SUBSTRING_INDEX(cur.symbol,'.',1) AS base_sym, cur.close_price AS close_cur, prev.close_price AS close_prev
-  FROM market_price_history_daily cur
-  JOIN market_price_history_daily prev
-    ON prev.market='CN' AND prev.symbol=cur.symbol AND prev.trade_date=(
-      SELECT MAX(trade_date) FROM market_price_history_daily WHERE market='CN' AND trade_date < cur.trade_date
-    )
-  WHERE cur.market='CN' AND cur.trade_date=? AND cur.close_price > 0 AND prev.close_price > 0
-) kp ON kp.base_sym = SUBSTRING_INDEX(sm.symbol,'.',1)
-WHERE sm.market='CN' AND sm.trade_date=? AND sm.symbol <> 'MARKET'
-  AND sm.lhb_inst_net_buy IS NOT NULL AND sm.lhb_inst_net_buy <> 0
-ORDER BY ABS(sm.lhb_inst_net_buy) DESC
-LIMIT 30`, lhbDate, lhbDate, lhbDate)
+SELECT symbol, lhb_inst_net_buy, IFNULL(detail_json, '')
+FROM market_smart_money_daily
+WHERE market='CN' AND trade_date=? AND symbol <> 'MARKET'
+  AND lhb_inst_net_buy IS NOT NULL AND lhb_inst_net_buy <> 0
+ORDER BY ABS(lhb_inst_net_buy) DESC
+LIMIT 30`, lhbDate)
 	if err != nil {
+		slog.Warn("flow loadLHBPool query failed", "lhbDate", lhbDate, "err", err)
 		return empty, "none"
 	}
 	defer rows.Close()
-	out := []map[string]interface{}{}
+	type lhbRawRow struct {
+		symbol string
+		netAmt float64
+		detail string
+	}
+	raws := make([]lhbRawRow, 0, 30)
+	baseSet := make(map[string]struct{}, 30)
+	baseSyms := make([]string, 0, 30)
 	for rows.Next() {
-		var sym, name, detail string
-		var chg, netAmt float64
-		if scanErr := rows.Scan(&sym, &name, &chg, &netAmt, &detail); scanErr != nil {
+		var rr lhbRawRow
+		if scanErr := rows.Scan(&rr.symbol, &rr.netAmt, &rr.detail); scanErr != nil {
 			continue
 		}
-		explain := extractLHBExplain(detail, netAmt)
+		raws = append(raws, rr)
+		base := baseCNSymbol(rr.symbol)
+		if base != "" {
+			if _, seen := baseSet[base]; !seen {
+				baseSet[base] = struct{}{}
+				baseSyms = append(baseSyms, base)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		slog.Warn("flow loadLHBPool rows error", "lhbDate", lhbDate, "err", err)
+		return empty, "none"
+	}
+	if len(raws) == 0 {
+		return empty, "none"
+	}
+
+	names := make(map[string]string, len(baseSyms))
+	chgs := make(map[string]float64, len(baseSyms))
+	hasChg := make(map[string]bool, len(baseSyms))
+	s.enrichLHBFromHeatSnapshot(ctx, lhbDate, baseSyms, names, chgs, hasChg)
+	if len(names) < len(baseSyms) || len(hasChg) < len(baseSyms) {
+		var maxSnapDate sql.NullString
+		if qerr := s.DB.QueryRowContext(ctx, `SELECT DATE_FORMAT(MAX(trade_date),'%Y-%m-%d') FROM market_heat_snapshot WHERE market='CN'`).Scan(&maxSnapDate); qerr == nil {
+			msd := strings.TrimSpace(maxSnapDate.String)
+			if msd != "" && msd != lhbDate {
+				s.enrichLHBFromHeatSnapshot(ctx, msd, baseSyms, names, chgs, hasChg)
+			}
+		}
+	}
+	if len(names) < len(baseSyms) {
+		s.enrichLHBNamesFromInstrument(ctx, baseSyms, names)
+	}
+	if len(hasChg) < len(baseSyms) {
+		s.enrichLHBChangesFromDaily(ctx, lhbDate, baseSyms, chgs, hasChg)
+	}
+
+	out := make([]map[string]interface{}, 0, len(raws))
+	for _, rr := range raws {
+		base := baseCNSymbol(rr.symbol)
+		name := names[base]
+		if name == "" {
+			name = rr.symbol
+		}
+		chg := chgs[base]
+		explain := extractLHBExplain(rr.detail, rr.netAmt)
 		out = append(out, map[string]interface{}{
-			"symbol":    sym,
+			"symbol":    rr.symbol,
 			"name":      name,
 			"changePct": math.Round(chg*100) / 100,
-			"netAmt":    math.Round(netAmt*100) / 100,
+			"netAmt":    math.Round(rr.netAmt*100) / 100,
 			"explain":   explain,
 			"tradeDate": lhbDate,
 		})
 	}
-	if rows.Err() != nil || len(out) == 0 {
-		return empty, "none"
-	}
 	return out, "mysql:market_smart_money_daily"
+}
+
+func baseCNSymbol(sym string) string {
+	s := strings.TrimSpace(sym)
+	if idx := strings.IndexByte(s, '.'); idx > 0 {
+		s = s[:idx]
+	}
+	return s
+}
+
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+func (s *Service) enrichLHBFromHeatSnapshot(ctx context.Context, snapDate string, baseSyms []string, names map[string]string, chgs map[string]float64, hasChg map[string]bool) {
+	if len(baseSyms) == 0 || snapDate == "" {
+		return
+	}
+	args := make([]interface{}, 0, 1+len(baseSyms))
+	args = append(args, snapDate)
+	for _, b := range baseSyms {
+		args = append(args, b)
+	}
+	q := `SELECT symbol, IFNULL(name,''), change_pct FROM market_heat_snapshot WHERE market='CN' AND trade_date=? AND symbol IN (` + placeholders(len(baseSyms)) + `)`
+	rows, err := s.DB.QueryContext(ctx, q, args...)
+	if err != nil {
+		slog.Warn("flow enrichLHBFromHeatSnapshot failed", "snapDate", snapDate, "err", err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sym, nm string
+		var chg sql.NullFloat64
+		if scanErr := rows.Scan(&sym, &nm, &chg); scanErr != nil {
+			continue
+		}
+		base := baseCNSymbol(sym)
+		if nm = strings.TrimSpace(nm); nm != "" && names[base] == "" {
+			names[base] = nm
+		}
+		if chg.Valid && !hasChg[base] {
+			chgs[base] = chg.Float64
+			hasChg[base] = true
+		}
+	}
+}
+
+func (s *Service) enrichLHBNamesFromInstrument(ctx context.Context, baseSyms []string, names map[string]string) {
+	missing := make([]string, 0, len(baseSyms))
+	for _, b := range baseSyms {
+		if names[b] == "" {
+			missing = append(missing, b)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	args := make([]interface{}, 0, len(missing))
+	for _, b := range missing {
+		args = append(args, b)
+	}
+	q := `SELECT symbol, IFNULL(name,'') FROM market_instrument WHERE market='CN' AND symbol IN (` + placeholders(len(missing)) + `)`
+	rows, err := s.DB.QueryContext(ctx, q, args...)
+	if err != nil {
+		slog.Warn("flow enrichLHBNamesFromInstrument failed", "err", err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sym, nm string
+		if scanErr := rows.Scan(&sym, &nm); scanErr != nil {
+			continue
+		}
+		if nm = strings.TrimSpace(nm); nm != "" {
+			names[baseCNSymbol(sym)] = nm
+		}
+	}
+}
+
+func (s *Service) enrichLHBChangesFromDaily(ctx context.Context, lhbDate string, baseSyms []string, chgs map[string]float64, hasChg map[string]bool) {
+	missing := make([]string, 0, len(baseSyms))
+	for _, b := range baseSyms {
+		if !hasChg[b] {
+			missing = append(missing, b)
+		}
+	}
+	if len(missing) == 0 || lhbDate == "" {
+		return
+	}
+	var prevDate sql.NullString
+	if err := s.DB.QueryRowContext(ctx, `SELECT DATE_FORMAT(MAX(trade_date),'%Y-%m-%d') FROM market_price_history_daily WHERE market='CN' AND trade_date < ?`, lhbDate).Scan(&prevDate); err != nil || strings.TrimSpace(prevDate.String) == "" {
+		return
+	}
+	pd := strings.TrimSpace(prevDate.String)
+	args := make([]interface{}, 0, 2+len(missing))
+	args = append(args, lhbDate, pd)
+	for _, b := range missing {
+		args = append(args, b)
+	}
+	q := `SELECT symbol, DATE_FORMAT(trade_date,'%Y-%m-%d'), close_price FROM market_price_history_daily WHERE market='CN' AND trade_date IN (?,?) AND close_price > 0 AND symbol IN (` + placeholders(len(missing)) + `)`
+	rows, err := s.DB.QueryContext(ctx, q, args...)
+	if err != nil {
+		slog.Warn("flow enrichLHBChangesFromDaily failed", "err", err)
+		return
+	}
+	defer rows.Close()
+	curClose := map[string]float64{}
+	prevClose := map[string]float64{}
+	for rows.Next() {
+		var sym, td string
+		var px float64
+		if scanErr := rows.Scan(&sym, &td, &px); scanErr != nil {
+			continue
+		}
+		base := baseCNSymbol(sym)
+		if td == lhbDate {
+			curClose[base] = px
+		} else if td == pd {
+			prevClose[base] = px
+		}
+	}
+	for _, b := range missing {
+		c, okC := curClose[b]
+		p, okP := prevClose[b]
+		if okC && okP && p > 0 {
+			chgs[b] = (c/p - 1) * 100
+			hasChg[b] = true
+		}
+	}
 }
 
 func extractLHBExplain(detailJSON string, netAmt float64) string {

@@ -220,21 +220,20 @@ func TestGetBoardComputesFullMarketSectorCountsAndDBAggregates(t *testing.T) {
 		switch {
 		case strings.Contains(q, "FROM market_heat_snapshot_meta"):
 			return &flowStubRows{cols: []string{"d"}, rows: [][]driver.Value{{"2026-12-24"}}}, nil
+		case strings.Contains(q, "SELECT symbol, lhb_inst_net_buy"):
+			return &flowStubRows{
+				cols: []string{"symbol", "lhb_inst_net_buy", "detail_json"},
+				rows: [][]driver.Value{{"603019.SH", 8.5e7, `{"explain":"三家机构席位净买"}`}},
+			}, nil
+		case strings.Contains(q, "SELECT symbol, IFNULL(name,''), change_pct FROM market_heat_snapshot"):
+			return &flowStubRows{
+				cols: []string{"symbol", "name", "change_pct"},
+				rows: [][]driver.Value{{"603019", "中科曙光", 10.02}},
+			}, nil
 		case strings.Contains(q, "MAX(trade_date)") && strings.Contains(q, "FROM market_heat_snapshot"):
-			if strings.Contains(q, "SELECT sm.symbol") {
-				return &flowStubRows{
-					cols: []string{"symbol", "name", "change_pct", "lhb_inst_net_buy", "detail_json"},
-					rows: [][]driver.Value{{"603019", "中科曙光", 10.02, 8.5e7, `{"explain":"三家机构席位净买"}`}},
-				}, nil
-			}
 			return &flowStubRows{cols: []string{"d"}, rows: [][]driver.Value{{"2026-12-24"}}}, nil
 		case strings.Contains(q, "SELECT COUNT(*)") && strings.Contains(q, "FROM market_heat_snapshot"):
 			return &flowStubRows{cols: []string{"c"}, rows: [][]driver.Value{{int64(12)}}}, nil
-		case strings.Contains(q, "SELECT sm.symbol"):
-			return &flowStubRows{
-				cols: []string{"symbol", "name", "change_pct", "lhb_inst_net_buy", "detail_json"},
-				rows: [][]driver.Value{{"603019", "中科曙光", 10.02, 8.5e7, `{"explain":"三家机构席位净买"}`}},
-			}, nil
 		case strings.Contains(q, "FROM market_heat_snapshot"):
 			return &flowStubRows{
 				cols: []string{"symbol", "name", "change_pct", "up_days", "industry", "turnover"},
