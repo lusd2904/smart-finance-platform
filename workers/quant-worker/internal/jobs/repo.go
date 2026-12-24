@@ -717,11 +717,8 @@ func (r *Repo) ReplaceDailyItems(ctx context.Context, listID int64, items []Dail
 		return err
 	}
 	for _, it := range items {
-		if _, err := r.DB.ExecContext(ctx, `
-INSERT INTO quant_daily_list_item
-(list_id, user_id, trade_date, symbol, market, name, signal, score, confidence, reason,
- selected, auto_trade, status, side, quantity, price, create_time, update_time)
-VALUES (?,?,?,?,?,?,?,?,?,?, '0','0',?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())`,
+		if _, err := r.DB.ExecContext(ctx,
+			"INSERT INTO quant_daily_list_item (list_id, user_id, trade_date, symbol, market, name, `signal`, score, confidence, reason, selected, auto_trade, status, side, quantity, price, create_time, update_time) VALUES (?,?,?,?,?,?,?,?,?,?, '0','0',?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())",
 			listID, it.UserID, it.TradeDate, it.Symbol, it.Market, nullStr(it.Name), it.Signal,
 			it.Score, it.Confidence, truncate(it.Reason, 500), it.Status, it.Side, it.Quantity, it.Price); err != nil {
 			return err

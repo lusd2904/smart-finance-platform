@@ -142,6 +142,9 @@ func TestUpsertDailyListPreservesProtectedStatusesAndUpdatesCount(t *testing.T) 
 			sawSafeDelete = true
 		}
 		if strings.Contains(ex.query, "INSERT INTO quant_daily_list_item") {
+			if !strings.Contains(ex.query, "`signal`") {
+				t.Fatalf("quant_daily_list_item insert must backtick signal: %s", ex.query)
+			}
 			if len(ex.args) >= 4 && ex.args[3] == "AAPL" {
 				sawSkipAAPL = false
 			}
@@ -179,6 +182,9 @@ func TestPersistStrategyRunSingleTxAndIncludesMarket(t *testing.T) {
 	var sawMarket bool
 	for _, ex := range conn.execs {
 		if strings.Contains(ex.query, "INSERT INTO quant_strategy_signal") {
+			if !strings.Contains(ex.query, "`signal`") {
+				t.Fatalf("quant_strategy_signal insert must backtick signal: %s", ex.query)
+			}
 			for _, a := range ex.args {
 				if s, ok := a.(string); ok && strings.Contains(s, `"market":"HK"`) {
 					sawMarket = true

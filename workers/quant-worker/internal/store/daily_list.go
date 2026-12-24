@@ -294,11 +294,8 @@ WHERE list_id=? AND status NOT IN ('queued','submitting','submitted','filled','u
 		if sig.Price != nil && *sig.Price > 0 {
 			price = *sig.Price
 		}
-		res, err := tx.ExecContext(ctx, `
-INSERT INTO quant_daily_list_item
-(list_id, user_id, trade_date, symbol, market, name, signal, score, confidence, reason,
- selected, auto_trade, status, side, price, create_time, update_time)
-VALUES (?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, '0', '0', 'listed', 'BUY', ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())`,
+		res, err := tx.ExecContext(ctx,
+			"INSERT INTO quant_daily_list_item (list_id, user_id, trade_date, symbol, market, name, `signal`, score, confidence, reason, selected, auto_trade, status, side, price, create_time, update_time) VALUES (?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, '0', '0', 'listed', 'BUY', ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())",
 			listID, userID, itemTradeS, sig.Symbol, sig.Market, name, sig.Score, sig.Confidence, truncate(sig.Reason, 500), price)
 		if err != nil {
 			return nil, err

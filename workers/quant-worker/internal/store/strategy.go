@@ -137,10 +137,8 @@ VALUES (?, ?, ?, ?, ?, NOW())`, cycleID, userID, profile, len(signals), actionab
 			"alpha101Count": sig.Metrics.Alpha101N,
 			"alpha158Count": sig.Metrics.Alpha158N,
 		}
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO quant_strategy_signal
-(run_id, user_id, symbol, signal, score, confidence, reason, factor_json, create_time)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO quant_strategy_signal (run_id, user_id, symbol, `signal`, score, confidence, reason, factor_json, create_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())",
 			runID, userID, sig.Symbol, sig.Signal, sig.Score, sig.Confidence,
 			truncate(sig.Reason, 500), mustJSON(summary)); err != nil {
 			return 0, "", err
