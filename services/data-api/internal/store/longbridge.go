@@ -90,9 +90,7 @@ FROM quant_longbridge_config WHERE user_id = ?`, userID).Scan(
 
 func parseLongbridgeTokenExpiry(rawToken string) (time.Time, bool) {
 	s := tradeexec.NormalizeAccessToken(rawToken)
-	if strings.HasPrefix(s, "m_") {
-		s = s[2:]
-	}
+	s = strings.TrimPrefix(s, "m_")
 	parts := strings.Split(s, ".")
 	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
 		return time.Time{}, false

@@ -500,9 +500,10 @@ func TestStreamChatWithToolsUniqueToolCallIDsAndTrueStreamingWithReasoning(t *te
 			if id == "" || ev.ToolCallID != id {
 				t.Fatalf("tool_call missing matching toolCallId: ev=%+v", ev)
 			}
-			if ev.Meta["status"] == "running" {
+			switch ev.Meta["status"] {
+			case "running":
 				runningIDs[id] = true
-			} else if ev.Meta["status"] == "done" {
+			case "done":
 				doneIDs[id] = true
 			}
 		}

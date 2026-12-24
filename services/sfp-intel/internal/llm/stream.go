@@ -811,7 +811,7 @@ func readChatRoundSSE(ctx context.Context, body io.Reader, reasoning bool, emit 
 		return nil
 	})
 	result.ToolCalls = collectOrderedToolCalls(toolCallsByIdx)
-	if rerr != nil && !(errors.Is(rerr, llmwire.ErrSSEIncomplete) && len(result.ToolCalls) > 0) {
+	if rerr != nil && (!errors.Is(rerr, llmwire.ErrSSEIncomplete) || len(result.ToolCalls) == 0) {
 		switch {
 		case errors.Is(rerr, llmwire.ErrSSEIncomplete):
 			return fmt.Errorf("模型输出被截断(incomplete): %w", rerr)
@@ -996,7 +996,7 @@ func readResponsesRoundSSE(ctx context.Context, body io.Reader, reasoning bool, 
 	if streamErr != nil {
 		return streamErr
 	}
-	if rerr != nil && !(errors.Is(rerr, llmwire.ErrSSEIncomplete) && len(result.ToolCalls) > 0) {
+	if rerr != nil && (!errors.Is(rerr, llmwire.ErrSSEIncomplete) || len(result.ToolCalls) == 0) {
 		switch {
 		case errors.Is(rerr, llmwire.ErrSSEIncomplete):
 			return fmt.Errorf("模型输出被截断(incomplete): %w", rerr)
