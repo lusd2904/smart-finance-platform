@@ -60,6 +60,13 @@ describe('overviewStats / overviewGroups', () => {
     }
     assert.deepEqual(overviewStats(ov), { count: 4, bullish: 2, bearish: 1, neutral: 1 })
     assert.deepEqual(overviewGroups(ov), [{ name: '科技', count: 3 }, { name: '消费', count: 1 }])
+    assert.deepEqual(
+      overviewGroups({
+        groups: ['七巨头', '半导体'],
+        items: [{ groups: ['七巨头', '半导体'] }, { groups: ['七巨头'] }]
+      }),
+      [{ name: '七巨头', count: 2 }, { name: '半导体', count: 1 }]
+    )
   })
 
   it('falls count back to items.length', () => {

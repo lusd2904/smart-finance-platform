@@ -23,11 +23,27 @@ func (s *Server) DictDataByType(w http.ResponseWriter, r *http.Request) {
 	response.Success(w, rows)
 }
 
+func isSensitiveConfigKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	for _, needle := range []string{"password", "passwd", "secret", "token", "private_key", "privatekey", "apikey", "api_key"} {
+		if strings.Contains(k, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) ConfigByKey(w http.ResponseWriter, r *http.Request) {
 	configKey := strings.TrimPrefix(r.URL.Path, "/system/config/configKey/")
 	configKey = strings.Trim(configKey, "/")
 	if configKey == "" {
 		response.Error(w, "参数键不能为空")
+		return
+	}
+	if isSensitiveConfigKey(configKey) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"code":403,"msg":"敏感配置项禁止直接读取","success":false}`))
 		return
 	}
 	value, err := s.DB.GetConfigValue(r.Context(), configKey)

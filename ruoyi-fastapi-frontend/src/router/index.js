@@ -127,6 +127,11 @@ export const constantRoutes = [
     hidden: true
   },
   {
+    path: '/trade/backtest',
+    redirect: to => (to.query && Object.keys(to.query).length ? { path: '/trade/notify/backtest', query: to.query } : '/trade/notify/backtest'),
+    hidden: true
+  },
+  {
     path: '/trade',
     component: Layout,
     hidden: true,

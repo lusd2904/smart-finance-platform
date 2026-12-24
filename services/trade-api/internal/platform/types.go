@@ -28,6 +28,7 @@ type BacktestRunResult struct {
 	WeightSource    string                 `json:"weightSource,omitempty"`
 	InSampleWarning string                 `json:"inSampleWarning,omitempty"`
 	Equity          []backtest.EquityPoint `json:"equity,omitempty"`
+	TradeDetails    []backtest.TradeDetail `json:"tradeDetails,omitempty"`
 	Message         string                 `json:"message"`
 	OK              bool                   `json:"ok"`
 }

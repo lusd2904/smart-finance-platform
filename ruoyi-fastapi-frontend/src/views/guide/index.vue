@@ -30,14 +30,23 @@ const loading = ref(true)
 const error = ref(false)
 const markdown = ref('')
 let fetchSeq = 0
+let isActive = true
+const fixedPath = String(route.path || '')
 
-const guideModule = computed(() => {
+function resolveGuideModule() {
   const seg = String(route.path || '').split('/').filter(Boolean)[0] || ''
   if (GUIDE_MODULES.includes(seg)) return seg
   const raw = route.query && route.query.module
   const value = Array.isArray(raw) ? raw[0] : raw
   return String(value || '').trim()
-})
+}
+
+const initialModule = resolveGuideModule()
+const activeModule = ref(initialModule)
+
+function isOnOwnGuideRoute() {
+  return isActive && String(route.path || '') === fixedPath
+}
 
 function extractMarkdown(res) {
   if (res == null) return ''
@@ -181,9 +190,29 @@ async function loadGuide(mod) {
   }
 }
 
-watch(guideModule, (mod) => {
-  loadGuide(mod)
-}, { immediate: true })
+onActivated(() => {
+  isActive = true
+  const mod = isOnOwnGuideRoute() ? resolveGuideModule() : activeModule.value
+  if (mod && mod !== activeModule.value) {
+    activeModule.value = mod
+    loadGuide(mod)
+  }
+})
+
+onDeactivated(() => {
+  isActive = false
+})
+
+watch(() => route.fullPath, () => {
+  if (!isOnOwnGuideRoute()) return
+  const mod = resolveGuideModule()
+  if (mod && mod !== activeModule.value) {
+    activeModule.value = mod
+    loadGuide(mod)
+  }
+})
+
+loadGuide(initialModule)
 </script>
 
 <style scoped lang="scss">

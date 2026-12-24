@@ -337,9 +337,6 @@ func parseSectorPayloadStats(payload map[string]interface{}, limit int) sectorFe
 			})
 		}
 	}
-	if totalHint, ok := flowFloat(data["total"]); ok && int(totalHint) > res.totalSectors {
-		res.totalSectors = int(totalHint)
-	}
 	return res
 }
 
@@ -494,17 +491,44 @@ WHERE market='CN' AND symbol <> 'MARKET' AND lhb_inst_net_buy IS NOT NULL AND lh
 	lhbDate := strings.TrimSpace(latestDate.String)
 	rows, err := s.DB.QueryContext(ctx, `
 SELECT sm.symbol,
-       COALESCE(NULLIF(hs.name,''), NULLIF(mi.name,''), sm.symbol) AS name,
-       COALESCE(hs.change_pct, 0) AS change_pct,
+       COALESCE(
+         NULLIF(hs.name,''),
+         NULLIF(hlat.name,''),
+         NULLIF(mi.name,''),
+         sm.symbol
+       ) AS name,
+       COALESCE(
+         hs.change_pct,
+         hlat.change_pct,
+         ROUND((kp.close_cur / kp.close_prev - 1) * 100, 2),
+         0
+       ) AS change_pct,
        sm.lhb_inst_net_buy,
        IFNULL(sm.detail_json, '')
 FROM market_smart_money_daily sm
-LEFT JOIN market_heat_snapshot hs ON hs.market='CN' AND hs.trade_date=? AND hs.symbol=sm.symbol
-LEFT JOIN market_instrument mi ON mi.market='CN' AND mi.symbol=sm.symbol
+LEFT JOIN market_heat_snapshot hs
+  ON hs.market='CN' AND hs.trade_date=? AND SUBSTRING_INDEX(hs.symbol,'.',1)=SUBSTRING_INDEX(sm.symbol,'.',1)
+LEFT JOIN (
+  SELECT SUBSTRING_INDEX(symbol,'.',1) AS base_sym, MAX(name) AS name, MAX(change_pct) AS change_pct
+  FROM market_heat_snapshot
+  WHERE market='CN' AND trade_date=(SELECT MAX(trade_date) FROM market_heat_snapshot WHERE market='CN')
+  GROUP BY SUBSTRING_INDEX(symbol,'.',1)
+) hlat ON hlat.base_sym = SUBSTRING_INDEX(sm.symbol,'.',1)
+LEFT JOIN market_instrument mi
+  ON mi.market='CN' AND SUBSTRING_INDEX(mi.symbol,'.',1)=SUBSTRING_INDEX(sm.symbol,'.',1)
+LEFT JOIN (
+  SELECT SUBSTRING_INDEX(cur.symbol,'.',1) AS base_sym, cur.close_price AS close_cur, prev.close_price AS close_prev
+  FROM market_price_history_daily cur
+  JOIN market_price_history_daily prev
+    ON prev.market='CN' AND prev.symbol=cur.symbol AND prev.trade_date=(
+      SELECT MAX(trade_date) FROM market_price_history_daily WHERE market='CN' AND trade_date < cur.trade_date
+    )
+  WHERE cur.market='CN' AND cur.trade_date=? AND cur.close_price > 0 AND prev.close_price > 0
+) kp ON kp.base_sym = SUBSTRING_INDEX(sm.symbol,'.',1)
 WHERE sm.market='CN' AND sm.trade_date=? AND sm.symbol <> 'MARKET'
   AND sm.lhb_inst_net_buy IS NOT NULL AND sm.lhb_inst_net_buy <> 0
 ORDER BY ABS(sm.lhb_inst_net_buy) DESC
-LIMIT 30`, tradeDate, lhbDate)
+LIMIT 30`, lhbDate, lhbDate, lhbDate)
 	if err != nil {
 		return empty, "none"
 	}

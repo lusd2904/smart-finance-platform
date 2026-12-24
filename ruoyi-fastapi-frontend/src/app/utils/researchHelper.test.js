@@ -44,6 +44,9 @@ test('normalizes streak, resonance, and previous dropped picks', () => {
   assert.deepEqual(normalizeDroppedPicks([{ symbol: 'ABC', market: 'US', prevRecommendation: '关注', prevPickScore: 76 }], 'US'), [
     { symbol: 'ABC', name: 'ABC', market: 'US', previous: '关注 · 分 76' }
   ])
+  assert.deepEqual(normalizeDroppedPicks([{ symbol: '600900', market: 'CN', prevRecommendation: '关注', prevPickScore: 62.54746236559139 }], 'CN'), [
+    { symbol: '600900', name: '600900', market: 'CN', previous: '关注 · 分 62.5' }
+  ])
 })
 
 test('switching market clears every previous-market field with fresh containers', () => {

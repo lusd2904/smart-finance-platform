@@ -30,12 +30,18 @@ export function normalizePickTracking(row = {}) {
 }
 
 export function normalizeDroppedPicks(items, market = '') {
-  return (Array.isArray(items) ? items : []).filter((item) => item && (!market || item.market === market)).map((item) => ({
-    symbol: item.symbol || '',
-    name: item.name || item.symbol || '--',
-    market: item.market || '',
-    previous: [item.prevRecommendation, item.prevPickScore == null ? '' : '分 ' + item.prevPickScore].filter(Boolean).join(' · ')
-  }))
+  return (Array.isArray(items) ? items : []).filter((item) => item && (!market || item.market === market)).map((item) => {
+    const scoreNum = item.prevPickScore == null || item.prevPickScore === '' ? NaN : Number(item.prevPickScore)
+    const scoreLabel = Number.isFinite(scoreNum)
+      ? '分 ' + (Number.isInteger(scoreNum) ? String(scoreNum) : scoreNum.toFixed(1))
+      : ''
+    return {
+      symbol: item.symbol || '',
+      name: item.name || item.symbol || '--',
+      market: item.market || '',
+      previous: [item.prevRecommendation, scoreLabel].filter(Boolean).join(' · ')
+    }
+  })
 }
 
 export function normalizeResearchDetail(data = {}) {

@@ -71,7 +71,9 @@
               </template>
             </el-table-column>
             <el-table-column prop="score" label="温度" width="70" align="center" />
-            <el-table-column prop="analysisTime" label="生成时间" width="170" />
+            <el-table-column label="生成时间" width="170">
+              <template #default="{row}">{{ fmtTime(row.analysisTime) }}</template>
+            </el-table-column>
           </el-table>
           <el-empty v-if="!history.length && !loading" description="还没有复盘，点击「立即分析」生成" />
         </el-card>
@@ -91,7 +93,7 @@
           <div class="report-block" v-if="current.sentimentReview"><h4>舆情</h4><p>{{ current.sentimentReview }}</p></div>
           <div class="report-block" v-if="current.outlook"><h4>次日关注</h4><p>{{ current.outlook }}</p></div>
           <p class="risk" v-if="current.riskWarning">风险：{{ current.riskWarning }}</p>
-          <div class="muted">{{ current.source === 'ai' ? 'AI 复盘' : '指标兜底' }} · {{ current.analysisTime }}</div>
+          <div class="muted">{{ current.source === 'ai' ? 'AI 复盘' : '指标兜底' }} · {{ fmtTime(current.analysisTime) }}</div>
         </el-card>
         <el-card shadow="never" v-else>
           <el-empty description="选择一条历史查看全文" :image-size="72" />
@@ -104,6 +106,10 @@
 <script setup name="MarketReview">
 import { getMarketReviewLatest, getMarketReviewHistory, analyzeMarketReview, pollMarketJob } from '@/api/market'
 import { useIsPhone } from '@/composables/useIsPhone'
+import { formatBeijingTime } from '@/utils/beijingTime'
+function fmtTime(v) {
+  return v ? formatBeijingTime(v) : '--'
+}
 const isPhone = useIsPhone()
 const reportRef = ref(null)
 

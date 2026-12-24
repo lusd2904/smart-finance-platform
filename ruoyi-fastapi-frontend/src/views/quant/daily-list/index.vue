@@ -3,7 +3,7 @@
     <div class="page-hero">
       <div>
         <h2>次日策略清单</h2>
-        <p>收盘扫描生成本账户下一交易日标的。真实开仓走「量化交易 / 策略配置」里的本账户自动交易开关。</p>
+        <p>收盘扫描生成本账户下一交易日标的。真实开仓走「交易 / 策略执行 / 策略配置」里的本账户自动交易开关。</p>
       </div>
       <div class="hero-actions">
         <el-button type="primary" :loading="scanLoading" @click="handleScan" v-hasPermi="['quant:dailylist:scan']">扫描清单</el-button>
@@ -51,8 +51,8 @@ const hint = computed(() => {
   return row.message || '交易日收盘后生成下一交易日清单；非交易日与空结果静默。'
 })
 const accountHint = computed(() => {
-  if (!tradeStatus.value.configured) return '未配置长桥账户 Key，无法打开自动交易。请先到「量化交易 / 长桥配置」填写凭据。'
-  if (!tradeStatus.value.autoTradeEnabled) return '本账户自动交易未开，清单不会向长桥下单。请到「量化交易 / 策略配置」打开开关。'
+  if (!tradeStatus.value.configured) return '未配置长桥账户 Key，无法打开自动交易。请先到「交易 / 账户与风控 / 长桥配置」填写凭据。'
+  if (!tradeStatus.value.autoTradeEnabled) return '本账户自动交易未开，清单不会向长桥下单。请到「交易 / 策略执行 / 策略配置」打开开关。'
   return '本账户自动交易已开，勾选开仓将向长桥真实提交委托。'
 })
 const canPlace = computed(() => selectedIds.value.length && tradeStatus.value.autoTradeEnabled)
@@ -102,7 +102,7 @@ async function handleOpen(autoJoin) {
     return
   }
   if (!tradeStatus.value.autoTradeEnabled) {
-    proxy.$modal.msgWarning('请先在「量化交易 / 策略配置」打开本账户自动交易')
+    proxy.$modal.msgWarning('请先在「交易 / 策略执行 / 策略配置」打开本账户自动交易')
     return
   }
   try {

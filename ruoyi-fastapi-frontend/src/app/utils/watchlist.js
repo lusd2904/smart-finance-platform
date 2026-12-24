@@ -42,11 +42,27 @@ export function overviewStats(overview) {
 }
 
 export function overviewGroups(overview) {
-  const raw = overview && Array.isArray(overview.groups) ? overview.groups : []
+  const o = overview && typeof overview === 'object' ? overview : {}
+  const raw = Array.isArray(o.groups) ? o.groups : []
+  const items = Array.isArray(o.items) ? o.items : []
+  const counts = new Map()
+  for (const row of items) {
+    for (const grp of itemGroups(row)) {
+      counts.set(grp, (counts.get(grp) || 0) + 1)
+    }
+  }
   return raw
     .map((g) => {
-      if (typeof g === 'string') return { name: g.trim(), count: 0 }
-      return { name: String(g?.name || '').trim(), count: Number(g?.count) || 0 }
+      if (typeof g === 'string') {
+        const name = g.trim()
+        return { name, count: counts.get(name) || 0 }
+      }
+      const name = String(g?.name || '').trim()
+      const explicitCount = Number(g?.count)
+      return {
+        name,
+        count: Number.isFinite(explicitCount) && explicitCount > 0 ? explicitCount : (counts.get(name) || 0)
+      }
     })
     .filter((g) => g.name)
 }

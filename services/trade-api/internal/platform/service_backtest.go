@@ -181,6 +181,7 @@ func (s *Service) RunBacktestWithOptions(ctx context.Context, userID int, symbol
 		WeightSource:    weightSource,
 		InSampleWarning: inSampleWarning,
 		Equity:          sim.Equity,
+		TradeDetails:    sim.TradeDetails,
 		Message:         msg, OK: true,
 	}, nil
 }

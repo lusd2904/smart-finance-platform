@@ -623,7 +623,9 @@ function rowFScore(row) {
   const raw = row.piotroskiFScore ?? row.fScore ?? row.metrics?.piotroskiFScore ?? row.metrics?.fScore
   if (raw == null || raw === '') return null
   const n = Number(raw)
-  return Number.isFinite(n) ? n : null
+  if (!Number.isFinite(n)) return null
+  if (n === 0 && row.metrics?.hasQualityMetrics !== true) return null
+  return n
 }
 function hasPhase5RowSignal(row) {
   return Boolean(
@@ -1164,7 +1166,20 @@ const detailAttribution = computed(() => {
   const raw = detail.value?.attribution
   if (!raw) return null
   if (!Array.isArray(raw)) {
-    const items = [...(raw.positive || []).map(item => ({ ...item, shap: Number(item.shap ?? item.contribution ?? item.value ?? 0) })), ...(raw.negative || []).map(item => ({ ...item, shap: -Math.abs(Number(item.shap ?? item.contribution ?? item.value ?? 0)) }))]
+    const mapAttrItem = (item, sign) => {
+      const label = item?.label || item?.factor || item?.name || item?.feature || item?.dimension || '因子'
+      const rawVal = Number(item?.shap ?? item?.contribution ?? item?.value ?? 0)
+      return {
+        ...item,
+        feature: item?.feature || item?.factor || item?.name || label,
+        label,
+        shap: sign < 0 ? -Math.abs(rawVal) : rawVal
+      }
+    }
+    const items = [
+      ...(raw.positive || []).map((item) => mapAttrItem(item, 1)),
+      ...(raw.negative || []).map((item) => mapAttrItem(item, -1))
+    ]
     return { baseValue: Number(raw.baseValue) || 0, items }
   }
   const items = raw.map((item) => ({

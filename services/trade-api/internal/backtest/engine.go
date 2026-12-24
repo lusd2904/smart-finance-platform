@@ -70,6 +70,17 @@ func LimitMovePctForSymbol(market, symbol, name string) float64 {
 	}
 }
 
+type TradeDetail struct {
+	Date   string  `json:"date"`
+	Side   string  `json:"side"`
+	Price  float64 `json:"price"`
+	Shares float64 `json:"shares"`
+	Fee    float64 `json:"fee"`
+	Amount float64 `json:"amount"`
+	PnlPct float64 `json:"pnlPct,omitempty"`
+	Reason string  `json:"reason,omitempty"`
+}
+
 type SimResult struct {
 	OK              bool          `json:"ok"`
 	Trades          int           `json:"trades"`
@@ -86,6 +97,7 @@ type SimResult struct {
 	CVaR95          float64       `json:"cvar95,omitempty"`
 	SampleWarning   string        `json:"sampleWarning,omitempty"`
 	Equity          []EquityPoint `json:"equity"`
+	TradeDetails    []TradeDetail `json:"tradeDetails,omitempty"`
 }
 
 // SimulateLongOnly executes T-day close signals on T+1 open prices to avoid lookahead bias.
@@ -128,6 +140,7 @@ func SimulateLongOnlyWithOptions(klines []Kline, signals []string, initialCapita
 	peak := initialCapital
 	maxDD := 0.0
 	equityCurve := make([]EquityPoint, 0, n)
+	tradeDetails := make([]TradeDetail, 0, 16)
 	equityVals := make([]float64, 0, n)
 	equitySum := 0.0
 	lastClose := 0.0
@@ -192,18 +205,41 @@ func SimulateLongOnlyWithOptions(klines []Kline, signals []string, initialCapita
 							cash = 0
 						}
 						trades++
+						tradeDetails = append(tradeDetails, TradeDetail{
+							Date:   klines[i].Date,
+							Side:   "BUY",
+							Price:  round4(execPrice),
+							Shares: round2(bought),
+							Fee:    round2(bought * execPrice * feeRate),
+							Amount: round2(spent),
+							Reason: "策略买入信号",
+						})
 					}
 				}
 			} else if sig == "SELL" && pos > 0 {
 				execPrice := execBase * (1 - slippage)
 				sellNotional := pos * execPrice
 				netProceeds := sellNotional * (1 - feeRate)
+				pnlPct := 0.0
+				if netBuyCost > 0 {
+					pnlPct = round2((netProceeds/netBuyCost - 1) * 100)
+				}
 				cash += netProceeds
 				roundTrips++
 				if netProceeds > netBuyCost {
 					winning++
 				}
 				totalTradedNotional += sellNotional
+				tradeDetails = append(tradeDetails, TradeDetail{
+					Date:   klines[i].Date,
+					Side:   "SELL",
+					Price:  round4(execPrice),
+					Shares: round2(pos),
+					Fee:    round2(sellNotional * feeRate),
+					Amount: round2(netProceeds),
+					PnlPct: pnlPct,
+					Reason: "策略卖出信号",
+				})
 				pos = 0
 				netBuyCost = 0
 				trades++
@@ -308,6 +344,7 @@ func SimulateLongOnlyWithOptions(klines []Kline, signals []string, initialCapita
 		CVaR95:          round4(cvar95),
 		SampleWarning:   sampleWarning,
 		Equity:          equityCurve,
+		TradeDetails:    tradeDetails,
 	}
 }
 

@@ -344,8 +344,9 @@ const ratingOrder = RATING_ORDER
 const marketCode = computed(() => String(route.query.market || '').toUpperCase())
 const initialIndex = route.query.index || ({ HK: 'HK_CORE', CN: 'CN_CORE', US: 'SP500' }[marketCode.value] || 'SP500')
 const indexCode = ref(['SP500', 'NDX100_EX_SP', 'HK_CORE', 'CN_CORE'].includes(initialIndex) ? initialIndex : 'SP500')
-const marketTitle = computed(() => ({ HK_CORE: '港股', CN_CORE: 'A股' }[indexCode.value] || '美股'))
-const currencyUnit = computed(() => ({ HK_CORE: 'HKD', CN_CORE: 'CNY' }[indexCode.value] || 'USD'))
+const loadedIndexCode = ref(indexCode.value)
+const marketTitle = computed(() => ({ HK_CORE: '港股', CN_CORE: 'A股' }[loadedIndexCode.value] || '美股'))
+const currencyUnit = computed(() => ({ HK_CORE: 'HKD', CN_CORE: 'CNY' }[loadedIndexCode.value] || 'USD'))
 const batchId = ref(null)
 const batches = ref([])
 const batch = ref(null)
@@ -433,8 +434,8 @@ function fmtYi(v) {
 }
 function rowMarket(row) {
   if (row && row.market) return row.market
-  if (indexCode.value === 'HK_CORE') return 'HK'
-  if (indexCode.value === 'CN_CORE') return 'CN'
+  if (loadedIndexCode.value === 'HK_CORE') return 'HK'
+  if (loadedIndexCode.value === 'CN_CORE') return 'CN'
   return 'US'
 }
 function pctv(v) {
@@ -481,11 +482,13 @@ async function loadSectors() {
   renderBar()
 }
 async function loadList() {
+  const reqIndex = indexCode.value
   const { isLatest } = listReq.next()
   loading.value = true
   try {
     const res = await listResearch({ ...baseParams(), ...query })
     if (!isLatest()) return
+    loadedIndexCode.value = reqIndex
     rows.value = res.rows || []
     total.value = res.total || 0
   } catch (err) {
@@ -499,13 +502,14 @@ async function reloadAll() {
   query.pageNum = 1
   await Promise.allSettled([loadSectors(), loadList()])
 }
-async function onIndexChange() {
-  const mySwitch = ++indexSwitchSeq
+function clearIndexState() {
+  ++indexSwitchSeq
   listReq.cancel()
   sectorReq.cancel()
   batchesReq.cancel()
   detailReq.cancel()
-  // 切换市场时立即清空上一市场数据与详情状态，避免新币种单位套在旧标的行上
+  // 切换市场时同步清空上一市场数据与详情状态，避免新币种单位套在旧标的行上（杜绝 1 帧瞬闪）
+  loadedIndexCode.value = indexCode.value
   batchId.value = null
   batches.value = []
   batch.value = null
@@ -520,6 +524,13 @@ async function onIndexChange() {
   query.sector = ''
   query.rating = ''
   query.pageNum = 1
+}
+watch(indexCode, () => {
+  clearIndexState()
+}, { flush: 'sync' })
+async function onIndexChange() {
+  clearIndexState()
+  const mySwitch = indexSwitchSeq
   await loadBatches()
   if (mySwitch !== indexSwitchSeq) return
   await reloadAll()

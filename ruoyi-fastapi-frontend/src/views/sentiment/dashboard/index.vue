@@ -386,7 +386,7 @@
       </el-tabs>
     </el-card>
 
-    <el-drawer v-model="entityGraphReviewVisible" title="产业链图谱候选审核" :size="isPhone ? '92%' : '760px'" destroy-on-close>
+    <el-drawer v-model="entityGraphReviewVisible" title="产业链图谱候选审核" :size="isPhone ? '92%' : '980px'" destroy-on-close>
       <el-table :data="entityGraphCandidates" size="small" v-loading="entityGraphCandidatesLoading" row-key="id">
         <el-table-column label="候选关系" min-width="210">
           <template #default="{ row }">
@@ -871,7 +871,9 @@ function relationTypeLabel(value) {
     index: '指数联动',
     sector: '同板块',
     macro: '宏观关联',
-    related: '关联'
+    related: '关联',
+    dual_listing: '两地上市',
+    cross_listing: '跨地上市'
   };
   return map[key] || value || '--';
 }

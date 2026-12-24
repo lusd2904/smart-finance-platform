@@ -332,7 +332,7 @@ func scanReviews(rows *sql.Rows) ([]map[string]interface{}, error) {
 			"riskWarning":     nullStr(riskWarning),
 			"source":          nullStr(source),
 			"modelName":       nullStr(modelName),
-			"analysisTime":    fmtTime(analysisTime),
+			"analysisTime":    fmtTimeBeijing(analysisTime),
 		})
 	}
 	return out, rows.Err()
@@ -530,7 +530,7 @@ ORDER BY analysis_time DESC LIMIT ?`, userID, strings.ToUpper(symbol), strings.T
 			"riskWarning":     nullStr(riskWarn),
 			"news":            decodeJSONArrayOrEmpty(newsJSON),
 			"sentiment":       decodeJSONMapOrNil(sentJSON),
-			"analysisTime":    fmtTime(analysisTime),
+			"analysisTime":    fmtTimeBeijing(analysisTime),
 			"source":          nullStr(source),
 			"modelName":       nullStr(modelName),
 		})
@@ -597,7 +597,7 @@ WHERE latest.rn = 1`, userID)
 			"riskWarning":     nullStr(riskWarn),
 			"news":            decodeJSONArrayOrEmpty(newsJSON),
 			"sentiment":       decodeJSONMapOrNil(sentJSON),
-			"analysisTime":    fmtTime(analysisTime),
+			"analysisTime":    fmtTimeBeijing(analysisTime),
 			"source":          nullStr(source),
 			"modelName":       nullStr(modelName),
 		}
@@ -810,7 +810,7 @@ ORDER BY analysis_id DESC LIMIT 1`,
 		"analysisId": analysisID, "symbol": sym, "market": marketVal,
 		"price": nullFloat(price), "finalDecision": nullStr(finalDecision),
 		"finalConfidence": nullInt(finalConfidence), "summaryText": nullStr(summaryText),
-		"modelName": nullStr(modelName), "analysisTime": fmtTime(analysisTime),
+		"modelName": nullStr(modelName), "analysisTime": fmtTimeBeijing(analysisTime),
 	}
 	if indicatorsJSON.Valid && indicatorsJSON.String != "" {
 		var ind map[string]interface{}

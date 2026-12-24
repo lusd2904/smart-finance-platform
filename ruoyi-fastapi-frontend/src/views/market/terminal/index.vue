@@ -673,6 +673,9 @@
               style="width: 100%"
             />
           </div>
+          <div v-if="lotValidationHint" class="order-disabled-hint" style="margin-top:-2px;margin-bottom:4px">
+            {{ lotValidationHint }}
+          </div>
 
           <!-- 快捷仓位比例胶囊 -->
           <div class="ratio-pill-row">
@@ -939,11 +942,23 @@ const activeLotSize = computed(() => {
   return parseLotSize(s?.lotSizeRaw ?? s?.lotSize, s?.market)
 })
 
+const lotValidationHint = computed(() => {
+  const lot = activeLotSize.value
+  const qty = Number(tradeForm.value.quantity)
+  if (!Number.isFinite(qty) || qty <= 0) return '委托数量必须大于 0'
+  if (!Number.isInteger(qty)) return '委托数量必须为整数'
+  if (String(activeStock.value?.market || '').toUpperCase() === 'CN' && lot >= 100 && qty % lot !== 0 && tradeForm.value.side === 'BUY') {
+    return `A股买入需为 ${lot} 股整数倍`
+  }
+  return ''
+})
+
 const orderDisabledReason = computed(() => {
   if (brokerAuthExpired.value) return '长桥凭据已过期（401003），请更新凭据后再下单'
   if (!configured.value) return '未配置长桥凭据，无法下单'
   const sym = activeStock.value?.symbol
   if (!sym || sym === '--') return '请先选择标的'
+  if (lotValidationHint.value) return lotValidationHint.value
   if (tradeForm.value.side === 'BUY' && !isCrossCurrency.value && !(Number(accountCash.value) > 0)) {
     return `可用资金(${cashCurrency.value})为 0 或未就绪，暂不允许买入下单`
   }
@@ -1412,24 +1427,33 @@ function applyWatchlistItems(items) {
     return
   }
   const prev = activeStock.value
-  stockUniverse.value = items.map((r) => mapWatchRow({ ...r, inWatchlist: true }))
+  const mapped = items.map((r) => mapWatchRow({ ...r, inWatchlist: true }))
+  stockUniverse.value = mapped
   const routeSym = String(route.query.symbol || '').trim()
   if (routeSym) {
     const parsed = splitBrokerSymbol(routeSym)
-    const sym = parsed.symbol || routeSym
+    const sym = (parsed.symbol || routeSym).toUpperCase()
     const mkt = String(route.query.market || parsed.market || 'US').toUpperCase()
-    const alreadySelected = activeSymbol.value === sym && watchlistInitDone
-    if (!alreadySelected && !selectStockBySymbol(routeSym, route.query.market)) {
-      const injected = mapWatchRow({ symbol: sym, market: mkt, name: sym })
-      stockUniverse.value = [...stockUniverse.value, injected]
+    const inMapped = mapped.some((r) => String(r.symbol || '').toUpperCase() === sym && String(r.market || '').toUpperCase() === mkt)
+    if (!inMapped) {
+      const keep = prev && String(prev.symbol || '').toUpperCase() === sym && String(prev.market || '').toUpperCase() === mkt
+        ? { ...prev, inWatchlist: false }
+        : mapWatchRow({ symbol: sym, market: mkt, name: sym, inWatchlist: false })
+      stockUniverse.value = [...mapped, keep]
       if (!watchlistInitDone) {
         watchlistInitDone = true
-        selectStock(injected)
+        selectStock(keep)
       }
-    } else if (!alreadySelected) {
-      watchlistInitDone = true
+    } else if (!watchlistInitDone || activeSymbol.value !== sym) {
+      if (selectStockBySymbol(routeSym, route.query.market)) {
+        watchlistInitDone = true
+      }
     }
   } else {
+    // 保留用户通过搜索选中的非自选标的，避免自选列表异步覆写后回退首股造成标题与 K 线错配
+    if (prev && prev.symbol && prev.symbol !== '--' && !prev.inWatchlist && !mapped.some((r) => r.symbol === prev.symbol && r.market === prev.market)) {
+      stockUniverse.value = [...mapped, prev]
+    }
     const list = filteredStocks.value
     const inFiltered = list.some((s) => s.symbol === activeSymbol.value)
     if (!watchlistInitDone) {
@@ -1642,6 +1666,8 @@ async function loadLiveKline(expectedSeq = selectSeq) {
     if (minute && marketLive) {
       if (brokerAuthExpired.value) {
         if (expectedSeq === selectSeq) {
+          s0.liveBars = []
+          s0.liveBarsKind = 'minute'
           chartEmptyReason.value = '长桥行情凭据已过期（401003），无法获取盘中分时/5分数据，请先更新凭据或切换至日K'
         }
         return
@@ -1870,6 +1896,10 @@ function refreshLive() {
 // ====================== ECharts 图表渲染引擎 (双套主题自适应) ======================
 function renderECharts() {
   if (!chartContainerRef.value) return
+  if (chartEmptyReason.value) {
+    chartInstance && chartInstance.clear()
+    return
+  }
   if (chartContainerRef.value.clientWidth === 0 || chartContainerRef.value.clientHeight === 0) return
   if (!chartInstance || chartInstance.isDisposed?.() || chartInstance.getDom?.() !== chartContainerRef.value) {
     if (chartInstance && !chartInstance.isDisposed?.()) chartInstance.dispose()
@@ -2565,6 +2595,8 @@ onBeforeUnmount(() => {
     .period-button-group {
       display: flex;
       gap: 3px;
+      flex-wrap: nowrap;
+      overflow-x: auto;
       .period-toggle-btn {
         background: transparent;
         border: none;
@@ -2573,6 +2605,8 @@ onBeforeUnmount(() => {
         padding: 2px 6px;
         border-radius: 3px;
         cursor: pointer;
+        white-space: nowrap;
+        flex-shrink: 0;
 
         &:hover, &.active {
           background: var(--surface-hover, #eef2ff);
