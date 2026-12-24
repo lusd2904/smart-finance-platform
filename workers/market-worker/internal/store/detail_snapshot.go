@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -73,6 +74,17 @@ func (s *Service) DetailSnapshot(ctx context.Context, market string, force bool,
 	err := s.db.QueryRowContext(ctx, `SELECT trade_date FROM market_price_history_daily
 WHERE trade_date>=? AND market=? GROUP BY trade_date HAVING COUNT(*)>=? ORDER BY trade_date DESC LIMIT 1`,
 		time.Now().AddDate(0, 0, -15).Format("2006-01-02"), market, minCoverage(market)).Scan(&session)
+	if errors.Is(err, sql.ErrNoRows) {
+		slog.Info("detail_snapshot skipped: no recent trade date reached min coverage", "market", market, "minCoverage", minCoverage(market))
+		return map[string]any{
+			"market":   market,
+			"skipped":  true,
+			"reason":   "no_recent_session_coverage",
+			"total":    0,
+			"computed": 0,
+			"failed":   0,
+		}, nil //nolint:nilerr // 近 15 日无达标交易日时正常跳过，不写入死信队列
+	}
 	if err != nil {
 		return nil, fmt.Errorf("session: %w", err)
 	}

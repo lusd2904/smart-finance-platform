@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -147,5 +148,70 @@ func TestLoadDetailBarsAppliesQFQTotalFromMarketAdjFactor(t *testing.T) {
 	}
 	if math.Abs(bars[1].C-200.0) > 1e-3 || math.Abs(bars[1].V-2000.0) > 1e-3 {
 		t.Fatalf("expected post-split bar C=200 V=2000, got %+v", bars[1])
+	}
+}
+
+type detailSessionSQLDriver struct {
+	sessionErr error
+	queries    []string
+}
+
+func (d *detailSessionSQLDriver) Connect(context.Context) (driver.Conn, error) {
+	return &detailSessionSQLConn{d: d}, nil
+}
+func (d *detailSessionSQLDriver) Driver() driver.Driver { return nil }
+
+type detailSessionSQLConn struct{ d *detailSessionSQLDriver }
+
+func (c *detailSessionSQLConn) Prepare(string) (driver.Stmt, error) { return nil, nil }
+func (c *detailSessionSQLConn) Close() error                        { return nil }
+func (c *detailSessionSQLConn) Begin() (driver.Tx, error)           { return nil, driver.ErrSkip }
+func (c *detailSessionSQLConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if strings.Contains(query, "CREATE TABLE IF NOT EXISTS") {
+		return driver.RowsAffected(0), nil
+	}
+	return nil, fmt.Errorf("unexpected exec: %s", query)
+}
+func (c *detailSessionSQLConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.d.queries = append(c.d.queries, query)
+	if c.d.sessionErr != nil {
+		return nil, c.d.sessionErr
+	}
+	return &detailSQLRows{cols: []string{"trade_date"}}, nil
+}
+
+func TestDetailSnapshotSkipsWhenNoRecentSessionCoverage(t *testing.T) {
+	drv := &detailSessionSQLDriver{}
+	db := sql.OpenDB(drv)
+	defer db.Close()
+	svc := &Service{db: db}
+
+	out, err := svc.DetailSnapshot(context.Background(), "HK", false, nil, false)
+	if err != nil {
+		t.Fatalf("expected nil error when no recent session coverage, got: %v", err)
+	}
+	if out["skipped"] != true || out["reason"] != "no_recent_session_coverage" {
+		t.Fatalf("unexpected skip result: %+v", out)
+	}
+	if out["market"] != "HK" || out["total"] != 0 || out["computed"] != 0 || out["failed"] != 0 {
+		t.Fatalf("unexpected counts/market: %+v", out)
+	}
+	if len(drv.queries) != 1 {
+		t.Fatalf("expected exactly 1 query, got %d: %+v", len(drv.queries), drv.queries)
+	}
+}
+
+func TestDetailSnapshotReturnsErrorOnSessionQueryFailure(t *testing.T) {
+	drv := &detailSessionSQLDriver{sessionErr: errors.New("db connection refused")}
+	db := sql.OpenDB(drv)
+	defer db.Close()
+	svc := &Service{db: db}
+
+	out, err := svc.DetailSnapshot(context.Background(), "CN", false, nil, false)
+	if err == nil {
+		t.Fatalf("expected error on db failure, got out=%+v", out)
+	}
+	if !strings.Contains(err.Error(), "session:") || !strings.Contains(err.Error(), "db connection refused") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
