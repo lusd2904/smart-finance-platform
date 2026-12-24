@@ -129,7 +129,7 @@ func TestBuildHighRiskEventCard(t *testing.T) {
 type feishuSQLConnector struct{ queries *[]string }
 
 func (c feishuSQLConnector) Connect(context.Context) (driver.Conn, error) {
-	return feishuSQLConn{queries: c.queries}, nil
+	return feishuSQLConn(c), nil
 }
 func (c feishuSQLConnector) Driver() driver.Driver { return nil }
 

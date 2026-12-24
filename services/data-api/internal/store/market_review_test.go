@@ -16,7 +16,7 @@ type reviewTestConnector struct {
 }
 
 func (c reviewTestConnector) Connect(context.Context) (driver.Conn, error) {
-	return reviewTestConn{query: c.query}, nil
+	return reviewTestConn(c), nil
 }
 func (c reviewTestConnector) Driver() driver.Driver { return nil }
 
