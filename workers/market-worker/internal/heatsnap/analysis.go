@@ -586,6 +586,9 @@ const systemPrompt = `你是严谨的市场复盘分析师。只能使用用户�
 每节写2-4句通顺的分析段落（明日关注点可用3-5条"- "列表），引用数字时保持与事实数据相同的写法和单位。不要输出免责声明，不要输出其它标题。`
 
 func generateAnalysis(ctx context.Context, db *sql.DB, s *Summary) (string, string) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", ""
+	}
 	facts := factsText(s)
 	m, err := pickModel(ctx, db)
 	if err != nil {
@@ -603,7 +606,13 @@ func generateAnalysis(ctx context.Context, db *sql.DB, s *Summary) (string, stri
 			attempts = 1
 		}
 		for attempt := 0; attempt < attempts; attempt++ {
+			if ctx != nil && ctx.Err() != nil {
+				return "", ""
+			}
 			txt, err := callLLM(lctx, m, systemPrompt, "【事实数据】\n"+facts+"\n请按要求输出复盘分析。")
+			if ctx != nil && ctx.Err() != nil {
+				return "", ""
+			}
 			if err != nil || len(txt) < 200 {
 				log.Printf("heatsnap %s: llm attempt %d failed: err=%v len=%d", s.Market, attempt+1, err, len(txt))
 				continue
@@ -620,6 +629,9 @@ func generateAnalysis(ctx context.Context, db *sql.DB, s *Summary) (string, stri
 			}
 			log.Printf("heatsnap %s: llm output rejected: missingSections=%d unknownNumbers=%v", s.Market, missing, bad)
 		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return "", ""
 	}
 	return templateAnalysis(s), "template"
 }

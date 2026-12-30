@@ -75,8 +75,12 @@ func tencentCode(market, symbol string) string {
 	}
 }
 
+const quoteFetchTimeout = 3 * time.Minute
+
 func fetchQuotes(ctx context.Context, codes []string) map[string]Quote {
 	out := map[string]Quote{}
+	fetchCtx, cancel := context.WithTimeout(ctx, quoteFetchTimeout)
+	defer cancel()
 	var mu sync.Mutex
 	batches := [][]string{}
 	for i := 0; i < len(codes); i += 60 {
@@ -88,23 +92,25 @@ func fetchQuotes(ctx context.Context, codes []string) map[string]Quote {
 	}
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
+batchLoop:
 	for _, b := range batches {
-		if ctx.Err() != nil {
-			break
+		select {
+		case <-fetchCtx.Done():
+			break batchLoop
+		case sem <- struct{}{}:
 		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(b []string) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			var text string
 			var err error
 			for attempt := 0; attempt < 3; attempt++ {
-				text, err = getTencent(ctx, b)
+				text, err = getTencent(fetchCtx, b)
 				if err == nil {
 					break
 				}
-				if ctxutil.Sleep(ctx, time.Duration(500*(attempt+1))*time.Millisecond) != nil {
+				if ctxutil.Sleep(fetchCtx, time.Duration(500*(attempt+1))*time.Millisecond) != nil {
 					return
 				}
 			}

@@ -262,3 +262,141 @@ func TestFetchUSIndexChangeUsesTencentINX(t *testing.T) {
 		t.Fatalf("index=%v want 1.00 from usINX daily change", extras.IndexChange)
 	}
 }
+
+func TestFetchEastmoneyIndexRetries502AndFallsBackToBackupHost(t *testing.T) {
+	origGet := getText
+	origDelay := quoteRetryDelay
+	defer func() {
+		getText = origGet
+		quoteRetryDelay = origDelay
+	}()
+	quoteRetryDelay = 0
+
+	var seenHosts []string
+	getText = func(_ context.Context, rawURL string) (string, error) {
+		switch {
+		case strings.Contains(rawURL, "push2.eastmoney.com"):
+			seenHosts = append(seenHosts, "push2.eastmoney.com")
+			return "", &httpStatusError{URL: rawURL, StatusCode: 502}
+		case strings.Contains(rawURL, "push2delay.eastmoney.com"):
+			seenHosts = append(seenHosts, "push2delay.eastmoney.com")
+			return `{"data":{"diff":[{"f3":0.85,"f6":1234567890,"f14":"恒生指数","f104":52,"f105":28,"f106":2}]}}`, nil
+		default:
+			return "", errors.New("unexpected url: " + rawURL)
+		}
+	}
+
+	got, err := FetchEastmoneyIndex(context.Background(), "116.HSI")
+	if err != nil {
+		t.Fatalf("expected backup host retry to succeed after 502, got err=%v", err)
+	}
+	if len(seenHosts) != 2 || seenHosts[0] != "push2.eastmoney.com" || seenHosts[1] != "push2delay.eastmoney.com" {
+		t.Fatalf("unexpected retry sequence: %v", seenHosts)
+	}
+	chg, _ := got["change_pct"].(*float64)
+	if chg == nil || *chg != 0.85 {
+		t.Fatalf("change_pct=%v want 0.85", got["change_pct"])
+	}
+
+	// Non-retryable 404 must fail fast without retrying backup host.
+	calls404 := 0
+	getText = func(_ context.Context, rawURL string) (string, error) {
+		calls404++
+		return "", &httpStatusError{URL: rawURL, StatusCode: 404}
+	}
+	if _, err := FetchEastmoneyIndex(context.Background(), "116.HSI"); err == nil {
+		t.Fatal("expected 404 error")
+	}
+	if calls404 != 1 {
+		t.Fatalf("404 must not retry, got calls=%d", calls404)
+	}
+}
+
+func TestFetchHKFallsBackToTencentAndSinaIndexOnEastmoney502(t *testing.T) {
+	origGet := getText
+	origDelay := quoteRetryDelay
+	defer func() {
+		getText = origGet
+		quoteRetryDelay = origDelay
+	}()
+	quoteRetryDelay = 0
+
+	// Case 1: Eastmoney 502 on both hosts, Tencent HSI succeeds -> uses Tencent, skips Sina index.
+	sinaIndexCalled := false
+	getText = func(_ context.Context, rawURL string) (string, error) {
+		switch {
+		case strings.Contains(rawURL, "qt.gtimg.cn"):
+			return `v_r_hkHSI="100~恒生指数~HSI~20150~20000~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~16:00:00~0~0.75~0~0~0~0~98000000000~0";`, nil
+		case strings.Contains(rawURL, "ulist.np"):
+			return "", &httpStatusError{URL: rawURL, StatusCode: 502}
+		case strings.Contains(rawURL, "hq.sinajs.cn"):
+			sinaIndexCalled = true
+			return "", errors.New("should not call sina index when tencent succeeded")
+		case strings.Contains(rawURL, "clist/get"):
+			return `{"data":{"diff":[{"f12":"00700","f14":"腾讯控股","f2":400,"f3":1.5,"f6":8000000000,"f20":3800000000000}]}}`, nil
+		default:
+			return `[]`, nil
+		}
+	}
+	_, extras := FetchPublicUniverse(context.Background(), "HK")
+	if sinaIndexCalled {
+		t.Fatal("sina-index should not be called when tencent-index already provided change_pct")
+	}
+	if extras.IndexChange == nil || *extras.IndexChange != 0.75 {
+		t.Fatalf("HK index change=%v want 0.75 from tencent", extras.IndexChange)
+	}
+	if !containsStr(extras.Source, "tencent-index") || containsStr(extras.Source, "eastmoney-index") {
+		t.Fatalf("unexpected sources=%v", extras.Source)
+	}
+
+	// Case 2: Both Tencent and Eastmoney fail (502) -> automatically falls back to Sina index.
+	getText = func(_ context.Context, rawURL string) (string, error) {
+		switch {
+		case strings.Contains(rawURL, "qt.gtimg.cn"):
+			return "", &httpStatusError{URL: rawURL, StatusCode: 502}
+		case strings.Contains(rawURL, "ulist.np"):
+			return "", &httpStatusError{URL: rawURL, StatusCode: 502}
+		case strings.Contains(rawURL, "hq.sinajs.cn/list=rt_hkHSI"):
+			return `var hq_str_rt_hkHSI="HSI,恒生指数,20050.0,20000.0,20200.0,19980.0,20180.0,180.0,0.90,0,0,120000000000,500000000";`, nil
+		case strings.Contains(rawURL, "clist/get"):
+			return `{"data":{"diff":[{"f12":"00700","f14":"腾讯控股","f2":400,"f3":1.5,"f6":8000000000,"f20":3800000000000}]}}`, nil
+		default:
+			return `[]`, nil
+		}
+	}
+	_, extras2 := FetchPublicUniverse(context.Background(), "HK")
+	if extras2.IndexChange == nil || *extras2.IndexChange != 0.90 {
+		t.Fatalf("HK fallback index change=%v want 0.90 from sina-index", extras2.IndexChange)
+	}
+	if extras2.IndexTurnover == nil || *extras2.IndexTurnover != 120000000000 {
+		t.Fatalf("HK fallback index turnover=%v want 120000000000", extras2.IndexTurnover)
+	}
+	if !containsStr(extras2.Source, "sina-index") {
+		t.Fatalf("expected sina-index in sources, got %v", extras2.Source)
+	}
+}
+
+func TestParseSinaIndexQuoteCNHKUSAndReferer(t *testing.T) {
+	cn := ParseSinaIndexQuote("CN", `var hq_str_s_sh000001="上证指数,3350.12,18.50,0.56,3123456,45678900";`)
+	if chg, _ := cn["change_pct"].(*float64); chg == nil || *chg != 0.56 {
+		t.Fatalf("CN sina change_pct=%v want 0.56", cn["change_pct"])
+	}
+	if tv, _ := cn["turnover"].(*float64); tv == nil || *tv != 45678900e4 {
+		t.Fatalf("CN sina turnover=%v want 456789000000", cn["turnover"])
+	}
+
+	us := ParseSinaIndexQuote("US", `var hq_str_gb_$inx="标普500指数,5950.00,-0.42,2026-12-30 16:00:00,-25.10";`)
+	if chg, _ := us["change_pct"].(*float64); chg == nil || *chg != -0.42 {
+		t.Fatalf("US sina change_pct=%v want -0.42", us["change_pct"])
+	}
+
+	if got := refererForURL("https://push2.eastmoney.com/api/qt/ulist.np/get"); got != "https://quote.eastmoney.com/" {
+		t.Fatalf("eastmoney referer=%q", got)
+	}
+	if got := refererForURL("https://qt.gtimg.cn/q=r_hkHSI"); got != "https://gu.qq.com/" {
+		t.Fatalf("tencent referer=%q", got)
+	}
+	if got := refererForURL("https://hq.sinajs.cn/list=rt_hkHSI"); got != "https://finance.sina.com.cn" {
+		t.Fatalf("sina referer=%q", got)
+	}
+}

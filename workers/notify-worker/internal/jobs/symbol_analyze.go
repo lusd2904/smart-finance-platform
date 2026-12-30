@@ -24,11 +24,10 @@ func (s *Service) analyzeSymbol(ctx context.Context, symbol, marketName string, 
 	if name == "" {
 		name = s.resolveInstrumentName(symbol, marketName)
 	}
-	klines, err := s.loadKlines(ctx, marketName, []string{symbol})
+	bars, err := s.loadSymbolKlines(ctx, marketName, symbol)
 	if err != nil {
 		return nil, err
 	}
-	bars := klines[symbol]
 	if len(bars) == 0 {
 		return map[string]interface{}{
 			"ok": false, "available": true,

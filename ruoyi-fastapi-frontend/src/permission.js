@@ -2,6 +2,7 @@ import router from './router'
 import { ElMessage } from 'element-plus'
 import { hasSession, clearClientSession } from '@/utils/auth'
 import {
+  consumeInitialDirectToken,
   extractDirectToken,
   hasDirectTokenParam,
   replaceBrowserUrl,
@@ -116,17 +117,23 @@ async function ensureSession(to, onFailPath) {
 
 async function handleDirectTokenEntry(to) {
   const browserSearch = typeof window !== 'undefined' && window.location ? window.location.search : ''
-  if (!hasDirectTokenParam(to.query, browserSearch)) {
+  const hasQueryParam = hasDirectTokenParam(to.query, '', null)
+  const hasUrlParam = hasDirectTokenParam(to.query, browserSearch, null)
+  const initialDirect = consumeInitialDirectToken()
+
+  if (!hasUrlParam && !initialDirect.hadToken) {
     return null
   }
 
-  const directToken = extractDirectToken(to.query, browserSearch)
+  const directToken = extractDirectToken(to.query, browserSearch, null) || initialDirect.token
   const cleanQuery = stripDirectTokenFromQuery(to.query)
   const cleanLocation = { path: to.path, query: cleanQuery, hash: to.hash }
   const cleanFullPath = router.resolve(cleanLocation).fullPath
 
-  // 第一时间调用 replaceState 从地址栏、历史记录与 Referer 中抹除直达令牌
-  replaceBrowserUrl(cleanFullPath)
+  // 若 URL 仍携带令牌（如 SPA 内跳转），第一时间调用 replaceState 抹除地址栏与历史记录中的直达令牌
+  if (hasUrlParam) {
+    replaceBrowserUrl(cleanFullPath)
+  }
 
   const userStore = useUserStore()
   const mobile = isMobilePath(to.path)
@@ -137,7 +144,18 @@ async function handleDirectTokenEntry(to) {
     if (to.path === '/app/login' || to.path === '/login') {
       return { path: homePath, replace: true }
     }
-    return { ...cleanLocation, replace: true }
+    if (hasQueryParam) {
+      return { ...cleanLocation, replace: true }
+    }
+    // 首包已被 index.html 提前擦除时 route.query 已干净，直接返回 null 续走本次导航，避免同路径重定向与闪烁
+    return null
+  }
+
+  const resolveFailureTarget = () => {
+    if (to.path === loginPath) {
+      return hasQueryParam ? { ...cleanLocation, replace: true } : null
+    }
+    return { path: loginPath, query: { redirect: cleanFullPath }, replace: true }
   }
 
   // 本地已有有效会话时直接放行，避免重复换票；若本地会话已过期则静默降级为直达令牌换票
@@ -156,10 +174,7 @@ async function handleDirectTokenEntry(to) {
 
   if (!directToken) {
     ElMessage.error('快捷令牌已失效，请重新登录')
-    if (to.path === loginPath) {
-      return { ...cleanLocation, replace: true }
-    }
-    return { path: loginPath, query: { redirect: cleanFullPath }, replace: true }
+    return resolveFailureTarget()
   }
 
   try {
@@ -174,10 +189,7 @@ async function handleDirectTokenEntry(to) {
     } else {
       ElMessage.error('快捷令牌已失效，请重新登录')
     }
-    if (to.path === loginPath) {
-      return { ...cleanLocation, replace: true }
-    }
-    return { path: loginPath, query: { redirect: cleanFullPath }, replace: true }
+    return resolveFailureTarget()
   }
 }
 

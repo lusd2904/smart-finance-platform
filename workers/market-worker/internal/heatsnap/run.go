@@ -192,6 +192,9 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 		idxCodes = append(idxCodes, ix.Code)
 	}
 	quotes := fetchQuotes(ctx, append(codes, idxCodes...))
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if len(quotes) < len(codes)/3 {
 		return nil, fmt.Errorf("tencent quotes too few: %d/%d", len(quotes), len(codes))
 	}
@@ -361,6 +364,9 @@ func Run(ctx context.Context, db *sql.DB, market string, opt Options) (map[strin
 	if !opt.SkipAnalysis && (opt.Final || prevAnalysisAt.IsZero() || time.Since(prevAnalysisAt) >= 25*time.Minute) {
 		var analysis string
 		analysis, source = generateAnalysis(ctx, db, summary)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err := saveAnalysisOnly(ctx, db, market, tradeDate, snapTime, analysis, source); err != nil {
 			return nil, err
 		}

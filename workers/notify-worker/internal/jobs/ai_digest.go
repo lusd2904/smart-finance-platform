@@ -29,6 +29,11 @@ import (
 	mktscore "github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
 )
 
+var (
+	errDigestNoKlines           = errors.New("no klines")
+	errDigestInsufficientKlines = errors.New("klines insufficient")
+)
+
 const digestTaskDDL = `CREATE TABLE IF NOT EXISTS symbol_ai_digest_task (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   market VARCHAR(10) NOT NULL,
@@ -441,8 +446,14 @@ func (s *Service) runDigestTask(ctx context.Context, logger *slog.Logger, id int
 	finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer finCancel()
 	if err != nil {
+		if errors.Is(err, errDigestNoKlines) || errors.Is(err, errDigestInsufficientKlines) {
+			_, _ = s.db.ExecContext(finCtx, `UPDATE symbol_ai_digest_task SET status='skipped', last_error=?, duration_ms=?, model=?, finished_at=NOW() WHERE id=?`,
+				truncateStr(err.Error(), 480), dur, model, id)
+			logger.Info("ai digest task skipped", "id", id, "symbol", symbol, "market", market, "attempt", attempts, "reason", err.Error())
+			return
+		}
 		next := "pending"
-		if attempts >= 3 {
+		if attempts >= 3 || jobspec.IsPermanent(err) {
 			next = "failed"
 		}
 		_, _ = s.db.ExecContext(finCtx, `UPDATE symbol_ai_digest_task SET status=?, last_error=?, duration_ms=?, model=?, finished_at=NOW() WHERE id=?`,
@@ -558,17 +569,16 @@ func (s *Service) loadDigestEventClusters(ctx context.Context, market, symbol st
 
 func (s *Service) digestOne(ctx context.Context, market, symbol, sess, reason string, mood moodPayload) (map[string]interface{}, int64, string, error) {
 	name := s.resolveInstrumentName(symbol, market)
-	klines, err := s.loadKlines(ctx, market, []string{symbol})
+	bars, err := s.loadSymbolKlines(ctx, market, symbol)
 	if err != nil {
 		return nil, 0, "", err
 	}
-	bars := klines[symbol]
 	if len(bars) == 0 {
-		return nil, 0, "", fmt.Errorf("no klines")
+		return nil, 0, "", errDigestNoKlines
 	}
 	row := s.scoreSymbolRow(ctx, symbol, name, market, bars, mood)
 	if row == nil {
-		return nil, 0, "", fmt.Errorf("klines insufficient")
+		return nil, 0, "", errDigestInsufficientKlines
 	}
 	extra := s.digestExtra(ctx, market, symbol)
 	row["extraContext"] = extra

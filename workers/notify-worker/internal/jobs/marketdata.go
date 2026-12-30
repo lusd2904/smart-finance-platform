@@ -11,6 +11,7 @@ import (
 
 	factor "github.com/lusd2904/smart-finance-platform/services/quantfactor"
 	crypto "github.com/lusd2904/smart-finance-platform/services/sfpshared/crypto"
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/symnorm"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/influx"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/llm"
 	"github.com/lusd2904/smart-finance-platform/workers/notify-worker/internal/market"
@@ -350,9 +351,79 @@ func (s *Service) loadKlines(ctx context.Context, marketName string, symbols []s
 				Date: b.Date, Open: b.Open, High: b.High, Low: b.Low, Close: b.Close, Volume: b.Volume, Turnover: b.Turnover,
 			})
 		}
-		out[pickSymbolKey(marketName, sym)] = converted
+		key := pickSymbolKey(marketName, sym)
+		if existing, ok := out[key]; !ok || len(converted) > len(existing) {
+			out[key] = converted
+		}
 	}
 	return out, nil
+}
+
+// symbolKlineQueryAliases builds the deduplicated candidate symbol list used to
+// query market_price_history_daily without cross-exchange collisions (e.g.
+// 000001.SH never expands to bare 000001, while bare 600885 queries both
+// 600885 and 600885.SH).
+func symbolKlineQueryAliases(marketName, symbol string) []string {
+	raw := strings.TrimSpace(symbol)
+	if raw == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, 6)
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	add(raw)
+	upper := strings.ToUpper(raw)
+	add(upper)
+	for _, a := range benchmarkSymbolAliases[upper] {
+		add(a)
+	}
+	for _, a := range symnorm.Aliases(upper, marketName) {
+		add(a)
+	}
+	return out
+}
+
+// loadSymbolKlines loads daily bars for a single symbol across its canonical
+// and legacy spellings and resolves the result using the same normalized key
+// contract as loadKlines.
+func (s *Service) loadSymbolKlines(ctx context.Context, marketName, symbol string) ([]factor.Bar, error) {
+	aliases := symbolKlineQueryAliases(marketName, symbol)
+	if len(aliases) == 0 {
+		return nil, nil
+	}
+	klines, err := s.loadKlines(ctx, marketName, aliases)
+	if err != nil {
+		return nil, err
+	}
+	return lookupSymbolKlines(klines, marketName, symbol), nil
+}
+
+func lookupSymbolKlines(klines map[string][]factor.Bar, marketName, symbol string) []factor.Bar {
+	if len(klines) == 0 {
+		return nil
+	}
+	if bars := klines[pickSymbolKey(marketName, symbol)]; len(bars) > 0 {
+		return bars
+	}
+	if bars := klines[symbol]; len(bars) > 0 {
+		return bars
+	}
+	for _, cand := range symbolKlineQueryAliases(marketName, symbol) {
+		if bars := klines[pickSymbolKey(marketName, cand)]; len(bars) > 0 {
+			return bars
+		}
+		if bars := klines[cand]; len(bars) > 0 {
+			return bars
+		}
+	}
+	return nil
 }
 
 func (s *Service) resolveInstrumentName(symbol, marketName string) string {

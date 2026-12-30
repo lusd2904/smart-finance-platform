@@ -77,28 +77,34 @@ func fetchTencentKline(ctx context.Context, code string, n int) ([]klineBar, err
 	return bars, nil
 }
 
+const klineFetchTimeout = 3 * time.Minute
+
 func fetchKlines(ctx context.Context, codes map[string]string, n int) map[string][]klineBar {
 	out := map[string][]klineBar{}
+	fetchCtx, cancel := context.WithTimeout(ctx, klineFetchTimeout)
+	defer cancel()
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
 	var failStreak int32
+codeLoop:
 	for sym, code := range codes {
-		if ctx.Err() != nil {
-			break
-		}
 		// Tencent's WAF answers 501 once it dislikes us; stop instead of
 		// hammering it for thousands of symbols.
 		if atomic.LoadInt32(&failStreak) >= 20 {
 			break
 		}
+		select {
+		case <-fetchCtx.Done():
+			break codeLoop
+		case sem <- struct{}{}:
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(sym, code string) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			for attempt := 0; attempt < 2; attempt++ {
-				bars, err := fetchTencentKline(ctx, code, n)
+				bars, err := fetchTencentKline(fetchCtx, code, n)
 				if err == nil {
 					atomic.StoreInt32(&failStreak, 0)
 					if len(bars) > 0 {
@@ -108,7 +114,7 @@ func fetchKlines(ctx context.Context, codes map[string]string, n int) map[string
 					}
 					return
 				}
-				if ctxutil.Sleep(ctx, time.Duration(attempt+1)*500*time.Millisecond) != nil {
+				if ctxutil.Sleep(fetchCtx, time.Duration(attempt+1)*500*time.Millisecond) != nil {
 					return
 				}
 			}

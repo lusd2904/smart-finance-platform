@@ -75,11 +75,11 @@ func (s *Service) detectPickRegime(ctx context.Context, mkt, tradeDate string, s
 	}
 	if s != nil && s.influx != nil {
 		for _, idxSym := range regimeIndexCandidates[mkt] {
-			km, err := s.loadKlines(ctx, mkt, []string{idxSym})
+			rawBars, err := s.loadSymbolKlines(ctx, mkt, idxSym)
 			if err != nil {
 				continue
 			}
-			bars := trimBars(km[idxSym], tradeDate)
+			bars := trimBars(rawBars, tradeDate)
 			if len(bars) < 25 {
 				continue
 			}

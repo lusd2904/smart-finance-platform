@@ -3,6 +3,25 @@
 
 <head>
   <meta charset="utf-8">
+  <script>
+    try {
+      if (location.search && typeof URLSearchParams === 'function') {
+        var p = new URLSearchParams(location.search);
+        if (p.has('cd_token') || p.has('token')) {
+          var t = (p.get('cd_token') || '').trim() || (p.get('token') || '').trim();
+          window.__SFP_INITIAL_DIRECT_TOKEN__ = t;
+          window.__SFP_HAD_DIRECT_TOKEN__ = true;
+          p.delete('cd_token');
+          p.delete('token');
+          var q = p.toString();
+          var cleanUrl = (location.pathname || '/') + (q ? '?' + q : '') + (location.hash || '');
+          if (history && typeof history.replaceState === 'function') {
+            history.replaceState(history.state || {}, '', cleanUrl);
+          }
+        }
+      }
+    } catch (_e) {}
+  </script>
   <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
   <meta name="renderer" content="webkit">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">

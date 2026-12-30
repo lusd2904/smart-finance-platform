@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,6 +58,7 @@ func TestMarketJobTypes(t *testing.T) {
 }
 
 type memQueueRedis struct {
+	mu           sync.Mutex
 	lists        map[string][]string
 	hashes       map[string]map[string]string
 	kv           map[string]string
@@ -73,6 +75,8 @@ func newMemQueueRedis() *memQueueRedis {
 }
 
 func (m *memQueueRedis) PopClaim(ctx context.Context, src, dst, claimsKey string, nowUnix int64) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	arr := m.lists[src]
 	if len(arr) == 0 {
 		return "", redis.Nil
@@ -91,6 +95,8 @@ func (m *memQueueRedis) PopClaim(ctx context.Context, src, dst, claimsKey string
 }
 
 func (m *memQueueRedis) RequeueFromProcessing(ctx context.Context, procKey, qKey, claimsKey, runningKey, oldRaw, newRaw, jobID, jobType string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.requeueCalls++
 	arr := m.lists[procKey]
 	var out []string
@@ -116,6 +122,8 @@ func (m *memQueueRedis) RequeueFromProcessing(ctx context.Context, procKey, qKey
 }
 
 func (m *memQueueRedis) DeadLetterFromProcessing(ctx context.Context, procKey, dKey, claimsKey, runningKey, activeIdxKey, oldRaw, deadRaw, jobID, jobType string, maxDead int64) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.dlqCalls++
 	arr := m.lists[procKey]
 	var out []string
@@ -149,6 +157,8 @@ func (m *memQueueRedis) DeadLetterFromProcessing(ctx context.Context, procKey, d
 }
 
 func (m *memQueueRedis) LRem(ctx context.Context, key string, count int64, value interface{}) *redis.IntCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var target string
 	switch v := value.(type) {
 	case string:
@@ -173,6 +183,8 @@ func (m *memQueueRedis) LRem(ctx context.Context, key string, count int64, value
 }
 
 func (m *memQueueRedis) LPush(ctx context.Context, key string, values ...interface{}) *redis.IntCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for _, v := range values {
 		var s string
 		switch val := v.(type) {
@@ -189,6 +201,8 @@ func (m *memQueueRedis) LPush(ctx context.Context, key string, values ...interfa
 }
 
 func (m *memQueueRedis) LTrim(ctx context.Context, key string, start, stop int64) *redis.StatusCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	arr := m.lists[key]
 	if len(arr) == 0 || start < 0 || stop < start {
 		return redis.NewStatusResult("OK", nil)
@@ -206,6 +220,8 @@ func (m *memQueueRedis) LTrim(ctx context.Context, key string, start, stop int64
 }
 
 func (m *memQueueRedis) LRange(ctx context.Context, key string, start, stop int64) *redis.StringSliceCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	arr := m.lists[key]
 	if stop < 0 || int(stop) >= len(arr) {
 		return redis.NewStringSliceResult(append([]string(nil), arr...), nil)
@@ -214,10 +230,14 @@ func (m *memQueueRedis) LRange(ctx context.Context, key string, start, stop int6
 }
 
 func (m *memQueueRedis) LLen(ctx context.Context, key string) *redis.IntCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return redis.NewIntResult(int64(len(m.lists[key])), nil)
 }
 
 func (m *memQueueRedis) HSet(ctx context.Context, key string, values ...interface{}) *redis.IntCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.hashes[key] == nil {
 		m.hashes[key] = map[string]string{}
 	}
@@ -228,6 +248,8 @@ func (m *memQueueRedis) HSet(ctx context.Context, key string, values ...interfac
 }
 
 func (m *memQueueRedis) HDel(ctx context.Context, key string, fields ...string) *redis.IntCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	h := m.hashes[key]
 	var n int64
 	for _, f := range fields {
@@ -240,6 +262,8 @@ func (m *memQueueRedis) HDel(ctx context.Context, key string, fields ...string) 
 }
 
 func (m *memQueueRedis) HGetAll(ctx context.Context, key string) *redis.MapStringStringCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	cp := map[string]string{}
 	for k, v := range m.hashes[key] {
 		cp[k] = v
@@ -248,6 +272,8 @@ func (m *memQueueRedis) HGetAll(ctx context.Context, key string) *redis.MapStrin
 }
 
 func (m *memQueueRedis) Get(ctx context.Context, key string) *redis.StringCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	v, ok := m.kv[key]
 	if !ok {
 		return redis.NewStringResult("", redis.Nil)
@@ -256,6 +282,8 @@ func (m *memQueueRedis) Get(ctx context.Context, key string) *redis.StringCmd {
 }
 
 func (m *memQueueRedis) SetEx(ctx context.Context, key string, value interface{}, expiration time.Duration) *redis.StatusCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	switch v := value.(type) {
 	case string:
 		m.kv[key] = v
@@ -448,5 +476,122 @@ func TestWriteTicketPreservesUserID(t *testing.T) {
 	}
 	if decoded2["userId"] != float64(99) {
 		t.Fatalf("ownerUserId from payload must be written to ticket, got %#v", decoded2)
+	}
+}
+
+func TestHeartbeatIntervalAdaptsToVisibilityTimeout(t *testing.T) {
+	cases := []struct {
+		vis  time.Duration
+		want time.Duration
+	}{
+		{900 * time.Second, 30 * time.Second},
+		{60 * time.Second, 20 * time.Second},
+		{3 * time.Second, time.Second},
+		{500 * time.Millisecond, time.Second},
+		{0, 30 * time.Second},
+	}
+	for _, tc := range cases {
+		c := newConsumerWithClient(newMemQueueRedis(), nil, tc.vis, 3, time.Second, time.Second, slog.Default())
+		if got := c.heartbeatInterval(); got != tc.want {
+			t.Fatalf("visibility=%v heartbeatInterval=%v want %v", tc.vis, got, tc.want)
+		}
+	}
+}
+
+func TestHeartbeatProtectsRunningHeatSnapshotFromPeerReclaim(t *testing.T) {
+	rc := newMemQueueRedis()
+	raw, _ := json.Marshal(Job{
+		Type:    "market_heat_snapshot",
+		JobID:   "hs-hb-1",
+		Queue:   "market",
+		Payload: map[string]interface{}{"market": "CN"},
+	})
+	rc.lists[processingKey()] = []string{string(raw)}
+	// Seed an old claim timestamp to verify refreshClaims actively extends it.
+	rc.hashes[ClaimsKey] = map[string]string{"hs-hb-1": fmt.Sprint(time.Now().Add(-10 * time.Second).Unix())}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	owner := newConsumerWithClient(rc, func(ctx context.Context, job Job) (interface{}, error) {
+		close(started)
+		<-release
+		return map[string]any{"ok": true}, nil
+	}, 3*time.Second, 3, 50*time.Millisecond, time.Second, slog.Default())
+	peer := newConsumerWithClient(rc, nil, 3*time.Second, 3, 50*time.Millisecond, time.Second, slog.Default())
+
+	hbCtx, hbCancel := context.WithCancel(context.Background())
+	defer hbCancel()
+	go owner.heartbeat(hbCtx)
+
+	done := make(chan struct{})
+	go func() {
+		owner.runOne(context.Background(), string(raw), true)
+		close(done)
+	}()
+
+	<-started
+	// Force a stale-looking timestamp and let heartbeat refresh it.
+	rc.HSet(context.Background(), ClaimsKey, "hs-hb-1", time.Now().Add(-10*time.Second).Unix())
+	owner.refreshClaims(context.Background())
+
+	if err := peer.recoverStale(context.Background()); err != nil {
+		t.Fatalf("peer recoverStale err: %v", err)
+	}
+	if rc.requeueCalls != 0 {
+		t.Fatalf("peer must not reclaim heart-beaten market_heat_snapshot, requeueCalls=%d", rc.requeueCalls)
+	}
+
+	close(release)
+	<-done
+	hbCancel()
+
+	if len(rc.LRange(context.Background(), processingKey(), 0, -1).Val()) != 0 {
+		t.Fatal("processing list should be empty after job completion")
+	}
+}
+
+func TestRunOneShutdownRequeuesWithoutConsumingRetries(t *testing.T) {
+	rc := newMemQueueRedis()
+	raw, _ := json.Marshal(Job{
+		Type:    "market_heat_snapshot",
+		JobID:   "hs-shutdown-1",
+		Queue:   "market",
+		Retries: 0,
+		Payload: map[string]interface{}{"market": "HK"},
+	})
+	rc.lists[processingKey()] = []string{string(raw)}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := newConsumerWithClient(rc, func(jobCtx context.Context, job Job) (interface{}, error) {
+		cancel()
+		<-jobCtx.Done()
+		return nil, jobCtx.Err()
+	}, 60*time.Second, 3, time.Second, time.Second, slog.Default())
+
+	c.runOne(ctx, string(raw), true)
+
+	if len(rc.lists[processingKey()]) != 0 {
+		t.Fatalf("processing list should be cleared on shutdown requeue: %v", rc.lists[processingKey()])
+	}
+	if len(rc.lists[deadKey()]) != 0 {
+		t.Fatalf("shutdown must not dead-letter job: %v", rc.lists[deadKey()])
+	}
+	if len(rc.lists[queueKey()]) != 1 {
+		t.Fatalf("expected 1 requeued job, got %v", rc.lists[queueKey()])
+	}
+	requeued, err := Decode(rc.lists[queueKey()][0])
+	if err != nil {
+		t.Fatalf("decode requeued job: %v", err)
+	}
+	if requeued.Retries != 0 || requeued.NotBefore != 0 {
+		t.Fatalf("shutdown requeue must preserve retries=0 and no backoff, got retries=%d notBefore=%d", requeued.Retries, requeued.NotBefore)
+	}
+	if _, ok := rc.hashes[RunningKey]["market_heat_snapshot"]; ok {
+		t.Fatal("RunningKey must be cleared on shutdown requeue")
+	}
+	ticketRaw := rc.kv[fmt.Sprintf(TicketKeyFmt, "hs-shutdown-1")]
+	if !strings.Contains(ticketRaw, `"status":"queued"`) {
+		t.Fatalf("expected ticket reset to queued on shutdown, got %s", ticketRaw)
 	}
 }

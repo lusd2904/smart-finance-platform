@@ -2,6 +2,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   FORCE_MOBILE_COOKIE,
+  STANDALONE_SESSION_KEY,
   isAppPath,
   isCloudDockHost,
   isForceMobileQuery,
@@ -160,5 +161,62 @@ describe('isCloudDockHost', () => {
       isCloudDockHost({}, { win: { location: { search: '?standalone=1&tab=us' } }, nav: safariNav }),
       true
     )
+  })
+
+  it('persists standalone=1 in sessionStorage across navigations and exits on standalone=0/false', () => {
+    const backing = new Map()
+    const mockStorage = {
+      getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+      setItem: (k, v) => { backing.set(k, String(v)) },
+      removeItem: (k) => { backing.delete(k) }
+    }
+    const winWithStorage = { location: { search: '' }, sessionStorage: mockStorage }
+
+    // Entering via query ?standalone=1 persists sticky flag
+    assert.equal(isCloudDockHost({ standalone: '1' }, { win: winWithStorage, nav: safariNav }), true)
+    assert.equal(backing.get(STANDALONE_SESSION_KEY), '1')
+
+    // Subsequent navigations without standalone query stay embedded
+    assert.equal(isCloudDockHost({}, { win: winWithStorage, nav: safariNav }), true)
+
+    // Explicit standalone=0 clears sticky flag and exits embedded mode
+    assert.equal(isCloudDockHost({ standalone: '0' }, { win: winWithStorage, nav: safariNav }), false)
+    assert.equal(backing.has(STANDALONE_SESSION_KEY), false)
+    assert.equal(isCloudDockHost({}, { win: winWithStorage, nav: safariNav }), false)
+
+    // Also supports standalone=true via location.search and standalone=false exit
+    assert.equal(
+      isCloudDockHost({}, { win: { location: { search: '?standalone=true' }, sessionStorage: mockStorage }, nav: safariNav }),
+      true
+    )
+    assert.equal(backing.get(STANDALONE_SESSION_KEY), '1')
+    assert.equal(isCloudDockHost({ standalone: 'false' }, { win: winWithStorage, nav: safariNav }), false)
+    assert.equal(backing.has(STANDALONE_SESSION_KEY), false)
+
+    // Explicit query standalone=0 overrides stale location.search ?standalone=1
+    assert.equal(isCloudDockHost({ standalone: '1' }, { win: winWithStorage, nav: safariNav }), true)
+    assert.equal(
+      isCloudDockHost({ standalone: '0' }, { win: { location: { search: '?standalone=1' }, sessionStorage: mockStorage }, nav: safariNav }),
+      false
+    )
+    assert.equal(backing.has(STANDALONE_SESSION_KEY), false)
+  })
+
+  it('degrades gracefully when sessionStorage is unavailable or throws (private mode)', () => {
+    const throwingStorage = {
+      getItem() { throw new Error('SecurityError') },
+      setItem() { throw new Error('QuotaExceededError') },
+      removeItem() { throw new Error('SecurityError') }
+    }
+    assert.equal(isCloudDockHost({ standalone: '1' }, { win: plainWin, nav: safariNav, storage: throwingStorage }), true)
+    assert.equal(isCloudDockHost({ standalone: '0' }, { win: plainWin, nav: safariNav, storage: throwingStorage }), false)
+    assert.equal(isCloudDockHost({}, { win: plainWin, nav: safariNav, storage: throwingStorage }), false)
+
+    const restrictedWin = { location: { search: '' } }
+    Object.defineProperty(restrictedWin, 'sessionStorage', {
+      get() { throw new Error('SecurityError') }
+    })
+    assert.equal(isCloudDockHost({}, { win: restrictedWin, nav: safariNav }), false)
+    assert.equal(isCloudDockHost({ standalone: '1' }, { win: restrictedWin, nav: safariNav }), true)
   })
 })

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -80,5 +82,53 @@ func TestSaveRowsSingleTx(t *testing.T) {
 	}
 	if d.txStarted != 1 || d.txCommitted != 1 || d.execCount != 2 {
 		t.Fatalf("expected 1 tx commit & 2 chunk execs, got %+v", d)
+	}
+}
+
+func TestSinaGetRespectsContextCancel(t *testing.T) {
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := sinaGet(ctx, srv.URL)
+		errCh <- err
+	}()
+
+	<-started
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected context cancel error from sinaGet")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sinaGet did not abort promptly when context was canceled")
+	}
+}
+
+func TestFetchQuotesAndGenerateAnalysisRespectCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	t0 := time.Now()
+	quotes := fetchQuotes(ctx, []string{"sh000001", "sz000001"})
+	if len(quotes) != 0 {
+		t.Fatalf("canceled fetchQuotes should return empty map, got %v", quotes)
+	}
+	if time.Since(t0) > time.Second {
+		t.Fatalf("canceled fetchQuotes took too long: %s", time.Since(t0))
+	}
+
+	txt, src := generateAnalysis(ctx, nil, &Summary{Market: "CN", Label: "A股"})
+	if txt != "" || src != "" {
+		t.Fatalf("canceled generateAnalysis must short-circuit without template write, got src=%q len=%d", src, len(txt))
 	}
 }

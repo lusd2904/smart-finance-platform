@@ -4,6 +4,12 @@
  */
 
 export const DIRECT_TOKEN_QUERY_KEYS = ['cd_token', 'token']
+export const INITIAL_DIRECT_TOKEN_KEY = '__SFP_INITIAL_DIRECT_TOKEN__'
+export const INITIAL_DIRECT_TOKEN_FLAG_KEY = '__SFP_HAD_DIRECT_TOKEN__'
+
+function defaultWindow() {
+  return typeof window !== 'undefined' ? window : null
+}
 
 function firstValue(value) {
   if (Array.isArray(value)) {
@@ -20,9 +26,63 @@ function hasOwn(obj, key) {
 }
 
 /**
- * 判断路由 query 或浏览器 search 中是否存在 cd_token / token 参数（即使为空值）。
+ * 判断首包内联脚本是否已暂存直达令牌（含空值标记）。
  */
-export function hasDirectTokenParam(query, searchString = '') {
+export function hasInitialDirectToken(win = defaultWindow()) {
+  if (!win) return false
+  if (win[INITIAL_DIRECT_TOKEN_FLAG_KEY] === true) return true
+  return firstValue(win[INITIAL_DIRECT_TOKEN_KEY]).length > 0
+}
+
+/**
+ * 读取首包内联脚本暂存的直达令牌明文（不清理全局变量）。
+ */
+export function readInitialDirectToken(win = defaultWindow()) {
+  if (!win) return ''
+  return firstValue(win[INITIAL_DIRECT_TOKEN_KEY])
+}
+
+/**
+ * 立刻清除挂在 window 上的首包直达令牌全局变量，防止常驻内存。
+ */
+export function clearInitialDirectToken(win = defaultWindow()) {
+  if (!win) return
+  try {
+    delete win[INITIAL_DIRECT_TOKEN_KEY]
+  } catch {
+    try {
+      win[INITIAL_DIRECT_TOKEN_KEY] = undefined
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    delete win[INITIAL_DIRECT_TOKEN_FLAG_KEY]
+  } catch {
+    try {
+      win[INITIAL_DIRECT_TOKEN_FLAG_KEY] = undefined
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * 一次性消费首包内联脚本暂存的直达令牌，并在读取后立刻 delete 清除内存全局变量。
+ */
+export function consumeInitialDirectToken(win = defaultWindow()) {
+  const hadToken = hasInitialDirectToken(win)
+  const token = readInitialDirectToken(win)
+  if (win && (hasOwn(win, INITIAL_DIRECT_TOKEN_KEY) || hasOwn(win, INITIAL_DIRECT_TOKEN_FLAG_KEY))) {
+    clearInitialDirectToken(win)
+  }
+  return { hadToken, token }
+}
+
+/**
+ * 判断路由 query、浏览器 search 或首包暂存中是否存在 cd_token / token 参数（即使为空值）。
+ */
+export function hasDirectTokenParam(query, searchString = '', win = defaultWindow()) {
   for (const key of DIRECT_TOKEN_QUERY_KEYS) {
     if (hasOwn(query, key)) return true
   }
@@ -32,13 +92,13 @@ export function hasDirectTokenParam(query, searchString = '') {
       if (params.has(key)) return true
     }
   }
-  return false
+  return hasInitialDirectToken(win)
 }
 
 /**
- * 提取直达令牌明文：优先 cd_token，其次兼容 token；优先路由 query，其次回退浏览器 search。
+ * 提取直达令牌明文：优先 cd_token，其次兼容 token；优先路由 query，其次浏览器 search，最后回退首包暂存。
  */
-export function extractDirectToken(query, searchString = '') {
+export function extractDirectToken(query, searchString = '', win = defaultWindow()) {
   for (const key of DIRECT_TOKEN_QUERY_KEYS) {
     if (hasOwn(query, key)) {
       const val = firstValue(query[key])
@@ -52,7 +112,7 @@ export function extractDirectToken(query, searchString = '') {
       if (val) return val
     }
   }
-  return ''
+  return readInitialDirectToken(win)
 }
 
 /**

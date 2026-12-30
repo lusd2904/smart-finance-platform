@@ -73,7 +73,7 @@
 }
 
 .a-app--embedded .a-app__body {
-  padding-bottom: 12px;
+  padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
 }
 
 .a-page {

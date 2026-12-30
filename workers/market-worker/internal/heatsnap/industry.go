@@ -6,11 +6,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lusd2904/smart-finance-platform/services/sfpshared/ctxutil"
+)
+
+const (
+	industryRefreshTimeout = 90 * time.Second
+	industryReqTimeout     = 10 * time.Second
+	industryMaxErrStreak   = 5
 )
 
 type industryInfo struct {
@@ -33,8 +42,13 @@ SELECT 'US', symbol, MAX(sector), MAX(sub_industry), MAX(name_cn), 'research', N
 WHERE symbol IS NOT NULL AND sector IS NOT NULL AND sector<>'' GROUP BY symbol
 ON DUPLICATE KEY UPDATE industry=VALUES(industry), sub_industry=VALUES(sub_industry), name_cn=VALUES(name_cn), source=VALUES(source), update_time=NOW()`)
 	} else if stale && (market == "CN" || market == "HK") {
-		if rows := fetchSinaIndustry(market); len(rows) > 200 {
+		indCtx, indCancel := context.WithTimeout(ctx, industryRefreshTimeout)
+		rows := fetchSinaIndustry(indCtx, market)
+		indCancel()
+		if len(rows) > 200 && ctx.Err() == nil {
 			saveIndustry(ctx, db, market, rows)
+		} else if indCtx.Err() != nil && ctx.Err() == nil {
+			log.Printf("heatsnap %s: sina industry refresh timed out after %s (got %d rows), keeping existing mapping", market, industryRefreshTimeout, len(rows))
 		}
 	}
 	out := map[string]industryInfo{}
@@ -62,6 +76,9 @@ func saveIndustry(ctx context.Context, db *sql.DB, market string, rows map[strin
 		keys = append(keys, k)
 	}
 	for i := 0; i < len(keys); i += 400 {
+		if ctx.Err() != nil {
+			return
+		}
 		j := i + 400
 		if j > len(keys) {
 			j = len(keys)
@@ -88,8 +105,13 @@ func nullStr(s string) any {
 	return s
 }
 
-func sinaGet(raw string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, raw, nil)
+func sinaGet(ctx context.Context, raw string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, industryReqTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, raw, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -108,8 +130,8 @@ func sinaGet(raw string) ([]byte, error) {
 
 type sinaNode struct{ Name, Code string }
 
-func sinaNodes(prefix string) []sinaNode {
-	b, err := sinaGet("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodes")
+func sinaNodes(ctx context.Context, prefix string) []sinaNode {
+	b, err := sinaGet(ctx, "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodes")
 	if err != nil {
 		return nil
 	}
@@ -147,11 +169,21 @@ func sinaNodes(prefix string) []sinaNode {
 // fetchSinaIndustry maps symbols to industries from Sina's node tree:
 // CN 申万一级 (sw1_) plus 申万二级 (sw2_) as sub-industry; HK 恒生行业
 // (hk_hshy) whose sector is derived from the node code (hkSectorOf).
-func fetchSinaIndustry(market string) map[string]industryInfo {
+func fetchSinaIndustry(ctx context.Context, market string) map[string]industryInfo {
 	out := map[string]industryInfo{}
+	errStreak := 0
 	if market == "HK" {
-		for _, node := range sinaNodes("hk_hshy") {
-			for _, r := range sinaNodeRows("Market_Center.getHKStockData", node.Code, 60) {
+		for _, node := range sinaNodes(ctx, "hk_hshy") {
+			if ctx.Err() != nil || errStreak >= industryMaxErrStreak {
+				break
+			}
+			rows, hadErr := sinaNodeRows(ctx, "Market_Center.getHKStockData", node.Code, 60)
+			if hadErr && len(rows) == 0 {
+				errStreak++
+				continue
+			}
+			errStreak = 0
+			for _, r := range rows {
 				sym := hkSymbol(fmt.Sprint(r["symbol"]))
 				if sym == "" || sym == "<nil>" {
 					continue
@@ -162,8 +194,17 @@ func fetchSinaIndustry(market string) map[string]industryInfo {
 		}
 		return out
 	}
-	for _, node := range sinaNodes("sw1_") {
-		for _, r := range sinaNodeRows("Market_Center.getHQNodeData", node.Code, 80) {
+	for _, node := range sinaNodes(ctx, "sw1_") {
+		if ctx.Err() != nil || errStreak >= industryMaxErrStreak {
+			break
+		}
+		rows, hadErr := sinaNodeRows(ctx, "Market_Center.getHQNodeData", node.Code, 80)
+		if hadErr && len(rows) == 0 {
+			errStreak++
+			continue
+		}
+		errStreak = 0
+		for _, r := range rows {
 			sym := fmt.Sprint(r["code"])
 			if sym == "" || sym == "<nil>" {
 				continue
@@ -172,9 +213,18 @@ func fetchSinaIndustry(market string) map[string]industryInfo {
 			out[sym] = industryInfo{Industry: node.Name, NameCN: name}
 		}
 	}
-	for _, node := range sinaNodes("sw2_") {
+	for _, node := range sinaNodes(ctx, "sw2_") {
+		if ctx.Err() != nil || errStreak >= industryMaxErrStreak {
+			break
+		}
 		sub := strings.TrimSuffix(strings.TrimSpace(node.Name), "Ⅱ")
-		for _, r := range sinaNodeRows("Market_Center.getHQNodeData", node.Code, 80) {
+		rows, hadErr := sinaNodeRows(ctx, "Market_Center.getHQNodeData", node.Code, 80)
+		if hadErr && len(rows) == 0 {
+			errStreak++
+			continue
+		}
+		errStreak = 0
+		for _, r := range rows {
 			sym := fmt.Sprint(r["code"])
 			if inf, ok := out[sym]; ok {
 				inf.Sub = sub
@@ -187,13 +237,18 @@ func fetchSinaIndustry(market string) map[string]industryInfo {
 
 // sinaNodeRows pages through one node; Sina caps HK pages at 60 rows, so
 // paging stops on a short/empty page or when a page repeats.
-func sinaNodeRows(api, node string, num int) []map[string]any {
+func sinaNodeRows(ctx context.Context, api, node string, num int) ([]map[string]any, bool) {
 	all := []map[string]any{}
 	first := ""
+	hadErr := false
 	for page := 1; page <= 60; page++ {
+		if ctx.Err() != nil {
+			break
+		}
 		qs := url.Values{"page": {strconv.Itoa(page)}, "num": {strconv.Itoa(num)}, "sort": {"symbol"}, "asc": {"1"}, "node": {node}}
-		b, err := sinaGet("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/" + api + "?" + qs.Encode())
+		b, err := sinaGet(ctx, "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"+api+"?"+qs.Encode())
 		if err != nil {
+			hadErr = true
 			break
 		}
 		var rows []map[string]any
@@ -209,9 +264,11 @@ func sinaNodeRows(api, node string, num int) []map[string]any {
 		if len(rows) < num {
 			break
 		}
-		time.Sleep(150 * time.Millisecond)
+		if ctxutil.Sleep(ctx, 150*time.Millisecond) != nil {
+			break
+		}
 	}
-	return all
+	return all, hadErr
 }
 
 // hkSymbol maps vendor "00700" to the instrument form "0700.HK".

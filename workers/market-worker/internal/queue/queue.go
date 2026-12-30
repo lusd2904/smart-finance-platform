@@ -346,26 +346,59 @@ func (c *Consumer) drainSlowLane() {
 	}
 }
 
+// heartbeatInterval derives a claim-refresh cadence from visibilityTimeout so
+// running jobs stay heart-beaten well before reclaim even under short timeouts.
+func (c *Consumer) heartbeatInterval() time.Duration {
+	const (
+		minInterval = time.Second
+		maxInterval = 30 * time.Second
+	)
+	if c.visibilityTimeout <= 0 {
+		return maxInterval
+	}
+	d := c.visibilityTimeout / 3
+	if d < minInterval {
+		return minInterval
+	}
+	if d > maxInterval {
+		return maxInterval
+	}
+	return d
+}
+
+// refreshClaims refreshes the Redis claim timestamp for every inflight job owned
+// by this process using a bounded per-call timeout so transient Redis stalls
+// cannot hang the heartbeat loop.
+func (c *Consumer) refreshClaims(ctx context.Context) {
+	now := time.Now().Unix()
+	c.inflight.Range(func(k, _ any) bool {
+		jobID, _ := k.(string)
+		if jobID == "" {
+			return true
+		}
+		hbCtx, hbCancel := context.WithTimeout(ctx, 3*time.Second)
+		err := c.redis.HSet(hbCtx, ClaimsKey, jobID, now).Err()
+		hbCancel()
+		if err != nil && !errors.Is(err, context.Canceled) {
+			c.logger.Warn("claim heartbeat refresh failed", "jobId", jobID, "err", err)
+		}
+		return true
+	})
+}
+
 // heartbeat refreshes the claim timestamp of jobs owned by this process so
 // recoverStale never re-queues a job that is still running or waiting in the
 // slow lane. If the process dies, heartbeats stop and the normal visibility
 // timeout reclaims them.
 func (c *Consumer) heartbeat(ctx context.Context) {
-	t := time.NewTicker(30 * time.Second)
+	t := time.NewTicker(c.heartbeatInterval())
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			now := time.Now().Unix()
-			c.inflight.Range(func(k, _ any) bool {
-				jobID, _ := k.(string)
-				if jobID != "" {
-					_ = c.redis.HSet(ctx, ClaimsKey, jobID, now).Err()
-				}
-				return true
-			})
+			c.refreshClaims(ctx)
 		}
 	}
 }
@@ -492,6 +525,24 @@ func (c *Consumer) runOne(ctx context.Context, raw string, manageInflight bool) 
 
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+
+	// Graceful shutdown: return the interrupted job verbatim without consuming a
+	// retry attempt or adding backoff, so node handovers never burn retries or
+	// leave orphaned processing entries waiting for visibility timeout.
+	if runErr != nil && ctx.Err() != nil && !panicked && !jobspec.IsPermanent(runErr) {
+		moved, rqErr := c.redis.RequeueFromProcessing(cleanCtx, processingKey(), queueKey(), ClaimsKey, RunningKey, raw, raw, job.JobID, job.Type)
+		if rqErr != nil {
+			c.logger.Error("shutdown requeue failed", "type", job.Type, "jobId", job.JobID, "err", rqErr)
+			return
+		}
+		if moved != 1 {
+			c.logger.Warn("skipping shutdown requeue because processing entry already removed", "type", job.Type, "jobId", job.JobID, "removed", moved)
+			return
+		}
+		c.writeTicket(cleanCtx, job, "queued", "", nil)
+		c.logger.Info("job requeued on shutdown", "type", job.Type, "jobId", job.JobID)
+		return
+	}
 
 	if runErr != nil && !panicked && !jobspec.IsPermanent(runErr) {
 		retries := job.Retries + 1
