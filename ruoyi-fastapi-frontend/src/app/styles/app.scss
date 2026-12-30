@@ -72,6 +72,10 @@
   padding-bottom: calc(var(--m-tab-h) + env(safe-area-inset-bottom, 0px));
 }
 
+.a-app--embedded .a-app__body {
+  padding-bottom: 12px;
+}
+
 .a-page {
   min-height: 100%;
 }

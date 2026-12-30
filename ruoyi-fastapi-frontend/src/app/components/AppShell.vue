@@ -1,5 +1,5 @@
 <template>
-  <div class="a-app" :class="{ 'a-app--tabs': isTab }">
+  <div class="a-app" :class="{ 'a-app--tabs': showTabBar, 'a-app--embedded': isCloudDock }">
     <div v-show="isTab" class="a-app__body">
       <Heat v-if="visited.heat" v-show="tab === 'heat'" />
       <Picks v-if="visited.picks" v-show="tab === 'picks'" />
@@ -10,12 +10,13 @@
     <div v-if="!isTab" class="a-app__body">
       <router-view />
     </div>
-    <AppTabBar v-if="isTab" />
+    <AppTabBar v-if="showTabBar" />
   </div>
 </template>
 
 <script setup>
 import AppTabBar from './AppTabBar.vue'
+import { isCloudDockHost } from '@/app/guard'
 import '../styles/app.scss'
 import '@/app/styles/mobile.scss'
 
@@ -28,6 +29,8 @@ const Me = defineAsyncComponent(() => import('../views/Me.vue'))
 const route = useRoute()
 const tab = computed(() => route.meta.tab || '')
 const isTab = computed(() => !!route.meta.tab && !route.meta.hideTab)
+const isCloudDock = computed(() => isCloudDockHost(route.query))
+const showTabBar = computed(() => isTab.value && !isCloudDock.value)
 const visited = reactive({
   heat: false,
   picks: false,

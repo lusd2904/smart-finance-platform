@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   FORCE_MOBILE_COOKIE,
   isAppPath,
+  isCloudDockHost,
   isForceMobileQuery,
   isForcePcQuery,
   isLegacyMobilePath,
@@ -120,5 +121,44 @@ describe('mobileLoginPath / mobileHomePath', () => {
     assert.equal(mobileLoginPath('/m'), '/app/login')
     assert.equal(mobileHomePath('/app/picks'), '/app')
     assert.equal(mobileHomePath('/m/picks'), '/app')
+  })
+})
+
+describe('isCloudDockHost', () => {
+  const safariNav = {
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'
+  }
+  const plainWin = { location: { search: '' } }
+
+  it('returns false for regular Safari / Chrome browsers', () => {
+    assert.equal(isCloudDockHost({}, { win: plainWin, nav: safariNav }), false)
+    assert.equal(isCloudDockHost({ standalone: '0' }, { win: plainWin, nav: safariNav }), false)
+  })
+
+  it('detects CloudDock userAgent case-insensitively', () => {
+    assert.equal(
+      isCloudDockHost({}, { win: plainWin, nav: { userAgent: 'Mozilla/5.0 CloudDock/3.0 Mobile' } }),
+      true
+    )
+    assert.equal(
+      isCloudDockHost({}, { win: plainWin, nav: { userAgent: 'clouddock-ios/2.1' } }),
+      true
+    )
+  })
+
+  it('detects injected window.CloudShell bridge', () => {
+    assert.equal(
+      isCloudDockHost({}, { win: { CloudShell: {}, location: { search: '' } }, nav: safariNav }),
+      true
+    )
+  })
+
+  it('detects standalone=1 query from route query or location.search', () => {
+    assert.equal(isCloudDockHost({ standalone: '1' }, { win: plainWin, nav: safariNav }), true)
+    assert.equal(isCloudDockHost({ standalone: 'true' }, { win: plainWin, nav: safariNav }), true)
+    assert.equal(
+      isCloudDockHost({}, { win: { location: { search: '?standalone=1&tab=us' } }, nav: safariNav }),
+      true
+    )
   })
 })

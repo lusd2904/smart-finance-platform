@@ -110,3 +110,22 @@ export function mobileLoginPath(_path) {
 export function mobileHomePath(_path) {
   return '/app'
 }
+
+/**
+ * 检测是否运行在云壳 CloudDock 宿主 WebView 或显式 standalone 嵌入模式内。
+ * 云壳宿主已有统一底部 Dock，命中时移动壳不渲染内置底部标签栏以避免双层底栏。
+ */
+export function isCloudDockHost(query, env = {}) {
+  const win = env.win !== undefined ? env.win : (typeof window !== 'undefined' ? window : null)
+  const nav = env.nav !== undefined ? env.nav : (typeof navigator !== 'undefined' ? navigator : null)
+  const ua = String((nav && nav.userAgent) || '')
+  if (/CloudDock/i.test(ua)) return true
+  if (win && win.CloudShell) return true
+  if (parseMFlag(query && query.standalone) === 1) return true
+  const search = String((win && win.location && win.location.search) || '')
+  if (search) {
+    const params = new URLSearchParams(search)
+    if (parseMFlag(params.get('standalone')) === 1) return true
+  }
+  return false
+}
