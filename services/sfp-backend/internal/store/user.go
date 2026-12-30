@@ -57,6 +57,10 @@ func (db *DB) GetUserBundle(ctx context.Context, userID int64) (*UserBundle, err
 	return bundle, nil
 }
 
+func (db *DB) GetActiveUserByID(ctx context.Context, userID int64) (*SysUser, error) {
+	return db.getUserByID(ctx, userID)
+}
+
 func (db *DB) getUserByID(ctx context.Context, userID int64) (*SysUser, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT user_id, dept_id, user_name, nick_name, user_type, email, phonenumber, sex,

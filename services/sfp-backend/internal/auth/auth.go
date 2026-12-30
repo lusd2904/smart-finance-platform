@@ -3,8 +3,10 @@ package auth
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -324,7 +326,16 @@ func (s *Service) LoginFromIP(ctx context.Context, userName, password, code, uui
 		fmt.Sprintf("%s:%s", loginAccountFailKey, normUser),
 	).Err()
 
-	sessionID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), user.UserID)
+	return s.issueSession(ctx, user)
+}
+
+func (s *Service) issueSession(ctx context.Context, user *store.SysUser) (string, error) {
+	suffix := ""
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err == nil {
+		suffix = "-" + hex.EncodeToString(b)
+	}
+	sessionID := fmt.Sprintf("%d-%d%s", time.Now().UnixNano(), user.UserID, suffix)
 	token, err := s.createToken(user, sessionID)
 	if err != nil {
 		return "", err
@@ -333,7 +344,9 @@ func (s *Service) LoginFromIP(ctx context.Context, userName, password, code, uui
 	if s.cfg.AppSameTimeLogin {
 		tokenKey = fmt.Sprintf("%s:%s", accessTokenKey, sessionID)
 	}
-	_ = s.redis.Set(ctx, tokenKey, token, s.cfg.JWTRedisExpire).Err()
+	if err := s.redis.Set(ctx, tokenKey, token, s.cfg.JWTRedisExpire).Err(); err != nil {
+		return "", err
+	}
 	s.trackSession(ctx, user.UserID, tokenKey)
 	_ = s.db.UpdateLoginDate(ctx, user.UserID)
 	bundle, _ := s.db.GetUserBundle(ctx, user.UserID)

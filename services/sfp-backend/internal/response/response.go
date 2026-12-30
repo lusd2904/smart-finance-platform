@@ -3,6 +3,7 @@ package response
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 
 	"github.com/lusd2904/smart-finance-platform/services/sfp-backend/internal/timeutil"
 )
@@ -60,6 +61,36 @@ func Page(w http.ResponseWriter, rows interface{}, pageNum, pageSize, total int,
 
 func Unauthorized(w http.ResponseWriter, msg string) {
 	write(w, envelope{Code: 401, Msg: msg, Success: false, Time: timeutil.NowBeijingRFC()})
+}
+
+func UnauthorizedHTTP(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusUnauthorized)
+	_ = json.NewEncoder(w).Encode(envelope{
+		Code: 401, Msg: msg, Success: false, Time: timeutil.NowBeijingRFC(),
+	})
+}
+
+func TooManyRequestsHTTP(w http.ResponseWriter, msg string, retryAfterSeconds int) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if retryAfterSeconds > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds))
+	}
+	w.WriteHeader(http.StatusTooManyRequests)
+	_ = json.NewEncoder(w).Encode(envelope{
+		Code: 429, Msg: msg, Success: false, Time: timeutil.NowBeijingRFC(),
+	})
+}
+
+func ErrorHTTP(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusInternalServerError)
+	_ = json.NewEncoder(w).Encode(envelope{
+		Code: 500, Msg: msg, Success: false, Time: timeutil.NowBeijingRFC(),
+	})
 }
 
 func Forbidden(w http.ResponseWriter, msg string) {

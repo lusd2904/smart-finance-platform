@@ -84,7 +84,7 @@ func Load() (*Config, error) {
 		TransportCryptoLegacyPairs:       env("TRANSPORT_CRYPTO_LEGACY_KEY_PAIRS", "[]"),
 		TransportCryptoEnabledPaths:      env("TRANSPORT_CRYPTO_ENABLED_PATHS", "/open/sync/token,/open/sync/pull"),
 		TransportCryptoRequiredPaths:     env("TRANSPORT_CRYPTO_REQUIRED_PATHS", "/open/sync/token,/open/sync/pull"),
-		TransportCryptoExcludePaths:      env("TRANSPORT_CRYPTO_EXCLUDE_PATHS", "/transport/crypto/frontend-config,/transport/crypto/public-key,/common/download,/common/download/resource"),
+		TransportCryptoExcludePaths:      env("TRANSPORT_CRYPTO_EXCLUDE_PATHS", "/transport/crypto/frontend-config,/transport/crypto/public-key,/common/download,/common/download/resource,/login,/captchaImage,/auth/cd-token-login"),
 		TransportCryptoPublicKeyTTL:      envInt("TRANSPORT_CRYPTO_PUBLIC_KEY_TTL_SECONDS", 3600),
 		TransportCryptoFrontendConfigTTL: envInt("TRANSPORT_CRYPTO_FRONTEND_CONFIG_TTL_SECONDS", 300),
 		TransportCryptoMaxGetURLLength:   envInt("TRANSPORT_CRYPTO_MAX_GET_URL_LENGTH", 4096),

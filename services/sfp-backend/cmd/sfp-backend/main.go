@@ -107,6 +107,7 @@ func main() {
 	))
 	mux.HandleFunc("/captchaImage", srv.CaptchaImage)
 	mux.HandleFunc("/login", methodPOST(srv.Login))
+	mux.HandleFunc("/auth/cd-token-login", methodPOST(srv.CDTokenLogin))
 	mux.HandleFunc("/register", methodPOST(srv.Register))
 	mux.Handle("/getInfo", mw.RequireAuth(http.HandlerFunc(srv.GetInfo)))
 	mux.Handle("/getRouters", mw.RequireAuth(http.HandlerFunc(srv.GetRouters)))

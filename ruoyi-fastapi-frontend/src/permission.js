@@ -1,6 +1,12 @@
 import router from './router'
 import { ElMessage } from 'element-plus'
-import { hasSession } from '@/utils/auth'
+import { hasSession, clearClientSession } from '@/utils/auth'
+import {
+  extractDirectToken,
+  hasDirectTokenParam,
+  replaceBrowserUrl,
+  stripDirectTokenFromQuery
+} from '@/utils/directToken'
 import { isHttp, isPathMatch } from '@/utils/validate'
 import { isRelogin } from '@/utils/request'
 import { getRouters } from '@/api/menu'
@@ -108,7 +114,79 @@ async function ensureSession(to, onFailPath) {
   }
 }
 
+async function handleDirectTokenEntry(to) {
+  const browserSearch = typeof window !== 'undefined' && window.location ? window.location.search : ''
+  if (!hasDirectTokenParam(to.query, browserSearch)) {
+    return null
+  }
+
+  const directToken = extractDirectToken(to.query, browserSearch)
+  const cleanQuery = stripDirectTokenFromQuery(to.query)
+  const cleanLocation = { path: to.path, query: cleanQuery, hash: to.hash }
+  const cleanFullPath = router.resolve(cleanLocation).fullPath
+
+  // 第一时间调用 replaceState 从地址栏、历史记录与 Referer 中抹除直达令牌
+  replaceBrowserUrl(cleanFullPath)
+
+  const userStore = useUserStore()
+  const mobile = isMobilePath(to.path)
+  const loginPath = mobile ? mobileLoginPath(to.path) : '/login'
+  const homePath = mobile ? mobileHomePath(to.path) : '/portal'
+
+  const resolveSuccessTarget = () => {
+    if (to.path === '/app/login' || to.path === '/login') {
+      return { path: homePath, replace: true }
+    }
+    return { ...cleanLocation, replace: true }
+  }
+
+  // 本地已有有效会话时直接放行，避免重复换票；若本地会话已过期则静默降级为直达令牌换票
+  if (hasSession()) {
+    if (userStore.roles.length > 0) {
+      return resolveSuccessTarget()
+    }
+    try {
+      await userStore.getInfo({ skipUnauthorizedHandler: true, silent: true })
+      return resolveSuccessTarget()
+    } catch {
+      clearClientSession()
+      userStore.authenticated = false
+    }
+  }
+
+  if (!directToken) {
+    ElMessage.error('快捷令牌已失效，请重新登录')
+    if (to.path === loginPath) {
+      return { ...cleanLocation, replace: true }
+    }
+    return { path: loginPath, query: { redirect: cleanFullPath }, replace: true }
+  }
+
+  try {
+    await userStore.loginByDirectToken(directToken)
+    return resolveSuccessTarget()
+  } catch (err) {
+    clearClientSession()
+    userStore.authenticated = false
+    const code = Number(err?.status ?? err?.code)
+    if (code === 429) {
+      ElMessage.warning('请求过于频繁，请稍后再试')
+    } else {
+      ElMessage.error('快捷令牌已失效，请重新登录')
+    }
+    if (to.path === loginPath) {
+      return { ...cleanLocation, replace: true }
+    }
+    return { path: loginPath, query: { redirect: cleanFullPath }, replace: true }
+  }
+}
+
 router.beforeEach(async (to) => {
+  const directResult = await handleDirectTokenEntry(to)
+  if (directResult) {
+    return directResult
+  }
+
   // Gray-test force switches. Query wins and is persisted to sfp_m; nginx UA routing comes later.
   const queryFlag = parseMFlag(to.query && to.query.m)
   if (queryFlag != null) persistShellForce(queryFlag)

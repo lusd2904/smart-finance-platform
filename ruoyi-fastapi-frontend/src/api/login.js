@@ -23,6 +23,24 @@ export function login(username, password, code, uuid) {
   })
 }
 
+// 云壳等可信入口免密直达令牌换票（绕过图形验证码）
+export function cdTokenLogin(token) {
+  return request({
+    url: '/auth/cd-token-login',
+    headers: {
+      isToken: false,
+      repeatSubmit: false,
+      'X-Auth-Mode': 'cookie',
+      encrypt: false,
+      encryptResponse: false
+    },
+    skipUnauthorizedHandler: true,
+    silent: true,
+    method: 'post',
+    data: { token }
+  })
+}
+
 // 注册方法
 export function register(data) {
   return request({
@@ -36,10 +54,11 @@ export function register(data) {
 }
 
 // 获取用户详细信息
-export function getInfo() {
+export function getInfo(config = {}) {
   return request({
     url: '/getInfo',
-    method: 'get'
+    method: 'get',
+    ...config
   })
 }
 

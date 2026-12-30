@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -108,6 +109,43 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, "会话初始化失败")
 		return
 	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Auth-Mode")), "cookie") {
+		response.SuccessFlat(w, "登录成功", map[string]interface{}{"authenticated": true})
+		return
+	}
+	response.SuccessFlat(w, "登录成功", map[string]interface{}{"token": token, "authenticated": true})
+}
+
+// CDTokenLogin 通过云壳等可信入口下发的长期可吊销高熵直达令牌换取标准登录会话。
+// 公开白名单接口，绕过图形验证码；仅比对 SHA-256 哈希并强制 IP 级失败限流，严禁打印明文令牌。
+func (s *Server) CDTokenLogin(w http.ResponseWriter, r *http.Request) {
+	if s.Auth == nil {
+		response.ErrorHTTP(w, "认证服务未就绪")
+		return
+	}
+	var body struct {
+		Token string `json:"token"`
+	}
+	if err := parseJSON(r, &body); err != nil {
+		body.Token = ""
+	}
+	token, err := s.Auth.LoginByDirectToken(r.Context(), body.Token, loginClientIP(r))
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrDirectTokenRateLimited):
+			response.TooManyRequestsHTTP(w, "请求过于频繁，请稍后再试", 60)
+		case errors.Is(err, auth.ErrDirectTokenInvalid):
+			response.UnauthorizedHTTP(w, "直达令牌无效或已失效")
+		default:
+			response.ErrorHTTP(w, "登录服务暂不可用")
+		}
+		return
+	}
+	if err := setSessionCookies(w, r, token, s.sessionCookieMaxAge()); err != nil {
+		response.ErrorHTTP(w, "会话初始化失败")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Auth-Mode")), "cookie") {
 		response.SuccessFlat(w, "登录成功", map[string]interface{}{"authenticated": true})
 		return

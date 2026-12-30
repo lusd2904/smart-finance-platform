@@ -242,6 +242,9 @@ service.interceptors.response.use(async res => {
     const msg = errorCode[code] || res.data.msg || errorCode['default']
     const effectiveCode = resolveErrorCode(code, msg)
     if (code === 401) {
+      if (res.config?.skipUnauthorizedHandler) {
+        return Promise.reject(createApiError(msg, effectiveCode, res.data?.data, res.status))
+      }
       return handleUnauthorized()
     } else if (code === 500) {
       if (!res.config?.silent && shouldShowErrorToast(effectiveCode, msg)) {
@@ -289,7 +292,7 @@ service.interceptors.response.use(async res => {
     const response = error.response
     const responseStatus = response?.status
     const responseCode = response?.data?.code
-    if (responseStatus === 401 || responseCode === 401) {
+    if ((responseStatus === 401 || responseCode === 401) && !error.config?.skipUnauthorizedHandler) {
       return handleUnauthorized()
     }
     const responseMsg = response?.data?.msg

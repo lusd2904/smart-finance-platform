@@ -1,6 +1,6 @@
 import router from '@/router'
 import { ElMessageBox } from 'element-plus'
-import { login, logout, getInfo } from '@/api/login'
+import { login, cdTokenLogin, logout, getInfo } from '@/api/login'
 import { hasSession, clearClientSession } from '@/utils/auth'
 import { isHttp, isEmpty } from "@/utils/validate"
 import { isMobileLocation } from '@/app/guard'
@@ -37,10 +37,17 @@ const useUserStore = defineStore(
           })
         })
       },
+      // 云壳等可信入口免密直达换票
+      loginByDirectToken(token) {
+        return cdTokenLogin(token).then((res) => {
+          this.authenticated = true
+          return res
+        })
+      },
       // 获取用户信息
-      getInfo() {
+      getInfo(requestConfig) {
         return new Promise((resolve, reject) => {
-          getInfo().then(res => {
+          getInfo(requestConfig).then(res => {
             const user = res.user
             let avatar = user.avatar || ""
             if (!isHttp(avatar)) {
